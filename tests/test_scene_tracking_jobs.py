@@ -769,6 +769,74 @@ def test_incremental_alert_decisions_match_a_full_recompute(tmp_path):
         assert incremental > 400
 
 
+def test_checkpoint_ignores_empty_saves_and_restores_feedback_after_errors():
+    from survng.app.object_track.session import _RecordedCheckpoint
+    from survng.app.perf_samples import tracking_writer_ms
+
+    batch = _RecordedCheckpoint()
+    initial = batch.sighting_limit
+    with batch.measure(0):
+        assert tracking_writer_ms.get() is None
+    with batch.measure(12):
+        pass
+    with pytest.raises(RuntimeError, match="rollback"), batch.measure(12):
+        tracking_writer_ms.set(300.0)
+        raise RuntimeError("rollback")
+    assert tracking_writer_ms.get() is None
+    assert batch.sighting_limit == initial
+    for _ in range(10):
+        with batch.measure(12):
+            tracking_writer_ms.set(250.0)
+    assert batch.sighting_limit == 6
+    assert _RecordedCheckpoint().sighting_limit == initial
+
+
+def test_crowded_batches_adapt_to_their_own_writer_time(tmp_path, monkeypatch):
+    from survng.app import main_database
+
+    store = EventStore(tmp_path)
+    event = create_event(store, 1000)
+    store.enqueue_scene_tracking(event["id"], 1000, 1050)
+    job = store.claim_scene_tracking("gate", "worker")
+    session = make_session(store, observations=[person(), {**person(), "box": {
+        "x1": 65, "y1": 10, "x2": 90, "y2": 70,
+    }}])
+    session.config = session.config.model_copy(update={
+        "persist_interval_seconds": 60, "max_catchup_frames_per_tick": 120,
+    })
+    frame = np.zeros((100, 100, 3), dtype=np.uint8)
+    session.catchup_frame_provider = lambda start, end, *_args, **_kwargs: [
+        (at, frame) for i in range(101) if start <= (at := 1000 + i / 2) <= end]
+    record = main_database._record_transaction_safely
+    batches = []
+    writes = []
+
+    def measured(domain, started, error, site=None, timings_ms=None, slowest_site=""):
+        if site and site.endswith(" update_object_tracking") and timings_ms:
+            # One costly full checkpoint, followed by consistently cheap
+            # ones. Time waiting for another writer must not affect sizing.
+            n = batches[-1]
+            cost = 180.0 if n >= 8 and not writes else 20.0
+            if n >= 8:
+                writes.append(cost)
+            timings_ms = dict(timings_ms, write_lock_ms=cost, write_lock_wait_ms=900.0)
+        record(domain, started, error, site, timings_ms, slowest_site)
+
+    monkeypatch.setattr(main_database, "_record_transaction_safely", measured)
+
+    def update(event_id, payload, objects):
+        batches.append(len(payload["scene_observations"]))
+        return store.update_object_tracking(event_id, payload, objects)
+
+    session.update_event = update
+    run_job(session, job, "worker")
+    full = batches.index(next(n for n in batches if n >= 8))
+    assert batches[full + 1] < batches[full]
+    assert max(batches[full + 2:]) == 12
+    assert sum(batches) == 202
+    assert all(n % 2 == 0 for n in batches)
+
+
 @pytest.mark.parametrize("per_frame", [0, 1, 2])
 def test_recorded_checkpoints_bound_samples_and_sightings_without_splitting_frames(tmp_path, per_frame):
     store = EventStore(tmp_path)
@@ -1725,6 +1793,42 @@ def test_fresh_tracking_reuses_inserted_frames_and_loads_unrelated_context(tmp_p
         assert conn.execute("select count(*) from acquired_sample_episodes where sample_id='other'").fetchone()[0] == 1
         assert conn.execute("select count(distinct object_id) from scene_observations "
                             "where track_key like '%:tracking:%'").fetchone()[0] == 1
+
+
+def test_recorded_projection_batches_established_tracks(tmp_path):
+    store = EventStore(tmp_path)
+    event = create_event(store, 1000)
+    connect = store._connect
+    calls = []
+
+    def measured():
+        conn = connect()
+        execute = conn.execute
+
+        def record(sql, *args):
+            calls.append(sql)
+            return execute(sql, *args)
+
+        conn.execute = record
+        return conn
+
+    store._connect = measured
+    for at in (1000.125, 1000.625):
+        payload = _tracking_frames(1)
+        payload["scene_samples"][0].update(id=f"frame-{at}", captured_epoch=at)
+        item = payload["scene_observations"][0]
+        payload["scene_observations"] = [
+            dict(item, captured_at_epoch=at, scene_track_key=f"tracking:1:run:{i}",
+                 box=dict(x1=i * 20, x2=i * 20 + 15, y1=10, y2=70))
+            for i in range(5)
+        ]
+        calls.clear()
+        store.update_object_tracking(event["id"], payload)
+    with connect() as conn:
+        rows = conn.execute("select count(*),count(distinct object_id) from scene_observations "
+                            "where track_key like '%:tracking:%' group by track_key").fetchall()
+        assert [tuple(r) for r in rows] == [(2, 1)] * 5
+    assert sum("into scene_observations(" in sql for sql in calls) == 1
 
 
 @pytest.mark.parametrize("count", [40, 408])

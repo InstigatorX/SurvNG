@@ -2840,6 +2840,24 @@ class EventStoreSceneMixin:
                        and other.get("label") == item.get("label") and _overlap(item, other) >= 0.95
                        for _, _, other in frames[start:end])
 
+        # Load established tracks in one indexed pass so their first new
+        # sightings can use the same append path as later frames. Never
+        # cache misses. A join invalidates these entries along with replays.
+        if tracking:
+            keys = {key for index, item in candidates if index is None
+                    and _tracked(key := scene_track_key(item)) and key not in demoted
+                    and sources.get(id(item)) not in owners}
+            if len(keys) > 1:
+                for key, subject, latest in conn.execute(
+                    "select a.track_key,a.object_id,(select o.captured_epoch from scene_observations o "
+                    "indexed by scene_observation_object where o.object_id=a.object_id "
+                    "and o.episode_id=a.episode_id order by o.captured_epoch desc limit 1) "
+                    "from json_each(?) k cross join scene_track_aliases a "
+                    "on a.episode_id=? and a.track_key=k.value", (_json(sorted(keys)), episode_id)):
+                    if latest is not None:
+                        alias_subjects[key] = subject
+                        last_seen[subject] = latest
+
         pending_sightings = []
 
         def flush_sightings():

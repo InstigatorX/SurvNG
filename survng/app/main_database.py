@@ -17,7 +17,7 @@ from types import TracebackType
 from typing import Any, Literal, Self
 from weakref import WeakSet
 
-from .perf_samples import SCENE_WORK_FIELDS, SlowSiteTable, caller_site
+from .perf_samples import SCENE_WORK_FIELDS, SlowSiteTable, caller_site, tracking_writer_ms
 from .runtime_metrics import LatencyHistogram
 
 LOGGER = logging.getLogger(__name__)
@@ -452,9 +452,14 @@ def _record_transaction_safely(
         metrics.record_transaction(duration_ms, error)
         if timings_ms:
             if domain == "main" and site and timings_ms.get("write_lock_ms", 0.0) > 0.0:
-                scene_holds = SCENE_WRITER_HOLDS.get(site.rpartition(" ")[2])
+                operation = site.rpartition(" ")[2]
+                scene_holds = SCENE_WRITER_HOLDS.get(operation)
                 if scene_holds is not None:
                     scene_holds.record(timings_ms["write_lock_ms"])
+                if operation == "update_object_tracking" and error is None:
+                    held = tracking_writer_ms.get()
+                    if held is not None:
+                        tracking_writer_ms.set(held + timings_ms["write_lock_ms"])
             for field, histogram in (
                 ("statements_ms", metrics.statements),
                 ("commit_ms", metrics.commits),

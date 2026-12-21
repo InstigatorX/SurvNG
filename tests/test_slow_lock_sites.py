@@ -109,6 +109,35 @@ def isolated_transaction_metrics(monkeypatch):
             monkeypatch.setattr(table, "_dropped", 0)
 
 
+def test_tracking_writer_feedback_is_scoped_to_this_save(isolated_transaction_metrics):
+    from concurrent.futures import ThreadPoolExecutor
+    from survng.app.perf_samples import tracking_writer_ms
+
+    def record(ms, site="update_object_tracking", error=None):
+        main_database._record_transaction_safely(
+            "main", time.perf_counter(), error, f"survng/app/x.py:10 {site}",
+            {"write_lock_ms": ms, "write_lock_wait_ms": 750.0},
+        )
+
+    barrier = threading.Barrier(2)
+
+    def save(ms):
+        token = tracking_writer_ms.set(0.0)
+        try:
+            record(ms)
+            barrier.wait(timeout=3)
+            record(900, site="_scene_repair_apply")
+            record(500, error=ValueError("failed"))
+            return tracking_writer_ms.get()
+        finally:
+            tracking_writer_ms.reset(token)
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        assert list(workers.map(save, (35, 180))) == [35, 180]
+    record(750)
+    assert tracking_writer_ms.get() is None
+
+
 def test_all_scene_writer_holds_are_counted_on_owner_socket_only(isolated_transaction_metrics, monkeypatch):
     from survng.app.runtime_metrics import LatencyHistogram
 
