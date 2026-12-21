@@ -6,22 +6,73 @@ import json
 import logging
 import re
 import sqlite3
+import sys
 import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator
-from contextlib import closing, contextmanager
+from contextlib import AbstractContextManager, ExitStack, closing, contextmanager
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Literal, Self
 from weakref import WeakSet
 
-from .perf_samples import SlowSiteTable, caller_site
+from .perf_samples import SCENE_WORK_FIELDS, SlowSiteTable, caller_site, tracking_writer_ms
 from .runtime_metrics import LatencyHistogram
 
 LOGGER = logging.getLogger(__name__)
 MAX_DATABASE_METRIC_DOMAINS = 16
 _DOMAIN_RE = re.compile(r"[a-z][a-z0-9_]{0,31}")
+
+# Many SQLite calls release CPython's interpreter lock. A tracking
+# save has dozens of them. Under load an unrelated Python thread can run
+# for an entire timeslice each time, while every other writer is waiting.
+# The interval is interpreter-wide. Use it only for the statements of a
+# recorded save/repair, with a single owner and no change to custom settings.
+_TRACKING_INTERVAL_OWNER = threading.Lock()
+_TRACKING_INTERVAL_US = 100
+_INTERVAL_FAILURE_REPORTED = False
+
+
+def _interval_failure(error: Exception) -> None:
+    global _INTERVAL_FAILURE_REPORTED
+    if not _INTERVAL_FAILURE_REPORTED:
+        _INTERVAL_FAILURE_REPORTED = True
+        LOGGER.warning("tracking thread interval unavailable (%s)", type(error).__name__)
+
+
+@contextmanager
+def tracking_statements() -> Iterator[None]:
+    """Limit interpreter delays after writer acquisition and restore before commit."""
+    if sys.implementation.name != "cpython" or not _TRACKING_INTERVAL_OWNER.acquire(False):
+        yield
+        return
+    changed = False
+    try:
+        try:
+            if getattr(sys, "_is_gil_enabled", lambda: True)() and sys.getswitchinterval() == 0.005:
+                sys.setswitchinterval(_TRACKING_INTERVAL_US / 1_000_000)
+                changed = True
+        except Exception as error:
+            _interval_failure(error)
+        yield
+    finally:
+        try:
+            # CPython reports whole microseconds as an inexact float. Leave
+            # an interval selected concurrently by another owner untouched.
+            if changed:
+                for _ in range(2):
+                    try:
+                        if round(sys.getswitchinterval() * 1_000_000) == _TRACKING_INTERVAL_US:
+                            sys.setswitchinterval(0.005)
+                        break
+                    except Exception as error:
+                        # A transient reset failure must not leave all threads
+                        # at the shorter interval. Check ownership again.
+                        _interval_failure(error)
+        finally:
+            _TRACKING_INTERVAL_OWNER.release()
+
 
 # SQLite reports BEGIN for both a deferred snapshot and an immediate writer.
 # Only the former is allowed through the read authorizer without ownership.
@@ -33,6 +84,8 @@ _READ_ACTIONS = frozenset((
 _READ_PRAGMAS = frozenset((
     "table_info", "table_xinfo", "table_list", "index_info", "index_xinfo", "index_list",
     "foreign_key_list", "foreign_key_check", "integrity_check", "quick_check",
+    # Connection-local page budget, unlike the persistent default_cache_size.
+    "cache_size",
 ))
 
 
@@ -101,6 +154,12 @@ SLOW_TRANSACTIONS = SlowSiteTable(
 SUBSECOND_TRANSACTIONS = SlowSiteTable(
     "database transaction", SUBSECOND_TRANSACTION_MS, limit=16, log_interval_seconds=None,
 )
+
+# Fixed operation names only. Include fast holds and avoid eviction
+# by unrelated sites in the bounded slow-transaction tables.
+SCENE_WRITER_HOLDS = {
+    name: LatencyHistogram() for name in ("update_object_tracking", "_scene_repair_apply")
+}
 
 # Startup recovery (repairing orphaned rows, backfills, re-queueing work a
 # crashed process held) belongs to a process start, not to a store instance:
@@ -357,7 +416,23 @@ def database_metrics_snapshot(*, include_subsecond: bool = False) -> dict[str, A
     }
     if include_subsecond:
         snapshot["subsecond_transactions"] = SUBSECOND_TRANSACTIONS.snapshot()
+        snapshot["scene_writer_holds"] = {name: h.snapshot() for name, h in SCENE_WRITER_HOLDS.items()}
     return snapshot
+
+
+def _metric_failure(error: Exception) -> None:
+    global _METRIC_FAILURES
+    _METRIC_FAILURES += 1
+    if _METRIC_FAILURES == 1:
+        LOGGER.warning("database metric recording failed (%s)", type(error).__name__)
+
+
+def _writer_thread_cpu() -> float | None:
+    try:
+        return time.thread_time()
+    except Exception as error:
+        _metric_failure(error)
+        return None
 
 
 def _record_transaction_safely(
@@ -369,7 +444,6 @@ def _record_transaction_safely(
     slowest_site: str = "",
 ) -> None:
     """Metrics never raise into, or replace an exception of, a transaction."""
-    global _METRIC_FAILURES
     if started is None:
         return
     try:
@@ -377,6 +451,15 @@ def _record_transaction_safely(
         metrics = database_metrics(domain)
         metrics.record_transaction(duration_ms, error)
         if timings_ms:
+            if domain == "main" and site and timings_ms.get("write_lock_ms", 0.0) > 0.0:
+                operation = site.rpartition(" ")[2]
+                scene_holds = SCENE_WRITER_HOLDS.get(operation)
+                if scene_holds is not None:
+                    scene_holds.record(timings_ms["write_lock_ms"])
+                if operation == "update_object_tracking" and error is None:
+                    held = tracking_writer_ms.get()
+                    if held is not None:
+                        tracking_writer_ms.set(held + timings_ms["write_lock_ms"])
             for field, histogram in (
                 ("statements_ms", metrics.statements),
                 ("commit_ms", metrics.commits),
@@ -391,21 +474,18 @@ def _record_transaction_safely(
                 **(timings_ms or {"write_lock_ms": 0.0}),
             )
         elif site is not None and duration_ms >= SUBSECOND_TRANSACTION_MS:
-            # Keep the socket addition small. Only report phases measured
-            # by this connection, without the operation-specific profiles.
+            # Keep bounded work counts and phase totals for subsecond saves.
+            # Detailed acquisition profiles remain limited to slow transactions.
             timings = timings_ms or {"write_lock_ms": 0.0}
             SUBSECOND_TRANSACTIONS.record(
                 f"{domain} {site}", duration_ms, slowest_site=slowest_site,
                 **{name: timings[name] for name in (
                     "write_lock_ms", "write_lock_wait_ms", "statements_ms", "slowest_statement_ms", "commit_ms",
+                    "statement_calls", "scene_project_ms", "sample_load_ms", "alert_refresh_ms", *SCENE_WORK_FIELDS,
                 ) if name in timings},
             )
     except Exception as metric_error:
-        _METRIC_FAILURES += 1
-        if _METRIC_FAILURES == 1:
-            LOGGER.warning(
-                "database metric recording failed (%s)", type(metric_error).__name__
-            )
+        _metric_failure(metric_error)
 
 
 class _MeasuredCursor(sqlite3.Cursor):
@@ -600,6 +680,7 @@ class MainDatabaseConnection(ClosingDatabaseConnection):
     _write_lock: threading.RLock | None = None
     _writer_lock_held = False
     _write_lock_acquired_at = 0.0
+    _writer_cpu_started: float | None = None
     _write_lock_wait_ms = 0.0
     _readers: WeakSet[_MainCursor]
     _pending_sql = ""
@@ -681,8 +762,8 @@ class MainDatabaseConnection(ClosingDatabaseConnection):
             "slowest_statement_ms": self._slowest_statement_ms,
             "commit_ms": self._commit_ms,
         }
-        if self._write_lock_wait_ms:
-            timings["write_lock_wait_ms"] = self._write_lock_wait_ms
+        # A zero must replace the preceding wait in the per-site last sample.
+        timings["write_lock_wait_ms"] = self._write_lock_wait_ms
         if self._profile_label:
             timings["statement_calls"] = self._statement_calls
             timings[f"{self._profile_label}_calls"] = self._profile_calls
@@ -696,6 +777,44 @@ class MainDatabaseConnection(ClosingDatabaseConnection):
             self._readers = WeakSet()
         self._write_lock = write_lock
         self.set_authorizer(self._authorize)
+
+    @contextmanager
+    def bulk_writer(
+        self, owner: AbstractContextManager[Any], prefetch: Callable[[Self], None],
+    ) -> Iterator[Self]:
+        """Warm a fresh connection before entering the normal owner and writer scopes.
+
+        Consume every read in autocommit. No row, cursor or snapshot from this
+        phase can authorize a write. SQLite rechecks the page cache on the
+        next transaction, and the caller repeats every check under the writer.
+        """
+        with ExitStack() as disposal, ExitStack() as stack:
+            try:
+                # Repeated index lookups evict each other at the 2 MiB default.
+                # Allocated on demand, released at the end of this one write.
+                self.execute("pragma main.cache_size=-32768").fetchall()
+                prefetch(self)
+                if self._readers or self.in_transaction or self._writer_lock_held:
+                    raise RuntimeError("bulk prefetch left a reader or transaction open")
+                self._slowest_statement_ms = 0.0
+                self._slowest_statement_site = ""
+                stack.enter_context(owner)
+                stack.enter_context(self)
+            except BaseException:
+                self.close()
+                raise
+            yield self
+            # sqlite3 closes the statement cache one entry at a time, which
+            # can wait for the interpreter many times after a successful
+            # COMMIT. Finish the transaction under both locks. With no live
+            # reader, the connection can then be disposed after both locks
+            # have been released. Errors and retained cursors keep the usual
+            # rollback/close path inside the owner scope.
+            if self._writer_lock_held and not self._readers and self.close_on_exit:
+                self.commit()
+                if not self.in_transaction:
+                    disposal.callback(self.close)
+                    self.close_on_exit = False
 
     def prepare_without_authorizer(self) -> None:
         """Until this connection releases the writer, prepare statements without the authorizer.
@@ -763,6 +882,8 @@ class MainDatabaseConnection(ClosingDatabaseConnection):
             self._write_lock_wait_ms += (time.perf_counter() - started) * 1000.0
         self._writer_lock_held = True
         self._write_lock_acquired_at = time.perf_counter()
+        if self._phase_ms is not None and "writer_cpu_ms" in self._phase_ms:
+            self._writer_cpu_started = _writer_thread_cpu()
 
     def _release_write_lock(self, *, closed: bool = False) -> None:
         if not self._writer_lock_held or (not closed and self.in_transaction):
@@ -779,6 +900,12 @@ class MainDatabaseConnection(ClosingDatabaseConnection):
             ) * 1000.0
             assert self._write_lock is not None
             self._write_lock.release()
+            started, self._writer_cpu_started = self._writer_cpu_started, None
+            if started is not None and self._phase_ms is not None and "writer_cpu_ms" in self._phase_ms:
+                # Include SQLite on this thread, excluding time waiting to run.
+                finished = _writer_thread_cpu()
+                if finished is not None:
+                    self._phase_ms["writer_cpu_ms"] += (finished - started) * 1000.0
 
     def _execute(self, call: Any, sql: str, parameters: Any) -> None:
         if self._writer_lock_held:

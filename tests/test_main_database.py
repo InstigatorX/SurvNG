@@ -28,6 +28,158 @@ class MainDatabaseConnectionTest(unittest.TestCase):
             write_lock=self.write_lock,
         )
 
+    def test_bulk_writer_finishes_prefetch_before_locks_and_reads_current_rows(self) -> None:
+        owner = threading.Lock()
+        ready = threading.Event()
+        finished = threading.Event()
+        errors = []
+
+        def prefetch(conn):
+            self.assertFalse(conn.execute("select value from values_table").fetchall())
+            ready.set()
+
+        def worker():
+            try:
+                with self._connect().bulk_writer(owner, prefetch) as conn:
+                    self.assertTrue(owner.locked())
+                    conn.execute("begin immediate")
+                    conn.prepare_without_authorizer()
+                    self.assertEqual(conn.execute("select value from values_table").fetchall(), [(5,)])
+                    conn.execute("insert into values_table values(6)")
+            except BaseException as exc:
+                errors.append(exc)
+            finally:
+                finished.set()
+
+        with owner, self.write_lock:
+            thread = threading.Thread(target=worker)
+            thread.start()
+            self.addCleanup(thread.join, 3)
+            self.assertTrue(ready.wait(2), errors)
+            self.assertFalse(finished.is_set())
+            with self._connect() as other:
+                other.execute("insert into values_table values(5)")
+        self.assertTrue(finished.wait(2))
+        self.assertEqual(errors, [])
+        with self._connect() as conn:
+            self.assertEqual(conn.execute("select value from values_table order by value").fetchall(), [(5,), (6,)])
+
+    def test_bulk_writer_rejects_a_retained_reader_and_closes_after_errors(self) -> None:
+        owner = threading.Lock()
+        cursors = []
+        conn = self._connect()
+        with self.assertRaisesRegex(RuntimeError, "reader"):
+            with conn.bulk_writer(owner, lambda db: cursors.append(db.execute("select 1 union all select 2"))):
+                self.fail("active reader was promoted")
+        with self.assertRaises(sqlite3.ProgrammingError):
+            conn.execute("select 1")
+        self.assertFalse(owner.locked())
+
+        def broken(conn):
+            raise ValueError("prefetch failed")
+
+        conn = self._connect()
+        with self.assertRaisesRegex(ValueError, "prefetch failed"):
+            with conn.bulk_writer(owner, broken):
+                self.fail("unexpected writer")
+        with self.assertRaises(sqlite3.ProgrammingError):
+            conn.execute("select 1")
+        self.assertFalse(owner.locked())
+
+    def test_bulk_writer_disposes_statement_cache_after_commit_and_unlock(self) -> None:
+        owner = threading.Lock()
+        disposing = threading.Event()
+        resume = threading.Event()
+        errors = []
+
+        def worker():
+            try:
+                conn = self._connect()
+                close = conn.close
+
+                def pause_close():
+                    try:
+                        self.assertFalse(conn.in_transaction)
+                        self.assertFalse(conn._writer_lock_held)
+                        disposing.set()
+                        self.assertTrue(resume.wait(3))
+                    finally:
+                        close()
+
+                conn.close = pause_close
+                with conn.bulk_writer(owner, lambda db: None):
+                    conn.execute("begin immediate")
+                    conn.prepare_without_authorizer()
+                    conn.execute("insert into values_table values (7)")
+                with self.assertRaises(sqlite3.ProgrammingError):
+                    conn.execute("select 1")
+            except BaseException as exc:
+                errors.append(exc)
+
+        thread = threading.Thread(target=worker)
+        thread.start()
+        try:
+            self.assertTrue(disposing.wait(2), errors)
+            self.assertTrue(owner.acquire(timeout=1))
+            try:
+                self.assertTrue(self.write_lock.acquire(timeout=1))
+                try:
+                    with self._connect() as other:
+                        self.assertEqual(other.execute("select value from values_table").fetchall(), [(7,)])
+                        other.execute("insert into values_table values (8)")
+                finally:
+                    self.write_lock.release()
+            finally:
+                owner.release()
+        finally:
+            resume.set()
+            thread.join(timeout=3)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(errors, [])
+
+    def test_bulk_writer_keeps_failure_and_retained_reader_cleanup_under_owner(self) -> None:
+        owner = threading.Lock()
+        for failure in ("writer", "commit", "cursor"):
+            with self.subTest(failure=failure):
+                closed = []
+                conn = self._connect()
+                close = conn.close
+                if failure == "commit":
+                    conn.execute("pragma foreign_keys=on")
+
+                def observe():
+                    closed.append((owner.locked(), conn.in_transaction))
+                    close()
+
+                conn.close = observe
+
+                def write():
+                    with conn.bulk_writer(owner, lambda db: None):
+                        conn.execute("begin immediate")
+                        conn.prepare_without_authorizer()
+                        conn.execute("insert into values_table values (7)")
+                        if failure == "writer":
+                            raise ValueError("cancelled")
+                        if failure == "commit":
+                            conn.execute("create table parent (id integer primary key)")
+                            conn.execute("create table child (v references parent(id) deferrable initially deferred)")
+                            conn.execute("insert into child values (1)")
+                        if failure == "cursor":
+                            cursor = conn.execute("select 1 union all select 2")
+                            self.assertEqual(cursor.fetchone(), (1,))
+
+                if failure == "cursor":
+                    write()
+                else:
+                    with self.assertRaises(ValueError if failure == "writer" else sqlite3.IntegrityError):
+                        write()
+                self.assertEqual(closed, [(True, False)])
+                self.assertFalse(conn._writer_lock_held)
+                self.assertFalse(owner.locked())
+                with self._connect() as other:
+                    self.assertEqual(other.execute("select count(*) from values_table").fetchone()[0],
+                                     int(failure == "cursor"))
+
     def test_writer_waits_for_shared_lock_without_blocking_reader(self) -> None:
         writer_started = threading.Event()
         writer_finished = threading.Event()

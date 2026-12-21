@@ -65,6 +65,67 @@ def run_job(session, job, owner, *, resume=None):
         session.stop()
 
 
+@pytest.mark.parametrize(("state", "gap", "analysis", "coverage_state", "reason"), [
+    ("complete", False, "complete", "sampled", "complete"),
+    ("complete", True, "partial", "incomplete", "recording gaps"),
+    ("failed", False, "partial", "incomplete", "decode_failed"),
+    ("interrupted", False, "queued", "incomplete", "processing_budget_exhausted"),
+])
+def test_demand_checkpoint_reconciles_episode_coverage(tmp_path, state, gap, analysis, coverage_state, reason):
+    store = EventStore(tmp_path)
+    event = create_event(store, 1000)
+    store.enqueue_scene_tracking(event["id"], 1000, 1020, deferred=True)
+    incident = store.scene_incident(event_id=event["id"])["id"]
+    store.request_incident_analysis(incident)
+    job = store.claim_scene_tracking("gate", "viewer")
+    lease = {"episode_id": job["episode_id"], "lease_owner": "viewer"}
+    gaps = [{"start_epoch": 1001, "end_epoch": 1002, "reason": "decode_failed"}] if gap else []
+    store.update_object_tracking(event["id"], {
+        "scene_analysis_job": lease, "state": "active", "coverage_gaps": gaps,
+    })
+    # A finite window can finish between frames. Earlier gaps may be absent
+    # from the last update, but must survive the checkpoint.
+    through = datetime.fromtimestamp(1019.75, timezone.utc).isoformat()
+    store.update_object_tracking(event["id"], {
+        "scene_analysis_job": lease, "state": state, "window_end_epoch": 1020,
+        "analyzed_through": through, "completion_reason": "tracking_window_complete" if state == "complete" else reason,
+    })
+    assert store.incident_analysis_status(incident)["status"] == analysis
+    scene = store.scene_incident(incident)
+    assert scene["coverage"]["state"] == coverage_state
+    assert scene["episodes"][0]["coverage"] == {
+        "state": coverage_state, "reason": reason, "gaps": gaps, "analyzed_through": through,
+    }
+
+
+@pytest.mark.parametrize(("demand", "status", "reason"), [
+    (False, "queued", "recorded analysis queued"),
+    (True, "deferred", "recorded analysis deferred until viewed"),
+])
+def test_completed_chunk_does_not_close_extended_coverage(tmp_path, demand, status, reason):
+    store = EventStore(tmp_path)
+    event = create_event(store, 1000)
+    store.enqueue_scene_tracking(event["id"], 1000, 1020, deferred=demand)
+    incident = store.scene_incident(event_id=event["id"])["id"]
+    if demand:
+        store.request_incident_analysis(incident)
+    job = store.claim_scene_tracking("gate", "worker")
+    store.enqueue_scene_tracking(event["id"], 1000, 1040, deferred=demand)
+    store.update_object_tracking(event["id"], {
+        "scene_analysis_job": {"episode_id": job["episode_id"], "lease_owner": "worker"},
+        "state": "complete", "window_end_epoch": 1020, "completion_reason": "tracking_window_complete",
+        "analyzed_through": datetime.fromtimestamp(1020, timezone.utc).isoformat(),
+    })
+    assert store.incident_analysis_status(incident)["status"] == status
+    coverage = store.scene_incident(incident)["episodes"][0]["coverage"]
+    assert coverage["state"] == "incomplete"
+    assert coverage["reason"] == reason
+    # A later projection reads the durable job reason again.
+    with store._connect() as conn:
+        row = conn.execute("select last_error from scene_analysis_jobs where episode_id=?", (job["episode_id"],)).fetchone()
+        assert row["last_error"] == reason
+
+
 def test_processing_budget_cursor_survives_restart_and_resumes_exclusively(tmp_path):
     store = EventStore(tmp_path)
     event = create_event(store, 1000)
@@ -150,6 +211,7 @@ def test_new_activity_extends_same_episode_job_and_old_lease_cannot_advance_it(t
         persisted = conn.execute("select * from scene_analysis_jobs").fetchone()
     assert persisted["state"] == "running"
     assert persisted["cursor_epoch"] is None
+    assert store.scene_incident(event_id=first_event["id"])["coverage"]["state"] == "incomplete"
 
 
 def test_detection_off_caps_recorded_analysis_until_it_is_back_on(tmp_path):
@@ -229,6 +291,7 @@ def test_measured_motion_extends_analysis_without_another_trigger(tmp_path):
     assert resumed["cursor_epoch"] == 1044
     scene=store.scene_incident(event_id=event["id"])
     assert scene["last_epoch"] == 1089
+    assert scene["coverage"]["state"] == "incomplete"
     assert datetime.fromisoformat(scene["episodes"][0]["end_at"]).timestamp() == 1089
     with store._connect() as conn:
         assert conn.execute("select count(*) from events").fetchone()[0] == 1
@@ -252,15 +315,163 @@ def _measured_tracking_payload(job, owner, *, analyzed_through):
     }
 
 
-def test_tracking_extension_attaches_context_inside_the_new_window(tmp_path):
+@pytest.mark.parametrize("progress", [False, True])
+def test_checkpoint_warms_prior_evidence_but_projects_the_current_row(tmp_path, monkeypatch, progress):
+    from survng.app.event_store.store import TRACKING_CHILD_PAGES_SQL, TRACKING_PAGES_SQL
+    from survng.app.scene_identity import observation_identity
+
+    store = EventStore(tmp_path)
+    frame = {"id": "earlier", "captured_epoch": 1000, "metadata": {"source": "recorded_main"}}
+    original = dict(person(), frame_source="recorded_main", captured_at_epoch=1000)
+    objects = [{"status": "scene_observations", "observations": [original], "samples": [frame]},
+               {"status": "motion_qualification", "motion_qualification": {"scene_sample_ids": ["retained"]}}]
+    event = store.add_event(camera_id="gate", kind="motion",
+                            created_at=datetime.fromtimestamp(1000, timezone.utc).isoformat(),
+                            objects_json=json.dumps(objects))
+    store.enqueue_scene_tracking(event["id"], 1000, 1045)
+    job = store.claim_scene_tracking("gate", "worker")
+    prefetch = store._prefetch_tracking_pages
+    hints, children = [], []
+    changed = dict(person(), label="car", frame_source="recorded_main", captured_at_epoch=1001)
+
+    def revise(conn, event_id, tracking):
+        execute = conn.execute
+
+        def observe(sql, *args):
+            if sql in (TRACKING_PAGES_SQL, TRACKING_CHILD_PAGES_SQL):
+                assert not conn.in_transaction and not conn._writer_lock_held
+                (hints if sql == TRACKING_PAGES_SQL else children).append(args[0])
+            return execute(sql, *args)
+
+        conn.execute = observe
+        prior = prefetch(conn, event_id, tracking)
+        assert prior[0] == event["objects_json"]
+        # A metadata-only change is possible without a new evidence revision.
+        # The earlier read must never be used as the input to the write.
+        objects[0]["observations"].append(changed)
+        with store._connect() as other:
+            other.execute("update events set objects_json=? where id=?", (json.dumps(objects), event_id))
+        return prior
+
+    monkeypatch.setattr(store, "_prefetch_tracking_pages", revise)
+    payload = {"state": "active", "scene_samples": [], "scene_observations": [],
+               "scene_analysis_job": {"episode_id": job["episode_id"], "lease_owner": "worker"}}
+    if progress:
+        payload.update(_tracking_frames(3))
+    updated = store.update_object_tracking(event["id"], payload)
+    page, = hints
+    if progress:
+        assert "frame-1" in json.loads(page["samples"])
+        child_page, = children
+        assert set(json.loads(child_page["samples"])) == {"earlier", "retained"}
+    assert "earlier" in json.loads(page["samples"])
+    assert observation_identity("gate", 1000, original) in json.loads(page["observations"])
+    assert json.loads(updated["objects_json"])[0]["observations"][-1] == changed
+    with store._connect() as conn:
+        assert conn.execute("select 1 from scene_observations where id=?",
+                            (observation_identity("gate", 1001, changed),)).fetchone()
+
+
+@pytest.mark.parametrize("change", ["none", "created_at", "recording_path", "snapshot_path", "projected_json"])
+@pytest.mark.parametrize("count", [1, 5])
+def test_tracking_only_uses_prepared_acquisition_for_the_current_event(tmp_path, monkeypatch, change, count):
+    store = EventStore(tmp_path)
+    event = create_event(store, 1000)
+    store.enqueue_scene_tracking(event["id"], 1000, 1045)
+    job = store.claim_scene_tracking("gate", "worker")
+    payload = _tracking_frames(count)
+    payload["scene_analysis_job"] = {"episode_id": job["episode_id"], "lease_owner": "worker"}
+    payload["scene_samples"][0]["metadata"]["activity_witnesses"] = [{"key": 1}, {"key": 1}]
+    prepare = store._prepare_tracking_acquisition
+    acquire = store._acquire_new_tracking_samples
+    used = []
+
+    def change_row(row, objects):
+        plan = prepare(row, objects)
+        assert len(plan.encoded) == count
+        if change == "none":
+            return plan
+        # A concurrent writer changes only another field, or a trigger
+        # rewrites the proposed tracking JSON after the lease was checked.
+        with store._connect() as db:
+            if change == "projected_json":
+                db.execute("create trigger change_tracking after update of objects_json on events "
+                           "begin update events set objects_json=json_set(new.objects_json,"
+                           "'$[#-1].object_tracking.scene_observations[0].label','car') where id=new.id; end")
+            else:
+                value = datetime.fromtimestamp(1001, timezone.utc).isoformat() if change == "created_at" else "new.mp4"
+                db.execute(f"update events set {change}=? where id=?", (value, event["id"]))
+        return plan
+
+    def record(*args, **kwargs):
+        used.append(args[-1] is not None)
+        return acquire(*args, **kwargs)
+
+    monkeypatch.setattr(store, "_prepare_tracking_acquisition", change_row)
+    monkeypatch.setattr(store, "_acquire_new_tracking_samples", record)
+    store.update_object_tracking(event["id"], payload)
+    # Moving the event also extends the episode. Both ingests must
+    # rebuild from the current row, including the second context pass.
+    assert used == ([False, False] if change == "created_at" else [change == "none"])
+    frame = store.scene_sample("frame-0")
+    assert frame["observations"][0]["label"] == ("car" if change == "projected_json" else "person")
+    assert frame["recording_path"] == ("new.mp4" if change == "recording_path" else "")
+    assert frame["metadata"]["activity_witnesses"] == [{"key": 1}]
+
+
+@pytest.mark.parametrize("malformed", [None, "coordinate", "geometry"])
+def test_tracking_rechecks_lease_after_reading_index_pages(tmp_path, monkeypatch, malformed):
+    store = EventStore(tmp_path)
+    event = create_event(store, 1000)
+    store.enqueue_scene_tracking(event["id"], 1000, 1045)
+    job = store.claim_scene_tracking("gate", "worker")
+    payload = _measured_tracking_payload(job, "worker", analyzed_through=1044)
+    # Either ledger encoding or cover matching would fail. An obsolete
+    # request still returns the current event without applying its input.
+    if malformed == "coordinate":
+        payload["scene_observations"][0]["box"]["x1"] = "bad"
+    elif malformed == "geometry":
+        payload["scene_observations"][0].update(captured_at_epoch=1000, snapshot_visible=True,
+                                                detection_frame_width="0")
+        payload["scene_samples"][0]["captured_epoch"] = 1000
+    prefetch = store._prefetch_tracking_pages
+
+    def replace_owner(conn, event_id, tracking):
+        original_text = prefetch(conn, event_id, tracking)
+        with store._connect() as other:
+            other.execute("update scene_analysis_jobs set lease_owner='new-worker' where episode_id=?",
+                          (job["episode_id"],))
+        return original_text
+
+    monkeypatch.setattr(store, "_prefetch_tracking_pages", replace_owner)
+    with store._connect() as conn:
+        original = conn.execute("select objects_json from events where id=?", (event["id"],)).fetchone()[0]
+    result = store.update_object_tracking(event["id"], payload, None)
+    assert result["objects_json"] == original
+    assert all(store.scene_sample(sample["id"]) is None for sample in payload["scene_samples"])
+    with store._connect() as conn:
+        saved = conn.execute("select * from scene_analysis_jobs").fetchone()
+        assert saved["lease_owner"] == "new-worker"
+        assert saved["cursor_epoch"] == job["cursor_epoch"]
+
+
+@pytest.mark.parametrize("finished", [False, True])
+def test_tracking_extension_attaches_context_inside_the_new_window(tmp_path, finished):
     store = EventStore(tmp_path)
     event = create_event(store, 1000)
     store.enqueue_scene_tracking(event["id"], 1000, 1045)
     job = store.claim_scene_tracking("gate", "worker")
     store.acquire_scene_sample(sample_id="later-context", camera_id="gate", captured_epoch=1070,
                                source="recorded_main", status="complete", observations=[])
-    store.update_object_tracking(event["id"], _measured_tracking_payload(job, "worker", analyzed_through=1044))
+    payload = _measured_tracking_payload(job, "worker", analyzed_through=1044)
+    if finished:
+        payload.update(state="complete", window_end_epoch=1089, scene_cursor_epoch=1089)
+    store.update_object_tracking(event["id"], payload)
     with store._connect() as conn:
+        state = conn.execute("select state from scene_analysis_jobs where episode_id=?", (job["episode_id"],)).fetchone()
+        assert state[0] == ("complete" if finished else "running")
+        cached = conn.execute("select 1 from scene_tracking_context where episode_id=?", (job["episode_id"],)).fetchone()
+        assert bool(cached) == (not finished)
         assert conn.execute("select end_epoch from scene_episodes where id=?",
                             (job["episode_id"],)).fetchone()[0] == 1089
         assert conn.execute("select 1 from acquired_sample_episodes where sample_id='later-context' "
@@ -560,6 +771,189 @@ def test_incremental_alert_decisions_match_a_full_recompute(tmp_path):
                 assert stored["objects"] == _reference_alerts(conn, refreshed)
             conn.commit()
         assert incremental > 400
+
+
+def test_checkpoint_ignores_empty_saves_and_restores_feedback_after_errors():
+    from survng.app.object_track.session import _RecordedCheckpoint
+    from survng.app.perf_samples import tracking_writer_ms
+
+    batch = _RecordedCheckpoint()
+    initial = batch.sighting_limit
+    with batch.measure(0):
+        assert tracking_writer_ms.get() is None
+    with batch.measure(12):
+        pass
+    with pytest.raises(RuntimeError, match="rollback"), batch.measure(12):
+        tracking_writer_ms.set(300.0)
+        raise RuntimeError("rollback")
+    assert tracking_writer_ms.get() is None
+    assert batch.sighting_limit == initial
+    for _ in range(10):
+        with batch.measure(12):
+            tracking_writer_ms.set(250.0)
+    assert batch.sighting_limit == 6
+    assert _RecordedCheckpoint().sighting_limit == initial
+
+
+def test_crowded_batches_adapt_to_their_own_writer_time(tmp_path, monkeypatch):
+    from survng.app import main_database
+
+    store = EventStore(tmp_path)
+    event = create_event(store, 1000)
+    store.enqueue_scene_tracking(event["id"], 1000, 1050)
+    job = store.claim_scene_tracking("gate", "worker")
+    session = make_session(store, observations=[person(), {**person(), "box": {
+        "x1": 65, "y1": 10, "x2": 90, "y2": 70,
+    }}])
+    session.config = session.config.model_copy(update={
+        "persist_interval_seconds": 60, "max_catchup_frames_per_tick": 120,
+    })
+    frame = np.zeros((100, 100, 3), dtype=np.uint8)
+    session.catchup_frame_provider = lambda start, end, *_args, **_kwargs: [
+        (at, frame) for i in range(101) if start <= (at := 1000 + i / 2) <= end]
+    record = main_database._record_transaction_safely
+    batches = []
+    writes = []
+
+    def measured(domain, started, error, site=None, timings_ms=None, slowest_site=""):
+        if site and site.endswith(" update_object_tracking") and timings_ms:
+            # One costly full checkpoint, followed by consistently cheap
+            # ones. Time waiting for another writer must not affect sizing.
+            n = batches[-1]
+            cost = 180.0 if n >= 8 and not writes else 20.0
+            if n >= 8:
+                writes.append(cost)
+            timings_ms = dict(timings_ms, write_lock_ms=cost, write_lock_wait_ms=900.0)
+        record(domain, started, error, site, timings_ms, slowest_site)
+
+    monkeypatch.setattr(main_database, "_record_transaction_safely", measured)
+
+    def update(event_id, payload, objects):
+        batches.append(len(payload["scene_observations"]))
+        return store.update_object_tracking(event_id, payload, objects)
+
+    session.update_event = update
+    run_job(session, job, "worker")
+    full = batches.index(next(n for n in batches if n >= 8))
+    assert batches[full + 1] < batches[full]
+    assert max(batches[full + 2:]) == 12
+    assert sum(batches) == 202
+    assert all(n % 2 == 0 for n in batches)
+
+
+@pytest.mark.parametrize("per_frame", [0, 1, 2])
+def test_recorded_checkpoints_bound_samples_and_sightings_without_splitting_frames(tmp_path, per_frame):
+    store = EventStore(tmp_path)
+    event = create_event(store, 1000)
+    store.enqueue_scene_tracking(event["id"], 1000, 1050)
+    job = store.claim_scene_tracking("gate", "worker", end_limit=1050)
+    frame = np.zeros((100, 100, 3), dtype=np.uint8)
+    pictures = [(1000 + index / 2, frame) for index in range(101)]
+    observations = [person(), {**person(), "box": {"x1": 65, "y1": 10, "x2": 90, "y2": 70}}]
+    session = make_session(store, observations=observations[:per_frame])
+    session.config = session.config.model_copy(update={
+        "persist_interval_seconds": 60, "max_catchup_frames_per_tick": 120,
+    })
+    session.catchup_frame_provider = lambda start, end, *_args, **_kwargs: [
+        item for item in pictures if start <= item[0] <= end]
+    checkpoints = []
+
+    def save(event_id, payload, objects):
+        checkpoints.append(payload)
+        return store.update_object_tracking(event_id, payload, objects)
+
+    session.update_event = save
+    run_job(session, job, "worker")
+    assert checkpoints[-1]["state"] == "complete"
+    seen = []
+    for checkpoint in checkpoints:
+        epochs = [sample["captured_epoch"] for sample in checkpoint["scene_samples"]]
+        assert len(epochs) <= 24
+        sightings = checkpoint["scene_observations"]
+        assert len(sightings) <= 12 + max(0, per_frame - 1)
+        # Finish the triggering frame even when it crosses the combined limit.
+        assert len(epochs) + len(sightings) <= 30 + per_frame
+        # A measurement can reference a previously saved witness frame.
+        new = [at for at in epochs if at not in seen]
+        assert [o["captured_at_epoch"] for o in sightings] == [at for at in new for _ in range(per_frame)]
+        if new:
+            assert checkpoint["scene_cursor_epoch"] >= new[-1]
+        seen.extend(new)
+    assert seen == [at for at, _ in pictures]
+
+
+@pytest.mark.parametrize("interval, seconds_per_frame, expected", [(0, 0, 11), (60, 0, 0), (60, 3, 2)])
+def test_small_decode_batches_respect_progress_cadence_and_keep_all_frames(
+        tmp_path, monkeypatch, interval, seconds_per_frame, expected):
+    from survng.app.object_track import session as tracking
+
+    clock = Mock(wraps=time)
+    elapsed = 0
+    clock.monotonic.side_effect = lambda: elapsed
+    monkeypatch.setattr(tracking, "time", clock)
+    store = EventStore(tmp_path)
+    event = create_event(store, 1000)
+    store.enqueue_scene_tracking(event["id"], 1000, 1005)
+    job = store.claim_scene_tracking("gate", "worker")
+    session = make_session(store, observations=[])
+    session.config = session.config.model_copy(update={
+        "persist_interval_seconds": interval, "max_catchup_frames_per_tick": 1,
+    })
+    frame = np.zeros((100, 100, 3), dtype=np.uint8)
+
+    def read(start, end, *_args, **_kwargs):
+        nonlocal elapsed
+        elapsed += seconds_per_frame
+        return [(start, frame)]
+
+    session.catchup_frame_provider = read
+    session.update_event = Mock(wraps=session.update_event)
+    run_job(session, job, "worker")
+    updates = [call.args[1] for call in session.update_event.call_args_list]
+    assert updates[-1]["state"] == "complete"
+    assert updates[-1]["scene_cursor_epoch"] == 1005
+    progress = [u for u in updates if u["state"] == "active" and u["scene_samples"]]
+    epochs = {s["captured_epoch"] for u in updates for s in u["scene_samples"]}
+    assert epochs == {1000 + i * .5 for i in range(11)}
+    assert len(progress) == expected
+    if seconds_per_frame:
+        # A long configured interval must still refresh a recorded lease.
+        assert [p["frames_processed"] for p in progress] == [5, 10]
+
+
+@pytest.mark.parametrize("interval", [0, 60])
+@pytest.mark.parametrize("gap", [False, True])
+def test_batching_preserves_each_motion_measurement_but_never_spans_a_gap(tmp_path, interval, gap):
+    store = EventStore(tmp_path)
+    event = create_event(store, 1000)
+    store.enqueue_scene_tracking(event["id"], 1000, 1005)
+    job = store.claim_scene_tracking("gate", "worker")
+    session = make_session(store)
+    session.config = session.config.model_copy(update={
+        "persist_interval_seconds": interval, "max_catchup_frames_per_tick": 11 if gap else 1,
+        "lost_timeout_seconds": 2,
+    })
+    # Every adjacent pair changes inside the person box. A baseline
+    # repeated on the next call must retain its own incoming measurement.
+    dark = np.zeros((100, 100, 3), dtype=np.uint8)
+    bright = dark.copy()
+    bright[10:70, 10:30] = 255
+    if gap:
+        pictures = [(1000, dark), (1000.5, bright), (1004.5, dark), (1005, bright)]
+    else:
+        pictures = [(1000 + i * .5, bright if i % 2 else dark) for i in range(11)]
+    session.catchup_frame_provider = lambda start, end, *_args, **_kwargs: [
+        pair for pair in pictures if start <= pair[0] <= end]
+    run_job(session, job, "worker")
+    with store._connect() as conn:
+        measured = conn.execute(
+            "select json_extract(m.payload_json,'$.from_epoch'),s.captured_epoch "
+            "from scene_activity_measurements m join acquired_samples s on s.id=m.sample_id "
+            "where s.id=json_extract(m.payload_json,'$.to_sample_id') order by s.captured_epoch").fetchall()
+        gaps = json.loads(conn.execute("select coverage_gaps_json from scene_analysis_jobs").fetchone()[0])
+    assert [(g["start_epoch"], g["end_epoch"]) for g in gaps] == ([(1000.5, 1004.5)] if gap else [])
+    assert list(map(tuple, measured)) == [
+        (a[0], b[0]) for a, b in zip(pictures, pictures[1:]) if b[0] - a[0] == .5]
 
 
 def test_slow_progress_commits_back_off_routine_persistence(tmp_path):
@@ -862,6 +1256,78 @@ def test_scene_analysis_continues_after_recording_boundary(tmp_path):
     assert EventStore(tmp_path).scene_incident(event_id=event['id'])['coverage']['gaps']==scene['coverage']['gaps']
 
 
+@pytest.mark.parametrize(("end", "tail", "last", "gaps"), [
+    (1000.799574089, "intact", 1000.45, 0),
+    (1000.799574089, "cold", 1000.45, 0),
+    (1000.799574089, "resume", 1000.45, 0),
+    (1000.8001, "intact", 1000.80, 0),
+    (1000.799574089, "missing", 1000.45, 1),
+    (1000.799574089, "truncated", 1000.45, 1),
+    (1000.799574089, "late", 1000.45, 1),
+])
+def test_checked_final_sample_just_outside_recorded_window(tmp_path, monkeypatch, end, tail, last, gaps):
+    from survng.app.tracking_frames import CameraFrameTimeline
+
+    store = EventStore(tmp_path)
+    event = create_event(store, 1000)
+    store.enqueue_scene_tracking(event["id"], 1000, end, deferred=True)
+    incident = store.scene_incident(event_id=event["id"])["id"]
+    store.request_incident_analysis(incident)
+    job = store.claim_scene_tracking("gate", "worker", end_limit=end)
+    session = make_session(store, observations=[])
+    session.config = session.config.model_copy(update={"sample_fps": 3.0})
+    path = tmp_path / "clip.mp4"
+    path.touch()
+    recorder = Mock(segment_seconds=10)
+    recorder.recording_rows_between.return_value = [
+        {"path": str(path), "start_epoch": 1000.0, "end_epoch": 1010.0},
+    ]
+    timeline = CameraFrameTimeline(
+        camera=session.camera, capture=Mock(), recorder=recorder,
+        stop_event=threading.Event(), sample_fps=lambda: 3.0,
+    )
+    frame = np.zeros((100, 100, 3), dtype=np.uint8)
+    epochs = [1000.45000027] if tail == "resume" else [1000.15, 1000.45]
+    if tail != "truncated":
+        epochs.append(1001.1 if tail == "late" else 1000.80)
+
+    def decode(path, *, start_epoch, **kwargs):
+        return ((pts, frame) for pts in epochs if pts >= start_epoch)
+
+    def read(start, end, fps, width, *, after_epoch=None):
+        if after_epoch == 1000.45:
+            if tail == "missing":
+                recorder.recording_rows_between.return_value = []
+            if tail == "cold":
+                timeline._read_ahead = None
+        return timeline.read_recorded_frames(start, end, fps, width, after_epoch=after_epoch)
+
+    monkeypatch.setattr("survng.app.tracking_frames.sampled_video_frames", decode)
+    if tail == "resume":
+        first = make_session(store, observations=[], interrupt_after_first=True)
+        first.config = session.config
+        first.catchup_frame_provider = read
+        run_job(first, job, "worker")
+        job = store.claim_scene_tracking("gate", "worker", end_limit=end)
+        # The analyzed timestamp is ISO-formatted, the cursor retains its full precision.
+        assert (job["cursor_epoch"], job["analyzed_epoch"]) == (epochs[0], last)
+        timeline._read_ahead = None
+    session.catchup_frame_provider = read
+    run_job(session, job, "worker")
+    coverage = store.scene_incident(incident)["episodes"][0]["coverage"]
+    assert len(coverage["gaps"]) == gaps
+    assert coverage["state"] == ("incomplete" if gaps else "sampled")
+    with store._connect() as conn:
+        saved = conn.execute("select * from scene_analysis_jobs").fetchone()
+        assert (saved["analyzed_epoch"], saved["state"], saved["lease_owner"]) == (last, "complete", "")
+        if not gaps and end < 1000.8:
+            # If this job extends, the first frame beyond the old end is still due.
+            cursor = epochs[0] if tail == "resume" else last
+            assert saved["cursor_epoch"] == cursor
+            following = read(cursor + 1 / 3, 1001.0, 3.0, 1280, after_epoch=cursor)
+            assert [pts for pts, _ in following] == [1000.80]
+
+
 def test_unavailable_old_window_is_a_gap_not_analyzed_empty_video(tmp_path):
     store=EventStore(tmp_path);event=create_event(store,1000)
     store.enqueue_scene_tracking(event['id'],990,999)
@@ -875,10 +1341,18 @@ def test_unavailable_old_window_is_a_gap_not_analyzed_empty_video(tmp_path):
         stop_event=threading.Event(), sample_fps=lambda: 2.0,
     )
     session.catchup_frame_provider = timeline.read_recorded_frames
+    session.update_event = Mock(wraps=session.update_event)
     run_job(session,job,'gap-worker')
     scene=store.scene_incident(event_id=event['id'])
     assert scene['coverage']['state']=='incomplete'
     assert scene['coverage']['gaps']
+    updates = [call.args[1] for call in session.update_event.call_args_list]
+    # Commit each new gap once, even with immediate persistence enabled.
+    checkpoints = [u["scene_cursor_epoch"] for u in updates
+                   if u["state"] == "active" and u["coverage_gaps"]]
+    # The last half-second advances the cursor without opening another gap.
+    assert checkpoints == [994.0, 998.5, 999.0]
+    assert updates[-1]["state"] == "complete"
     with store._connect() as conn:
         job=conn.execute('select * from scene_analysis_jobs').fetchone()
         assert job['cursor_epoch']==999
@@ -1113,6 +1587,349 @@ def _tracking_frames(count, **extra):
     return {"state": "active", "scene_samples": samples, "scene_observations": observations}
 
 
+@pytest.mark.parametrize("demand", [False, True])
+@pytest.mark.parametrize("eligible", [False, True])
+@pytest.mark.parametrize("count", [1, 6])
+def test_fresh_tracking_context_matches_full_projection(tmp_path, monkeypatch, demand, eligible, count):
+    import random
+    import uuid
+
+    # Compare both admission modes with a forced second projection. Freeze
+    # generated keys and clocks so notification revisions also compare exactly.
+    def run(path, replay):
+        rng = random.Random(77)
+        monkeypatch.setattr(uuid, "uuid4", lambda: uuid.UUID(int=rng.getrandbits(128)))
+        monkeypatch.setattr(time, "time", lambda: 1100.)
+        store = EventStore(path)
+        event = create_event(store, 1000)
+        store.enqueue_scene_tracking(event["id"], 1000, 1080)
+        job = store.claim_scene_tracking("gate", "worker", end_limit=1080)
+        lease = {"episode_id": job["episode_id"], "lease_owner": "worker"}
+        with store._connect() as conn:
+            if demand:
+                conn.execute("update scene_analysis_jobs set admission='demand',request_end_epoch=1080")
+            conn.execute("delete from scene_notification_outbox")
+            conn.execute("delete from event_evidence_outbox")
+        if replay:
+            monkeypatch.setattr(store, "_context_already_projected", lambda *_: False)
+        project = Mock(wraps=store._scene_project)
+        monkeypatch.setattr(store, "_scene_project", project)
+        frames = _tracking_frames(count, zones=["gate"], alert_eligible=eligible)
+        store.update_object_tracking(event["id"], {**frames, "scene_analysis_job": lease})
+        assert sum(bool(c.kwargs.get("context_only")) for c in project.call_args_list) == int(replay)
+        assert bool(store.scene_pending_notifications()) == (not demand)
+        with store._connect() as conn:
+            return {table: [tuple(row) for row in conn.execute("select * from " + table)] for table in (
+                "scene_incidents", "scene_episodes", "scene_observations", "scene_observation_zones",
+                "scene_objects", "scene_track_aliases", "scene_alert_state", "scene_live_outcomes",
+                "scene_observation_decisions", "scene_retrospective_decisions", "scene_notification_outbox",
+                "event_evidence_outbox", "acquired_sample_events", "acquired_sample_episodes",
+            )}
+
+    assert run(tmp_path / "reuse", False) == run(tmp_path / "replay", True)
+
+
+@pytest.mark.parametrize("change", ["missing_alias", "late_frame"])
+def test_fresh_tracking_context_replays_changed_or_mixed_evidence(tmp_path, monkeypatch, change):
+    store = EventStore(tmp_path)
+    event = create_event(store, 1000)
+    store.enqueue_scene_tracking(event["id"], 1000, 1080)
+    job = store.claim_scene_tracking("gate", "worker", end_limit=1080)
+    lease = {"episode_id": job["episode_id"], "lease_owner": "worker"}
+    track = f"{event['id']}:tracking:1:run:1"
+    if change == "missing_alias":
+        context = store._project_acquired_context
+
+        def invalidate(conn, *args, **kwargs):
+            assert conn.execute("delete from scene_track_aliases where track_key=?", (track,)).rowcount == 1
+            return context(conn, *args, **kwargs)
+
+        monkeypatch.setattr(store, "_project_acquired_context", invalidate)
+    else:
+        store.acquire_scene_sample(sample_id="late", camera_id="gate", captured_epoch=1000.5,
+                                   source="recorded_main", status="complete", observations=[person()])
+    project = Mock(wraps=store._scene_project)
+    monkeypatch.setattr(store, "_scene_project", project)
+    store.update_object_tracking(event["id"], {**_tracking_frames(6), "scene_analysis_job": lease})
+    assert any(c.kwargs.get("context_only") for c in project.call_args_list)
+    with store._connect() as conn:
+        assert conn.execute("select 1 from scene_track_aliases where track_key=?", (track,)).fetchone()
+        if change == "late_frame":
+            assert conn.execute("select 1 from acquired_sample_events where sample_id='late' and event_id=?",
+                                (event["id"],)).fetchone()
+            assert conn.execute("select 1 from scene_observations where captured_epoch=1000.5").fetchone()
+
+
+def test_context_claim_rechecks_a_page_changed_during_ingest(tmp_path, monkeypatch):
+    store = EventStore(tmp_path)
+    event = create_event(store, 1000)
+    store.enqueue_scene_tracking(event["id"], 1000, 1080)
+    job = store.claim_scene_tracking("gate", "worker")
+    lease = {"episode_id": job["episode_id"], "lease_owner": "worker"}
+    project = store._project_acquired_context
+    claimed = []
+
+    def overlap(conn, episode, anchor, samples, **kwargs):
+        claimed.append(samples[0]["id"])
+        conn.execute("insert into acquired_sample_episodes values(?,?)", (claimed[-1], episode["id"]))
+        return project(conn, episode, anchor, samples, **kwargs)
+
+    monkeypatch.setattr(store, "_project_acquired_context", overlap)
+    store.update_object_tracking(event["id"], {**_tracking_frames(6), "scene_analysis_job": lease})
+    assert claimed
+    with store._connect() as conn:
+        assert conn.execute("select count(*) from acquired_sample_episodes where episode_id=? and sample_id like 'frame-%'",
+                            (job["episode_id"],)).fetchone()[0] == 6
+
+
+def test_checkpoint_reuses_only_confirmed_context_links_and_forgets_them_on_finish(tmp_path):
+    store = EventStore(tmp_path)
+    event = create_event(store, 1000)
+    store.enqueue_scene_tracking(event["id"], 1000, 1100)
+    job = store.claim_scene_tracking("gate", "worker", end_limit=1100)
+    episode = job["episode_id"]
+    lease = {"episode_id": episode, "lease_owner": "worker"}
+
+    def save(**fields):
+        store.update_object_tracking(event["id"], {"state": "active", "scene_analysis_job": lease, **fields})
+
+    save(**_tracking_frames(40))
+
+    def known():
+        with store._connect() as conn:
+            row = conn.execute("select sample_ids from scene_tracking_context where episode_id=?", (episode,)).fetchone()
+            return set(json.loads(row[0])) if row else set()
+
+    assert {f"frame-{i}" for i in range(40)} <= known()
+    # An older or equal timestamp is still new context. A second camera
+    # sharing that instant must stay out of the episode.
+    for key, camera in (("late", "gate"), ("same-time", "gate"), ("wrong-camera", "back")):
+        store.acquire_scene_sample(sample_id=key, camera_id=camera, captured_epoch=1000.125,
+                                   source="recorded_main", status="complete", observations=[])
+    save()
+    assert {"late", "same-time"} <= known()
+    assert "wrong-camera" not in known()
+    with store._connect() as conn:
+        conn.execute("delete from acquired_sample_episodes where sample_id='late'")
+        conn.rollback()
+    assert "late" in known()
+    with store._connect() as conn:
+        conn.execute("delete from acquired_sample_episodes where sample_id='late'")
+    assert not known()
+    save()
+    with store._connect() as conn:
+        assert conn.execute("select 1 from acquired_sample_episodes where episode_id=? and sample_id='late'",
+                            (episode,)).fetchone()
+    assert "late" in known()
+    save(state="complete", window_end_epoch=1100, scene_cursor_epoch=1100)
+    assert not known()
+
+
+def test_checkpoint_never_treats_an_unfinished_context_page_as_claimed(tmp_path):
+    store = EventStore(tmp_path)
+    event = create_event(store, 1000)
+    store.enqueue_scene_tracking(event["id"], 1000, 1100)
+    job = store.claim_scene_tracking("gate", "worker", end_limit=1100)
+    episode = job["episode_id"]
+    payload = {"state": "active", "scene_analysis_job": {"episode_id": episode, "lease_owner": "worker"}}
+    with store._connect() as conn:
+        conn.executemany("insert into acquired_samples values(?,'gate',1001,'recorded_main','complete','{}','','',0)",
+                         [(f"extra-{i}",) for i in range(205)])
+    store.update_object_tracking(event["id"], payload)
+    with store._connect() as conn:
+        assert not conn.execute("select 1 from scene_tracking_context where episode_id=?", (episode,)).fetchone()
+    store.update_object_tracking(event["id"], payload)
+    with store._connect() as conn:
+        assert conn.execute("select count(*) from acquired_sample_episodes where episode_id=? and sample_id like 'extra-%'",
+                            (episode,)).fetchone()[0] == 205
+
+
+def test_fresh_tracking_reuses_inserted_frames_and_loads_unrelated_context(tmp_path, monkeypatch):
+    store = EventStore(tmp_path)
+    event = create_event(store, 1000)
+    store.acquire_scene_sample(sample_id="other", camera_id="gate", captured_epoch=1000.2,
+                               source="recorded_main", status="complete", observations=[])
+    from survng.app import main_database
+    from survng.app.perf_samples import SlowSiteTable
+
+    table = SlowSiteTable("database transaction", 0)
+    monkeypatch.setattr(main_database, "SLOW_TRANSACTION_MS", 0)
+    monkeypatch.setattr(main_database, "SLOW_TRANSACTIONS", table)
+    reads = []
+    load = store._sample_payloads
+
+    def record(conn, ids):
+        reads.extend(ids)
+        return load(conn, ids)
+
+    # Establishment can assign roles on decoded observations. The context
+    # pass must receive the original evidence, as a database reread would.
+    from survng.app.event_store import scene_admission
+
+    evaluate = scene_admission.evaluate_scene_establishment
+    project = store._project_acquired_context
+    roles = []
+
+    def assign_roles(samples, **kwargs):
+        result = evaluate(samples, **kwargs)
+        for sample in samples:
+            for observation in sample["observations"]:
+                observation["activity_role"] = "scene_context"
+        return result
+
+    def capture(conn, episode, anchor, samples, **kwargs):
+        roles.extend(o.get("activity_role") for s in samples for o in s["observations"])
+        return project(conn, episode, anchor, samples, **kwargs)
+
+    monkeypatch.setattr(scene_admission, "evaluate_scene_establishment", assign_roles)
+    monkeypatch.setattr(store, "_project_acquired_context", capture)
+    monkeypatch.setattr(store, "_sample_payloads", record)
+    payload = _tracking_frames(40)
+    store.update_object_tracking(event["id"], payload)
+    metrics = next(row for row in table.snapshot()["sites"] if "update_object_tracking" in row["site"])
+    assert metrics["last_new_samples_count"] == metrics["last_context_reused_count"] == 40
+    assert metrics["last_writer_cpu_ms"] > 0
+    assert metrics["last_context_reads_count"] == 1
+    assert metrics["last_projected_new_count"] == 40
+    assert roles == [None] * 40
+    assert reads.count("other") == 1
+    assert not set(reads).intersection(s["id"] for s in payload["scene_samples"])
+    with store._connect() as conn:
+        assert conn.execute("select count(*) from acquired_sample_episodes where sample_id='other'").fetchone()[0] == 1
+        assert conn.execute("select count(distinct object_id) from scene_observations "
+                            "where track_key like '%:tracking:%'").fetchone()[0] == 1
+
+
+def test_single_tracking_frame_reuses_only_the_fresh_acquisition(tmp_path, monkeypatch):
+    store = EventStore(tmp_path)
+    event = create_event(store, 1000)
+    store.enqueue_scene_tracking(event["id"], 1000, 1045)
+    job = store.claim_scene_tracking("gate", "worker")
+    payload = _tracking_frames(1)
+    payload["scene_analysis_job"] = {"episode_id": job["episode_id"], "lease_owner": "worker"}
+    frame = payload["scene_samples"][0]
+    frame["metadata"]["activity_witnesses"] = [{"key": 1}, {"key": 1}]
+    read = store._sample_payload
+    page = store._sample_payloads
+    loaded = []
+
+    def one(conn, key):
+        sample = read(conn, key)
+        if sample:
+            loaded.append(sample["id"])
+        return sample
+
+    def many(conn, keys):
+        samples = page(conn, keys)
+        loaded.extend(sample["id"] for sample in samples)
+        return samples
+
+    monkeypatch.setattr(store, "_sample_payload", one)
+    monkeypatch.setattr(store, "_sample_payloads", many)
+    store.update_object_tracking(event["id"], payload)
+    assert frame["id"] not in loaded
+    frame["metadata"]["activity_witnesses"].append({"key": 2})
+    store.update_object_tracking(event["id"], payload)
+    assert frame["id"] in loaded
+    saved = store.scene_sample(frame["id"])
+    assert len(saved["observations"]) == 1
+    assert sorted(w["key"] for w in saved["metadata"]["activity_witnesses"]) == [1, 2]
+    frame["captured_epoch"] += 1
+    with pytest.raises(ValueError, match="acquisition identity collision"):
+        store.update_object_tracking(event["id"], payload)
+    assert store.scene_sample(frame["id"]) == saved
+
+
+def test_recorded_projection_batches_established_tracks(tmp_path):
+    store = EventStore(tmp_path)
+    event = create_event(store, 1000)
+    connect = store._connect
+    calls = []
+
+    def measured():
+        conn = connect()
+        execute = conn.execute
+
+        def record(sql, *args):
+            calls.append(sql)
+            return execute(sql, *args)
+
+        conn.execute = record
+        return conn
+
+    store._connect = measured
+    for at in (1000.125, 1000.625):
+        payload = _tracking_frames(1)
+        payload["scene_samples"][0].update(id=f"frame-{at}", captured_epoch=at)
+        item = payload["scene_observations"][0]
+        payload["scene_observations"] = [
+            dict(item, captured_at_epoch=at, scene_track_key=f"tracking:1:run:{i}",
+                 box=dict(x1=i * 20, x2=i * 20 + 15, y1=10, y2=70))
+            for i in range(5)
+        ]
+        calls.clear()
+        store.update_object_tracking(event["id"], payload)
+    with connect() as conn:
+        rows = conn.execute("select count(*),count(distinct object_id) from scene_observations "
+                            "where track_key like '%:tracking:%' group by track_key").fetchall()
+        assert [tuple(r) for r in rows] == [(2, 1)] * 5
+    assert sum("into scene_observations(" in sql for sql in calls) == 1
+
+
+@pytest.mark.parametrize("count", [40, 408])
+def test_tracking_batches_projection_writes_without_marking_live_decisions(tmp_path, count):
+    store = EventStore(tmp_path)
+    event = create_event(store, 1000)
+    original = _tracking_frames(1, zones=["gate"])
+    store.update_object_tracking(event["id"], original)
+    store.enqueue_scene_tracking(event["id"], 1000, 1060, deferred=True)
+    incident = store.scene_incident(event_id=event["id"])["id"]
+    store.request_incident_analysis(incident)
+    job = store.claim_scene_tracking("gate", "worker")
+    assert job["admission"] == "demand"
+    payload = _tracking_frames(count, zones=["gate"])
+    payload["scene_analysis_job"] = {"episode_id": job["episode_id"], "lease_owner": "worker"}
+    # Replay a live decision and add a different policy on the same sighting.
+    payload["scene_observations"].append({**payload["scene_observations"][0], "alert_eligible": False})
+    calls = []
+    connect = store._connect
+
+    def measured():
+        conn = connect()
+        execute, many = conn.execute, conn.executemany
+
+        def record(sql, *args):
+            calls.append(sql)
+            return execute(sql, *args)
+
+        def record_many(sql, rows):
+            rows = list(rows)
+            calls.extend([sql] * len(rows))
+            return many(sql, rows)
+
+        conn.execute, conn.executemany = record, record_many
+        return conn
+
+    store._connect = measured
+    store.update_object_tracking(event["id"], payload)
+    with connect() as conn:
+        decisions = conn.execute(
+            "select o.captured_epoch,d.payload_json,r.decision_id from scene_observations o "
+            "join scene_observation_decisions d on d.observation_id=o.id "
+            "left join scene_retrospective_decisions r on r.decision_id=d.id "
+            "where o.track_key like '%:tracking:%' order by o.captured_epoch,d.rowid").fetchall()
+        assert len(decisions) == count + 1
+        assert [json.loads(r[1])["eligible"] for r in decisions[:2]] == [True, False]
+        assert [r[0] for r in decisions if r[2] is None] == [1000.125]
+        assert conn.execute("select count(*) from scene_observation_zones where zone='gate'").fetchone()[0] == count
+        assert not conn.execute("pragma foreign_key_check").fetchall()
+    assert 0 < sum("where object_id=(select object_id from scene_track_aliases" in sql
+                   for sql in calls) <= 2
+    assert 0 < sum("into scene_observations(" in sql for sql in calls) <= count // 80 + 2
+    for table in ("scene_observation_decisions", "scene_retrospective_decisions", "scene_observation_zones"):
+        assert 0 < sum(f"into {table}" in sql for sql in calls) <= count // 200 + 2, table
+
+
 def test_tracking_acquisition_batches_sql_and_avoids_writer_callbacks(tmp_path, monkeypatch):
     from survng.app.main_database import MainDatabaseConnection
 
@@ -1162,6 +1979,14 @@ def test_new_tracking_samples_match_individual_acquisition(tmp_path):
     payload["scene_observations"].pop(3)
     payload["scene_samples"][4]["metadata"]["activity_witnesses"] = [{"n": 2}, {"n": 1}, {"n": 2}]
     payload["scene_samples"][5]["status"] = "failed"
+    # Multiple boxes on one sample must come back in ledger order, including
+    # normalized JSON values and path fields independent of the input objects.
+    original = payload["scene_observations"][6]
+    for x in (80, 55, 35):
+        payload["scene_observations"].append({
+            **original, "box": {**original["box"], "x1": x, "x2": x + 10},
+            "zones": ("gate", "drive"), "scene_track_key": f"tracking:1:run:{x}",
+        })
     snapshots = []
     for batched in (False, True):
         root = tmp_path / str(batched)
@@ -1222,6 +2047,9 @@ def test_tracking_batch_preserves_refused_recording_and_its_retry(tmp_path):
     store.update_object_tracking(event["id"], payload)
     assert all(store.scene_sample(f"frame-{i}")["observations"][0]["recording_path"] ==
                clip.relative_to(tmp_path).as_posix() for i in range(4))
+    with store._connect() as conn:
+        assert conn.execute("select count(*) from scene_observations where recording_path=?",
+                            (clip.relative_to(tmp_path).as_posix(),)).fetchone()[0] == 4
 
 
 def test_fresh_tracking_frames_still_require_camera_id(tmp_path):
@@ -1245,3 +2073,89 @@ def test_tracking_source_in_two_episodes_survives_duplicates_and_replay(tmp_path
             "from scene_observations o join acquired_sample_observations a on a.observation_id=o.source_observation_id "
             "where a.sample_id like 'frame-%' group by o.source_observation_id").fetchall()
         assert len(rows) == 3 and all(tuple(row[1:]) == (2, 2) for row in rows)
+
+
+def test_replayed_tracking_projection_batches_existing_samples_and_sightings(tmp_path):
+    # Count Python database calls. A single executemany can still write many zones.
+    calls = []
+    for count in (4, 40):
+        store = EventStore(tmp_path / str(count))
+        event = create_event(store, 1000)
+        payload = _tracking_frames(count, zones=["gate", "gate"])
+        store.update_object_tracking(event["id"], payload)
+        connect = store._connect
+        sql = []
+
+        def measured():
+            conn = connect()
+            for method in ("execute", "executemany"):
+                original = getattr(conn, method)
+
+                def record(statement, *args, _original=original):
+                    if any(table in statement.lower() for table in (
+                            "scene_observation", "scene_track_aliases", "scene_facet_zones",
+                            "acquired_sample", "acquired_observation", "scene_activity_measurements")):
+                        sql.append(statement)
+                    return _original(statement, *args)
+
+                setattr(conn, method, record)
+            return conn
+
+        store._connect = measured
+        store.update_object_tracking(event["id"], payload)
+        calls.append(len(sql))
+        with connect() as conn:
+            assert conn.execute("select count(*) from scene_observation_zones where zone='gate'").fetchone()[0] == count
+    assert 0 < calls[0] == calls[1], calls
+
+
+def test_tracking_replay_keeps_new_policy_and_zone_evidence(tmp_path):
+    store = EventStore(tmp_path)
+    event = create_event(store, 1000)
+    payload = _tracking_frames(5, zones=["gate"])
+    store.update_object_tracking(event["id"], payload)
+    payload["scene_observations"][1].update(alert_eligible=False, zones=["side"])
+    for _ in range(2):
+        store.update_object_tracking(event["id"], payload)
+    with store._connect() as conn:
+        obs, = conn.execute("select observation_id from acquired_sample_observations where sample_id='frame-1'").fetchone()
+        assert {r[0] for r in conn.execute(
+            "select zone from scene_observation_zones where observation_id=?", (obs,))} == {"gate", "side"}
+        assert sorted(json.loads(r[0])["eligible"] for r in conn.execute(
+            "select payload_json from scene_observation_decisions where observation_id=?", (obs,))) == [False, True]
+        assert not conn.execute("pragma foreign_key_check").fetchall()
+
+
+@pytest.mark.parametrize("empty_checkpoint", [False, True])
+def test_replay_sees_recording_repaired_by_previous_sample(tmp_path, empty_checkpoint):
+    store = EventStore(tmp_path)
+    event = create_event(store, 1000)
+    clip = tmp_path / "recordings" / ("20260105-000000.000000+0000-" + "b"*32 + "-000000001.mp4")
+    clip.parent.mkdir()
+    clip.write_bytes(b"recorded")
+    payload = _tracking_frames(2, recording_path=str(clip))
+    # Two captures reference the same timestamped observation. The first
+    # replay heals its recording link while the second is already prefetched.
+    payload["scene_observations"].pop()
+    with store._recordings.locks.exclusive([str(clip)]):
+        for frame in payload["scene_samples"]:
+            store.acquire_scene_sample(sample_id=frame["id"], camera_id="gate", source="recorded_main",
+                                       captured_epoch=frame["captured_epoch"], status="complete",
+                                       observations=payload["scene_observations"])
+    before = [store.scene_sample(frame["id"]) for frame in payload["scene_samples"]]
+    assert before[0]["observation_ids"] == before[1]["observation_ids"]
+    assert not before[0]["observations"][0]["recording_path"]
+    objects = [{"status": "object_tracking", "object_tracking": payload}]
+    if empty_checkpoint:
+        # Opening and terminal saves can replay the event's earlier samples
+        # without carrying a single new tracker frame.
+        objects = [
+            {"status": "scene_observations", "samples": payload["scene_samples"],
+             "observations": payload["scene_observations"]},
+            {"status": "object_tracking", "object_tracking": {"scene_samples": [], "scene_observations": []}},
+        ]
+    with store._recording_write("", objects) as conn:
+        conn.execute("begin immediate")
+        samples = store._acquire_event_samples(conn, event, objects)
+    assert len(samples) == 2
+    assert [s["observations"][0]["recording_path"] for s in samples] == [clip.relative_to(tmp_path).as_posix()] * 2

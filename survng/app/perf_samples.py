@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import deque
+from contextvars import ContextVar
 import logging
 import math
 import sys
@@ -11,6 +12,11 @@ from typing import Callable
 from .runtime_metrics import LatencyHistogram
 
 LOGGER = logging.getLogger(__name__)
+
+
+# Only the synchronous save in this execution context contributes. No
+# timing data travels in the persisted event or crosses tracking workers.
+tracking_writer_ms: ContextVar[float | None] = ContextVar("tracking_writer_ms", default=None)
 
 
 class RollingLatencySamples:
@@ -68,6 +74,10 @@ class RollingLatencySamples:
 
 
 # Static timings shared by scene writers and the host status allowlist.
+SCENE_WORK_FIELDS = (
+    "new_samples_count", "existing_samples_count", "context_reads_count", "context_reused_count",
+    "projection_candidates_count", "projected_new_count", "explained_subjects_ms", "writer_cpu_ms",
+)
 ACQUISITION_PROFILE_FIELDS = tuple(
     f"acquire_{phase}_{suffix}"
     for phase in ("measurements", "observations", "media", "readback")

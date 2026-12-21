@@ -75,6 +75,7 @@ def test_idle_claims_never_open_writer_connections(tmp_path):
             assert store.claim_scene_candidate("gate", lease_owner="worker") is None
             assert store.claim_cover_requirement("gate", lease_owner="worker") is None
             assert store.claim_scene_tracking("gate", "worker") is None
+            assert store.project_pending_scene_context() == 0
 
 
 def test_reused_scene_probe_observes_arrivals_retry_time_and_expired_leases(tmp_path):

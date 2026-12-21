@@ -760,13 +760,10 @@ class EventStoreJobsMixin:
             due = conn.execute(
                 """with blockers as (
                     select
-                        coalesce(max(case
-                            when camera_id=? and state='running' and lease_expires>?
-                            then lease_expires end),0) as camera_lease,
-                        coalesce(max(case
-                            when admission='demand' and state='running' and lease_expires>?
-                            then lease_expires end),0) as demand_lease
-                    from scene_analysis_jobs
+                        coalesce((select max(lease_expires) from scene_analysis_jobs
+                                  where camera_id=? and state='running' and lease_expires>?),0) as camera_lease,
+                        coalesce((select max(lease_expires) from scene_analysis_jobs
+                                  where admission='demand' and state='running' and lease_expires>?),0) as demand_lease
                 )
                 select min(case
                     when job.state='running' then

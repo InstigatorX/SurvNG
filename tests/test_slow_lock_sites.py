@@ -109,6 +109,54 @@ def isolated_transaction_metrics(monkeypatch):
             monkeypatch.setattr(table, "_dropped", 0)
 
 
+def test_tracking_writer_feedback_is_scoped_to_this_save(isolated_transaction_metrics):
+    from concurrent.futures import ThreadPoolExecutor
+    from survng.app.perf_samples import tracking_writer_ms
+
+    def record(ms, site="update_object_tracking", error=None):
+        main_database._record_transaction_safely(
+            "main", time.perf_counter(), error, f"survng/app/x.py:10 {site}",
+            {"write_lock_ms": ms, "write_lock_wait_ms": 750.0},
+        )
+
+    barrier = threading.Barrier(2)
+
+    def save(ms):
+        token = tracking_writer_ms.set(0.0)
+        try:
+            record(ms)
+            barrier.wait(timeout=3)
+            record(900, site="_scene_repair_apply")
+            record(500, error=ValueError("failed"))
+            return tracking_writer_ms.get()
+        finally:
+            tracking_writer_ms.reset(token)
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        assert list(workers.map(save, (35, 180))) == [35, 180]
+    record(750)
+    assert tracking_writer_ms.get() is None
+
+
+def test_all_scene_writer_holds_are_counted_on_owner_socket_only(isolated_transaction_metrics, monkeypatch):
+    from survng.app.runtime_metrics import LatencyHistogram
+
+    monkeypatch.setattr(main_database, "SCENE_WRITER_HOLDS", {
+        name: LatencyHistogram() for name in ("update_object_tracking", "_scene_repair_apply")})
+    for site, hold in (("update_object_tracking", 30), ("update_object_tracking", 350),
+                       ("_scene_repair_apply", 80), ("other", 444)):
+        main_database._record_transaction_safely(
+            "main", time.perf_counter(), None, f"survng/app/x.py:10 {site}", {"write_lock_ms": hold},
+        )
+    assert "scene_writer_holds" not in main_database.database_metrics_snapshot()
+    rows = _owner_databases()["scene_writer_holds"]
+    assert set(rows) == {"update_object_tracking", "_scene_repair_apply"}
+    assert rows["update_object_tracking"]["count"] == 2
+    assert rows["update_object_tracking"]["total_ms"] == 380
+    assert rows["update_object_tracking"]["max_ms"] == 350
+    assert rows["_scene_repair_apply"]["total_ms"] == 80
+
+
 def test_subsecond_transactions_are_silent_owner_only_and_disjoint_from_slow(
     isolated_transaction_metrics, monkeypatch, caplog,
 ) -> None:
@@ -119,7 +167,8 @@ def test_subsecond_transactions_are_silent_owner_only_and_disjoint_from_slow(
         for _ in range(3):
             main_database._record_transaction_safely(
                 "main", 0, None, site,
-                {"write_lock_ms": 12, "commit_ms": 8, "statements_ms": 170, "slowest_statement_ms": 135},
+                {"write_lock_ms": 12, "commit_ms": 8, "statements_ms": 170, "slowest_statement_ms": 135,
+                 "new_samples_count": 16, "context_reused_count": 12, "projected_new_count": 9},
                 "survng/app/x.py:12 select_rows",
             )
         main_database._record_transaction_safely(
@@ -145,6 +194,9 @@ def test_subsecond_transactions_are_silent_owner_only_and_disjoint_from_slow(
     assert main["last_write_lock_ms"] == 12 and main["last_commit_ms"] == 8
     assert main["last_statements_ms"] == 170 and main["last_slowest_statement_ms"] == 135
     assert main["last_slowest_site"] == "survng/app/x.py:12 select_rows"
+    assert main["last_new_samples_count"] == 16
+    assert main["max_context_reused_count"] == 12
+    assert main["last_projected_new_count"] == 9
     assert index["site"] == f"recording_index {site}" and index["last_ms"] == 604
     assert "private error" not in json.dumps(databases, allow_nan=False)
 

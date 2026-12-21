@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import inspect
@@ -18,6 +20,7 @@ from ..detector import detection_failure
 from ..domain_events import TrackingCompleted
 from ..evidence_work import EvidenceWorkPreempted, cancellable_inference_wait, check_evidence_cancellation
 from ..motion_pipeline.scene_evidence import scene_observation
+from ..perf_samples import tracking_writer_ms
 from ..scene_activity_evidence import prepare_activity_image, scene_sample_records
 from ..object_activity import (
     ObjectActivityAttributor,
@@ -79,6 +82,11 @@ TRACKING_CATCHUP_RETRY_SECONDS = 0.25
 # those hold the store a quarter of the time.
 TRACKING_PERSIST_COST_MULTIPLIER = 10.0
 TRACKING_PERSIST_MAX_INTERVAL_SECONDS = 15.0
+# Sightings touch more indexes than empty samples. Flush crowded scenes
+# earlier, keeping a complete frame with its cursor even at the boundary.
+RECORDED_CHECKPOINT_SAMPLES = 24
+RECORDED_CHECKPOINT_SIGHTINGS = 12
+RECORDED_CHECKPOINT_ITEMS = 30
 # Small open-segment handoff gaps are expected; escalate only when large
 # or repeated, or when catch-up itself fails (exception path below).
 COVERAGE_GAP_WARNING_SECONDS = 10.0
@@ -138,6 +146,42 @@ def _cover_replaces_baseline(
     if baseline_fully_framed:
         return candidate_area >= max(baseline_area * 1.5, baseline_area + 0.0025)
     return candidate_pixels > baseline_pixels
+
+
+@dataclass
+class _RecordedCheckpoint:
+    """Choose a sighting limit independently for each recorded tracking run."""
+
+    sighting_limit: int = 8
+    cheap_batches: int = 0
+
+    @contextmanager
+    def measure(self, sightings: int) -> Iterator[None]:
+        # Empty progress saves and small transition batches tell us little
+        # about the cost of a full batch. Don't add writes in response to them.
+        if sightings < 6:
+            yield
+            return
+        token = tracking_writer_ms.set(0.0)
+        try:
+            yield
+            held = tracking_writer_ms.get()
+        finally:
+            tracking_writer_ms.reset(token)
+
+        # Leave half of the 250 ms target for contention and WAL checkpoints.
+        # Cut by a quarter on a costly save. Recover only after several cheap
+        # full saves so one fast commit doesn't undo the previous reduction.
+        if not held:
+            return
+        if held >= 125:
+            self.sighting_limit = max(6, self.sighting_limit * 3 // 4)
+            self.cheap_batches = 0
+        elif sightings >= self.sighting_limit:
+            self.cheap_batches = self.cheap_batches + 1 if held <= 80 else 0
+            if self.cheap_batches == 4:
+                self.sighting_limit = min(RECORDED_CHECKPOINT_SIGHTINGS, self.sighting_limit + 1)
+                self.cheap_batches = 0
 
 
 def _tracking_persistence_due(
@@ -1214,6 +1258,7 @@ class ObjectTrackingSession:
                 capacity_wait_seconds=capacity_wait_seconds,
             )
             last_persisted_at = time.monotonic()
+            checkpoint = _RecordedCheckpoint()
             stable_frames = 0
             latest_tracked_objects = initial_tracked
             track_states = {
@@ -1226,6 +1271,17 @@ class ObjectTrackingSession:
 
             def interval() -> float:
                 return 1.0 / max(0.01, self._effective_sample_fps)
+
+            def progress_interval(*, batch_end: bool = False) -> float:
+                configured = self.config.persist_interval_seconds
+                if not configured:
+                    return 0.0
+                interval = max(configured, self._persist_interval_floor)
+                if self._scene_analysis_job:
+                    # Decode batches may be tiny. Use the same cadence at
+                    # their ends, renewing the lease even on sparse footage.
+                    return min(interval, TRACKING_PERSIST_MAX_INTERVAL_SECONDS)
+                return self._persist_interval_floor if batch_end else interval
 
             def process_frame(
                 frame: np.ndarray,
@@ -1421,7 +1477,10 @@ class ObjectTrackingSession:
                 measured_observations = [o for sample in measured for o in sample.objects]
                 measured_samples = scene_sample_records(measured, measured_observations, 0.0, self.camera.id, source=source)
                 for sample in measured_samples:
-                    self._pending_scene_samples[sample["id"]] = sample
+                    # The next comparison emits its baseline again without
+                    # the measurement that led to it. Keep that first record
+                    # until this checkpoint has committed.
+                    self._pending_scene_samples.setdefault(sample["id"], sample)
                 # Accumulate slow physical change against the same source
                 # image instead of resetting the baseline at every high-rate
                 # frame. Bound retained comparison age to the witness policy.
@@ -1482,18 +1541,25 @@ class ObjectTrackingSession:
                 if catchup:
                     self._catchup_frames_processed += 1
                 now_monotonic = time.monotonic()
-                persist_interval = self.config.persist_interval_seconds
-                if persist_interval > 0:
-                    persist_interval = max(persist_interval, self._persist_interval_floor)
                 persist_due = _tracking_persistence_due(
-                    persist_interval,
+                    progress_interval(),
                     last_persisted_at,
                     now_monotonic,
                     important_transition=important_transition,
                 )
                 # Keep an unusually busy frame stream from accumulating a
                 # large ledger batch behind a long configured persist interval.
-                persist_due = persist_due or len(self._pending_scene_observations) >= 512
+                sightings = 0
+                if self._scene_analysis_job:
+                    # Flush at a frame boundary. Empty frames still have sample
+                    # metadata, and a crowded frame must stay with its cursor.
+                    samples = len(self._pending_scene_samples)
+                    sightings = len(self._pending_scene_observations)
+                    persist_due = (persist_due or samples >= RECORDED_CHECKPOINT_SAMPLES
+                                   or sightings >= checkpoint.sighting_limit
+                                   or samples + sightings >= RECORDED_CHECKPOINT_ITEMS)
+                else:
+                    persist_due = persist_due or len(self._pending_scene_observations) >= 512
                 self._set_status(
                     enabled=True,
                     active=True,
@@ -1507,15 +1573,16 @@ class ObjectTrackingSession:
                     catchup_frames_processed=self._catchup_frames_processed,
                 )
                 if persist_due:
-                    self._persist(
-                        event_id,
-                        tracker,
-                        sample_epoch,
-                        tracked,
-                        frames_processed,
-                        "active",
-                        summaries=summaries,
-                    )
+                    with checkpoint.measure(sightings):
+                        self._persist(
+                            event_id,
+                            tracker,
+                            sample_epoch,
+                            tracked,
+                            frames_processed,
+                            "active",
+                            summaries=summaries,
+                        )
                     last_persisted_at = time.monotonic()
                     self._persist_interval_floor = min(
                         TRACKING_PERSIST_MAX_INTERVAL_SECONDS,
@@ -1531,7 +1598,8 @@ class ObjectTrackingSession:
             # Refuse gaps that would expire the object without analyzed evidence.
             continuity_interval = self.config.lost_timeout_seconds
 
-            def advance_scene_gap(resume_epoch: float, reason: str, *, gap_end: float | None = None) -> None:
+            def advance_scene_gap(resume_epoch: float, reason: str, *, gap_end: float | None = None) -> bool:
+                """Advance past unavailable media and report whether this cursor was persisted."""
                 nonlocal captured_at, tracker, seed_pending, primary_track_ids
                 nonlocal stable_frames, track_states, latest_tracked_objects
                 sample_interval = 1.0 / max(0.1, self.config.sample_fps)
@@ -1540,7 +1608,7 @@ class ObjectTrackingSession:
                 # tracker and this run. A real hole still starts a new tracker.
                 if resume_epoch - captured_at <= sample_interval + 1e-6:
                     captured_at = max(captured_at, resume_epoch)
-                    return
+                    return False
                 start=max(captured_at,self._recorded_window[0])
                 end=gap_end if gap_end is not None else resume_epoch
                 self._scene_coverage_gaps.append({"start_epoch":start,"end_epoch":end,"reason":reason,
@@ -1550,6 +1618,8 @@ class ObjectTrackingSession:
                 self._maximum_coverage_gap_seconds=max(self._maximum_coverage_gap_seconds,max(0,end-start))
                 captured_at=resume_epoch
                 self._scene_boundary_epoch=resume_epoch
+                # The first frame beyond a gap starts a new motion baseline.
+                self._activity_previous_sample = None
                 self._archive_replay_tracks(tracker, captured_at)
                 self._scene_run_key=uuid.uuid4().hex
                 tracker=self.tracker_registry.create(self.config.implementation,self.config,self.config.confirmation_confidence_threshold)
@@ -1560,6 +1630,9 @@ class ObjectTrackingSession:
                 latest_tracked_objects=[]
                 alert_confirmations.clear()
                 self._persist(event_id,tracker,captured_at,None,frames_processed,"active")
+                return True
+
+            end_tolerance = min(1.5 / self.config.sample_fps, self.config.max_session_seconds / 2)
 
             def process_catchup_until(target_epoch: float) -> bool:
                 """Consume a bounded batch, retaining unprocessed samples on deferral."""
@@ -1676,6 +1749,9 @@ class ObjectTrackingSession:
                     advanced = True
                     if not self._recorded_window and not tracker.has_live_tracks(captured_at):
                         break
+                # Only a gap at the end of the batch can replace the final
+                # progress write. A mid-batch gap may precede new evidence.
+                boundary_saved = False
                 # A boundary belongs after its readable prefix. A provider may
                 # return more frames than our cap; do not apply its boundary
                 # until subsequent reads have consumed that full prefix.
@@ -1694,7 +1770,7 @@ class ObjectTrackingSession:
                             ):
                                 waiting_for_recording = True
                             else:
-                                advance_scene_gap(pending_batch.resume_epoch, pending_batch.interruption)
+                                boundary_saved = advance_scene_gap(pending_batch.resume_epoch, pending_batch.interruption)
                                 advanced = True
                         else:
                             self._record_coverage_interruption(pending_batch.interruption)
@@ -1705,15 +1781,25 @@ class ObjectTrackingSession:
                             and not waiting_for_recording and not stop.is_set() and time.monotonic()<self._deadline
                             and not pending_batch.interruption and pending_batch.end_epoch < time.time()-15
                             and pending_batch.end_epoch > captured_at):
+                        if (pending_batch.empty_prefix and pending_batch.end_epoch >= media_end
+                                and pending_batch.covered_through >= media_end
+                                and self._last_analyzed_epoch is not None
+                                # A resumed analyzed timestamp was rounded to microseconds.
+                                and abs(self._last_analyzed_epoch - captured_at) <= 1e-6
+                                and catchup_interval + 1e-6 < media_end - captured_at <= end_tolerance):
+                            # The next decoded sample fell just outside the window.
+                            # Let normal completion run at the actual last sample so
+                            # an extension can still process the next one.
+                            pending_batch = None
+                            return False
                         # Finalized historical media is unavailable. Account for
                         # this bounded interval, then inspect the following one.
-                        advance_scene_gap(pending_batch.end_epoch,"missing_recording")
+                        boundary_saved = advance_scene_gap(pending_batch.end_epoch, "missing_recording")
                         advanced=True
                     if not pending_batch.frames:
                         pending_batch = None
-                if (advanced and last_persisted_at == persisted_before_batch
-                        and (self.config.persist_interval_seconds == 0
-                             or time.monotonic() - last_persisted_at >= self._persist_interval_floor)):
+                if (advanced and not boundary_saved and last_persisted_at == persisted_before_batch
+                        and time.monotonic() - last_persisted_at >= progress_interval(batch_end=True)):
                     persist_started = time.monotonic()
                     self._persist(event_id, tracker, captured_at, latest_tracked_objects,
                                   frames_processed, "active")
@@ -1852,7 +1938,6 @@ class ObjectTrackingSession:
                         continue
                 # Only tolerate a sub-sample tail after actually checking it.
                 # An available last frame or continuity boundary takes priority.
-                end_tolerance = min(1.5 / self.config.sample_fps, self.config.max_session_seconds / 2)
                 if (
                     target_epoch >= media_end and has_recorded_provider
                     and not catchup_gap and not catchup_deferred and not waiting_for_recording

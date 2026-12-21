@@ -170,7 +170,11 @@ jobs:
             tests/test_scene_explained_window.py \
             tests/test_scene_path8_differential.py \
             tests/test_scene_alert_refresh_many.py \
-            tests/test_scene_visible_intervals.py \
+            tests/test_scene_visible_intervals.py
+      - name: Run incident queries, evidence and object class tests
+        if: matrix.group == 'scene'
+        run: |
+          scripts/run-tests.sh \
             tests/test_incident_reviews.py \
             tests/test_incident_queries.py \
             tests/test_scene_zone_admission.py \

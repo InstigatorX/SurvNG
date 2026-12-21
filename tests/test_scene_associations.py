@@ -199,6 +199,44 @@ def tracked(event, second, x=10, track=1, **extra):
     return observation(second, f"tracking:{event['id']}:run:{track}", x, source="tracking", **extra)
 
 
+def test_track_aliases_without_sightings_leave_episode_end_intact(tmp_path):
+    store = EventStore(tmp_path)
+    event = add(store, [observation(0)])
+    with store._connect() as conn:
+        episode = conn.execute("select episode_id from scene_event_membership where event_id=?",
+                               (event["id"],)).fetchone()[0]
+        for track in (1, 2):
+            subject = f"empty-{track}"
+            conn.execute("insert into scene_objects(id,episode_id,facet_label) values(?,?,'person')",
+                         (subject, episode))
+            key = f"{event['id']}:tracking:{event['id']}:run:{track}"
+            conn.execute("insert into scene_track_aliases values(?,?,?)", (episode, key, subject))
+    store.update_object_tracking(event["id"], {
+        "state": "active", "scene_observations": [tracked(event, 1, 10, 1), tracked(event, 1, 70, 2)],
+    })
+    with store._connect() as conn:
+        assert conn.execute("select end_epoch from scene_episodes where id=?", (episode,)).fetchone()[0] == BASE + 1
+        assert not conn.execute("pragma foreign_key_check").fetchall()
+
+
+def test_prefetched_tracks_dont_validate_unrelated_frame_geometry(tmp_path):
+    store = EventStore(tmp_path)
+    first = {"id": 1}
+    event = add(store, [tracked(first, 0, 10, 1), tracked(first, 0, 70, 2)])
+    original = aliases(store)
+    # These peers are inside the padded index probe but outside the actual
+    # shared-frame window. The latter has an invalid legacy dimension.
+    store.update_object_tracking(event["id"], {
+        "state": "active", "scene_observations": [
+            tracked(event, 1, 10, 1), tracked(event, 1.016, 70, 2, detection_frame_width="0"),
+        ],
+    })
+    assert aliases(store) == original
+    with store._connect() as conn:
+        counts = conn.execute("select count(*) from scene_observations group by object_id").fetchall()
+        assert [row[0] for row in counts] == [2, 2]
+
+
 def glimpse(second, x):
     item = observation(second, None, x, source="tracking")
     del item["scene_track_key"]
@@ -499,6 +537,43 @@ def test_new_track_outranks_an_untracked_detection_of_its_frame(tmp_path):
     assert aliases(store)["1:tracking:1:run:2"] == aliases(store)["1:tracking:1:run:1"]
 
 
+@pytest.mark.parametrize("previous_pass", [False, True])
+@pytest.mark.parametrize(("offset", "count"), [(.009, 1), (.011, 2)])
+def test_append_to_known_track_still_checks_shared_frames(tmp_path, previous_pass, offset, count):
+    store = EventStore(tmp_path)
+    other = observation(8 + offset, "recorded:R", 65)
+    event = add(store, [tracked({"id": 1}, 0, 10)] + ([other] if previous_pass else []))
+    rows = [tracked(event, k, 10) for k in range(1, 7)]
+    if not previous_pass:
+        rows.append(other)
+    rows.extend([tracked(event, 7, 10), tracked(event, 8, 65)])
+    store.update_object_tracking(event["id"], {"state": "active", "scene_observations": rows})
+    assert len(subjects(store, event)) == count
+    assert len(set(aliases(store).values())) == count
+    with store._connect() as conn:
+        assert conn.execute("select count(*) from scene_observations").fetchone()[0] == 10
+        assert not conn.execute("pragma foreign_key_check").fetchall()
+
+
+def test_unrelated_singletons_do_not_recheck_a_whole_track(tmp_path, monkeypatch):
+    store = EventStore(tmp_path)
+    event = add(store, [dict(glimpse(1, 70), label="car"), tracked({"id": 1}, 0), glimpse(.6, 90)])
+    judged = []
+    claim = store._scene_claim_glimpses
+
+    def record(conn, episode_id, observation_id, since, judge):
+        judged.append(since)
+        return claim(conn, episode_id, observation_id, since, judge)
+
+    monkeypatch.setattr(store, "_scene_claim_glimpses", record)
+    store.update_object_tracking(event["id"], {
+        "state": "active", "scene_observations": [tracked(event, k / 4) for k in range(1, 38)],
+    })
+    # Only [.5, .75] contains a person. The subject began before either glimpse.
+    assert judged == [BASE + .5]
+    assert len(subjects(store, event)) == 3
+
+
 def test_earlier_glimpse_between_a_tracks_sightings_joins_it(tmp_path):
     store = EventStore(tmp_path)
     event = add(store, [glimpse(1, 18)])
@@ -706,14 +781,15 @@ def test_subjects_a_finished_track_explains_join_it(tmp_path):
     assert len(subjects(store, event)) == 1
 
 
-def test_explained_subjects_join_only_once_tracking_has_finished(tmp_path):
+@pytest.mark.parametrize("state", ["complete", "interrupted"])
+def test_explained_subjects_join_only_once_tracking_has_finished(tmp_path, state):
     store = EventStore(tmp_path)
     event = add(store, [car(12.2, "recorded:A", 24.4), car(12.7, "recorded:A", 25.4),
                         car(15.3, "recorded:B", 30.6), car(15.8, "recorded:B", 31.6)])
     store.update_object_tracking(event["id"], {"state": "active", "scene_observations": car_track(
         event, [12.0 + 0.5 * step for step in range(10)], lambda t: 2 * t)})
     assert len(subjects(store, event)) == 2
-    finish_tracking(store, event, [])
+    finish_tracking(store, event, [], state)
     assert len(subjects(store, event)) == 1
 
 
