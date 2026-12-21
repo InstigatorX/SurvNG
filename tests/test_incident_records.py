@@ -398,3 +398,22 @@ def test_the_shadow_runtime_keeps_records_in_step_and_never_fails_for_them(tmp_p
     runtime._flush()  # the shadow store is written; the records failure is counted, not raised
     assert runtime.store.rows("select count(*) n from shadow_triggers where t=2e9")[0]["n"] == 1
     assert runtime.ledger.totals()["loop_error"]["failed"] == 1
+
+
+def test_a_record_dates_from_first_sight(tmp_path):
+    from survng.app.shadow_run.model import Detection
+
+    t0 = 1_800_000_000.0
+    shadow = ShadowStore(tmp_path)
+    engine = ShadowEngine()
+    engine.trigger("driveway", t0 + 2)
+    engine.look(Look(camera="driveway", t=t0, seq=1, source="ring", detections=(Detection("car", 0.9, (0.1, 0.5, 0.4, 0.8), "Driveway"),)))
+    engine.look(Look(camera="driveway", t=t0 + 2, seq=2, detections=(Detection("car", 0.9, (0.1, 0.5, 0.4, 0.8), "Driveway"),)))
+    engine.look(Look(camera="driveway", t=t0 + 2.5, seq=3, detections=(Detection("car", 0.9, (0.22, 0.5, 0.52, 0.8), "Driveway"),)))
+    shadow.write(engine.drain())
+    records = IncidentRecords(tmp_path, shadow_settings=ShadowSettings())
+    records.rebuild(shadow)
+    assert records.store.rows("select start_t from record_incidents")[0]["start_t"] == t0  # seen on the ring look
+    assert records.store.rows("select start_t from record_stretches")[0]["start_t"] == t0
+    assert shadow.rows("select opened_t from shadow_stretches")[0]["opened_t"] == t0 + 2.5  # the decision, unchanged
+    assert records.store.rows("select min(start_t) s from record_keep_spans")[0]["s"] == t0

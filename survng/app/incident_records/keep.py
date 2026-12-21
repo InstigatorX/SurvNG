@@ -17,13 +17,16 @@ from .settings import RecordSettings
 def keep_spans(stretches: list[dict[str, Any]], settings: RecordSettings) -> list[dict[str, Any]]:
     spans: dict[str, list[tuple[float, float, str]]] = {}
     first: dict[str, float] = {}
+    def seen(stretch: dict[str, Any]) -> float:
+        # From first sight (seen_t), so the subject's first seconds are kept too.
+        return float(stretch.get("seen_t") or stretch["opened_t"])
+
     for stretch in stretches:
         camera = stretch["camera"]
-        opened = float(stretch["opened_t"])
-        first[camera] = min(first.get(camera, opened), opened)
+        first[camera] = min(first.get(camera, seen(stretch)), seen(stretch))
     for stretch in stretches:
         camera = stretch["camera"]
-        if float(stretch["opened_t"]) == first[camera]:
+        if seen(stretch) == first[camera]:
             spans.setdefault(camera, []).append((first[camera], first[camera] + settings.keep_first_s, "first 10 minutes"))
         opened = float(stretch["opened_t"])
         last_seen = stretch.get("last_presence_t")
