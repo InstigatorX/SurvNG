@@ -70,6 +70,28 @@ def test_demand_tracking_retains_evidence_without_live_activity_or_notifications
         assert conn.execute("select 1 from scene_observations where captured_epoch=1020").fetchone()
 
 
+@pytest.mark.parametrize("demand", [True, False])
+def test_only_demand_reuses_the_existing_establishment(tmp_path, monkeypatch, demand):
+    from survng.app.event_store import scene_admission
+
+    store, event, identity = prepared(tmp_path, demand=demand)
+    before = snapshot(store)
+    assess = Mock(wraps=scene_admission.evaluate_scene_establishment)
+    monkeypatch.setattr(scene_admission, "evaluate_scene_establishment", assess)
+    store.update_object_tracking(event["id"], {
+        "scene_analysis_job": {**identity, "admission": "automatic" if demand else "demand"},
+        "state": "active", "scene_cursor_epoch": 1020, "scene_observations": [person(1020)],
+    })
+    assert assess.called == (not demand)
+    assert bool(store.scene_pending_notifications()) == (not demand)
+    with store._connect() as conn:
+        assert conn.execute("select 1 from scene_observations where captured_epoch=1020").fetchone()
+    if demand:
+        after = snapshot(store)
+        assert after[0] == before[0] and after[2] == before[2]
+        assert after[1]["revision"] > before[1]["revision"]
+
+
 def test_payload_cannot_make_automatic_job_non_notifying(tmp_path):
     store, event, identity = prepared(tmp_path, demand=False)
     store.update_object_tracking(event["id"], {

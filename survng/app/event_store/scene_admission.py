@@ -175,11 +175,45 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
         if "retrospective" not in columns:
             conn.execute("alter table scene_context_projection_jobs add column retrospective integer not null default 0")
 
-    def _acquire_event_samples(self, conn, row, objects=None, *, fresh_context=None):
+    @staticmethod
+    def _tracking_replay_keys(row):
+        """Index hints from the retained event, excluding the progress being replaced."""
+        at = _epoch(row["created_at"])
+        keys, observations = [], []
+        for item in _objects(row["objects_json"]):
+            if item.get("status") == "object_tracking":
+                continue
+            if item.get("status") == "motion_qualification":
+                qualification = item.get("motion_qualification")
+                ids = qualification.get("scene_sample_ids") if isinstance(qualification, dict) else None
+                if isinstance(ids, list):
+                    keys.extend(key for key in ids[:100 - len(keys)] if isinstance(key, str))
+            if item.get("status") == "scene_observations":
+                frames = item.get("samples")
+                if isinstance(frames, list):
+                    keys.extend(s["id"] for s in frames[:100 - len(keys)]
+                                if isinstance(s, dict) and isinstance(s.get("id"), str))
+                items = item.get("observations")
+            else:
+                items = [item]
+            if not isinstance(items, list):
+                continue
+            for candidate in items[:100 - len(observations)]:
+                if not isinstance(candidate, dict) or not candidate.get("label"):
+                    continue
+                try:
+                    captured = _event_observation_epoch(candidate, at)
+                    observations.append(observation_identity(row["camera_id"], captured, candidate))
+                except (TypeError, ValueError, OverflowError):
+                    # The authoritative projection validates after the lease check.
+                    continue
+        return keys, observations
+
+    def _acquire_event_samples(self, conn, row, objects=None, *, fresh_context=None, scene=None):
         """Compatibility sources also acquire before incident projection."""
         row = dict(row)
         at = _epoch(row["created_at"])
-        objects, candidates, _ = self._scene_candidates(row, objects)
+        objects, candidates, _ = scene if scene is not None else self._scene_candidates(row, objects)
         groups = {}
         for index, original in candidates:
             item = dict(original)
@@ -440,7 +474,11 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
             retained = self._samples_by_id(conn, sample_ids)
             samples = [retained[str(key)] for key in sample_ids if key is not None and str(key) in retained]
             fresh_context = {}
-            samples.extend(self._acquire_event_samples(conn, row, objects, fresh_context=fresh_context))
+            # Acquisition copies each candidate before attaching sample
+            # metadata. Match covers once and let only projection mutate the
+            # originals. A later ingest or separate context gets its own set.
+            scene = self._scene_candidates(row, objects)
+            samples.extend(self._acquire_event_samples(conn, row, fresh_context=fresh_context, scene=scene))
         created = sum(bool(s.get("created")) for s in samples)
         conn.count_phase_items("new_samples_count", created)
         conn.count_phase_items("existing_samples_count", len(samples) - created)
@@ -469,6 +507,15 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
             if qualification.get("scene_discovery") and assessment["status"] == "pending":
                 assessment.update(status="incomplete", reason="historical_activity_unverified",
                                   summary="Activity could not be established from retained historical observations.")
+        elif (retrospective and not activity and not notify and membership is not None
+              and tracking_episode == membership["id"] and previous is not None
+              and decision is previous and decision["verdict"] == "supported"
+              and isinstance(decision.get("evidence"), dict)):
+            # A demand checkpoint cannot replace this event's established
+            # decision. Keep its assessment while still projecting every new
+            # sighting, retrying media, updating alerts and advancing coverage.
+            assessment = {**decision["evidence"], "status": decision["verdict"],
+                          "reason": decision["reason"], "activity_epoch": decision["activity_epoch"]}
         else:
             if not qualification.get("scene_discovery") and not qualification.get("scene_confirmation"):
                 trigger_source = qualification.get("trigger_source", "camera")
@@ -619,7 +666,7 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
         incident_id = self._scene_project(
             conn, row, historical=historical, notify=False, activity=supported and activity,
             activity_epoch=decision.get("activity_epoch") if supported and activity else None,
-            force_revision=force_revision, defer_alerts=force_revision, objects=objects,
+            force_revision=force_revision, defer_alerts=force_revision, scene=scene,
             evidence_notify=notify, retrospective=retrospective,
         )
         alerts_pending = force_revision

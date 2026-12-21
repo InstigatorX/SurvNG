@@ -18,7 +18,6 @@ from survng.app.event_store.incident_priority import _supporting_subjects
 from survng.app.event_store.scene_acquisition import REFRESH_SAMPLE_OBSERVATION_SNAPSHOTS_SQL
 from survng.app.event_store.scenes import (
     JOIN_SUBJECT_ALIASES_SQL,
-    EPISODE_UNTRUSTED_LIVE_SQL,
     JOIN_SUBJECT_EMBEDDINGS_SQL,
     JOIN_SUBJECT_SIGHTINGS_SQL,
     JOIN_SUBJECT_SPAN_SQL,
@@ -35,7 +34,10 @@ def test_tracking_and_repair_page_reads_use_index_probes(tmp_path: Path) -> None
         hints = dict.fromkeys(("samples", "observations", "decisions"), '["a","b"]')
         tracking = [r[3] for r in conn.execute("explain query plan " + TRACKING_PAGES_SQL, hints)]
         repair = [r[3] for r in conn.execute("explain query plan " + REPAIR_PAGES_SQL, ("[1,2]",))]
-    assert sum("SEARCH x USING COVERING INDEX" in step for step in tracking) == 14, tracking
+    # Earlier samples, observations and their decisions must touch the table
+    # pages needed by replay, while retaining a keyed seek for each probe.
+    assert sum("SEARCH x USING" in step for step in tracking) == 14, tracking
+    assert sum("SEARCH x USING INDEX" in step for step in tracking) == 4, tracking
     for table in ("o", "d", "r"):
         assert any(f"SEARCH {table} USING" in step for step in repair), repair
 
@@ -119,11 +121,19 @@ def test_subject_join_check_seeks_each_subject_by_time(tmp_path: Path) -> None:
                for step in _plan(store.db_path, JOIN_SUBJECT_SIGHTINGS_SQL, ("a", 1.0, 2.0)))
 
 
-def test_untrusted_live_lookup_reads_one_episode(tmp_path: Path) -> None:
-    """Asked once a projection: whether the continuation judge needs each sighting's trust flag."""
+def test_continuation_checks_trust_only_in_the_time_window(tmp_path: Path) -> None:
+    from survng.app.event_store.scenes import _continuation_rows
+
     store = EventStore(tmp_path)
-    steps = _plan(store.db_path, EPISODE_UNTRUSTED_LIVE_SQL, ("episode",))
-    assert steps and all(step.startswith("SEARCH ") and "(episode_id=?)" in step for step in steps), steps
+    with store._connect() as conn:
+        reads = []
+        conn.set_trace_callback(reads.append)
+        assert _continuation_rows(conn, "episode", 12, 34) == []
+        conn.set_trace_callback(None)
+    query, = reads
+    steps = _plan(store.db_path, query, ())
+    assert any("scene_observation_episode (episode_id=? AND captured_epoch>? AND captured_epoch<?)" in step
+               for step in steps), steps
 
 
 def test_live_only_subject_lookup_reads_one_subject(tmp_path: Path) -> None:

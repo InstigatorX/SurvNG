@@ -219,12 +219,6 @@ JOIN_SUBJECT_SIGHTINGS_SQL = (
     "select id,object_id,camera_id,captured_epoch,track_key,payload_json from scene_observations "
     "where object_id=? and captured_epoch between ? and ?"
 )
-# Whether an episode holds a live sighting whose geometry is untrusted. Most
-# never do, and the continuation judge then reads no trust flag per sighting.
-EPISODE_UNTRUSTED_LIVE_SQL = (
-    "select 1 from scene_observations where episode_id=? and track_key not like '%:tracking:%' "
-    "and json_extract(payload_json,'$.frame_geometry_trusted')=0 limit 1"
-)
 # Whether a subject holds a sighting that is not on the live stream's clock: a
 # live-only subject is judged against a live sighting in the live stream's own
 # frame, whatever that frame's geometry.
@@ -856,7 +850,7 @@ def _assignment_sightings(conn, object_id, captured):
     return [Sighting(*row) for row in json.loads(rows)]
 
 
-def _continuation_rows(conn, episode_id, low, high, *, added=None, untrusted_places=True, limit=-1):
+def _continuation_rows(conn, episode_id, low, high, *, added=None, limit=-1):
     """Fetch the same ordered neighborhood for direct and cached judgments."""
     if added is None:
         source = "from scene_observations o "
@@ -866,15 +860,17 @@ def _continuation_rows(conn, episode_id, low, high, *, added=None, untrusted_pla
         source = "from json_each(?) k cross join scene_observations o on o.id=k.value "
         where = "1"
         args = (_json(added), episode_id, limit)
-    # A tracked sighting is on the recording clock. Its flag is never read.
-    trusted = ("case when o.track_key not like '%:tracking:%' "
-               "then json_extract(o.payload_json,'$.frame_geometry_trusted') end" if untrusted_places else "null")
+    # Read the trust flag only for untracked rows in this neighborhood.
+    # Looking for one untrusted sighting anywhere in the episode first
+    # would revisit every older frame on the common all-trusted path.
     # In the episode/time index ties have insertion order. Preserve this for
     # both pre-existing and newly inserted rows. Fetch full payloads on demand.
     values = conn.execute(
         "select json_group_array(json_array(id,object_id,printf('%!.26g',captured_epoch),label,trusted)) "
         "from (select o.id,o.object_id,o.captured_epoch,json_extract(o.payload_json,'$.label') label,"
-        + trusted + " trusted " + source + "join scene_objects s on s.id=o.object_id "
+        "case when o.track_key not like '%:tracking:%' "
+        "then json_extract(o.payload_json,'$.frame_geometry_trusted') end trusted "
+        + source + "join scene_objects s on s.id=o.object_id "
         "where o.episode_id=? and " + where + " and s.association_locked=0 and s.label_override is null "
         "order by o.captured_epoch,o.rowid limit ?)", args).fetchone()[0]
     return [{"id": oid, "object_id": subject, "captured_epoch": float(epoch), "label": label, "trusted": trust}
@@ -1611,7 +1607,7 @@ class EventStoreSceneMixin:
                     and original.get("label") == item["label"] and _overlap(item, original) >= 0.95)
 
     def _scene_continued_subject(self, conn, episode_id, item, captured, *, activity, elsewhere=(), same_pass=(),
-                                 gaps=(), inferred=True, settled=False, camera="", key="", untrusted_places=True,
+                                 gaps=(), inferred=True, settled=False, camera="", key="",
                                  verdicts=None, history_rows=None):
         """Return the one subject of this episode that ``item`` continues, else None.
 
@@ -1653,9 +1649,7 @@ class EventStoreSceneMixin:
         restricted. A subject the new sighting cannot join
         (``assignment_verdict``, read on ``camera`` with the sighting's
         ``key``; ``verdicts`` keeps those already given) is no candidate: it is
-        left out before the ambiguity test. Without ``untrusted_places`` the
-        episode is known to hold no untrusted live sighting, and no sighting is
-        checked for one.
+        left out before the ambiguity test.
         """
         untrusted_item = untrusted_live(item)
         live_item = clock_class(item) == "live"
@@ -1745,7 +1739,7 @@ class EventStoreSceneMixin:
                 high = min(high, captured + SUBJECT_DIRECT_SECONDS + .02)
             rows = history_rows.nearby(conn, episode_id, low, high) if history_rows is not None else None
             if rows is None:
-                rows = _continuation_rows(conn, episode_id, low, high, untrusted_places=untrusted_places)
+                rows = _continuation_rows(conn, episode_id, low, high)
             sightings, apart, matches, untrusted = {}, set(elsewhere), set(), {}
             for row in rows:
                 if row["object_id"] in apart:
@@ -1759,7 +1753,7 @@ class EventStoreSceneMixin:
                 elif (row["label"] == item["label"] and row["captured_epoch"] > barrier
                       and not (gaps and any((row["captured_epoch"] <= end) != (captured <= end) for end in gaps))):
                     # Only a live sighting carries the flag; the payload confirms it.
-                    if untrusted_places and row["trusted"] == 0 and untrusted_live(payload(row)) and not (
+                    if row["trusted"] == 0 and untrusted_live(payload(row)) and not (
                             live_item and live_only(row["object_id"])):
                         if abs(row["captured_epoch"] - captured) > SUBJECT_DIRECT_SECONDS:
                             continue
@@ -2364,7 +2358,12 @@ class EventStoreSceneMixin:
             # explicit decisions and resolves visibility ties.
             legacy = {(event, subject) for event, subject, explicit, _ in live if not explicit}
             explicit_live = {(event, subject) for event, subject, explicit, _ in live if explicit}
-            candidates = {event for event, _ in legacy - explicit_live}
+            # The winning entries are explicit for a subject if and only if
+            # it has an explicit decision. A legacy subject with no such
+            # replacement needs no scan of the event's decision history.
+            explicit = {(event, subject) for event, rows in entries.items()
+                        for _, subject, _, _, is_explicit, _ in rows if is_explicit}
+            candidates = {event for event, _ in (legacy - explicit_live) & explicit}
             if candidates:
                 params = {"events": json.dumps(sorted(candidates))}
                 rows = conn.execute(LIVE_SUPERSEDED_EVENTS_SQL, params).fetchone()[0]
@@ -2493,7 +2492,7 @@ class EventStoreSceneMixin:
         )
 
     @timed_scene_phase("scene_project_ms", "scene_project_sql_ms")
-    def _scene_project(self, conn, row, *, historical=False, notify=True, activity=True, force_revision=False, activity_epoch=None, target_episode_id=None, context_only=False, defer_alerts=False, objects=None, evidence_notify=True, retrospective=False):
+    def _scene_project(self, conn, row, *, historical=False, notify=True, activity=True, force_revision=False, activity_epoch=None, target_episode_id=None, context_only=False, defer_alerts=False, objects=None, evidence_notify=True, retrospective=False, scene=None):
         row = dict(row)
         at = _epoch(row["created_at"])
         event_id, camera_id = int(row["id"]), str(row["camera_id"])
@@ -2533,7 +2532,7 @@ class EventStoreSceneMixin:
         # judged as keyless, so replay does not join the halves back.
         demoted = {r[0] for r in conn.execute(
             "select track_key from scene_demoted_track_keys where episode_id=?", (episode_id,))}
-        objects, candidates, presentation = self._scene_candidates(row, objects)
+        objects, candidates, presentation = scene if scene is not None else self._scene_candidates(row, objects)
         conn.count_phase_items("projection_candidates_count", len(candidates))
         changed = new_event or force_revision
         cover_observations = {}
@@ -2562,9 +2561,6 @@ class EventStoreSceneMixin:
         frames.sort(key=lambda entry: entry[:2])
         frame_epochs = [entry[0] for entry in frames]
         gap_ends, claims, stored, disputed, earlier_pass, rival_subjects = [], [], set(), set(), {}, {}
-        # A live sighting of this batch with untrusted geometry is stored as it
-        # goes and is then a place like the episode's own.
-        untrusted_places = [True] if any(untrusted_live(item) for _, item in candidates) else []
         settling = []
         late_sighting = False
 
@@ -2583,7 +2579,9 @@ class EventStoreSceneMixin:
         # can name the same subject and even a keyless sighting advances it.
         alias_subjects, last_seen = {}, {}
 
-        history_rows = _ProjectionHistory() if context_only and len(candidates) >= 4 else None
+        # Context and on-demand passes can both look back through the
+        # rest window. Reuse the same bounded slice during insertion only.
+        history_rows = _ProjectionHistory() if (context_only or retrospective) and len(candidates) >= 4 else None
 
         def invalidate_assignments():
             nonlocal history_rows
@@ -2670,15 +2668,10 @@ class EventStoreSceneMixin:
                 gap_ends.append(recording_gap_ends(gaps))
             return gap_ends[0]
 
-        def episode_untrusted_places():
-            if not untrusted_places:
-                untrusted_places.append(conn.execute(EPISODE_UNTRUSTED_LIVE_SQL, (episode_id,)).fetchone() is not None)
-            return untrusted_places[0]
-
         def continued_subject(evidence, captured, elsewhere, **how):
             return self._scene_continued_subject(conn, episode_id, evidence, captured, elsewhere=elsewhere,
                                                  same_pass=stored, gaps=recording_gaps(), camera=camera_id,
-                                                 untrusted_places=episode_untrusted_places(), history_rows=history_rows, **how)
+                                                 history_rows=history_rows, **how)
 
         def contested(item, captured, track_key, object_id):
             # A new track outranks an untracked detection of its frame, and
