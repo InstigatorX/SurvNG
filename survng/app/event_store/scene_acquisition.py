@@ -7,6 +7,7 @@ import math
 import time
 import uuid
 from contextlib import contextmanager, nullcontext
+from typing import NamedTuple
 
 from ..database_polling import polling_connection
 from ..incident_utils import portable_media_path
@@ -59,10 +60,28 @@ def _observation_row(camera_id, captured_epoch, raw):
     return observation_identity(camera_id, at, item), at, item
 
 
-def _measurement_rows(sample_id, metadata):
+def _measurement_values(sample_id, metadata):
     for witness in (metadata or {}).get("activity_witnesses", []):
         measurement_id = hashlib.sha256(_json([sample_id, witness]).encode()).hexdigest()
-        yield measurement_id, sample_id, _json(witness), time.time()
+        yield measurement_id, sample_id, _json(witness)
+
+
+class _TrackingFrame(NamedTuple):
+    metadata: str
+    measurements: list
+    observations: list
+
+
+def _tracking_frame(camera_id, key, captured, metadata, items):
+    """Encode only data from the event. Resolve media and stamp inserts at commit."""
+    values = []
+    for raw in items:
+        oid, at, item = _observation_row(camera_id, captured, raw)
+        if item.pop("snapshot_path", ""):
+            return None
+        recording = item.pop("recording_path", "")
+        values.append((oid, at, _json(item), recording))
+    return _TrackingFrame(_json(metadata), list(_measurement_values(key, metadata)), values)
 
 
 def _fresh_tracking_payloads(samples, measurements, observations, links):
@@ -313,11 +332,12 @@ class EventStoreSceneAcquisitionMixin:
     @staticmethod
     def _record_activity_measurements(conn, sample_id, metadata):
         inserted = 0
-        for row in _measurement_rows(sample_id, metadata):
-            inserted += conn.execute("insert or ignore into scene_activity_measurements values(?,?,?,?)", row).rowcount
+        for values in _measurement_values(sample_id, metadata):
+            inserted += conn.execute("insert or ignore into scene_activity_measurements values(?,?,?,?)",
+                                     (*values, time.time())).rowcount
         return inserted
 
-    def _acquire_new_tracking_samples(self, conn, frames, camera_id, event_id, recording_path):
+    def _acquire_new_tracking_samples(self, conn, frames, camera_id, event_id, recording_path, prepared=None):
         """Acquire fresh, independent frames together inside the event writer.
 
         Existing samples need replay and variant handling. Shared detections,
@@ -340,22 +360,25 @@ class EventStoreSceneAcquisitionMixin:
             if key in existing:
                 continue
             captured = _epoch(captured)
-            samples.append((key, camera_id, captured, source, "complete", _json(metadata), "", recording, time.time()))
+            frame = (prepared[key] if prepared is not None else
+                     _tracking_frame(camera_id, key, captured, metadata, items))
+            if frame is None:
+                return {}
+            samples.append((key, camera_id, captured, source, "complete", frame.metadata, "", recording, time.time()))
             with _acquisition_phase(conn, "measurements"):
-                measurements.extend(_measurement_rows(key, metadata))
-            for raw in items:
-                oid, at, item = _observation_row(camera_id, captured, raw)
-                if oid in seen or item.pop("snapshot_path", ""):
+                measurements.extend((*row, time.time()) for row in frame.measurements)
+            for oid, at, body, path in frame.observations:
+                if oid in seen:
                     return {}
                 seen.add(oid)
                 with _acquisition_phase(conn, "media"):
-                    movie = self._observation_recording(item.pop("recording_path", "") or recording)
+                    movie = self._observation_recording(path or recording)
                     # Same reservation and parent event for the whole batch.
                     if movie and movie not in verified_movies:
                         if self._recordings.reason(conn, movie, event_id=event_id):
                             return {}
                         verified_movies.add(movie)
-                observations.append((oid, camera_id, at, _json(item), "", movie))
+                observations.append((oid, camera_id, at, body, "", movie))
                 links.append((key, oid))
         if seen and conn.execute(
                 "select 1 from json_each(?) k cross join acquired_observations o on o.id=k.value limit 1",

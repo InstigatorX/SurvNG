@@ -79,11 +79,10 @@ TRACKING_CATCHUP_RETRY_SECONDS = 0.25
 # those hold the store a quarter of the time.
 TRACKING_PERSIST_COST_MULTIPLIER = 10.0
 TRACKING_PERSIST_MAX_INTERVAL_SECONDS = 15.0
-# A 48-sighting save still held the writer for nearly a second on
-# crowded recordings. Keep complete frames together at the smaller bound.
-RECORDED_CHECKPOINT_LIMIT = 24
-# Each sample and sighting also writes several ledger and index rows.
-# Bound their combined work without flushing sparse recordings any sooner.
+# Sightings touch more indexes than empty samples. Flush crowded scenes
+# earlier, keeping a complete frame with its cursor even at the boundary.
+RECORDED_CHECKPOINT_SAMPLES = 24
+RECORDED_CHECKPOINT_SIGHTINGS = 12
 RECORDED_CHECKPOINT_ITEMS = 30
 # Small open-segment handoff gaps are expected; escalate only when large
 # or repeated, or when catch-up itself fails (exception path below).
@@ -1233,6 +1232,17 @@ class ObjectTrackingSession:
             def interval() -> float:
                 return 1.0 / max(0.01, self._effective_sample_fps)
 
+            def progress_interval(*, batch_end: bool = False) -> float:
+                configured = self.config.persist_interval_seconds
+                if not configured:
+                    return 0.0
+                interval = max(configured, self._persist_interval_floor)
+                if self._scene_analysis_job:
+                    # Decode batches may be tiny. Use the same cadence at
+                    # their ends, renewing the lease even on sparse footage.
+                    return min(interval, TRACKING_PERSIST_MAX_INTERVAL_SECONDS)
+                return self._persist_interval_floor if batch_end else interval
+
             def process_frame(
                 frame: np.ndarray,
                 sample_epoch: float,
@@ -1427,7 +1437,10 @@ class ObjectTrackingSession:
                 measured_observations = [o for sample in measured for o in sample.objects]
                 measured_samples = scene_sample_records(measured, measured_observations, 0.0, self.camera.id, source=source)
                 for sample in measured_samples:
-                    self._pending_scene_samples[sample["id"]] = sample
+                    # The next comparison emits its baseline again without
+                    # the measurement that led to it. Keep that first record
+                    # until this checkpoint has committed.
+                    self._pending_scene_samples.setdefault(sample["id"], sample)
                 # Accumulate slow physical change against the same source
                 # image instead of resetting the baseline at every high-rate
                 # frame. Bound retained comparison age to the witness policy.
@@ -1488,11 +1501,8 @@ class ObjectTrackingSession:
                 if catchup:
                     self._catchup_frames_processed += 1
                 now_monotonic = time.monotonic()
-                persist_interval = self.config.persist_interval_seconds
-                if persist_interval > 0:
-                    persist_interval = max(persist_interval, self._persist_interval_floor)
                 persist_due = _tracking_persistence_due(
-                    persist_interval,
+                    progress_interval(),
                     last_persisted_at,
                     now_monotonic,
                     important_transition=important_transition,
@@ -1504,7 +1514,8 @@ class ObjectTrackingSession:
                     # metadata, and a crowded frame must stay with its cursor.
                     samples = len(self._pending_scene_samples)
                     sightings = len(self._pending_scene_observations)
-                    persist_due = (persist_due or max(samples, sightings) >= RECORDED_CHECKPOINT_LIMIT
+                    persist_due = (persist_due or samples >= RECORDED_CHECKPOINT_SAMPLES
+                                   or sightings >= RECORDED_CHECKPOINT_SIGHTINGS
                                    or samples + sightings >= RECORDED_CHECKPOINT_ITEMS)
                 else:
                     persist_due = persist_due or len(self._pending_scene_observations) >= 512
@@ -1565,6 +1576,8 @@ class ObjectTrackingSession:
                 self._maximum_coverage_gap_seconds=max(self._maximum_coverage_gap_seconds,max(0,end-start))
                 captured_at=resume_epoch
                 self._scene_boundary_epoch=resume_epoch
+                # The first frame beyond a gap starts a new motion baseline.
+                self._activity_previous_sample = None
                 self._archive_replay_tracks(tracker, captured_at)
                 self._scene_run_key=uuid.uuid4().hex
                 tracker=self.tracker_registry.create(self.config.implementation,self.config,self.config.confirmation_confidence_threshold)
@@ -1744,8 +1757,7 @@ class ObjectTrackingSession:
                     if not pending_batch.frames:
                         pending_batch = None
                 if (advanced and not boundary_saved and last_persisted_at == persisted_before_batch
-                        and (self.config.persist_interval_seconds == 0
-                             or time.monotonic() - last_persisted_at >= self._persist_interval_floor)):
+                        and time.monotonic() - last_persisted_at >= progress_interval(batch_end=True)):
                     persist_started = time.monotonic()
                     self._persist(event_id, tracker, captured_at, latest_tracked_objects,
                                   frames_processed, "active")

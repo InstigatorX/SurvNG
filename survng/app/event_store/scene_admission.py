@@ -8,8 +8,10 @@ from __future__ import annotations
 import hashlib
 import json
 import time
+from typing import NamedTuple
 
 from .incident_priority import IncidentPriorityEvidenceMixin, record_priority
+from .scene_acquisition import _tracking_frame
 from .scenes import (
     CONTEXT_SPAN_SECONDS, LONG_CONTEXT_EPISODE, MAX_SCENE_EPISODE_SECONDS, SCENE_PROFILE_FIELDS,
     _display_confidence, _epoch, _json, _objects, timed_scene_phase,
@@ -106,6 +108,18 @@ def _event_observation_epoch(item, event_epoch):
         time_offset = item.get("offset_seconds", item.get("temporal_sample_offset_seconds", 0))
         return event_epoch + float(time_offset or 0)
     return _epoch(absolute, event_epoch)
+
+
+def _acquisition_key(row):
+    return tuple(row[k] for k in ("id", "camera_id", "created_at", "snapshot_path", "recording_path"))
+
+
+class TrackingAcquisition(NamedTuple):
+    key: tuple
+    scene: tuple
+    requests: list
+    frames: dict
+    encoded: dict | None
 
 
 class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
@@ -211,11 +225,10 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
                     continue
         return keys, observations, objects
 
-    def _acquire_event_samples(self, conn, row, objects=None, *, fresh_context=None, scene=None):
-        """Compatibility sources also acquire before incident projection."""
-        row = dict(row)
+    @staticmethod
+    def _event_sample_requests(row, scene):
         at = _epoch(row["created_at"])
-        objects, candidates, _ = scene if scene is not None else self._scene_candidates(row, objects)
+        objects, candidates, _ = scene
         groups = {}
         for index, original in candidates:
             item = dict(original)
@@ -228,7 +241,6 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
         # record. It is not proof of an analyzed empty frame.
         if not groups:
             groups[(at, "event_notice")] = []
-        samples = []
         frame_metadata = {}
         # Saved scene_observations samples carry observation_refs instead of
         # copies (scene_sample_refs); from any sample, only identity, time,
@@ -256,8 +268,33 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
                   and isinstance(sample_id, str) and not sample_id.startswith("sample-analysis-")):
                 frames[sample_id] = (captured, source, metadata, observations)
             seen.add(str(sample_id))
+        return requests, frames
+
+    def _prepare_tracking_acquisition(self, row, objects):
+        """Prepare candidate copies and their ledger values without consulting mutable state."""
+        row = dict(row)
+        scene = self._scene_candidates(row, objects)
+        requests, frames = self._event_sample_requests(row, scene)
+        encoded = None
+        if 2 <= len(frames) <= 100:
+            encoded = {key: _tracking_frame(row["camera_id"], key, captured, metadata, items)
+                       for key, (captured, _, metadata, items) in frames.items()}
+        return TrackingAcquisition(_acquisition_key(row), scene, requests, frames, encoded)
+
+    def _acquire_event_samples(self, conn, row, objects=None, *, fresh_context=None, scene=None, prepared=None):
+        """Compatibility sources also acquire before incident projection."""
+        row = dict(row)
+        if scene is None:
+            scene = self._scene_candidates(row, objects)
+        objects = scene[0]
+        if prepared is None:
+            requests, frames = self._event_sample_requests(row, scene)
+        else:
+            requests, frames = prepared.requests, prepared.frames
+        samples = []
         fresh = self._acquire_new_tracking_samples(
-            conn, frames, row["camera_id"], row["id"], row.get("recording_path") or "")
+            conn, frames, row["camera_id"], row["id"], row.get("recording_path") or "",
+            prepared.encoded if prepared else None)
         # Replays still need collision checks, measurement updates and media
         # retries. Batch only their initial reads. A prior request can repair a
         # shared observation, so discard the snapshot after any write.
@@ -458,7 +495,8 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
 
     @timed_scene_phase("scene_ingest_ms", "scene_ingest_sql_ms")
     def _scene_ingest(self, conn, row, *, historical=False, notify=True, activity=True, force_revision=False,
-                      objects=None, zone_alert_objects=None, retrospective=False, tracking_episode=None):
+                      objects=None, zone_alert_objects=None, retrospective=False, tracking_episode=None,
+                      prepared=None):
         """``objects`` is the decoded ``row["objects_json"]`` when the caller has it; it is only read.
 
         ``retrospective``: analysis the viewer requested after the fact (a
@@ -479,8 +517,11 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
             # Acquisition copies each candidate before attaching sample
             # metadata. Match covers once and let only projection mutate the
             # originals. A later ingest or separate context gets its own set.
-            scene = self._scene_candidates(row, objects)
-            acquired = self._acquire_event_samples(conn, row, fresh_context=fresh_context, scene=scene)
+            if prepared is not None and (prepared.key != _acquisition_key(row) or prepared.scene[0] is not objects):
+                prepared = None
+            scene = prepared.scene if prepared else self._scene_candidates(row, objects)
+            acquired = self._acquire_event_samples(conn, row, fresh_context=fresh_context, scene=scene,
+                                                   prepared=prepared)
             samples.extend(acquired)
         created = sum(bool(s.get("created")) for s in samples)
         conn.count_phase_items("new_samples_count", created)
