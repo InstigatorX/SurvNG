@@ -91,6 +91,7 @@ _SNAPSHOT_PLAN_BYTES = 160 * 1024 * 1024
 _SNAPSHOT_PLAN_KEYS = 300_000
 # Leave room for the event side of the merge and migration keys.
 _SNAPSHOT_ASSET_THRESHOLD = _SNAPSHOT_PLAN_KEYS // 2
+_SNAPSHOT_EVENT_THRESHOLD = _SNAPSHOT_PLAN_KEYS // 3
 
 
 @dataclass(slots=True)
@@ -198,8 +199,13 @@ def _snapshot_rollup(
             # Large histories can fit the packed pages but exhaust the same
             # budget when expanding event winners. Start directly with the
             # complete SQL plan instead of pinning two successive snapshots.
-            if conn.execute("select 1 from scene_snapshot_assets limit 1 offset ?",
-                            (_SNAPSHOT_ASSET_THRESHOLD - 1,)).fetchone():
+            # A large asset-only archive can still merge cheaply. Both
+            # probes stop at the threshold and use covering indexes.
+            if (conn.execute("select 1 from scene_snapshot_assets limit 1 offset ?",
+                             (_SNAPSHOT_ASSET_THRESHOLD - 1,)).fetchone()
+                    and conn.execute("select 1 from (select distinct snapshot_path from events "
+                                     "where snapshot_path != '') limit 1 offset ?",
+                                     (_SNAPSHOT_EVENT_THRESHOLD - 1,)).fetchone()):
                 return None
             with timing.stage("events_ms"):
                 if not capture(event_pages, events=True):
@@ -681,7 +687,7 @@ class EventStore(
         # A long reader pins the WAL. The next tracking writer then inherits
         # the entire checkpoint. Transfer compact pages with one SQLite call
         # per page and normalize paths only after releasing the snapshot.
-        pages: list[str] = []
+        pages: list[bytes] = []
         rows = None
         with self._connect() as conn:
             conn.execute("BEGIN")
@@ -709,12 +715,13 @@ class EventStore(
                     pages.clear()
                     rows = conn.execute(_recording_paths_sql(after=False)).fetchall()
                     break
-                pages.append(packed)
+                # A single wide character need not widen the entire retained page.
+                pages.append(packed.encode("utf-8"))
                 if count < _RECORDING_PATH_PAGE:
                     break
                 edge = last
         paths = ((str(row[0] or "") for row in rows) if rows is not None
-                 else (path for page in pages for path in page.split("\x00")))
+                 else (path for page in pages for path in page.decode("utf-8").split("\x00")))
         return self._recording_keys(paths, *self._recording_roots())
 
     def _recording_roots(self) -> tuple[str, str]:

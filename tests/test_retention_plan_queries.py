@@ -1288,6 +1288,15 @@ def test_large_snapshot_rollup_skips_the_discarded_projection(tmp_path, monkeypa
                    "values ('b','test','asset-1',20,'1971')")
     expected = store.snapshot_retention_plan(0)
     monkeypatch.setattr(module, "_SNAPSHOT_ASSET_THRESHOLD", 5)
+    # Asset-only ledgers need very little memory for expanded event winners.
+    # Repeated references to a single path still count as one winner.
+    with store._connect() as db:
+        db.executemany("insert into events(camera_id,kind,snapshot_path,snapshot_size_bytes,created_at) "
+                       "values ('b','test','asset-1',20,?)", [("1969",)] * 6)
+    monkeypatch.setattr(module, "_SNAPSHOT_EVENT_THRESHOLD", 2)
+    assert store.snapshot_retention_plan(0) == expected
+    assert "merge_ms" in store.snapshot_rollup_timing.snapshot()["last"]
+    monkeypatch.setattr(module, "_SNAPSHOT_EVENT_THRESHOLD", 1)
     assert store.snapshot_retention_plan(0) == expected
     stages = store.snapshot_rollup_timing.snapshot()["last"]
     assert "fallback_ms" in stages
