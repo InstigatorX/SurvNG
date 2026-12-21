@@ -1125,8 +1125,11 @@ def test_downstairs_2213_a_clearly_seen_person_opens_without_moving_enough():
     stretches = feed.stretches()
     assert len(stretches) == 1 and set(stretches[0]["kinds"]) == {"person"}
     assert feed.engine.counters["clear_person_opened"] == 1
-    # Without the clear-person rule the movement rule alone opens nothing here.
-    assert run(ShadowSettings(clear_person_confidence=1.01)).stretches() == []
+    # Without the clear-person rule the centre-shift rule alone opens nothing here.
+    assert run(ShadowSettings(clear_person_confidence=1.01, movement_min_size_change=1.01)).stretches() == []
+    # The size-change rule also sees it move, on the third look (0.39 -> 0.27 tall).
+    late = run(ShadowSettings(clear_person_confidence=1.01)).stretches()
+    assert len(late) == 1 and late[0]["opened_t"] == _at(22, 13, 51) + 2.0
 
 
 def test_a_seated_person_seen_by_sweep_after_sweep_opens_at_most_once():
@@ -1169,3 +1172,86 @@ def test_the_owners_false_boxes_never_open_by_the_clear_person_rule(label, conf,
         t += 30
     assert feed.stretches() == []
     assert feed.engine.counters["clear_person_opened"] == 0
+
+
+# ------------------------------------ size change counts as movement (latency)
+def _toward_camera(feed, t0, conf=0.95):
+    """Walking straight toward the camera: height 0.25 -> 0.45 over 2 s, centre shifting under 0.1 heights a look."""
+    feed.engine.trigger("downstairs", t0)
+    for i in range(5):
+        h = 0.25 + 0.05 * i
+        cx, cy = 0.50 + 0.004 * i, 0.55
+        box = (cx - h * 0.2, cy - h / 2, cx + h * 0.2, cy + h / 2)
+        feed.look("downstairs", t0 + 0.5 * i, person(conf, box=box, zone="Lounge"), motion=True)
+
+
+def test_someone_walking_toward_the_camera_opens_on_two_strong_frames_without_a_movement_row():
+    feed = Feed(ShadowEngine(ShadowSettings(clear_person_confidence=1.01)))  # the size change alone
+    _toward_camera(feed, T0)
+    stretch = feed.engine.stretch_open("downstairs")
+    assert stretch is not None and not stretch.movement and "person" in stretch.kinds
+    assert stretch.opened_t == T0 + 1.5  # 0.40 tall against the 0.25 anchor: 37% larger
+    assert not any(r["movement"] for r in feed.records("stretch"))
+    # Without the size rule the centre barely moves: nothing opens in these 2 s.
+    still = Feed(ShadowEngine(ShadowSettings(clear_person_confidence=1.01, movement_min_size_change=1.01)))
+    _toward_camera(still, T0)
+    assert still.engine.stretch_open("downstairs") is None
+
+
+@pytest.mark.parametrize("label, conf, box, heights", [
+    ("person", 0.73, (0.81, 0.01, 0.85, None), (0.036, 0.048)),  # the clock overlay: at most 25% apart
+    ("person", 0.85, (0.58, 0.17, 0.68, None), (0.241, 0.254)),  # the dawn Gate box
+    ("cat", 0.95, (0.00, 0.60, 0.03, 0.71), None),               # the fence-post "cat": identical boxes
+])
+def test_the_owners_false_boxes_never_move_by_size(label, conf, box, heights):
+    rng = random.Random(2412)
+    feed = Feed()
+    t = _at(6, 0)
+    for _ in range(30):
+        feed.engine.trigger("gate", t)
+        for offset in (0, 0.5, 1, 3, 5, 8):
+            if heights:
+                h = rng.uniform(*heights)
+                b = (box[0], box[1], box[2], box[1] + h)
+            else:
+                b = box
+            feed.look("gate", t + offset, (label, conf, b, "Drive"))
+        feed.engine.tick(t + 20)
+        t += 30
+    assert feed.stretches() == []
+    assert "person" not in feed.engine.camera("gate").last_moved and "animal" not in feed.engine.camera("gate").last_moved
+
+
+# ------------------------------------------------- first sight, for display
+def test_a_stretch_dates_from_the_earliest_ring_look_that_saw_the_kind():
+    feed = Feed()
+    feed.engine.trigger("door", T0)
+    feed.engine.look(Look(camera="door", t=T0 - 2, seq=1, source="ring",
+                          detections=(Detection("person", 0.8, PERSON, "Front door"),)))
+    feed.engine.look(Look(camera="door", t=T0 - 1, seq=2, source="ring"))
+    feed.engine.look(Look(camera="door", t=T0, seq=3, detections=(Detection("person", 0.8, PERSON, "Front door"),)))
+    feed.engine.look(Look(camera="door", t=T0 + 0.5, seq=4,
+                          detections=(Detection("person", 0.8, shifted(PERSON, STEP), "Front door"),)))
+    stretch = feed.engine.stretch_open("door")
+    assert stretch.opened_t == T0 + 0.5  # decided when it had moved
+    record = feed.records("stretch")[-1]
+    assert record["seen_t"] == T0 - 2 and record["opened_t"] == T0 + 0.5  # first seen on the ring look
+    assert feed.records("stretch")[0]["id"] == record["id"]
+
+
+def test_first_sight_changes_no_sound_and_no_grouping():
+    feed = Feed()
+    feed.engine.trigger("drive", T0)
+    feed.engine.look(Look(camera="drive", t=T0 - 2, seq=1, source="ring", detections=(Detection("car", 0.9, CAR, "Driveway"),)))
+    feed.engine.look(Look(camera="drive", t=T0, seq=2, detections=(Detection("car", 0.9, CAR, "Driveway"),)))
+    feed.engine.look(Look(camera="drive", t=T0 + 0.5, seq=3,
+                          detections=(Detection("car", 0.9, shifted(CAR, STEP), "Driveway"),)))
+    drive = feed.engine.stretch_open("drive")
+    assert drive.seen_t == T0 - 2 and drive.opened_t == T0 + 0.5
+    assert feed.sounds()[0]["t"] == T0 + 0.5  # the would-be sound keeps the decision time
+    # Another camera opening 30 s after the decision (32 s after first sight) still joins:
+    # grouping keeps the decision time (join_after_open_s 30).
+    feed.look("door", T0 + 30, person())
+    feed.look("door", T0 + 30.5, person(box=shifted(PERSON, STEP)))
+    door = feed.engine.stretch_open("door")
+    assert door.incident_id == drive.incident_id and door.joined_by.startswith("drive opened")

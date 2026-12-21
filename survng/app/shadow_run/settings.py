@@ -103,6 +103,10 @@ class ShadowSettings:
     # Boxes whose heights differ by more than this are different subjects,
     # never one subject moving.
     movement_size_ratio_max: float = 2.0
+    # A change of box height by at least this share of the larger height is
+    # movement too (walking toward or away from the camera), exactly like a
+    # centre shift of movement_min_heights.
+    movement_min_size_change: float = 0.30
     # A clearly seen, large person opens on the two-strong rule without the
     # movement requirement (opening only; joining and extending still need
     # movement): each of those looks has a person box at least this
