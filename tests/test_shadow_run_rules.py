@@ -494,16 +494,19 @@ def test_unrelated_camera_during_long_open_stretch_does_not_join():
     assert door.incident_id != garden.incident_id
 
 
-def test_same_camera_never_joins_its_own_earlier_stretch():
-    feed = Feed()
+@pytest.mark.parametrize("rejoin_s, back_after", [(0.0, 2.0), (60.0, 60.0)])
+def test_same_camera_never_joins_its_own_earlier_stretch(rejoin_s, back_after):
+    # With the same-camera rejoin off (today's behaviour before it), or once
+    # its window from the last presence look has passed.
+    feed = Feed(ShadowEngine(ShadowSettings(same_camera_rejoin_s=rejoin_s)))
     _open_person(feed)
     t = T0 + 0.5
     while feed.engine.stretch_open("door") is not None:
         t += 2
         feed.look("door", t)
     first = feed.stretches(closed=True)[0]["incident_id"]
-    feed.look("door", t + 2, person())
-    feed.look("door", t + 2.5, person(box=shifted(PERSON, STEP)))
+    feed.look("door", t + back_after, person())
+    feed.look("door", t + back_after + 0.5, person(box=shifted(PERSON, STEP)))
     assert feed.engine.stretch_open("door").incident_id != first
 
 
@@ -1289,3 +1292,87 @@ def test_first_sight_changes_no_sound_and_no_grouping():
     feed.look("door", T0 + 30.5, person(box=shifted(PERSON, STEP)))
     door = feed.engine.stretch_open("door")
     assert door.incident_id == drive.incident_id and door.joined_by.startswith("drive opened")
+
+
+# --------------------------------------------- same-camera rejoin (Downstairs 11:49)
+def _around_the_room(feed, t, seen_s=20.0, out_s=35.0, back_s=10.0, camera="door"):
+    """Seen walking, out of view (behind the counter) for out_s of empty looks, seen walking again."""
+    end = t + seen_s
+    while t < end:
+        feed.look(camera, t, walker(t))
+        t += 1
+    last_seen = t - 1
+    end = t + out_s
+    while t < end:
+        feed.look(camera, t)
+        t += 2
+    end = t + back_s
+    while t < end:
+        feed.look(camera, t, walker(t))
+        t += 1
+    return last_seen
+
+
+def test_someone_out_of_view_for_half_a_minute_stays_one_incident():
+    feed = Feed()
+    last_seen = _around_the_room(feed, T0)
+    parts = sorted(feed.stretches(), key=lambda r: r["opened_t"])
+    assert len(parts) == 2 and parts[0]["end_reason"] == "quiet"  # the first part closed after 30 s without them
+    assert parts[1]["incident_id"] == parts[0]["incident_id"]
+    assert parts[1]["joined_by"] == "door rejoin" and parts[1]["opened_t"] - last_seen < 60
+    assert len(feed.sounds()) == 1  # the 5-minute rule: no extra sound
+    assert feed.engine.counters["same_camera_rejoins"] == 1
+
+
+def test_a_return_after_ninety_seconds_is_a_new_incident():
+    feed = Feed()
+    _around_the_room(feed, T0, out_s=90.0)
+    parts = sorted(feed.stretches(), key=lambda r: r["opened_t"])
+    assert len(parts) == 2 and parts[1]["incident_id"] != parts[0]["incident_id"]
+    assert feed.engine.counters["same_camera_rejoins"] == 0
+
+
+@pytest.mark.parametrize("settings", [ShadowSettings(incident_join_age_s=40.0), ShadowSettings(incident_max_stretches=1)])
+def test_the_incidents_take_window_and_part_cap_still_stop_a_rejoin(settings):
+    feed = Feed(ShadowEngine(settings))
+    _around_the_room(feed, T0)
+    parts = sorted(feed.stretches(), key=lambda r: r["opened_t"])
+    assert len(parts) == 2 and parts[1]["incident_id"] != parts[0]["incident_id"]
+
+
+def test_an_incident_that_went_on_as_a_follow_on_is_not_rejoined():
+    feed = Feed()
+    t = T0
+    while t < T0 + 610:  # past the 10-minute bound: a follow-on goes on
+        feed.look("door", t, walker(t))
+        t += 2
+    _around_the_room(feed, t, seen_s=4.0)
+    incidents = {r["incident_id"] for r in feed.stretches()}
+    assert any(r["follow_on"] for r in feed.stretches())
+    assert len(incidents) == 2 and feed.engine.counters["same_camera_rejoins"] == 0
+
+
+def test_with_the_rejoin_off_the_stopped_exception_still_works():
+    feed = Feed(ShadowEngine(ShadowSettings(same_camera_rejoin_s=0.0)))
+    stop, resume = _walk_stand_walk(feed, 50)
+    first, second = sorted(feed.stretches(), key=lambda r: r["opened_t"])
+    assert second["incident_id"] == first["incident_id"] and second["joined_by"] == "door stopped person"
+    off = Feed(ShadowEngine(ShadowSettings(same_camera_rejoin_s=0.0)))
+    _around_the_room(off, T0)
+    parts = sorted(off.stretches(), key=lambda r: r["opened_t"])
+    assert parts[1]["incident_id"] != parts[0]["incident_id"]  # out of view briefly: two incidents, as before
+
+
+def test_another_cameras_rejoin_anchor_never_pulls_a_camera_in():
+    feed = Feed(ShadowEngine(ShadowSettings(same_camera_rejoin_s=120.0)))  # longer than join_after_ceased_s (60)
+    _open_person(feed, "front")
+    t = T0 + 0.5
+    while feed.engine.stretch_open("front") is not None:
+        t += 2
+        feed.look("front", t)
+    # The side camera opens 70 s after front's last presence: beyond join_after_ceased_s (60),
+    # inside front's own rejoin window (120 s), which is front's alone.
+    feed.engine.tick(T0 + 70)
+    feed.look("side", T0 + 70.5, person())
+    feed.look("side", T0 + 71, person(box=shifted(PERSON, STEP)))
+    assert feed.engine.stretch_open("side").incident_id != feed.stretches(closed=True)[0]["incident_id"]
