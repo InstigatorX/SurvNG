@@ -129,6 +129,10 @@ class ShadowSettings:
     # --- Incident (grouping) -------------------------------------------------
     join_after_open_s: float = 30.0
     join_after_ceased_s: float = 60.0
+    # A camera's new part rejoins its previous incident when it opens within
+    # this long of that part's last presence look (a subject out of view
+    # briefly); 0 turns it off.
+    same_camera_rejoin_s: float = 60.0
     incident_join_age_s: float = 600.0
     incident_max_stretches: int = 8
 

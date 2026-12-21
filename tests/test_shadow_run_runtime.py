@@ -730,3 +730,50 @@ def test_each_cameras_recording_mode_reaches_the_report_and_the_snapshot(tmp_pat
     # The live digest (built during the day) carries it too.
     runtime._refresh_today()
     assert runtime.status()["today"]["recording"]["door"]["main_fragmented"] is True
+
+
+def test_same_camera_rejoins_are_counted_for_the_report_and_snapshot(tmp_path):
+    runtime = ShadowRuntime(_manager(tmp_path, _Detector([])))
+    runtime.engine.counters["same_camera_rejoins"] += 2
+    runtime._flush()
+    runtime.engine.counters["same_camera_rejoins"] += 1
+    runtime._flush()
+    assert runtime.ledger.totals()["same_camera_rejoin"]["count"] == 3
+    report = build_report(runtime.store, date.today(), ShadowSettings())
+    assert summary(report)["same_camera_rejoins"] == 3
+    assert "rejoined their camera's previous incident (the subject out of view briefly): 3" in render_markdown(report)
+    service = Mock()
+    service.status.return_value = {"running": True, "ledger": {"same_camera_rejoin": {"count": 3}},
+                                   "today": {"same_camera_rejoins": 3}}
+    config = AppConfig.model_validate({"shadow_run": {"enabled": True}})
+    status = build_runtime_status(config, SimpleNamespace(shadow_run=service), instance_id="one",
+                                  uptime_seconds=1.0, stopping=False)["shadow_run"]
+    assert status["ledger"]["same_camera_rejoin"]["count"] == 3 and status["today"]["same_camera_rejoins"] == 3
+
+
+def test_replay_prints_incidents_with_the_rejoin_on_and_off(tmp_path, capsys):
+    from survng.app.shadow_run.model import Detection
+
+    store = ShadowStore(tmp_path)
+    engine = ShadowEngine()
+    seq = itertools.count(1)
+    t = NOON
+    engine.trigger("door", t)
+    for phase, (start, end, step) in enumerate(((0, 20, 1), (20, 55, 2), (55, 65, 1))):
+        t = NOON + start
+        while t < NOON + end:
+            dets = () if phase == 1 else (Detection("person", 0.8, _walking(t), "Porch"),)
+            engine.look(Look(camera="door", t=t, seq=next(seq), detections=dets))
+            t += step
+    engine.tick(NOON + 200)
+    store.write(engine.drain())
+    assert replay_cli.main(["--store", str(store.path), "--day", "2026-12-18", "--incidents"]) == 0
+    on = capsys.readouterr().out
+    assert "2 part(s)" in on and "(joined: door rejoin)" in on
+    on_summary = json.loads(on[on.index("{"):])
+    assert on_summary["incidents"] == 1 and on_summary["parts_per_incident"] == 2.0 and on_summary["same_camera_rejoins"] == 1
+    assert replay_cli.main(["--store", str(store.path), "--day", "2026-12-18", "--incidents",
+                            "--set", "same_camera_rejoin_s=0"]) == 0
+    off = capsys.readouterr().out
+    off_summary = json.loads(off[off.index("{"):])
+    assert off_summary["incidents"] == 2 and off_summary["same_camera_rejoins"] == 0

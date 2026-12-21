@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 from typing import Any, Iterable
 
 from .geometry import Box, merge_same_kind, track_anchors
-from .grouping import Incident, choose_incident, incident_can_close
+from .grouping import REJOIN, Incident, choose_incident, incident_can_close
 from .model import LOOK_FAILED, LOOK_OK, LOOK_SHED, Detection, Look
 from .settings import DEFAULT_SETTINGS, ShadowSettings
 from .sounds import DoorbellFilter, offer_cause, release_pending
@@ -831,6 +831,8 @@ class ShadowEngine:
         else:
             stretch.joined_by = why
             self.counters["stretches_joined"] += 1
+            if why.endswith(f" {REJOIN}") and why.startswith(f"{stretch.camera} "):
+                self.counters["same_camera_rejoins"] += 1
         incident.stretches.append(stretch)
         stretch.incident_id = incident.id
         self._emit("incident", **incident.to_record())
