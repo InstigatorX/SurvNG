@@ -458,6 +458,66 @@ class SceneIncidentTest(unittest.TestCase):
         self.assertNotIn("/observations/", incident.get("snapshot_url") or "")
         self.assertIsNone(self.store.list_scene_incident_cards()[0]["snapshot_observation_id"])
 
+    def test_card_ignores_legacy_dimensions_when_no_retained_detection_is_shown(self):
+        path = self.root / "snapshots" / "legacy.webp"
+        path.parent.mkdir()
+        path.write_bytes(b"legacy")
+        # An empty confidence threshold passes SQLite's numeric cast, but is
+        # rejected by the display policy. No comparison of image sizes applies.
+        shown = person(frame_source="live_discovery", detection_frame_width="640.0", detection_frame_height=360)
+        hidden = {**shown, "detection_frame_width": 640, "confidence_threshold": ""}
+        self.add(snapshot_path=str(path), objects=[
+            shown, {"status": "scene_observations", "observations": [hidden]},
+        ])
+        card, = self.store.list_scene_incident_cards()
+        self.assertIsNone(card["snapshot_observation_id"])
+        self.assertEqual(card["_cover_file"], "snapshots/legacy.webp")
+
+    def test_card_history_lookup_is_batched_only_for_unknown_picture_sizes(self):
+        # A legacy event picture has no dimensions. Its discovery image has a
+        # size, and a separate recorded frame may show the picture was promoted.
+        snapshots = self.root / "snapshots"
+        snapshots.mkdir()
+        cases = {}
+        for index, (name, width) in enumerate((("sized", 1920), ("promoted", 1920), ("equal", 640))):
+            path = snapshots / f"{name}.webp"
+            path.write_bytes(b"discovery")
+            discovery = person(detection_frame_width=640, detection_frame_height=360, zones=["Front"])
+            recorded = person(70, frame_source="recorded_main", detection_frame_width=width,
+                              detection_frame_height=360, snapshot_visible=False, zones=["Front"])
+            event = self.add(600 * index, camera=name, snapshot_path=str(path), objects=[
+                discovery, {"status": "scene_observations", "observations": [discovery, recorded]},
+            ])
+            if name != "sized":
+                with self.store._connect() as conn:
+                    conn.execute("update events set objects_json=? where id=?", (json.dumps([person()]), event["id"]))
+            detail = self.store.scene_incident(event_id=event["id"])
+            cases[name] = (detail["id"], detail.get("snapshot_observation_id"))
+
+        self.assertIsNone(cases["promoted"][1])
+        self.assertIsNotNone(cases["equal"][1])
+        statements = []
+        connect = self.store._connect
+
+        def traced():
+            conn = connect()
+            conn.set_trace_callback(lambda sql: statements.append(sql) if "recorded_main" in sql else None)
+            return conn
+
+        with patch.object(self.store, "_connect", side_effect=traced):
+            self.store.list_scene_incident_cards(camera_id="sized")
+            self.assertEqual(statements, [])
+            cards = self.store.list_scene_incident_cards()
+        self.assertEqual(len(statements), 1)
+        self.assertNotIn(cases["sized"][0], statements[0])
+        self.assertIn(cases["promoted"][0], statements[0])
+        self.assertIn(cases["equal"][0], statements[0])
+        self.assertEqual(len(cards), 3)
+        for card in cards:
+            self.assertEqual(card["snapshot_observation_id"], cases[card["camera_id"]][1])
+            self.assertEqual(card["labels"], ["person"])
+            self.assertEqual(card["zones"], ["Front"])
+
     def _cover_files(self, event_id):
         """The file the incident page and the incident card each show."""
         files = []
