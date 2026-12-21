@@ -242,6 +242,31 @@ def test_tracking_interval_restores_on_error_and_never_masks_the_writer(monkeypa
     assert not main_database._TRACKING_INTERVAL_OWNER.locked()
 
 
+@pytest.mark.parametrize("concurrent", [False, True])
+def test_tracking_interval_rechecks_ownership_after_transient_reset_failure(monkeypatch, concurrent):
+    timer = _Interval()
+    monkeypatch.setattr(main_database, "sys", timer)
+    monkeypatch.setattr(main_database, "_INTERVAL_FAILURE_REPORTED", False)
+    change = timer.setswitchinterval
+
+    def fail_reset(value):
+        if value == .005:
+            timer.setswitchinterval = change
+            if concurrent:
+                timer.value = .002
+            raise OSError("transient")
+        change(value)
+
+    timer.setswitchinterval = fail_reset
+    with pytest.raises(ValueError, match="original"):
+        with main_database.tracking_statements():
+            assert timer.value < .005
+            raise ValueError("original")
+    assert main_database._INTERVAL_FAILURE_REPORTED
+    assert not main_database._TRACKING_INTERVAL_OWNER.locked()
+    assert timer.value == (.002 if concurrent else .005)
+
+
 def test_recorded_tracking_interval_excludes_read_ahead_and_commit(tmp_path, monkeypatch):
     store = EventStore(tmp_path)
     event = store.add_event("gate", "motion")

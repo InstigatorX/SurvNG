@@ -227,7 +227,8 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
         # shared observation, so discard the snapshot after any write.
         # A tracking checkpoint also carries the event's earlier scene
         # samples. Batch their immutable read alongside any tracker replay.
-        remaining = [key for key, *_ in requests if isinstance(key, str) and key not in fresh] if frames else []
+        tracking = frames or any(item.get("status") == "object_tracking" for item in objects)
+        remaining = [key for key, *_ in requests if isinstance(key, str) and key not in fresh] if tracking else []
         prefetched = self._samples_by_id(conn, remaining) if len(remaining) > 1 else {}
         read_at = conn.total_changes
         for sample_id, captured, source, status, metadata, observations in requests:

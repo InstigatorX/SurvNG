@@ -54,6 +54,27 @@ def test_acquisition_without_event_or_incident_and_first_write_replay(tmp_path):
         assert len(ledger._scene_samples(conn,"gate",90,110)) == 1
 
 
+def test_batched_samples_preserve_exact_times_text_and_child_order(tmp_path):
+    ledger = Ledger(tmp_path)
+    at = 1_800_000_000.0000002
+    key = 'gate-"雪"'
+    witnesses = [{"label": "α"}, {"box": [2, 5]}, {"label": "α"}]
+    ledger.acquire_scene_sample(
+        sample_id=key, camera_id="gate", captured_epoch=at, source="recorded_main", status="complete",
+        metadata={"activity_witnesses": witnesses, "detail": '{"verbatim": 3.141592653589793}'},
+        observations=[dict(observed(), captured_at_epoch=at + delay, label=label, snapshot_path="雪.jpg")
+                      for delay, label in [(1, "person"), (0, "dog"), (0, "car")]],
+    )
+    sample(ledger, "empty", observations=[])
+    with ledger._connect() as conn:
+        expected = [ledger._sample_payload(conn, name) for name in ("empty", key)]
+        actual = ledger._sample_payloads(conn, ["empty", key, "missing", key, "empty"])
+        assert actual == expected
+        assert actual[1]["captured_epoch"] == at
+        assert len(actual[1]["metadata"]["activity_witnesses"]) == 2
+        assert len(actual[1]["observations"]) == 3
+
+
 def test_complete_empty_and_failed_samples_remain_distinct(tmp_path):
     ledger=Ledger(tmp_path)
     assert sample(ledger,observations=[])["status"] == "complete"

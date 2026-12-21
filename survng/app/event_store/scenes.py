@@ -845,6 +845,42 @@ def _live_outcomes(conn, ids):
     return marked, live
 
 
+def _assignment_sightings(conn, object_id, captured):
+    # The assignment window is short. Keep the full subject join streaming
+    # and pass the original payload text through for lazy decoding.
+    rows = conn.execute(
+        "select json_group_array(json_array(id,object_id,camera_id,printf('%!.26g',captured_epoch),"
+        "track_key,payload_json)) from (" + JOIN_SUBJECT_SIGHTINGS_SQL + ")",
+        (object_id, captured - JOIN_REACH_SECONDS, captured + JOIN_REACH_SECONDS),
+    ).fetchone()[0]
+    return [Sighting(*row) for row in json.loads(rows)]
+
+
+def _continuation_rows(conn, episode_id, low, high, *, added=None, untrusted_places=True, limit=-1):
+    """Fetch the same ordered neighborhood for direct and cached judgments."""
+    if added is None:
+        source = "from scene_observations o "
+        where = "o.captured_epoch between ? and ?"
+        args = (episode_id, low, high, limit)
+    else:
+        source = "from json_each(?) k cross join scene_observations o on o.id=k.value "
+        where = "1"
+        args = (_json(added), episode_id, limit)
+    # A tracked sighting is on the recording clock. Its flag is never read.
+    trusted = ("case when o.track_key not like '%:tracking:%' "
+               "then json_extract(o.payload_json,'$.frame_geometry_trusted') end" if untrusted_places else "null")
+    # In the episode/time index ties have insertion order. Preserve this for
+    # both pre-existing and newly inserted rows. Fetch full payloads on demand.
+    values = conn.execute(
+        "select json_group_array(json_array(id,object_id,printf('%!.26g',captured_epoch),label,trusted)) "
+        "from (select o.id,o.object_id,o.captured_epoch,json_extract(o.payload_json,'$.label') label,"
+        + trusted + " trusted " + source + "join scene_objects s on s.id=o.object_id "
+        "where o.episode_id=? and " + where + " and s.association_locked=0 and s.label_override is null "
+        "order by o.captured_epoch,o.rowid limit ?)", args).fetchone()[0]
+    return [{"id": oid, "object_id": subject, "captured_epoch": float(epoch), "label": label, "trusted": trust}
+            for oid, subject, epoch, label, trust in json.loads(values)]
+
+
 class _ProjectionHistory:
     """The unlocked neighborhood during the insertion pass of one projection.
 
@@ -876,38 +912,21 @@ class _ProjectionHistory:
             self.epochs.clear()
             self.rows.clear()
             self.added.clear()
-            source = "from scene_observations o "
-            where = "o.captured_epoch between ? and ?"
-            args = (episode_id, *self.bounds)
+            rows = _continuation_rows(conn, episode_id, *self.bounds, limit=4097)
         elif self.added:
-            source = "from json_each(?) k cross join scene_observations o on o.id=k.value "
-            where = "1"
-            args = (_json(self.added), episode_id)
+            rows = _continuation_rows(conn, episode_id, *self.bounds, added=self.added, limit=4097)
             self.added.clear()
         else:
-            where = None
-        if where:
-            # In the episode/time index, ties have insertion order. Read
-            # pre-existing and newly inserted rows in exactly this order.
-            values = conn.execute(
-                "select json_group_array(json_array(id,object_id,printf('%!.26g',captured_epoch),label,trusted)) "
-                "from (select o.id,o.object_id,o.captured_epoch,json_extract(o.payload_json,'$.label') label,"
-                "case when o.track_key not like '%:tracking:%' "
-                "then json_extract(o.payload_json,'$.frame_geometry_trusted') end trusted "
-                + source + "join scene_objects s on s.id=o.object_id "
-                "where o.episode_id=? and " + where + " and s.association_locked=0 and s.label_override is null "
-                "order by o.captured_epoch,o.rowid limit 4097)", args).fetchone()[0]
-            rows = json.loads(values)
-            if len(rows) + len(self.rows) > 4096:
-                self.bounds = None
-                self.too_large = True
-                return None
-            for oid, subject, epoch, label, trusted in rows:
-                at = float(epoch)
-                index = bisect.bisect_right(self.epochs, at)
-                self.epochs.insert(index, at)
-                self.rows.insert(index, {"id": oid, "object_id": subject, "captured_epoch": at,
-                                         "label": label, "trusted": trusted})
+            rows = []
+        if len(rows) + len(self.rows) > 4096:
+            self.bounds = None
+            self.too_large = True
+            return None
+        for row in rows:
+            at = row["captured_epoch"]
+            index = bisect.bisect_right(self.epochs, at)
+            self.epochs.insert(index, at)
+            self.rows.insert(index, row)
         return self.rows[bisect.bisect_left(self.epochs, low):bisect.bisect_right(self.epochs, high)]
 
 
@@ -1462,8 +1481,7 @@ class EventStoreSceneMixin:
         """
         if judged is not None and object_id in judged:
             return judged[object_id]
-        nearby=[Sighting(*row) for row in conn.execute(
-            JOIN_SUBJECT_SIGHTINGS_SQL,(object_id,captured-JOIN_REACH_SECONDS,captured+JOIN_REACH_SECONDS))]
+        nearby = _assignment_sightings(conn, object_id, captured)
         refusal=assignment_verdict(Sighting(None,None,camera_id,captured,track_key,item),nearby)
         self._scene_count_assignment(refusal)
         if judged is not None:
@@ -1714,8 +1732,7 @@ class EventStoreSceneMixin:
 
         def admissible(object_id):
             if object_id not in verdicts:
-                nearby = [Sighting(*row) for row in conn.execute(
-                    JOIN_SUBJECT_SIGHTINGS_SQL, (object_id, captured - JOIN_REACH_SECONDS, captured + JOIN_REACH_SECONDS))]
+                nearby = _assignment_sightings(conn, object_id, captured)
                 verdicts[object_id] = assignment_verdict(Sighting(None, None, camera, captured, key, item), nearby)
                 self._scene_count_assignment(verdicts[object_id])
             return not verdicts[object_id]
@@ -1728,17 +1745,7 @@ class EventStoreSceneMixin:
                 high = min(high, captured + SUBJECT_DIRECT_SECONDS + .02)
             rows = history_rows.nearby(conn, episode_id, low, high) if history_rows is not None else None
             if rows is None:
-                # Only the few sightings that decide a match have their payload read.
-                rows = conn.execute(
-                    "select o.id,o.object_id,o.captured_epoch,json_extract(o.payload_json,'$.label') as label,"
-                    # A tracked sighting is on the main recording's clock: its flag is never read.
-                    + ("case when o.track_key not like '%:tracking:%' "
-                       "then json_extract(o.payload_json,'$.frame_geometry_trusted') end" if untrusted_places else "null")
-                    + " as trusted "
-                    "from scene_observations o join scene_objects s on s.id=o.object_id "
-                    "where o.episode_id=? and o.captured_epoch between ? and ? "
-                    "and s.association_locked=0 and s.label_override is null order by o.captured_epoch",
-                    (episode_id, low, high)).fetchall()
+                rows = _continuation_rows(conn, episode_id, low, high, untrusted_places=untrusted_places)
             sightings, apart, matches, untrusted = {}, set(elsewhere), set(), {}
             for row in rows:
                 if row["object_id"] in apart:
@@ -2587,15 +2594,16 @@ class EventStoreSceneMixin:
 
         if sources:
             rows = conn.execute(
-                "select o.id,o.episode_id,o.snapshot_path!='',o.recording_path!='',a.track_key,"
-                "(select json_group_array(d.id) from scene_observation_decisions d where d.observation_id=o.id) "
+                "select json_group_array(json_array(o.id,o.episode_id,o.snapshot_path!='',o.recording_path!='',"
+                "a.track_key,json((select json_group_array(d.id) from scene_observation_decisions d "
+                "where d.observation_id=o.id)))) "
                 "from json_each(?) k cross join scene_observations o on o.id=k.value "
                 "left join scene_track_aliases a on a.episode_id=o.episode_id and a.track_key=o.track_key "
-                "and a.object_id=o.object_id", (_json(list(set(sources.values()))),))
-            for source, owner, snapshot, recording, alias, decisions in rows:
+                "and a.object_id=o.object_id", (_json(list(set(sources.values()))),)).fetchone()[0]
+            for source, owner, snapshot, recording, alias, decisions in json.loads(rows):
                 owners[source] = owner
                 if owner == episode_id and (recording or not getattr(conn, "recording_verdicts", None)):
-                    replays[source] = (snapshot, alias, json.loads(decisions))
+                    replays[source] = (snapshot, alias, decisions)
 
         facets, zones = set(), {}
         pending_decisions = []
