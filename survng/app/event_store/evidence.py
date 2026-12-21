@@ -121,7 +121,7 @@ class EventStoreEvidenceMixin:
         conn.execute("update events set evidence_revision=1 where id=?", (event_id,))
         row = conn.execute("select * from events where id=?", (event_id,)).fetchone()
         objects = _objects(row["objects_json"])
-        self._scene_ingest(conn, row, objects=objects, zone_alert_objects=objects)
+        self._scene_ingest(conn, row, objects=objects, zone_alert_objects=objects, initial_admission=True)
         # Initial callbacks are best effort too. The projection obligation is
         # durable even if the process stops immediately after event admission.
         self._evidence_outbox(conn, row, "evidence_updated", reason="incident_admitted")
