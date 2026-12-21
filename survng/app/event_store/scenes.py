@@ -4366,6 +4366,41 @@ class EventStoreSceneMixin:
             if identity_changed or connected:
                 self._scene_changed(conn,incident_id)
 
+    def _pending_scene_markers(self, conn, limit):
+        # A provisional establishment stays queued without taking a place
+        # from the ready incidents behind it.
+        rows, after = [], -1
+        while len(rows) < limit:
+            page = conn.execute(
+                "select rowid, incident_id, revision from scene_notification_outbox "
+                "where payload_json='' and rowid>? order by rowid limit ?",
+                (after, max(16, limit)),
+            ).fetchall()
+            if not page:
+                break
+            after = page[-1]["rowid"]
+            for row in page:
+                if not self._scene_establishment_held(conn, str(row["incident_id"])):
+                    rows.append(row)
+                    if len(rows) == limit:
+                        break
+        return rows
+
+    def _pending_scene_entry(self, conn, row):
+        """Read the marker, roster and unpublished zone facts in one snapshot."""
+        incident_id = str(row["incident_id"])
+        payload = (
+            self._scene_notification_payload(conn, incident_id)
+            if self._scene_resolve(conn, incident_id) == incident_id else None
+        )
+        if payload is None:
+            # An orphan can only clear markers up to the revision we observed.
+            return {"incident_id": incident_id, "revision": int(row["revision"]), "payload": None}
+        zone_alerts = self._pending_zone_alerts(conn, incident_id)
+        if zone_alerts:
+            payload = {**payload, "zone_alerts": zone_alerts}
+        return {"incident_id": incident_id, "revision": int(payload["revision"]), "payload": payload}
+
     def scene_pending_notifications(self,limit=100):
         """Newest snapshot for each incident with an unpublished change.
 
@@ -4376,33 +4411,12 @@ class EventStoreSceneMixin:
         with self._connect() as conn:
             conn.execute("begin")
             try:
-                # An incident waiting for a clearer look at a parked subject
-                # stays queued and is built once settled; it never takes a
-                # place in the page from the incidents behind it.
-                rows, after = [], -1
-                while len(rows) < limit:
-                    page = conn.execute(
-                        "select rowid, incident_id, revision from scene_notification_outbox "
-                        "where payload_json='' and rowid>? order by rowid limit ?",
-                        (after, limit),
-                    ).fetchall()
-                    if not page:
-                        break
-                    after = page[-1]["rowid"]
-                    rows.extend(row for row in page if not self._scene_establishment_held(conn, str(row["incident_id"])))
-                for row in rows[:limit]:
-                    incident_id = str(row["incident_id"])
-                    payload = (
-                        self._scene_notification_payload(conn, incident_id)
-                        if self._scene_resolve(conn, incident_id) == incident_id else None
-                    )
-                    if payload is None:
-                        orphaned.append((incident_id, int(row["revision"])))
-                        continue
-                    zone_alerts = self._pending_zone_alerts(conn, incident_id)
-                    if zone_alerts:
-                        payload = {**payload, "zone_alerts": zone_alerts}
-                    entries.append({"incident_id": incident_id, "revision": int(payload["revision"]), "payload": payload})
+                for row in self._pending_scene_markers(conn, limit):
+                    entry = self._pending_scene_entry(conn, row)
+                    if entry["payload"] is None:
+                        orphaned.append((entry["incident_id"], entry["revision"]))
+                    else:
+                        entries.append(entry)
             finally:
                 conn.rollback()
         for incident_id, revision in orphaned:

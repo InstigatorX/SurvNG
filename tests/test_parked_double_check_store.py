@@ -13,6 +13,7 @@ import pytest
 
 import survng.app.event_store.scene_admission as admission
 from survng.app.events import EventStore
+from survng.app.incident_reader import _SnapshotReader
 from survng.app.scene_zone_admission import PARKED_DOUBLE_CHECK_WITHDRAWN, withdrawn_provisional_result
 from tests.test_scene_establishment import GENERIC_NOTICE, _notice_detection, processor
 
@@ -231,6 +232,9 @@ def test_held_incidents_never_crowd_others_out_of_a_notification_page(tmp_path, 
     other_incident = store.scene_incident(event_id=other_event)["incident_id"]
     assert held_incident != other_incident
     assert [entry["incident_id"] for entry in store.scene_pending_notifications(limit=1)] == [other_incident]
+    more, ready = _SnapshotReader().read(store.db_path, new_page=True)
+    assert not more and ready["incident_id"] == other_incident
+    assert ready["payload"]["incident_id"] == other_incident
 
 
 def test_a_qualification_decision_held_on_first_ingest_is_settled_by_ingest(tmp_path, scripted, monkeypatch):

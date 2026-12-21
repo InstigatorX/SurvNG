@@ -1,6 +1,9 @@
 """Canonical incident revisions are the sole notification membership source."""
+import json
+import threading
+import time
 from copy import deepcopy
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from survng.app.incident_lifecycle import CanonicalIncidentLifecycle, IncidentLifecycle
 
@@ -139,3 +142,206 @@ def test_wakeup_never_changes_membership_or_completes_incident_on_close():
     assert store.current["state"] == "active"
     lifecycle.track_incident({"id": 1000}, allow_new=False)
     assert not published
+
+
+def test_isolated_publication_replays_exact_snapshot_and_keeps_later_revision(tmp_path):
+    from survng.app.events import EventStore
+    from survng.app.incident_payload import canonical_incident_payload
+    from survng.app.incident_reader import IncidentNotificationReader
+
+    store = EventStore(tmp_path)
+    for camera in ("drive", "gate"):
+        store.add_event(camera, "motion", objects_json=json.dumps([
+            {"label": "person", "confidence": .9, "box": {"x1": 1, "y1": 2, "x2": 10, "y2": 20}},
+        ]))
+    first, second = store.scene_pending_notifications()
+    expected = [canonical_incident_payload(e["payload"]) for e in (first, second)]
+    published = []
+
+    def publish(payload):
+        published.append(payload)
+        if len(published) == 1:
+            with store._lock, store._connect() as conn:
+                store._scene_changed(conn, first["incident_id"])
+
+    reader = IncidentNotificationReader(store.db_path)
+    lifecycle = IncidentLifecycle(store, publish, reader=reader)
+    try:
+        store.scene_pending_notifications = Mock(side_effect=AssertionError("rendered on manager"))
+        assert lifecycle.run_once() == 2
+        assert published == expected
+        assert lifecycle.run_once() == 1
+        assert published[2]["incident_id"] == first["incident_id"]
+        assert published[2]["revision"] == first["revision"] + 1
+        assert lifecycle.run_once() == 0
+    finally:
+        lifecycle.close()
+    store.scene_pending_notifications.assert_not_called()
+    assert not EventStore(tmp_path).scene_pending_notifications()
+
+
+def _exit_during_snapshot(path, channel):
+    channel.recv(1)
+    channel.close()
+
+
+def _stall_during_snapshot(path, channel):
+    channel.recv(1)
+    channel.sendall((100).to_bytes(8, "big") + b"x")
+    time.sleep(30)
+
+
+def test_reader_exit_then_transport_failure_preserve_zone_alerts_and_order(tmp_path):
+    from survng.app.events import EventStore
+    from survng.app.incident_reader import IncidentNotificationReader
+
+    store = EventStore(tmp_path)
+    for camera in ("entry", "front"):
+        store.add_event(camera, "motion")
+    first, second = store.scene_pending_notifications()
+    episode_id = first["payload"]["episodes"][0]["id"]
+
+    def add_alert(zone):
+        with store._lock, store._connect() as conn:
+            conn.execute("insert into scene_zone_alerts values(?,?, 'person',?,1,2,1,0)",
+                         (episode_id, zone, zone))
+            store._scene_changed(conn, first["incident_id"])
+
+    add_alert("driveway")
+    # The new marker for the first incident goes behind the second.
+    published = []
+
+    def publish(payload):
+        published.append((payload["incident_id"], [a["alert_id"] for a in payload.get("zone_alerts", [])]))
+        if len(published) == 1:
+            raise RuntimeError("transport unavailable")
+        if len(published) == 3:
+            add_alert("stairs")
+            payload["zone_alerts"].clear()
+
+    lifecycle = IncidentLifecycle(store, publish, reader=IncidentNotificationReader(store.db_path))
+    try:
+        with patch("survng.app.incident_reader._serve", _exit_during_snapshot):
+            assert lifecycle.run_once() == 0
+        assert not published
+        assert lifecycle.run_once() == 0
+        assert published == [(second["incident_id"], [])]
+        assert lifecycle.run_once() == 2
+        assert published[1:] == [(second["incident_id"], []), (first["incident_id"], ["driveway"])]
+        assert lifecycle.run_once() == 1
+        assert published[-1] == (first["incident_id"], ["stairs"])
+        assert not store.scene_pending_notifications()
+    finally:
+        lifecycle.close()
+
+
+def test_close_interrupts_partial_snapshot_then_restarts_with_pending_marker(tmp_path):
+    from survng.app.events import EventStore
+    from survng.app.incident_reader import IncidentNotificationReader
+
+    store = EventStore(tmp_path)
+    store.add_event("door", "motion")
+    reader = IncidentNotificationReader(store.db_path)
+    published = []
+    lifecycle = IncidentLifecycle(store, published.append, reader=reader)
+    partial = threading.Event()
+    receive = reader._receive
+
+    def receiving(size, stop):
+        if size == 100:
+            partial.set()
+        return receive(size, stop)
+
+    with (patch("survng.app.incident_reader._serve", _stall_during_snapshot),
+          patch.object(reader, "_receive", receiving)):
+        try:
+            lifecycle.start()
+            assert partial.wait(10)
+        finally:
+            lifecycle.close()
+    assert reader._process is None
+    assert not published
+    assert len(store.scene_pending_notifications()) == 1
+    complete = threading.Event()
+    ack = store.acknowledge_scene_notification
+
+    def acknowledged(*args, **kwargs):
+        ack(*args, **kwargs)
+        complete.set()
+
+    store.acknowledge_scene_notification = acknowledged
+    try:
+        lifecycle.start()
+        assert complete.wait(10)
+    finally:
+        lifecycle.close()
+    assert len(published) == 1
+    assert not store.scene_pending_notifications()
+
+
+def test_two_hot_incidents_each_get_a_turn_even_if_markers_are_replaced(tmp_path):
+    from survng.app.events import EventStore
+    from survng.app.incident_reader import IncidentNotificationReader
+
+    store = EventStore(tmp_path)
+    for camera in ("a", "b"):
+        store.add_event(camera, "motion")
+    first, second = store.scene_pending_notifications()
+    published = []
+
+    def publish(payload):
+        published.append((payload["id"], payload["revision"]))
+        with store._lock, store._connect() as conn:
+            for entry in (first, second):
+                store._scene_changed(conn, entry["incident_id"])
+
+    lifecycle = IncidentLifecycle(store, publish, reader=IncidentNotificationReader(store.db_path))
+    try:
+        assert lifecycle.run_once() == 2
+        assert published == [(first["incident_id"], first["revision"]),
+                             (second["incident_id"], second["revision"] + 1)]
+    finally:
+        lifecycle.close()
+
+
+def test_reader_failures_back_off_despite_event_wakeups_and_recover(tmp_path):
+    from survng.app.events import EventStore
+    from survng.app.incident_reader import IncidentNotificationReader
+
+    store = EventStore(tmp_path)
+    store.add_event("entry", "motion")
+    complete = threading.Event()
+    reader = IncidentNotificationReader(store.db_path)
+    lifecycle = IncidentLifecycle(store, lambda payload: complete.set(), reader=reader)
+    start = reader._start
+    attempts = []
+
+    def fail_twice():
+        attempts.append(time.monotonic())
+        if len(attempts) <= 2:
+            lifecycle.track_incident({})
+            raise OSError("process unavailable")
+        start()
+
+    reader._start = fail_twice
+    try:
+        lifecycle.start()
+        assert complete.wait(15)
+    finally:
+        lifecycle.close()
+    assert len(attempts) == 3
+    assert attempts[1] - attempts[0] >= .9
+    assert attempts[2] - attempts[1] >= 1.9
+    assert not store.scene_pending_notifications()
+
+
+def test_slow_response_is_allowed_to_complete(tmp_path, caplog):
+    from survng.app.incident_reader import IncidentNotificationReader
+
+    reader = IncidentNotificationReader(tmp_path)
+    reader._channel = Mock()
+    reader._channel.recv.side_effect = [TimeoutError, b"ok"]
+    with patch("survng.app.incident_reader.time") as clock:
+        clock.monotonic.side_effect = [0, 1, 65, 65]
+        assert reader._receive(2, threading.Event()) == b"ok"
+    assert "still waiting" in caplog.text

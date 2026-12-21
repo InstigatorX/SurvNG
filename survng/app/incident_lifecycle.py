@@ -4,10 +4,13 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from collections.abc import Callable
-from copy import deepcopy
+from collections.abc import Callable, Iterator
+from typing import TYPE_CHECKING
 
 from .incident_payload import canonical_incident_payload
+
+if TYPE_CHECKING:
+    from .incident_reader import IncidentNotificationReader
 
 LOGGER = logging.getLogger(__name__)
 
@@ -21,9 +24,12 @@ class CanonicalIncidentLifecycle:
     """
 
     def __init__(self, events, publish: Callable[[dict], None], *,
+                 reader: IncidentNotificationReader | None = None,
                  replay_interval_seconds: float = 1.0) -> None:
         self._events = events
         self._publish = publish
+        self._reader = reader
+        self._reader_backoff = 0.0
         self._interval = max(0.1, replay_interval_seconds)
         self._lock = threading.RLock()
         self._lifecycle_lock = threading.Lock()
@@ -38,8 +44,13 @@ class CanonicalIncidentLifecycle:
             if self._thread is not None and self._thread.is_alive():
                 return
             self._stop.clear()
+            self._reader_backoff = 0.0
             self._running = True
-            self.run_once()
+            if self._reader is None:
+                self.run_once()
+            else:
+                # Never hold the startup lock through a cold outbox replay.
+                self._wake.set()
             self._thread = threading.Thread(target=self._run, name="survng-incident-publication", daemon=True)
             self._thread.start()
 
@@ -48,13 +59,14 @@ class CanonicalIncidentLifecycle:
             self._running = False
             self._stop.set()
             self._wake.set()
-            thread = self._thread
-        if thread is not None:
-            thread.join(timeout=10.0)
-            if thread.is_alive():
-                raise RuntimeError("incident publication did not stop; dependencies must remain open")
-        with self._lifecycle_lock:
-            self._thread = None
+            if self._thread is not None:
+                self._thread.join(timeout=10.0)
+                if self._thread.is_alive():
+                    raise RuntimeError("incident publication did not stop; dependencies must remain open")
+            with self._lock:
+                if self._reader is not None:
+                    self._reader.close()
+                self._thread = None
 
     def snapshot(self) -> list[dict]:
         """Recovery state in the same form as the lifecycle events it repairs."""
@@ -70,6 +82,20 @@ class CanonicalIncidentLifecycle:
         if self._running:
             self._wake.set()
 
+    def _entries(self) -> Iterator[dict]:
+        if self._reader is None:
+            for entry in self._events.scene_pending_notifications():
+                yield {**entry, "payload": canonical_incident_payload(entry["payload"])}
+            return
+        try:
+            for entry in self._reader.entries(self._stop):
+                self._reader_backoff = 0.0
+                yield entry
+            self._reader_backoff = 0.0
+        except Exception:
+            self._reader_backoff = min(30.0, self._reader_backoff * 2 or 1.0)
+            raise
+
     def run_once(self) -> int:
         """Replay persisted snapshots, preserving their exact revision and scope."""
         delivered = 0
@@ -77,26 +103,28 @@ class CanonicalIncidentLifecycle:
             if self._stop.is_set():
                 return delivered
             self._events.settle_scene_incidents()
-            for entry in self._events.scene_pending_notifications():
-                if self._stop.is_set():
-                    break
-                try:
-                    payload = canonical_incident_payload(deepcopy(entry["payload"]))
+            try:
+                for entry in self._entries():
+                    if self._stop.is_set():
+                        break
                     incident_id = str(entry["incident_id"])
                     revision = int(entry["revision"])
+                    payload = entry["payload"]
+                    if payload is None:
+                        self._events.acknowledge_scene_notification(incident_id, revision)
+                        continue
                     if payload["incident_id"] != incident_id or int(payload["revision"]) != revision:
                         raise ValueError("incident outbox snapshot does not match its revision")
+                    alert_ids = tuple(alert["alert_id"] for alert in payload.get("zone_alerts", []))
                     self._publish(payload)
                     self._events.acknowledge_scene_notification(
-                        incident_id, revision,
-                        zone_alert_ids=tuple(alert["alert_id"] for alert in payload.get("zone_alerts", [])),
+                        incident_id, revision, zone_alert_ids=alert_ids,
                     )
                     delivered += 1
-                except Exception:
-                    # Preserve publication order when one revision cannot be
-                    # delivered. Failed work remains durable for the next pass.
-                    self._log_failure()
-                    break
+            except Exception:
+                # Preserve publication order on reader, transport or ack failure.
+                # Failed work remains durable for the next pass.
+                self._log_failure()
         return delivered
 
 
@@ -114,6 +142,10 @@ class CanonicalIncidentLifecycle:
                 self.run_once()
             except Exception:
                 self._log_failure()
+            # Event wakeups during a worker outage must not create a spawn
+            # loop. Shutdown can interrupt the delay immediately.
+            if self._reader_backoff:
+                self._stop.wait(self._reader_backoff)
 
 
 # Preserve the import name, without preserving a second grouping implementation.
