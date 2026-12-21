@@ -90,6 +90,9 @@ MAX_SCENE_EPISODE_SECONDS = 900.0
 # exist after projection updates the bounds of an existing episode.
 CONTEXT_SPAN_SECONDS = 900
 LONG_CONTEXT_EPISODE = f"last_activity_epoch - start_epoch > {CONTEXT_SPAN_SECONDS}"
+# SQLite also accepts legacy text and blobs in REAL columns. These compare
+# above a numeric cutoff even when subtraction would coerce them to zero.
+_EXTENDED_ACTIVITY = f"({LONG_CONTEXT_EPISODE} or typeof(last_activity_epoch) not in ('integer','real'))"
 SCENE_NOTIFICATION_CACHE_MAX_BYTES = 16 * 1024 * 1024
 _NOTIFICATION_READ_BATCH = 4
 _ACTIVITY_PAGE_SIZE = 500
@@ -882,6 +885,28 @@ def _live_outcomes(conn, ids):
     return marked, live
 
 
+def _continuing_episode(conn, camera_id, at):
+    """Find the last eligible episode in reverse camera-index order."""
+    lower = at - 45
+    # Only extended episodes can reach into the window from before this
+    # padded bound. Any eligible recent start outranks all older ones.
+    return conn.execute(
+        "select * from scene_episodes where rowid=coalesce("
+        "(select p.rowid from scene_episodes p "
+        "where p.camera_id=:camera and p.start_epoch between :earliest and :latest "
+        "and p.last_activity_epoch>=:lower and p.boundary_locked=0 "
+        "and exists(select 1 from scene_incidents i where i.id=p.incident_id and i.state!='unconfirmed') "
+        "order by p.start_epoch desc,p.end_epoch desc,p.rowid desc limit 1),"
+        "(select p.rowid from scene_episodes p indexed by scene_open_episode_exceptions "
+        f"where p.camera_id=:camera and p.start_epoch<:earliest and {_EXTENDED_ACTIVITY} "
+        "and p.last_activity_epoch>=:lower and p.boundary_locked=0 "
+        "and exists(select 1 from scene_incidents i where i.id=p.incident_id and i.state!='unconfirmed') "
+        "order by p.start_epoch desc,p.end_epoch desc,p.rowid desc limit 1))",
+        {"camera": camera_id, "earliest": lower - CONTEXT_SPAN_SECONDS - 1,
+         "latest": at + 45, "lower": lower},
+    ).fetchone()
+
+
 def _subject_sightings(conn, object_id, low, high):
     # Read short overlaps in one SQLite result, retaining each timestamp
     # and the original payload text for the judge. Avoid building a single
@@ -1290,6 +1315,11 @@ class EventStoreSceneMixin:
                 conn, "scene_long_episode_camera",
                 "create index if not exists scene_long_episode_camera "
                 f"on scene_episodes(camera_id,start_epoch) where {LONG_CONTEXT_EPISODE}",
+            )
+            create_index_logged(
+                conn, "scene_open_episode_exceptions",
+                "create index if not exists scene_open_episode_exceptions "
+                f"on scene_episodes(camera_id,start_epoch,end_epoch) where boundary_locked=0 and {_EXTENDED_ACTIVITY}",
             )
             create_index_logged(
                 conn, "scene_incidents_active",
@@ -2648,10 +2678,7 @@ class EventStoreSceneMixin:
         if new_event:
             continued_incident = None
             if episode is None:
-                episode = conn.execute("select p.* from scene_episodes p join scene_incidents i on i.id=p.incident_id "
-                                   "where i.state!='unconfirmed' and p.camera_id=? and p.boundary_locked=0 "
-                                   "and p.start_epoch<=? and p.last_activity_epoch>=? order by p.start_epoch desc limit 1",
-                                   (camera_id, at+45, at-45)).fetchone()
+                episode = _continuing_episode(conn, camera_id, at)
                 if episode is not None and at - float(episode["start_epoch"]) >= MAX_SCENE_EPISODE_SECONDS:
                     conn.execute("update scene_episodes set boundary_locked=1 where id=?", (episode["id"],))
                     continued_incident, episode = episode["incident_id"], None

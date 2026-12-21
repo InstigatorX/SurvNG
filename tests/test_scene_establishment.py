@@ -608,6 +608,58 @@ def test_context_lookup_preserves_matches_and_bounds_work_across_history(tmp_pat
             assert instructions < 3000  # A historical prefix or future suffix scan exceeds this.
 
 
+@pytest.mark.parametrize("analyzed", [False, True])
+def test_continuing_episode_preserves_reverse_order_without_history_scan(tmp_path, analyzed):
+    from survng.app.event_store.scenes import _continuing_episode
+
+    store = EventStore(tmp_path)
+    with store._connect() as conn:
+        conn.execute("drop index scene_open_episode_exceptions")
+        conn.executemany(
+            "insert into scene_incidents(id,start_epoch,end_epoch,state) values(?,0,0,?)",
+            [("visible", "active"), ("hidden", "unconfirmed")],
+        )
+        records = [
+            (str(n), "visible", "gate", n * 100, n * 100, n * 100, "{}", 0)
+            for n in range(5000)
+        ]
+        records.extend([
+            ("first", "visible", "gate", 50, 400051, 400050, "{}", 0),
+            ("winner", "visible", "gate", 50, 400051, 400050, "{}", 0),
+            ("shorter", "visible", "gate", 50, 400050, 400050, "{}", 0),
+            ("hidden", "hidden", "gate", 400010, 400060, 400060, "{}", 0),
+            ("locked", "visible", "gate", 400020, 400060, 400060, "{}", 1),
+            ("other", "visible", "yard", 400045, 400060, 400060, "{}", 0),
+            ("legacy", "visible", "import", 1, 2, "unknown", "{}", 0),
+        ])
+        conn.executemany("insert into scene_episodes values(?,?,?,?,?,?,?,?)", records)
+
+    # Initialize the exception index over existing rows, including imported values.
+    store = EventStore(tmp_path)
+    with store._connect() as conn:
+        if analyzed:
+            conn.execute("analyze")
+        for camera, at, expected in [
+            ("gate", 500000, None), ("gate", 400045, "4000"),
+            ("gate", 400045.001, "winner"), ("gate", 400054.999, "winner"),
+            ("gate", 400055, "4001"), ("import", 500000, "legacy"),
+        ]:
+            instructions = 0
+
+            def tick():
+                nonlocal instructions
+                instructions += 100
+                return 0
+
+            conn.set_progress_handler(tick, 100)
+            try:
+                row = _continuing_episode(conn, camera, at)
+            finally:
+                conn.set_progress_handler(None, 0)
+            assert (row["id"] if row else None) == expected
+            assert instructions < 3000
+
+
 def test_unmatched_association_skips_observations_and_measurements(tmp_path, monkeypatch):
     store = EventStore(tmp_path)
     store.acquire_scene_sample(sample_id="unmatched", camera_id="gate", captured_epoch=1000,
