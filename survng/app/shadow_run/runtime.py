@@ -69,7 +69,7 @@ STAGES = (
     "trigger", "doorbell", "look", "crop_pass", "ring_missing", "frame_missing",
     "engine", "health", "gap", "report", "store_lock_wait", "store_write", "loop_error",
     "trigger_lost", "trigger_queue_full", "weak_ignored", "weak_open_refused",
-    "sweep", "sweep_window", "still_ignored", "clear_person",
+    "sweep", "sweep_window", "still_ignored", "clear_person", "same_camera_rejoin",
 )
 
 
@@ -172,6 +172,7 @@ class ShadowRuntime:
         self._weak_ignored_counted = 0
         self._still_ignored_counted = 0
         self._clear_person_counted = 0
+        self._rejoin_counted = 0
         self._weak_refused_counted = 0
         self._counts = {"open_stretches": 0, "open_incidents": 0, "open_gaps": 0, "cameras": 0}
 
@@ -801,6 +802,11 @@ class ShadowRuntime:
         if clear > self._clear_person_counted:
             self.ledger.add("clear_person", count=clear - self._clear_person_counted)
             self._clear_person_counted = clear
+        # A camera's new part that rejoined its previous incident (subject out of view briefly).
+        rejoins = self.engine.counters["same_camera_rejoins"]
+        if rejoins > self._rejoin_counted:
+            self.ledger.add("same_camera_rejoin", count=rejoins - self._rejoin_counted)
+            self._rejoin_counted = rejoins
         # Weak openings refused at a place that never had a strong detection.
         refused = self.engine.counters["weak_open_refused"]
         if refused > self._weak_refused_counted:
