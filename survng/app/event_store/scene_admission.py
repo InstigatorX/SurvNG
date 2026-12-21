@@ -276,7 +276,7 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
         scene = self._scene_candidates(row, objects)
         requests, frames = self._event_sample_requests(row, scene)
         encoded = None
-        if 2 <= len(frames) <= 100:
+        if 1 <= len(frames) <= 100:
             encoded = {key: _tracking_frame(row["camera_id"], key, captured, metadata, items)
                        for key, (captured, _, metadata, items) in frames.items()}
         return TrackingAcquisition(_acquisition_key(row), scene, requests, frames, encoded)
@@ -292,9 +292,12 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
         else:
             requests, frames = prepared.requests, prepared.frames
         samples = []
-        fresh = self._acquire_new_tracking_samples(
-            conn, frames, row["camera_id"], row["id"], row.get("recording_path") or "",
-            prepared.encoded if prepared else None)
+        encoded = prepared.encoded if prepared else None
+        # Preserve the original request order for a single frame. Earlier
+        # acquisitions can own a shared observation or restore its media.
+        single = next(iter(frames)) if encoded and len(frames) == 1 else None
+        fresh = {} if single is not None else self._acquire_new_tracking_samples(
+            conn, frames, row["camera_id"], row["id"], row.get("recording_path") or "", encoded)
         # Replays still need collision checks, measurement updates and media
         # retries. Batch only their initial reads. A prior request can repair a
         # shared observation, so discard the snapshot after any write.
@@ -303,8 +306,14 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
         tracking = frames or any(item.get("status") == "object_tracking" for item in objects)
         remaining = [key for key, *_ in requests if isinstance(key, str) and key not in fresh] if tracking else []
         prefetched = self._samples_by_id(conn, remaining) if len(remaining) > 1 else {}
-        read_at = conn.total_changes
+        read_at = fresh_at = conn.total_changes
         for sample_id, captured, source, status, metadata, observations in requests:
+            if single is not None and sample_id == single and sample_id not in prefetched:
+                fresh = self._acquire_new_tracking_samples(
+                    conn, frames, row["camera_id"], row["id"], row.get("recording_path") or "", encoded, minimum=1)
+                # Inserting the frame invalidates the earlier replay snapshot.
+                # Only the newly inserted payload is current at this point.
+                fresh_at = conn.total_changes
             if sample_id in fresh:
                 samples.append(fresh[sample_id])
                 continue
@@ -336,7 +345,7 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
                 samples.append(variant)
         # A fallback acquisition can repair shared media or add measurements.
         # Reuse only this transaction's fresh payloads if they are still current.
-        if fresh_context is not None and conn.total_changes == read_at:
+        if fresh_context is not None and conn.total_changes == fresh_at:
             # Establishment may assign activity_role on either the observation
             # or its payload. Keep the context copy free of those annotations.
             for key, sample in fresh.items():

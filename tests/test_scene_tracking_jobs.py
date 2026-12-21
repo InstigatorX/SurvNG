@@ -317,29 +317,30 @@ def _measured_tracking_payload(job, owner, *, analyzed_through):
 
 @pytest.mark.parametrize("progress", [False, True])
 def test_checkpoint_warms_prior_evidence_but_projects_the_current_row(tmp_path, monkeypatch, progress):
-    from survng.app.event_store.store import TRACKING_PAGES_SQL
+    from survng.app.event_store.store import TRACKING_CHILD_PAGES_SQL, TRACKING_PAGES_SQL
     from survng.app.scene_identity import observation_identity
 
     store = EventStore(tmp_path)
     frame = {"id": "earlier", "captured_epoch": 1000, "metadata": {"source": "recorded_main"}}
     original = dict(person(), frame_source="recorded_main", captured_at_epoch=1000)
-    objects = [{"status": "scene_observations", "observations": [original], "samples": [frame]}]
+    objects = [{"status": "scene_observations", "observations": [original], "samples": [frame]},
+               {"status": "motion_qualification", "motion_qualification": {"scene_sample_ids": ["retained"]}}]
     event = store.add_event(camera_id="gate", kind="motion",
                             created_at=datetime.fromtimestamp(1000, timezone.utc).isoformat(),
                             objects_json=json.dumps(objects))
     store.enqueue_scene_tracking(event["id"], 1000, 1045)
     job = store.claim_scene_tracking("gate", "worker")
     prefetch = store._prefetch_tracking_pages
-    hints = []
+    hints, children = [], []
     changed = dict(person(), label="car", frame_source="recorded_main", captured_at_epoch=1001)
 
     def revise(conn, event_id, tracking):
         execute = conn.execute
 
         def observe(sql, *args):
-            if sql == TRACKING_PAGES_SQL:
+            if sql in (TRACKING_PAGES_SQL, TRACKING_CHILD_PAGES_SQL):
                 assert not conn.in_transaction and not conn._writer_lock_held
-                hints.append(args[0])
+                (hints if sql == TRACKING_PAGES_SQL else children).append(args[0])
             return execute(sql, *args)
 
         conn.execute = observe
@@ -361,6 +362,8 @@ def test_checkpoint_warms_prior_evidence_but_projects_the_current_row(tmp_path, 
     page, = hints
     if progress:
         assert "frame-1" in json.loads(page["samples"])
+        child_page, = children
+        assert set(json.loads(child_page["samples"])) == {"earlier", "retained"}
     assert "earlier" in json.loads(page["samples"])
     assert observation_identity("gate", 1000, original) in json.loads(page["observations"])
     assert json.loads(updated["objects_json"])[0]["observations"][-1] == changed
@@ -370,12 +373,13 @@ def test_checkpoint_warms_prior_evidence_but_projects_the_current_row(tmp_path, 
 
 
 @pytest.mark.parametrize("change", ["none", "created_at", "recording_path", "snapshot_path", "projected_json"])
-def test_tracking_only_uses_prepared_acquisition_for_the_current_event(tmp_path, monkeypatch, change):
+@pytest.mark.parametrize("count", [1, 5])
+def test_tracking_only_uses_prepared_acquisition_for_the_current_event(tmp_path, monkeypatch, change, count):
     store = EventStore(tmp_path)
     event = create_event(store, 1000)
     store.enqueue_scene_tracking(event["id"], 1000, 1045)
     job = store.claim_scene_tracking("gate", "worker")
-    payload = _tracking_frames(5)
+    payload = _tracking_frames(count)
     payload["scene_analysis_job"] = {"episode_id": job["episode_id"], "lease_owner": "worker"}
     payload["scene_samples"][0]["metadata"]["activity_witnesses"] = [{"key": 1}, {"key": 1}]
     prepare = store._prepare_tracking_acquisition
@@ -384,7 +388,7 @@ def test_tracking_only_uses_prepared_acquisition_for_the_current_event(tmp_path,
 
     def change_row(row, objects):
         plan = prepare(row, objects)
-        assert len(plan.encoded) == 5
+        assert len(plan.encoded) == count
         if change == "none":
             return plan
         # A concurrent writer changes only another field, or a trigger
@@ -399,9 +403,9 @@ def test_tracking_only_uses_prepared_acquisition_for_the_current_event(tmp_path,
                 db.execute(f"update events set {change}=? where id=?", (value, event["id"]))
         return plan
 
-    def record(*args):
+    def record(*args, **kwargs):
         used.append(args[-1] is not None)
-        return acquire(*args)
+        return acquire(*args, **kwargs)
 
     monkeypatch.setattr(store, "_prepare_tracking_acquisition", change_row)
     monkeypatch.setattr(store, "_acquire_new_tracking_samples", record)
@@ -1585,7 +1589,8 @@ def _tracking_frames(count, **extra):
 
 @pytest.mark.parametrize("demand", [False, True])
 @pytest.mark.parametrize("eligible", [False, True])
-def test_fresh_tracking_context_matches_full_projection(tmp_path, monkeypatch, demand, eligible):
+@pytest.mark.parametrize("count", [1, 6])
+def test_fresh_tracking_context_matches_full_projection(tmp_path, monkeypatch, demand, eligible, count):
     import random
     import uuid
 
@@ -1609,7 +1614,7 @@ def test_fresh_tracking_context_matches_full_projection(tmp_path, monkeypatch, d
             monkeypatch.setattr(store, "_context_already_projected", lambda *_: False)
         project = Mock(wraps=store._scene_project)
         monkeypatch.setattr(store, "_scene_project", project)
-        frames = _tracking_frames(6, zones=["gate"], alert_eligible=eligible)
+        frames = _tracking_frames(count, zones=["gate"], alert_eligible=eligible)
         store.update_object_tracking(event["id"], {**frames, "scene_analysis_job": lease})
         assert sum(bool(c.kwargs.get("context_only")) for c in project.call_args_list) == int(replay)
         assert bool(store.scene_pending_notifications()) == (not demand)
@@ -1793,6 +1798,46 @@ def test_fresh_tracking_reuses_inserted_frames_and_loads_unrelated_context(tmp_p
         assert conn.execute("select count(*) from acquired_sample_episodes where sample_id='other'").fetchone()[0] == 1
         assert conn.execute("select count(distinct object_id) from scene_observations "
                             "where track_key like '%:tracking:%'").fetchone()[0] == 1
+
+
+def test_single_tracking_frame_reuses_only_the_fresh_acquisition(tmp_path, monkeypatch):
+    store = EventStore(tmp_path)
+    event = create_event(store, 1000)
+    store.enqueue_scene_tracking(event["id"], 1000, 1045)
+    job = store.claim_scene_tracking("gate", "worker")
+    payload = _tracking_frames(1)
+    payload["scene_analysis_job"] = {"episode_id": job["episode_id"], "lease_owner": "worker"}
+    frame = payload["scene_samples"][0]
+    frame["metadata"]["activity_witnesses"] = [{"key": 1}, {"key": 1}]
+    read = store._sample_payload
+    page = store._sample_payloads
+    loaded = []
+
+    def one(conn, key):
+        sample = read(conn, key)
+        if sample:
+            loaded.append(sample["id"])
+        return sample
+
+    def many(conn, keys):
+        samples = page(conn, keys)
+        loaded.extend(sample["id"] for sample in samples)
+        return samples
+
+    monkeypatch.setattr(store, "_sample_payload", one)
+    monkeypatch.setattr(store, "_sample_payloads", many)
+    store.update_object_tracking(event["id"], payload)
+    assert frame["id"] not in loaded
+    frame["metadata"]["activity_witnesses"].append({"key": 2})
+    store.update_object_tracking(event["id"], payload)
+    assert frame["id"] in loaded
+    saved = store.scene_sample(frame["id"])
+    assert len(saved["observations"]) == 1
+    assert sorted(w["key"] for w in saved["metadata"]["activity_witnesses"]) == [1, 2]
+    frame["captured_epoch"] += 1
+    with pytest.raises(ValueError, match="acquisition identity collision"):
+        store.update_object_tracking(event["id"], payload)
+    assert store.scene_sample(frame["id"]) == saved
 
 
 def test_recorded_projection_batches_established_tracks(tmp_path):
