@@ -2079,26 +2079,43 @@ class EventStoreSceneMixin:
 
     @staticmethod
     def _explained_proposals(window, gaps, decoded):
-        members = window.members
+        tracks = window.members
         if not window.payloads:
             return None
-        sightings = [(oid, subject, float(epoch), key, decoded[raw] if raw in decoded else json.loads(raw), bool(corrected))
-                     for (oid, subject, epoch, key, corrected), raw in zip(
-                         json.loads(window.rows), window.payloads.split("\0"), strict=True)]
-        payloads = {row[0]: row[4] for row in sightings}
+        # Keep every sighting in the frame index. A dense track may span
+        # thousands of frames, but only a few near a candidate need boxes.
+        sightings, raw_by_id = [], {}
+        for (oid, subject, epoch, key, corrected), raw in zip(
+                json.loads(window.rows), window.payloads.split("\0"), strict=True):
+            sightings.append((oid, subject, float(epoch), key, bool(corrected)))
+            raw_by_id[oid] = raw
         # Read-ahead uses autocommit. An edit between the two reads
         # can remove a track. Only a complete plan can be reused.
-        if any(oid not in payloads for track in members.values() for _, oid in track):
+        if any(oid not in raw_by_id for track in tracks.values() for _, oid in track):
             return None
-        tracks = {key: [(epoch, payloads[oid]) for epoch, oid in track] for key, track in members.items()}
+
+        # IDs are stable only within this window. Across the read-ahead and
+        # the finishing write reuse a decode only for the exact stored text.
+        payloads = {}
+
+        def payload(oid):
+            if oid not in payloads:
+                raw = raw_by_id[oid]
+                payloads[oid] = decoded[raw] if raw in decoded else json.loads(raw)
+            return payloads[oid]
+
+        def sample_at(entry):
+            return entry[0], payload(entry[1])
+
         times_by_track = {key: [epoch for epoch, _ in track] for key, track in tracks.items()}
         tracked_subjects = {object_id for object_id, _ in tracks}
         candidates = {}
-        for observation_id, object_id, captured, track_key, item, corrected in sightings:
+        for observation_id, object_id, captured, track_key, corrected in sightings:
             if object_id not in tracked_subjects:
+                item = payload(observation_id)
                 candidates.setdefault(object_id, []).append((captured, track_key, item, corrected, observation_id))
         # Every detection by frame, whichever pass reported it.
-        frame_epochs = sorted((captured, index) for index, (_, _, captured, _, _, _) in enumerate(sightings))
+        frame_epochs = sorted((captured, index) for index, (_, _, captured, _, _) in enumerate(sightings))
 
         def in_frame(captured):
             start = bisect.bisect_left(frame_epochs, (captured - SUBJECT_SAME_FRAME_SECONDS, -1))
@@ -2106,14 +2123,15 @@ class EventStoreSceneMixin:
                 epoch, index = frame_epochs[position]
                 if epoch > captured + SUBJECT_SAME_FRAME_SECONDS:
                     break
-                yield sightings[index]
+                oid, subject, _, key, _ = sightings[index]
+                yield oid, subject, key, payload(oid)
 
         # The geometry is shared with the repair (scene_association.py).
         kin, place, tracking_pass = _kin, _place, _tracking_pass
 
         def alone(object_id, subject, frame_epoch, track_item):
             # Any other detection of the tracking pass near the track there.
-            for _, other_id, _, other_key, other, _ in in_frame(frame_epoch):
+            for _, other_id, other_key, other in in_frame(frame_epoch):
                 if (other_id in (object_id, subject) or not tracking_pass(other_key, other)
                         or not kin(track_item.get("label"), other.get("label"))):
                     continue
@@ -2123,14 +2141,14 @@ class EventStoreSceneMixin:
 
         def single(observation_id, captured, track_key, item):
             return _single(observation_id, track_key, item,
-                           ((other_id, other_key, other) for other_id, _, _, other_key, other, _ in in_frame(captured)))
+                           ((other_id, other_key, other) for other_id, _, other_key, other in in_frame(captured)))
 
         def continuous(captured, item, epoch, sample):
             return (captured > _association_barrier(sample) and epoch > _association_barrier(item)
                     and recording_span(epoch, gaps) == recording_span(captured, gaps))
 
         def explains(object_id, track, times, subject, seen):
-            label = track[0][1].get("label")
+            label = payload(track[0][1]).get("label")
             reach = EXPLAINED_VEHICLE_SECONDS if label in EXPLAINED_VEHICLE_LABELS else EXPLAINED_OTHER_SECONDS
             judged = 0
             for captured, track_key, item, corrected, observation_id in seen:
@@ -2142,7 +2160,7 @@ class EventStoreSceneMixin:
                     index = bisect.bisect_left(times, captured - LIVE_COVER_SECONDS)
                     if not any(abs(epoch - captured) <= LIVE_COVER_SECONDS
                                and continuous(captured, item, epoch, entry) and _live_near(item, entry)
-                               for epoch, entry in track[index:index + 64]):
+                               for epoch, entry in map(sample_at, track[index:index + 64])):
                         return False
                     continue
                 judged += 1
@@ -2155,7 +2173,7 @@ class EventStoreSceneMixin:
                     if entry[0] - captured > SUBJECT_SAME_FRAME_SECONDS:
                         break
                     if abs(entry[0] - captured) <= SUBJECT_SAME_FRAME_SECONDS:
-                        same.append(entry)
+                        same.append(sample_at(entry))
                 if same:
                     # The tracking pass reports an object once a frame: its
                     # other detection in that frame is another object.
@@ -2168,8 +2186,8 @@ class EventStoreSceneMixin:
                     if not alone(object_id, subject, same[0][0], same[0][1]):
                         return False
                     continue
-                before = track[index - 1] if index > 0 else None
-                after = track[index] if index < len(track) else None
+                before = sample_at(track[index - 1]) if index > 0 else None
+                after = sample_at(track[index]) if index < len(track) else None
                 if before is not None and after is not None:
                     if captured - before[0] > reach or after[0] - captured > reach:
                         return False

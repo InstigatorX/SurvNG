@@ -118,6 +118,26 @@ class Scene:
         return [row[0] for row in query(self.store, "select id from scene_observations where object_id=?", (subject,))]
 
 
+def test_dense_track_decodes_only_sightings_consulted_by_the_rules(tmp_path, monkeypatch):
+    scene = Scene(tmp_path)
+    scene.track("T", scene.first, steps(0.0, 30.0, 0.25))
+    scene.put("C", scene.second, (1.125, 1.375), "recorded:C")
+    with scene.store._connect() as conn:
+        window = scene.store._explained_window(conn, scene.episode, scene.first["id"])
+    payloads = set(window.payloads.split("\0"))
+    loads, consulted = json.loads, []
+
+    def decode(raw):
+        if raw in payloads:
+            consulted.append(raw)
+        return loads(raw)
+
+    monkeypatch.setattr(json, "loads", decode)
+    assert scene.store._explained_proposals(window, (), {}) == [("T", "C", 2)]
+    assert len(consulted) == len(set(consulted))
+    assert 0 < len(consulted) < len(payloads) // 2
+
+
 @pytest.mark.parametrize("encoding", ["UTF-16le", "UTF-16be", "UTF-8"])
 def test_finishing_track_payloads_follow_the_archive_encoding(tmp_path, encoding):
     with sqlite3.connect(tmp_path / "survng.sqlite3") as setup:
