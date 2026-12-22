@@ -94,11 +94,8 @@ assert.equal(kindHeadline(motionWithCat, "motion at Lawn", false), "Motion at La
 assert.equal(kindHeadline({ kind: "object" }, "cat and dog +1"), "Cat and dog +1");
 assert.equal(kindHeadline({}, "possible dog"), "Possible dog");
 
-// The list, card and Live badges pass the incident so its kind decides.
+// The list and Live badges pass the incident so its kind decides.
 const evidence = readFileSync(join(directory, "../src/shared/evidence.jsx"), "utf8");
-const incidentCard = readFileSync(join(directory, "../src/incidents/IncidentCard.jsx"), "utf8");
 assert.equal((evidence.match(/<IncidentObjectBadges labels=\{labels\} incident=\{incident\} \/>/g) || []).length, 2);
-assert.match(incidentCard, /<IncidentObjectBadges labels=\{labels\} incident=\{incident\} \/>/);
-assert.match(incidentCard, /isObjectIncident\(incident, hasDetectedObjects\(incident\)\) \? "has-objects"/);
 
 console.log("zone switch and incident kind tests passed");

@@ -6,13 +6,11 @@ import { appUrl, fetch } from "../shared/api.js";
 import { apiErrorDetail } from "../shared/apiErrors.mjs";
 
 // Chronological matches of this incident on other cameras, from the trace API.
-// Moved from the old incident viewer (IncidentCard.jsx) for the incident page.
 export function CrossCameraTracePanel({
   anchorEventId,
   cameraNameById,
   timeZone,
   onSelect,
-  loadingEventId,
   selectedEventId,
 }) {
   const [trace, setTrace] = useState(null);
@@ -63,7 +61,7 @@ export function CrossCameraTracePanel({
             return <RelatedIncidentCard key={eventId} eventId={eventId}
               camera={crossCameraMatchCameraLabel(match, cameraNameById)}
               timestamp={match.start_at} timeZone={timeZone} reasons={[crossCameraMatchLabel(match)]}
-              selected={eventId === Number(selectedEventId)} pending={eventId === Number(loadingEventId)}
+              selected={eventId === Number(selectedEventId)}
               onSelect={() => onSelect?.(match)} />;
           })}
         </div> : <small>No related incidents were found in this time window.</small>}

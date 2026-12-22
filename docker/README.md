@@ -87,7 +87,7 @@ scripts/install-docker-models.sh --device GPU \
 | Option | Effect |
 | --- | --- |
 | `--device CPU` or `GPU` | Device written for detection and Smart Search. Default `CPU` |
-| `--skip-detector`, `--skip-depth`, `--skip-semantic` | Leave out that package (`--skip-face` and `--skip-reid` are still accepted and do nothing) |
+| `--skip-detector`, `--skip-depth`, `--skip-semantic` | Leave out that package (`--skip-face` is still accepted and does nothing) |
 | `--speech` | Also install the speech models; does not turn speech listening on |
 | `--no-enable` | Write paths without turning the features on |
 | `--force` | Download and convert again even if files exist |

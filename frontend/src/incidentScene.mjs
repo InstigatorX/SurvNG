@@ -26,36 +26,6 @@ export function sceneObjectDetection(object) {
   return { label, confidence };
 }
 
-function median(values) {
-  const sorted = values.filter(Number.isFinite).sort((left, right) => left - right);
-  if (!sorted.length) return 0;
-  const middle = Math.floor(sorted.length / 2);
-  return sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
-}
-
-function detectionConfidences(object) {
-  const observed = (object?.observations || []).map((item) => Number(item?.confidence)).filter(Number.isFinite);
-  if (observed.length) return observed;
-  const direct = Number(object?.confidence);
-  return Number.isFinite(direct) ? [direct] : [];
-}
-
-export function observedObjectSummaries(objects) {
-  const groups = [];
-  const byLabel = new Map();
-  for (const object of objects || []) {
-    const label = String(object?.label || "object").replaceAll("_", " ");
-    let group = byLabel.get(label);
-    if (!group) {
-      group = { label, confidences: [] };
-      byLabel.set(label, group);
-      groups.push(group);
-    }
-    group.confidences.push(...detectionConfidences(object));
-  }
-  return groups.map((group) => ({ label: group.label, confidence: median(group.confidences) }));
-}
-
 export function sceneEstablishmentText(establishment) {
   const status = establishment?.status;
   if (!status) return null;

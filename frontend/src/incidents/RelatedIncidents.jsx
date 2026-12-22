@@ -8,13 +8,9 @@ import { appUrl, fetch } from "../shared/api.js";
 export function RelatedIncidents({
   anchorEventId,
   selectedEventId,
-  loadingEventId,
   cameraNameById,
   timeZone,
   onSelect,
-  onReturn,
-  // Where a surrounding disclosure already names the panel.
-  headingHidden = false,
 }) {
   const [matches, setMatches] = useState([]);
   const [loading, setLoading] = useState(false);
@@ -56,10 +52,7 @@ export function RelatedIncidents({
 
   return (
     <section className="incident-related">
-      <div className="incident-related-head">
-        <h3 className={headingHidden ? "sr-only" : undefined}>Related incidents</h3>
-        {selectedEventId && onReturn ? <button type="button" onClick={onReturn}>Selected incident</button> : null}
-      </div>
+      <h3 className="sr-only">Related incidents</h3>
       {loading ? <SearchProgress>Finding related incidents…</SearchProgress> : null}
       {!loading && error ? <p>Related incidents are unavailable.</p> : null}
       {!loading && !error && !matches.length ? <p>No related incidents were found in this time window.</p> : null}
@@ -70,7 +63,7 @@ export function RelatedIncidents({
             camera={cameraNameById.get(match.camera_id) || match.camera_id || "Unknown camera"}
             timestamp={match.created_at} timeZone={timeZone}
             reasons={relatedEvidenceReasons(match).map((reason) => reason.label)}
-            selected={eventId === Number(selectedEventId)} pending={eventId === Number(loadingEventId)}
+            selected={eventId === Number(selectedEventId)}
             onSelect={() => onSelect(match)} />;
         })}
       </div> : null}

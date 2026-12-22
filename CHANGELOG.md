@@ -22,6 +22,10 @@
     `/api/events/{id}/appearance-matches`, `/api/appearance-index/*`,
     `/api/object-tracking/catalog`, and the MQTT topic
     `survng/camera/{id}/object_tracking`.
+  - `scripts/install-docker-models.sh` no longer accepts `--skip-reid`,
+    `--skip-person-reid` or `--skip-vehicle-reid`: a script that still passes
+    one stops with `Unknown option`. An installer image from 3.0 still
+    downloads the ReID models, which this version does not use.
   - **Stored appearance signatures are deleted at the first start and cannot
     be recovered.** Tracks saved with older incidents stay in the database but
     are not shown. Recognized faces and object classifiers are not affected.

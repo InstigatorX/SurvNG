@@ -147,29 +147,6 @@ export function linkedIncidentEventFilter(incident) {
     : "motion";
 }
 
-export function incidentMosaicEvents(incident) {
-  if (!Array.isArray(incident?.events)) return [];
-  return incident.events
-    .map((event, index) => {
-      const parsedEpoch = new Date(event?.created_at || 0).getTime();
-      return { event, index, epoch: Number.isFinite(parsedEpoch) ? parsedEpoch : Number.POSITIVE_INFINITY };
-    })
-    .sort((left, right) => left.epoch - right.epoch || left.index - right.index)
-    .map(({ event }) => event);
-}
-
-export function incidentMosaicPage(events, page, pageSize = 6) {
-  const items = Array.isArray(events) ? events : [];
-  const size = Math.max(1, Math.floor(Number(pageSize) || 6));
-  const pageCount = Math.max(1, Math.ceil(items.length / size));
-  const pageIndex = Math.max(0, Math.min(pageCount - 1, Math.floor(Number(page) || 0)));
-  return {
-    items: items.slice(pageIndex * size, (pageIndex + 1) * size),
-    page: pageIndex,
-    pageCount,
-  };
-}
-
 function eventEpoch(event) {
   for (const value of [event?.created_epoch, event?.created_at]) {
     const numeric = Number(value);
@@ -185,15 +162,6 @@ function eventEpoch(event) {
 export function eventCoverEpoch(event) {
   const captured = new Date(event?.snapshot_captured_at || 0).getTime() / 1000;
   return Number.isFinite(captured) && captured > 0 ? captured : eventEpoch(event);
-}
-
-export function eventCoverTime(event, fallback = "") {
-  return event?.snapshot_captured_at || event?.created_at || fallback;
-}
-
-function positiveEpoch(value) {
-  const numeric = Number(value);
-  return Number.isFinite(numeric) && numeric > 0 ? numeric : 0;
 }
 
 export function incidentGalleryFrames(incident) {
@@ -214,56 +182,6 @@ export function incidentGalleryFrames(incident) {
     return [{ key: image.id, event, epoch: image.captured_epoch,
       label: labels.length ? `Evidence: ${labels.join(", ")}` : "Additional evidence", kind: "retained" }];
   });
-}
-
-export function incidentEvidenceTimeline(incident) {
-  const listed = incidentMosaicEvents(incident);
-  const events = listed.length
-    ? listed
-    : (incident && (incident.id || incident.created_at || incident.created_epoch) ? [incident] : []);
-  const frames = [...events
-    .map((event, index) => ({
-      key: `${event?.id ?? "event"}-${index}`,
-      event,
-      epoch: eventCoverEpoch(event),
-      index,
-    })), ...incidentGalleryFrames(incident).map((frame, index) => ({ ...frame, index: events.length + index }))]
-    .sort((left, right) => (left.epoch || Number.POSITIVE_INFINITY) - (right.epoch || Number.POSITIVE_INFINITY) || left.index - right.index)
-    .map(({ index, ...frame }) => frame);
-  const motionMarks = (Array.isArray(incident?.motion_observations) ? incident.motion_observations : []).flatMap((observation, index) => {
-    if (!observation || typeof observation !== "object") return [];
-    const epoch = eventEpoch(observation);
-    if (!epoch) return [];
-    return [{
-      key: `motion-${observation.id ?? index}`,
-      epoch,
-      label: "Continued motion",
-    }];
-  });
-  const bounds = [
-    positiveEpoch(incident?.start_epoch) || eventEpoch({ created_at: incident?.start_at }),
-    positiveEpoch(incident?.last_epoch) || eventEpoch({ created_at: incident?.end_at }),
-    ...frames.map((frame) => frame.epoch),
-    ...motionMarks.map((mark) => mark.epoch),
-  ].filter((epoch) => epoch > 0);
-  const startEpoch = bounds.length ? Math.min(...bounds) : 0;
-  const endEpoch = bounds.length ? Math.max(...bounds) : 0;
-  const durationSeconds = Math.max(0, endEpoch - startEpoch);
-  const position = (epoch) => (
-    epoch > 0 && durationSeconds > 0
-      ? Math.min(1, Math.max(0, (epoch - startEpoch) / durationSeconds))
-      : 0.5
-  );
-  return {
-    frames: frames.map((frame) => ({
-      ...frame,
-      position: frame.epoch ? position(frame.epoch) : 1,
-    })),
-    motionMarks: motionMarks.map((mark) => ({ ...mark, position: position(mark.epoch) })),
-    startEpoch,
-    endEpoch,
-    durationSeconds,
-  };
 }
 
 export function incidentEvidenceFrames(event) {
@@ -315,10 +233,6 @@ export function incidentArrowNavigationAllowed(target) {
   return !target.closest('button, a, input, select, textarea, video, audio, [contenteditable="true"], [role="slider"], [role="spinbutton"], [role="tablist"]');
 }
 
-export function showIncidentCardAnnotations(expanded, thumbnailAnnotations) {
-  return !expanded && Boolean(thumbnailAnnotations);
-}
-
 export const INCIDENT_THUMBNAIL_OBJECT_FOCUS_MODES = Object.freeze(["off", "auto", "button"]);
 
 export function normalizeIncidentThumbnailObjectFocus(mode) {
@@ -330,17 +244,6 @@ export function normalizeIncidentThumbnailObjectFocusZoom(zoom) {
   const value = Number(zoom);
   if (!Number.isFinite(value)) return 1;
   return Math.min(5.5, Math.max(0.25, value));
-}
-
-export function incidentObjectFocusAspect(aspect, serverCrop = false) {
-  const width = Number(aspect?.width);
-  const height = Number(aspect?.height);
-  if (Number.isFinite(width) && Number.isFinite(height) && width > 0 && height > 0) {
-    return { width, height };
-  }
-  // The thumbnail endpoint applies this same default when object_focus is
-  // enabled without aspect parameters. Keep the client crop plane identical.
-  return serverCrop ? { width: 16, height: 9 } : null;
 }
 
 export function incidentImageRenderRect(frameSize, imageSize, fit = "contain") {
