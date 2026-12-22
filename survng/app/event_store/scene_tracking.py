@@ -338,8 +338,11 @@ class EventStoreSceneTrackingMixin:
         if job["end_limit_epoch"] is not None:
             requested_end = min(requested_end,max(job["start_epoch"],job["end_limit_epoch"]))
         cursor = job["cursor_epoch"]
+        # A run that never got a slot moved nothing. Its record repeats earlier
+        # progress, which an extended window can have reset since.
+        progress = {} if tracking.get("state") == "skipped_capacity" else tracking
         analyzed = None
-        raw = tracking.get("analyzed_through")
+        raw = progress.get("analyzed_through")
         if raw is not None:
             try:
                 analyzed = datetime.fromisoformat(str(raw).replace("Z", "+00:00")).timestamp()
@@ -347,16 +350,16 @@ class EventStoreSceneTrackingMixin:
                 analyzed = None
             if analyzed is not None and math.isfinite(analyzed):
                 analyzed=min(analyzed,requested_end)
-                if "scene_cursor_epoch" not in tracking:
+                if "scene_cursor_epoch" not in progress:
                     cursor = max(cursor if cursor is not None else job["start_epoch"],analyzed)
             else:
                 analyzed = None
-        scan_cursor=tracking.get("scene_cursor_epoch")
+        scan_cursor=progress.get("scene_cursor_epoch")
         if (isinstance(scan_cursor,(int,float)) and math.isfinite(scan_cursor)
                 and scan_cursor >= job["start_epoch"]):
             cursor=max(cursor if cursor is not None else job["start_epoch"],min(scan_cursor,requested_end))
         gaps=json.loads(job["coverage_gaps_json"])
-        for gap in tracking.get("coverage_gaps",[]):
+        for gap in progress.get("coverage_gaps",[]):
             if gap not in gaps:
                 gaps.append(gap)
         status = str(tracking.get("state") or "")

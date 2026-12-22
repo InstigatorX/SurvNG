@@ -170,6 +170,78 @@ def test_capacity_saturation_retains_job_for_later_claim(tmp_path):
     assert store.claim_scene_tracking("gate", "finished") is None
 
 
+def test_capacity_skip_keeps_the_tracks_already_saved(tmp_path):
+    store = EventStore(tmp_path)
+    event = create_event(store, 1000)
+    store.enqueue_scene_tracking(event["id"], 1000, 1002)
+    first = make_session(store)
+
+    def update(event_id, payload, objects):
+        result = store.update_object_tracking(event_id, payload, objects)
+        if payload["frames_processed"] >= 3:
+            first._deadline = time.monotonic() - 1
+        return result
+
+    first.update_event = update
+    run_job(first, store.claim_scene_tracking("gate", "first"), "first")
+    saved = _saved_tracking(store, event["id"])
+    resume = store.scene_track_resume(event["id"])
+    assert len(saved["tracks"][0]["box_history"]) == 3
+
+    limiter = threading.BoundedSemaphore(1)
+    assert limiter.acquire(blocking=False)
+    run_job(make_session(store, limiter=limiter), store.claim_scene_tracking("gate", "busy"), "busy", resume=resume)
+    skipped = _saved_tracking(store, event["id"])
+    assert skipped["state"] == "skipped_capacity"
+    assert skipped["coverage_interruption"] == "tracking_capacity"
+    for key in ("tracks", "scene_track_resume", "analyzed_from", "analyzed_through", "updated_at"):
+        assert skipped[key] == saved[key]
+    assert store.scene_track_resume(event["id"]) == resume
+    with store._connect() as conn:
+        job = conn.execute("select * from scene_analysis_jobs").fetchone()
+        assert (job["state"], job["last_error"], job["cursor_epoch"]) == ("queued", "tracking_capacity", 1001)
+        conn.execute("update scene_analysis_jobs set retry_at=0")
+
+    limiter.release()
+    last = store.claim_scene_tracking("gate", "last")
+    run_job(make_session(store, limiter=limiter), last, "last", resume=store.scene_track_resume(event["id"]))
+    final = _saved_tracking(store, event["id"])
+    assert final["state"] == "complete"
+    history = [sample[0] for track in final["tracks"] for sample in track["box_history"]]
+    assert history == [1000, 1000.5, 1001, 1001.5, 1002]
+    keys, _states = _track_keys(store)
+    assert len(set(keys)) == 1
+
+
+def test_capacity_skip_does_not_undo_an_extended_window(tmp_path):
+    store = EventStore(tmp_path)
+    event = create_event(store, 1000)
+    store.enqueue_scene_tracking(event["id"], 1001, 1002)
+    run_job(make_session(store), store.claim_scene_tracking("gate", "first"), "first")
+    saved = _saved_tracking(store, event["id"])
+    assert saved["completion_reason"]
+
+    # An earlier trigger widens the window, so analysis starts over.
+    store.enqueue_scene_tracking(event["id"], 1000, 1002)
+    limiter = threading.BoundedSemaphore(1)
+    assert limiter.acquire(blocking=False)
+    run_job(make_session(store, limiter=limiter), store.claim_scene_tracking("gate", "busy"), "busy")
+    skipped = _saved_tracking(store, event["id"])
+    assert skipped["tracks"] == saved["tracks"]
+    assert "completion_reason" not in skipped
+    with store._connect() as conn:
+        assert conn.execute("select cursor_epoch from scene_analysis_jobs").fetchone()[0] is None
+        conn.execute("update scene_analysis_jobs set retry_at=0")
+
+    limiter.release()
+    run_job(make_session(store, limiter=limiter), store.claim_scene_tracking("gate", "last"), "last",
+            resume=store.scene_track_resume(event["id"]))
+    with store._connect() as conn:
+        assert conn.execute("select state from scene_analysis_jobs").fetchone()[0] == "complete"
+        times = {row[0] for row in conn.execute("select captured_epoch from scene_observations")}
+    assert times >= {1000, 1000.5, 1001, 1001.5, 1002}
+
+
 def test_slow_physical_movement_accumulates_across_tracking_samples(tmp_path):
     store=EventStore(tmp_path)
     event=create_event(store,1000)
