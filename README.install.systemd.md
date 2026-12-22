@@ -15,10 +15,10 @@ On a fresh Debian 13 or Ubuntu 24.04 LXC or VM, `scripts/install-ubuntu-lxc.sh`
 does steps 2 to 8 as root:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/InstigatorX/SurvNG/v3.0/scripts/install-ubuntu-lxc.sh | bash
+curl -fsSL https://raw.githubusercontent.com/InstigatorX/SurvNG/v3.1/scripts/install-ubuntu-lxc.sh | bash
 ```
 
-It checks out the `v3.0` branch. Add `--gpu` when `/dev/dri` is available,
+It checks out the `v3.1` branch. Add `--gpu` when `/dev/dri` is available,
 `--skip-models` to start with detection off, and `--media-dir PATH` for the
 recording folder (default `/srv/survng/media`). `--help` lists the rest.
 
@@ -47,7 +47,7 @@ SURVNG_TZ=America/New_York
 SURVNG_ROOT=/opt/survng
 SURVNG_MEDIA_DIR=/srv/survng/media
 SURVNG_GIT_URL=https://github.com/InstigatorX/SurvNG.git
-SURVNG_GIT_BRANCH=v3.0
+SURVNG_GIT_BRANCH=v3.1
 
 getent passwd "$SURVNG_UID" || true
 getent group "$SURVNG_GID" || true
@@ -384,12 +384,13 @@ and that every media location is online and writable.
 
 ## 12. Upgrade
 
-Before moving to v3.0, stop all SurvNG writers and verify a consistent
-backup (step 13). Startup migrates the main database to schema 6 and the
-recording index to schema 2. Older writers cannot use the upgraded files.
+Before moving to v3.1, stop all SurvNG writers and verify a consistent
+backup (step 13). Startup migrates the main database to schema 7 and the
+recording index to schema 2, and deletes the appearance signatures stored by
+earlier versions. Older writers cannot use the upgraded files.
 
-Select `v3.0` as the update branch. For a shell upgrade, first set
-`SURVNG_GIT_BRANCH=v3.0` and confirm the checkout is clean.
+Select `v3.1` as the update branch. For a shell upgrade, first set
+`SURVNG_GIT_BRANCH=v3.1` and confirm the checkout is clean.
 
 **Admin → Server → Check for Updates** shows whether the selected **Update
 branch** has new commits; **Update** fast-forwards the checkout, reinstalls

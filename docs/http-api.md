@@ -71,7 +71,7 @@ curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8088/api/cameras
 | GET | `/api/logs` | Recent logs (admin) |
 | GET | `/api/support-bundle` | Redacted troubleshooting bundle (admin) |
 | POST | `/api/system/restart` | Restart the process: it exits with status 75 for its supervisor to start again; 409, with what to do instead, when SurvNG cannot restart itself (admin). See [Restarting from the web interface](operations.md#restarting-from-the-web-interface) |
-| GET, POST | `/api/system/update` | Product update status (`refresh_remote`, `branch`); start an update (`{"branch": "v3.0"}`); 409 when no update can start. `can_update` is false when the update would need a restart SurvNG cannot perform; job status `restart_required` means the update is installed and SurvNG must be restarted (admin) |
+| GET, POST | `/api/system/update` | Product update status (`refresh_remote`, `branch`); start an update (`{"branch": "v3.1"}`); 409 when no update can start. `can_update` is false when the update would need a restart SurvNG cannot perform; job status `restart_required` means the update is installed and SurvNG must be restarted (admin) |
 | GET | `/api/integrations/home-assistant` | Metadata for the Home Assistant integration |
 | POST | `/api/mcp` | MCP endpoint for bots; see [Integrations reference](integrations-reference.md#grok-bot-mcp) |
 | GET | `/api/weather/conditions`, `/api/weather/radar` | Weather overlay data |
@@ -300,6 +300,17 @@ Each class in the list carries `example`, the observation id of a tagged crop
 with a picture (the page shows it as the class's picture; `other_example` for
 "Not any of these"), or null, and `logo`, when its logo last changed, or null.
 An SVG logo is served with a sandboxing Content-Security-Policy.
+
+In incidents, each sighting in `scene_objects[].observations` carries
+`recording_available`. It turns false once the recording behind the sighting has
+been deleted. The sighting itself stays. Recent footage missing from the
+recording index is not counted as deleted, and neither is footage older than the
+index when the index was rebuilt. If it was rebuilt before this field worked this
+way, run **Full Scan** and **Repair Full Findings** in Storage Maintenance once.
+The field also stays true for links from before the storage was moved, and for up
+to a minute after a failed check.
+An MQTT incident message has the value from when it was sent. Deleting footage
+does not send one.
 
 In incidents, each named object in `scene_objects` carries `classifications`:
 a list of `{classifier, classifier_name, class, label, noun, status, value}`,

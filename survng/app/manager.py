@@ -318,6 +318,7 @@ class AppManager:
         # Compatibility handle for media APIs and camera dependencies. Shared
         # lifecycle/reconfiguration ownership lives in ``self.recording``.
         self.recorder = self.recording.recorder
+        self.events.deleted_recordings = self.recorder.deleted_recordings
         self.go2rtc = Go2RtcAdapter()
         # Camera startup pacing is an internal safety policy. Keep external
         # FFmpeg admission and the startup coordinator on the same fixed cap.

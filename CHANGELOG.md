@@ -5,6 +5,9 @@
 - **Docker images for v3.1.** `ghcr.io/instigatorx/survng:v3.1-intel` and
   `v3.1-model-installer` are published when the `v3.1` branch changes. The
   Docker guide installs them; `v3.0-` tags still follow the `v3.0` branch.
+- **The version is 3.1.0,** and the scripted and manual systemd installs check
+  out the `v3.1` branch. Startup migrates the main database to schema 7, which
+  3.0 cannot open: going back needs a backup from before the upgrade.
 - **Object tracking and appearance matching (ReID) are removed.** SurvNG no
   longer follows objects through a recording after an incident is confirmed,
   and no longer compares people or vehicles by overall appearance.
@@ -36,11 +39,16 @@
 - **Incident footage now expires like any other recording.** Every segment in
   which object tracking saw something used to be kept forever. With a
   parked car in view that was nearly all footage, so storage never shrank.
-  Cleanup now keeps only the one recording each incident links as its own.
+  Cleanup now keeps only the one recording each incident links as its own. An
+  incident without such a link keeps none.
   **If automatic cleanup is on, the first runs after this update delete the
   footage kept this way that is past its age or space limit.** Incidents keep
   their sightings and images. To keep more, raise the retention days
-  before updating.
+  before updating. In the incident API and MQTT, a sighting whose footage was
+  deleted now has `recording_available: false`.
+- **Open pages follow every saved correction and class tag.** When reading the
+  incident back failed, the change was reported as not saved, open pages did
+  not update and saving again was refused.
 - **Admin → Health shows object activity again.** Activity attribution,
   context prevented and object admission always read zero, because the server
   did not send the counters.
