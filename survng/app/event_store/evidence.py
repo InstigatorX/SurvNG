@@ -361,14 +361,19 @@ class EventStoreEvidenceMixin:
                 "select summary_json from event_evidence_attempts where event_id=? order by id", (event_id,))]
 
 
-    def _check_cover_requirement_lease(self, conn, event_id: int, lease_owner: str | None) -> None:
+    def _cover_requirement_lease_problem(self, conn, event_id: int, lease_owner: str | None) -> str | None:
+        """Why ``lease_owner`` may no longer write this cover, or None if it may."""
         if lease_owner is None:
-            return
-        row = conn.execute("select 1 from event_cover_requirements where event_id=? and state='pending' "
-                           "and lease_owner=? and lease_expires_at_epoch>? and deadline_epoch>?",
-                           (event_id, lease_owner, time.time(), time.time())).fetchone()
-        if row is None:
-            raise EventSnapshotChangedError("cover requirement lease changed or expired")
+            return None
+        row = conn.execute("select lease_owner, lease_expires_at_epoch, deadline_epoch "
+                           "from event_cover_requirements where event_id=? and state='pending'",
+                           (event_id,)).fetchone()
+        now = time.time()
+        if row is None or row[0] != lease_owner or row[1] is None or row[1] <= now:
+            return "cover_requirement_lease_lost"
+        if row[2] <= now:
+            return "cover_requirement_deadline_expired"
+        return None
 
     def _event_views(self, rows) -> list[dict[str, Any]]:
         """Expose bounded operational state, never frozen private job payloads."""

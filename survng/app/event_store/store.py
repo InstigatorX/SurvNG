@@ -2006,8 +2006,15 @@ class EventStore(
             ).fetchone()
             if row is None:
                 return decline("event_unavailable")
+            # The requirement lease fences cover-only work. Losing it (another
+            # worker reclaimed it, or the deadline passed while the attempt
+            # ran) is an expected outcome, so it declines without writing.
+            lease_problem = self._cover_requirement_lease_problem(
+                conn, event_id, requirement_lease_owner
+            )
+            if lease_problem is not None:
+                return decline(lease_problem)
             self._check_evidence_revision(row, expected_revision)
-            self._check_cover_requirement_lease(conn, event_id, requirement_lease_owner)
             try:
                 objects = json.loads(str(row["objects_json"] or "[]"))
             except (TypeError, ValueError):

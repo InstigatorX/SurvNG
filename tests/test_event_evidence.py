@@ -5,6 +5,7 @@ import sqlite3
 
 import pytest
 
+from survng.app import main_database
 from survng.app.events import EventStore
 from survng.app.event_store.store import EventSnapshotChangedError
 
@@ -270,10 +271,36 @@ def test_reclaimed_cover_lease_fences_old_worker_even_before_any_revision_change
     store.claim_cover_requirement("gate", lease_owner="old")
     now[0] += 61
     store.claim_cover_requirement("gate", lease_owner="new")
-    with pytest.raises(EventSnapshotChangedError):
-        promote(store, event["id"], expected_revision=1, requirement_lease_owner="old")
+    diagnostics = {}
+    assert promote(store, event["id"], expected_revision=1, requirement_lease_owner="old",
+                   diagnostics=diagnostics) is None
+    assert diagnostics["reason"] == "cover_requirement_lease_lost"
     assert store.get(event["id"])["evidence_revision"] == 1
     assert promote(store, event["id"], expected_revision=1, requirement_lease_owner="new")
+
+
+def test_cover_attempt_finishing_after_deadline_declines_without_failed_transaction(tmp_path, monkeypatch):
+    # Upper-garage 2026-12-21: claimed about 1 s before the 300 s deadline,
+    # the refinement finished just after it.
+    now = [1000.]
+    monkeypatch.setattr("survng.app.event_store.evidence.time.time", lambda: now[0])
+    store = EventStore(tmp_path)
+    event = add(store)
+    now[0] += 299
+    assert store.claim_cover_requirement("gate", lease_owner="owner")["event_id"] == event["id"]
+    now[0] += 2
+    failed = main_database.database_metrics_snapshot()["domains"]["main"]["transactions_failed"]
+    diagnostics = {}
+    assert promote(store, event["id"], expected_revision=1, requirement_lease_owner="owner",
+                   diagnostics=diagnostics) is None
+    assert diagnostics["reason"] == "cover_requirement_deadline_expired"
+    assert main_database.database_metrics_snapshot()["domains"]["main"]["transactions_failed"] == failed
+    assert store.get(event["id"])["snapshot_path"] == "live.webp"
+    assert store.get(event["id"])["evidence_revision"] == 1
+    assert store.finish_cover_attempt(event["id"], lease_owner="owner",
+                                      reason=diagnostics["reason"])
+    requirement = store.cover_requirement(event["id"])
+    assert (requirement["state"], requirement["reason"]) == ("exhausted", "cover_requirement_deadline_expired")
 
 
 def test_cover_commit_rolls_back_if_outbox_write_fails(tmp_path, monkeypatch):
