@@ -28,6 +28,11 @@ TRACKING_CATCHUP_SECONDS = 10.0
 TRACKING_CATCHUP_FRAME_WIDTH = 640
 # Bound for bridging an unfinalized main-segment tail from live history.
 TRACKING_OPEN_SEGMENT_BRIDGE_SECONDS = 12.0
+# Waits before reading a recording file again after a failed read.
+TRACKING_READ_RETRY_SECONDS = (0.25, 1.0)
+# A read that hung this long is not tried again. It would hold the tracking
+# slot, and stopping the session, for another full timeout.
+TRACKING_READ_RETRY_FAILED_WITHIN_SECONDS = 2.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -212,9 +217,8 @@ class CameraFrameTimeline:
                     return
                 self.frames.append((captured_at, stored))
 
-    def _segments_abut(self, epoch: float, sample_fps: float) -> bool:
-        """True when the next indexed main file starts where the previous one ended."""
-        interval = 1.0 / max(0.1, float(sample_fps))
+    def _main_spans(self, epoch: float, interval: float) -> list[tuple[float, float]]:
+        """Indexed main files within one interval of this moment."""
         try:
             rows = self.recorder.recording_rows_between(
                 self.camera.id,
@@ -224,7 +228,7 @@ class CameraFrameTimeline:
                 discover_missing=False,
             )
         except (TypeError, ValueError, AttributeError):
-            return False
+            return []
         spans: list[tuple[float, float]] = []
         for row in rows:
             if not isinstance(row, dict):
@@ -236,6 +240,12 @@ class CameraFrameTimeline:
                 continue
             if end > start:
                 spans.append((start, end))
+        return spans
+
+    def _segments_abut(self, epoch: float, sample_fps: float) -> bool:
+        """True when the next indexed main file starts where the previous one ended."""
+        interval = 1.0 / max(0.1, float(sample_fps))
+        spans = self._main_spans(epoch, interval)
         for left_start, left_end in spans:
             if abs(left_end - epoch) > interval:
                 continue
@@ -246,6 +256,11 @@ class CameraFrameTimeline:
                 if -interval <= gap <= interval:
                     return True
         return False
+
+    def _recorded_through(self, epoch: float, sample_fps: float) -> bool:
+        """True when the main recording runs through this moment."""
+        spans = self._main_spans(epoch, 1.0 / max(0.1, float(sample_fps)))
+        return any(start <= epoch <= end for start, end in spans) or self._segments_abut(epoch, sample_fps)
 
     def _continuity_boundary(
         self,
@@ -266,6 +281,10 @@ class CameraFrameTimeline:
                 item.reason == "recorder_epoch_changed"
                 and self._segments_abut(item.captured_at, sample_fps)
             ):
+                continue
+            # Live frames only bridge a file that is still open. Their stream
+            # reconnecting breaks nothing in footage that was recorded.
+            if item.source == "live" and self._recorded_through(item.captured_at, sample_fps):
                 continue
             return item
         return None
@@ -290,6 +309,29 @@ class CameraFrameTimeline:
             self._boundaries.append(
                 _TimelineBoundary(rollover_at, "recorder_epoch_changed", "main")
             )
+
+    def _decode_segment(
+        self, path: Path, **options: Any,
+    ) -> Iterator[tuple[float, np.ndarray] | DecodedVideoFrame]:
+        """Decode one recording file, reading it again after a failure.
+
+        Storage can refuse one read of an intact file. Giving up at once
+        recorded that footage as missing and it was never analyzed.
+        """
+        last_epoch = float("-inf")
+        for delay in (*TRACKING_READ_RETRY_SECONDS, None):
+            waiting_since = time.monotonic()
+            try:
+                for sample in sampled_video_frames(path, **options):
+                    if sample[0] > last_epoch:
+                        last_epoch = sample[0]
+                        yield sample
+                    waiting_since = time.monotonic()
+                return
+            except RuntimeError:
+                hung = time.monotonic() - waiting_since >= TRACKING_READ_RETRY_FAILED_WITHIN_SECONDS
+                if delay is None or hung or self.stop_event.wait(delay):
+                    raise
 
     def read_recorded_frames(
         self,
@@ -372,7 +414,7 @@ class CameraFrameTimeline:
                 if not path.is_file():
                     continue
                 try:
-                    for sample in sampled_video_frames(
+                    for sample in self._decode_segment(
                         path,
                         start_epoch=sample_start,
                         sample_fps=sample_fps,
@@ -487,7 +529,7 @@ class CameraFrameTimeline:
                 if not path.is_file():
                     continue
                 try:
-                    for sample in sampled_video_frames(
+                    for sample in self._decode_segment(
                         path,
                         start_epoch=sample_start,
                         sample_fps=sample_fps,

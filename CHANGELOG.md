@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- **Footage seen by tracking now expires like any other recording.** Every
+  segment in which tracking saw an object used to be kept forever. With a
+  parked car in view that was nearly all footage, so storage never shrank.
+  Cleanup now keeps only the one recording each incident links as its own.
+  **If automatic cleanup is on, the first runs after this update delete the
+  footage kept this way that is past its age or space limit.** Incidents keep
+  their sightings, tracks and images. To keep more, raise the retention days
+  before updating.
+- **Tracking keeps what it already found.** An incident that waited for a
+  free tracking slot lost the tracks saved so far. A recording file that could
+  not be read once was recorded as missing footage and never analyzed. It is
+  now read again up to twice. A live stream that reconnected split tracks
+  even though the main recording had no break.
+- **Long incidents take less database space.** Each new activity decision
+  linked every earlier sample of its incident, so links grew fourfold whenever
+  an incident doubled in length. It now links its own samples and the first
+  one. Links that are already saved stay in the database.
 - **Nightly database cleanup no longer holds up incidents.** It deleted in
   fixed batches that could hold the database writer for over 1.5 seconds,
   13 times in one run, delaying incidents arriving meanwhile. Batches now

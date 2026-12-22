@@ -604,6 +604,38 @@ def test_overlap_after_episode_rollover(tmp_path, monkeypatch):
     assert store.scene_incident_version(newer)["id"] == older
 
 
+def test_long_activity_links_each_sample_to_one_decision_and_its_start(tmp_path):
+    store = EventStore(tmp_path)
+    event, _ = commit(store, "gate", 1000, [[("car", box(x, 80))] for x in (20, 50)], restricting())
+    # Each save overlaps the last one, as tracking checkpoints do. The first
+    # shows the activity starting before the event's own two samples.
+    for step in range(25):
+        frames = [[("car", box(20 + (step * 2 + i) * 15 % 90, 80))] for i in range(3)]
+        samples = recorded_frames("gate", 999 + step * 2, frames)
+        store.update_object_tracking(event["id"], {
+            "scene_observations": [o for sample in samples for o in sample["observations"]],
+            "scene_samples": samples, "state": "active", "frame_width": 160, "frame_height": 100,
+            "establishment_zone_policy": restricting(),
+        })
+    with store._connect() as conn:
+        links = [row[0] for row in conn.execute(
+            "select count(*) from scene_decision_samples group by decision_id")]
+        newest = conn.execute(
+            "select d.* from scene_activity_decisions d join scene_event_establishment e on e.decision_id=d.id"
+        ).fetchone()
+        captured = [row[0] for row in conn.execute(
+            "select s.captured_epoch from scene_decision_samples d join acquired_samples s on s.id=d.sample_id "
+            "where d.decision_id=? order by s.captured_epoch", (newest["id"],))]
+        unlinked = conn.execute("select count(*) from acquired_samples s where not exists("
+                                "select 1 from acquired_sample_events e where e.sample_id=s.id)").fetchone()[0]
+    assert len(links) > 20
+    # Three samples of this save, two of the event and the one at the start.
+    assert max(links) <= 6
+    assert json.loads(newest["evidence_json"])["start_epoch"] == captured[0] == 999
+    assert captured[-1] == 1049
+    assert not unlinked
+
+
 def test_late_overlap_does_not_reopen_expired_incident(tmp_path):
     store = EventStore(tmp_path)
     frames = [[("car", box(x, 80))] for x in (20, 50)]

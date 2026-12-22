@@ -1650,8 +1650,12 @@ class ObjectTrackingSession:
                         if (self._scene_analysis_job and pending_batch.resume_epoch is not None
                                 and not stop.is_set() and time.monotonic()<self._deadline
                                 and captured_at < pending_batch.resume_epoch <= pending_batch.end_epoch):
-                            advance_scene_gap(pending_batch.resume_epoch,pending_batch.interruption)
-                            advanced=True
+                            # A restart is known before the recording around it
+                            # is indexed. Read again before calling it a gap.
+                            if (pending_batch.resume_epoch <= time.time()-15
+                                    or pending_batch.resume_epoch-captured_at <= 1.0/self.config.sample_fps+1e-6):
+                                advance_scene_gap(pending_batch.resume_epoch,pending_batch.interruption)
+                                advanced=True
                         else:
                             self._record_coverage_interruption(pending_batch.interruption)
                     if (self._scene_analysis_job and not advanced and not pending_batch.frames

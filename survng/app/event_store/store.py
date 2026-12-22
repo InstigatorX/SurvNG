@@ -261,7 +261,10 @@ def _merge_snapshot_pages(
 
 # Normal references can be probed by exact absolute or storage-relative path.
 # Keep a sparse index of legacy spellings that require lexical normalization.
-_RECORDING_TABLES = ("events", "scene_observations", "acquired_observations")
+# Only an incident's own segment outlives its age limit. Tracking stores a
+# sighting for every object in view, so protecting those segments too kept
+# nearly all footage forever. They expire like any other recording.
+_RECORDING_TABLES = ("events",)
 _RECORDING_PROBE_PAGE = 500
 _RECORDING_MATCH = " OR ".join(
     f"EXISTS (SELECT 1 FROM {table} WHERE recording_path != '' AND recording_path = probe.path)"
@@ -283,6 +286,33 @@ _RECORDING_PAGE_MATCHES = (
     + ",".join(f"({i},?)" for i in range(_RECORDING_PROBE_PAGE))
     + f") SELECT json_group_array(i) FROM probe WHERE {_RECORDING_MATCH}"
 )
+
+
+# What a run that never got a tracking slot can report about an event.
+_CAPACITY_SKIP_FIELDS = (
+    "state", "capacity_wait_seconds", "capacity_wait_limit_seconds", "coverage_incomplete",
+    "coverage_interruption", "scene_analysis_job", "establishment_zone_policy",
+)
+
+
+def _keep_saved_tracks(objects: list[Any], tracking: dict[str, Any]) -> dict[str, Any]:
+    """A capacity skip analyzed nothing, so it must not replace earlier results."""
+    if tracking.get("state") != "skipped_capacity":
+        return tracking
+    saved = next((
+        item["object_tracking"] for item in objects
+        if isinstance(item, dict) and item.get("status") == "object_tracking"
+        and isinstance(item.get("object_tracking"), dict)
+    ), {})
+    if not saved.get("tracks") and not saved.get("scene_track_resume"):
+        return tracking
+    return {
+        # The previous batch of sightings already has its own rows, and how the
+        # earlier run ended does not describe this one.
+        **{key: value for key, value in saved.items()
+           if key not in {"scene_observations", "scene_samples", "completion_reason", "error"}},
+        **{key: tracking[key] for key in _CAPACITY_SKIP_FIELDS if key in tracking},
+    }
 
 
 def _matching_recordings(conn: sqlite3.Connection, page: list[str]) -> Iterator[str]:
@@ -568,6 +598,9 @@ class EventStore(
                     f"CREATE INDEX IF NOT EXISTS {index} ON {table}(recording_path) "
                     f"WHERE {_RECORDING_ALIAS}",
                 )
+            # Only the protection probe read these.
+            for table in ("scene_observations", "acquired_observations"):
+                conn.execute(f"DROP INDEX IF EXISTS {table}_recording_aliases")
         self._recover_snapshot_deletion_claims()
 
     def lock_wait_status(self) -> dict[str, dict[str, int | float | None]]:
@@ -605,17 +638,14 @@ class EventStore(
                 yield conn
 
     def protected_recording_paths(self) -> set[str]:
-        """Return continuous segments still referenced by incident history."""
+        """Return the continuous segments that incidents link as their own."""
         # One WAL read snapshot is consistent without blocking event writers.
         # Retention already releases this snapshot before selecting deletions.
-        # Merge the three ordered covering indexes instead of building a
-        # temporary B-tree of all distinct incident paths.
+        # Walk the ordered covering index instead of building a temporary
+        # B-tree of all distinct incident paths.
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT recording_path FROM events WHERE recording_path != '' "
-                "UNION SELECT recording_path FROM scene_observations WHERE recording_path != '' "
-                "UNION SELECT recording_path FROM acquired_observations WHERE recording_path != '' "
-                "ORDER BY recording_path"
+                "SELECT DISTINCT recording_path FROM events WHERE recording_path != '' ORDER BY recording_path"
             ).fetchall()
         return self._recording_keys((str(row[0] or "") for row in rows), *self._recording_roots())
 
@@ -2701,7 +2731,10 @@ class EventStore(
         tracking: dict[str, Any],
         tracked_objects: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any] | None:
-        """Atomically replace tracking metadata without losing concurrent event data."""
+        """Atomically replace tracking metadata without losing concurrent event data.
+
+        A run that found no free tracking slot keeps the tracks already saved.
+        """
         with self._recording_write("", [tracking, tracked_objects]) as conn:
             conn.execute("begin immediate")
             row = conn.execute(
@@ -2722,6 +2755,7 @@ class EventStore(
                 isinstance(item, dict) and item.get("status") == "object_tracking"
                 for item in objects
             )
+            tracking = _keep_saved_tracks(objects, tracking)
             objects = [
                 item
                 for item in objects

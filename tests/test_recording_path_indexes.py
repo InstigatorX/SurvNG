@@ -5,6 +5,14 @@ from pathlib import Path
 from survng.app.events import EventStore
 
 
+def link(conn, names) -> None:
+    """Incidents that own these recordings."""
+    conn.executemany(
+        "insert into events(camera_id,kind,recording_path,objects_json,created_at) "
+        "values('gate','motion',?,'[]','2026-01-01T00:00:00+00:00')", ((name,) for name in names),
+    )
+
+
 def test_protected_recording_path_indexes_exist(tmp_path: Path) -> None:
     store = EventStore(tmp_path)
     with store._connect() as conn:
@@ -17,7 +25,17 @@ def test_protected_recording_path_indexes_exist(tmp_path: Path) -> None:
     assert "acquired_observation_recording" in indexes
 
 
-def test_protected_paths_merge_the_three_covering_indexes(tmp_path: Path, monkeypatch) -> None:
+def test_upgrade_drops_the_indexes_only_the_old_rule_used(tmp_path: Path) -> None:
+    store = EventStore(tmp_path)
+    old = {"scene_observations_recording_aliases", "acquired_observations_recording_aliases"}
+    with store._connect() as conn:
+        for name in old:
+            conn.execute(f"create index {name} on {name.removesuffix('_recording_aliases')}(recording_path)")
+    with EventStore(tmp_path)._connect() as conn:
+        assert not old & {row[0] for row in conn.execute("select name from sqlite_master where type='index'")}
+
+
+def test_only_an_incidents_own_segment_is_protected(tmp_path: Path, monkeypatch) -> None:
     store = EventStore(tmp_path)
     store.add_event(
         "gate", "motion", recording_path="event.mp4",
@@ -30,19 +48,19 @@ def test_protected_paths_merge_the_three_covering_indexes(tmp_path: Path, monkey
             "insert into acquired_observations values(?, 'gate', 1, '{}', '', ?)",
             [("a", "shared.mp4"), ("b", "shared.mp4"), ("c", "")],
         )
+        link(conn, ["event.mp4", ""])
     statements = []
     connection = store._connect()
     connection.set_trace_callback(statements.append)
     with monkeypatch.context() as patch:
         patch.setattr(store, "_connect", lambda: connection)
-        assert store.protected_recording_paths() == {
-            str(tmp_path / name) for name in ("event.mp4", "scene.mp4", "acquired.mp4", "shared.mp4")
-        }
-    query, = [sql for sql in statements if "acquired_observations" in sql]
+        assert store.protected_recording_paths() == {str(tmp_path / "event.mp4")}
+    tracked = {str(tmp_path / name) for name in ("scene.mp4", "acquired.mp4", "shared.mp4")}
+    assert store.protected_recording_subset(tracked | {str(tmp_path / "event.mp4")}) == {str(tmp_path / "event.mp4")}
+    query, = [sql for sql in statements if "recording_path" in sql]
     with store._connect() as conn:
         plan = [row[3] for row in conn.execute("explain query plan " + query)]
-    for index in ("idx_events_recording_retention", "scene_observation_recording", "acquired_observation_recording"):
-        assert any(f"COVERING INDEX {index}" in step for step in plan), plan
+    assert any("COVERING INDEX idx_events_recording_retention" in step for step in plan), plan
     assert not any("TEMP B-TREE" in step for step in plan), plan
 
 
@@ -57,14 +75,9 @@ def test_subset_preserves_path_aliases_and_seeks_past_history(tmp_path: Path, mo
         objects_json='[{"label":"person","confidence":0.9,"box":{"x1":2,"y1":2,"x2":3,"y2":3}}]',
     )
     with store._connect() as conn:
-        conn.execute("update scene_observations set recording_path=?", (str(root / "scene.mp4"),))
-        conn.executemany(
-            "insert into acquired_observations values(?, 'gate', 1, '{}', '', ?)",
-            [(str(i), f"unrelated/{i}.mp4") for i in range(12000)]
-            + [("a", "./a.mp4"), ("b", "dir/../b.mp4"), ("c", "dir//c.mp4"),
-               ("d", str(real / "d.mp4")), ("e", str(tmp_path / "external.mp4")),
-               ("f", "dir/./f.mp4"), ("g", "g.mp4/")],
-        )
+        link(conn, [str(root / "scene.mp4"), *(f"unrelated/{i}.mp4" for i in range(12000)),
+                    "./a.mp4", "dir/../b.mp4", "dir//c.mp4", str(real / "d.mp4"),
+                    str(tmp_path / "external.mp4"), "dir/./f.mp4", "g.mp4/"])
     candidates = {str(real / x) for x in (
         "event.mp4", "scene.mp4", "a.mp4", "b.mp4", "dir/c.mp4", "d.mp4", "dir/f.mp4",
         "g.mp4", "free.mp4",
@@ -95,11 +108,8 @@ def test_subset_only_normalizes_aliases_for_canonical_candidates(tmp_path: Path,
     clips = [f"clips/{i}.mp4" for i in range(1200)]
     other = str(tmp_path.parent / "external.mp4")
     with store._connect() as conn:
-        conn.executemany(
-            "insert into acquired_observations values(?, 'gate', 1, '{}', '', ?)",
-            [(str(i), name if i % 2 else str(tmp_path / name)) for i, name in enumerate(clips)]
-            + [("outside", other), ("old", "clips/../legacy.mp4")],
-        )
+        link(conn, [*(name if i % 2 else str(tmp_path / name) for i, name in enumerate(clips)),
+                    other, "clips/../legacy.mp4"])
     candidates = {str(tmp_path / name) for name in clips + ["legacy.mp4", "free.mp4"]} | {other}
     expected = store.protected_recording_paths() & candidates
     assert expected == candidates - {str(tmp_path / "free.mp4")}
@@ -127,10 +137,7 @@ def test_subset_returns_bounded_results_for_dense_pages(tmp_path: Path, monkeypa
     referenced = [name for i, name in enumerate(names) if i not in (1, 998)]
     connect = store._connect
     with connect() as conn:
-        conn.executemany(
-            "insert into acquired_observations values(?, 'gate', 1, '{}', '', ?)",
-            [(str(i), name) for i, name in enumerate(referenced)],
-        )
+        link(conn, referenced)
 
     returned = 0
 
@@ -154,13 +161,10 @@ def test_subset_returns_bounded_results_for_dense_pages(tmp_path: Path, monkeypa
     assert returned <= 4
 
 
-def test_subset_stops_after_one_matching_observation(tmp_path: Path, monkeypatch) -> None:
+def test_subset_stops_after_one_matching_incident(tmp_path: Path, monkeypatch) -> None:
     store = EventStore(tmp_path)
     with store._connect() as conn:
-        conn.executemany(
-            "insert into acquired_observations values(?, 'gate', 1, '{}', '', ?)",
-            ((str(i), "shared.mp4") for i in range(6000)),
-        )
+        link(conn, ["shared.mp4"] * 6000)
 
     ticks = 0
     connect = store._connect
@@ -179,7 +183,7 @@ def test_subset_stops_after_one_matching_observation(tmp_path: Path, monkeypatch
     shared = str(tmp_path / "shared.mp4")
     assert store.protected_recording_subset({shared, str(tmp_path / "free.mp4")}) == {shared}
     # Membership should cost a few index seeks, regardless of the number
-    # of observations that refer to the same clip.
+    # of incidents that refer to the same clip.
     assert ticks < 100, ticks
 
 
@@ -190,10 +194,7 @@ def test_subset_keeps_one_snapshot_across_mixed_recording_pages(tmp_path: Path, 
     candidates = {str(tmp_path / name) for name in paths} | {moved}
     connect = store._connect
     with connect() as conn:
-        conn.executemany(
-            "insert into acquired_observations values(?, 'gate', 1, '{}', '', ?)",
-            ((str(i), str(tmp_path / name) if i % 2 else name) for i, name in enumerate(paths)),
-        )
+        link(conn, (str(tmp_path / name) if i % 2 else name for i, name in enumerate(paths)))
 
     probes = []
     with connect() as writer:
@@ -201,7 +202,7 @@ def test_subset_keeps_one_snapshot_across_mixed_recording_pages(tmp_path: Path, 
             if "recording_path" in sql and "_recording_aliases" not in sql:
                 probes.append(sql)
                 if len(probes) == 2:
-                    writer.execute("update acquired_observations set recording_path=?", (moved,))
+                    writer.execute("update events set recording_path=?", (moved,))
                     writer.commit()
 
         def measured():
@@ -217,8 +218,7 @@ def test_subset_keeps_one_snapshot_across_mixed_recording_pages(tmp_path: Path, 
     assert store.protected_recording_subset(candidates) == {moved}
     with connect() as conn:
         plan = [row[3] for row in conn.execute("explain query plan " + probes[0])]
-    for index in ("idx_events_recording_retention", "scene_observation_recording", "acquired_observation_recording"):
-        assert any("SEARCH" in step and f"COVERING INDEX {index}" in step for step in plan), plan
+    assert any("SEARCH" in step and "COVERING INDEX idx_events_recording_retention" in step for step in plan), plan
 
 
 def test_readers_exclude_other_owners_but_not_unrelated_files(tmp_path: Path) -> None:
@@ -396,10 +396,15 @@ def test_retry_can_reattach_only_the_same_reserved_generation(tmp_path: Path) ->
         assert submit(clip)["created"]
     with store._connect() as conn:
         assert conn.execute("select reason from recording_attachment_issues").fetchone()[0] == "busy"
+
+    def attached():
+        with store._connect() as conn:
+            return conn.execute("select recording_path from acquired_observations").fetchone()[0]
+
     assert not submit(replacement)["created"]
-    assert not store.protected_recording_paths()
+    assert not attached()
     assert not submit(clip)["created"]
-    assert store.protected_recording_paths() == {str(clip)}
+    assert attached() == f"recordings/{clip.name}"
     with store._connect() as conn:
         assert conn.execute("select count(*) from recording_attachment_issues").fetchone()[0] == 0
 
@@ -425,7 +430,7 @@ def test_aborted_admission_releases_reservation(tmp_path: Path, monkeypatch) -> 
     lease.close()
 
 
-def test_new_tracking_recording_has_its_own_verified_reservation(tmp_path: Path) -> None:
+def test_new_tracking_recording_is_linked_but_expires_like_any_other(tmp_path: Path) -> None:
     store = EventStore(tmp_path)
     target = tmp_path / "recordings" / "tracked.mp4"
     target.parent.mkdir()
@@ -437,7 +442,7 @@ def test_new_tracking_recording_has_its_own_verified_reservation(tmp_path: Path)
         "captured_at_epoch": 1767225600,
         "box": {"x1": 1, "y1": 1, "x2": 20, "y2": 25},
     }]})
-    assert store.protected_recording_subset({str(target)}) == {str(target)}
+    assert store.protected_recording_subset({str(target)}) == set()
     with store._connect() as conn:
         assert not conn.execute("select 1 from recording_attachment_issues").fetchone()
         assert conn.execute("select recording_path from acquired_observations").fetchone()[0] == "recordings/tracked.mp4"
@@ -503,6 +508,57 @@ def test_retention_rechecks_real_incident_committed_during_volume_probe(tmp_path
     assert clip.read_bytes() == b"synthetic"
     with recorder._index_connection() as index:
         assert index.execute("select count(*) from recordings where path=?", (str(clip),)).fetchone()[0] == 1
+
+
+def test_expired_tracked_footage_is_deleted_and_its_incident_stays_readable(tmp_path: Path) -> None:
+    from datetime import datetime, timezone
+    from survng.app.recorder import Recorder
+
+    store = EventStore(tmp_path)
+    recorder = Recorder(
+        "ffmpeg", tmp_path, protected_recording_paths=store.protected_recording_paths,
+        protected_recording_subset=store.protected_recording_subset,
+    )
+    clips = []
+    for second in range(0, 50, 10):
+        clip = tmp_path / "recordings/gate/main/2026-01-05/00" / (
+            f"20260105-0000{second:02d}.000000+0000-" + "f" * 32 + f"-{second:09d}.mp4"
+        )
+        clip.parent.mkdir(parents=True, exist_ok=True)
+        clip.write_bytes(b"synthetic")
+        clips.append(clip)
+    start = recorder.recording_start_epoch(clips[0])
+    with recorder._index_connection() as index:
+        index.executemany(
+            "insert into recordings(path,camera_id,source,name,size_bytes,modified_at,"
+            "start_epoch,duration_seconds,end_epoch) values (?, 'gate','main',?,9,?,?,10,?)",
+            [(str(c), c.name, start + 10 * i, start + 10 * i, start + 10 * i + 10) for i, c in enumerate(clips)],
+        )
+    event = store.add_event("gate", "motion", recording_path=str(clips[0]),
+                            created_at=datetime.fromtimestamp(start, timezone.utc).isoformat())
+    # A parked car is seen in every segment while the incident is tracked.
+    store.update_object_tracking(event["id"], {"scene_observations": [{
+        "label": "car", "confidence": 0.9, "recording_path": str(clip), "frame_source": "recorded_main",
+        "frame_timestamp_exact": True, "captured_at_epoch": start + 10 * i + 1,
+        "box": {"x1": 1, "y1": 1, "x2": 20, "y2": 25},
+    } for i, clip in enumerate(clips)]})
+    with store._connect() as conn:
+        assert conn.execute("select count(distinct recording_path) from scene_observations").fetchone()[0] == 5
+    before = store.scene_incident(event_id=event["id"])
+
+    def clean(age_days):
+        return recorder.retention._apply_plan(
+            {"per_camera": [{"camera_id": "gate", "source": "main", "retention_days": 7}]},
+            apply=True, now_epoch=start + age_days * 86400, planned_reclaim_bytes=0,
+            quota_reclaim_bytes=0, free_reclaim_by_location={},
+        )
+
+    assert clean(6)["deleted_files"] == 0
+    assert clean(9)["deleted_files"] == 4
+    assert [clip.exists() for clip in clips] == [True, False, False, False, False]
+    assert store.get(event["id"])["recording_path"]
+    after = store.scene_incident(event_id=event["id"])
+    assert after["scene_objects"] == before["scene_objects"]
 
 
 def test_duplicate_intent_retries_only_its_own_recording_and_reports_persisted_link(tmp_path: Path) -> None:
