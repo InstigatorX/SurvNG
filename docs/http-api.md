@@ -310,6 +310,8 @@ been deleted. The sighting itself stays. Recent footage missing from the
 recording index is not counted as deleted, and neither is footage older than the
 index when the index was rebuilt. If it was rebuilt before this field worked this
 way, run **Full Scan** and **Repair Full Findings** in Storage Maintenance once.
+The field also stays true for links from before the storage was moved, and for up
+to a minute after a failed check.
 An MQTT incident message has the value from when it was sent. Deleting footage
 does not send one.
 

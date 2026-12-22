@@ -562,7 +562,7 @@ class EventStore(
         )
         # Set to the recorder's lookup, which knows what cleanup has deleted.
         self.deleted_recordings: Callable[[set[str]], set[str]] | None = None
-        self._deleted_recordings_log_after = 0.0
+        self._deleted_recordings_check_after = 0.0
         # Long holds are attributed to the acquiring call site (diagnostic):
         # every camera's event writes queue behind this lock.
         self._lock = TimedLock(
@@ -767,36 +767,39 @@ class EventStore(
         with no connection open: it also reads the recording index. It never
         raises: a caller may already have committed what it is about to report.
         """
-        if self.deleted_recordings is None:
+        if self.deleted_recordings is None or time.monotonic() < self._deleted_recordings_check_after:
             return
         sightings: dict[str, list[dict[str, Any]]] = {}
-        for incident in incidents:
-            for name in ("scene_objects", "objects"):  # A published incident has both.
-                for subject in (incident or {}).get(name) or ():
-                    for sighting in subject.get("observations") or ():
-                        if sighting.get("recording_available"):
-                            sightings.setdefault(sighting["id"], []).append(sighting)
-        if not sightings:
-            return
         try:
-            with self._connect() as conn:
-                links = conn.execute(
-                    "select id,recording_path from scene_observations where id in (select value from json_each(?))",
-                    (json.dumps(list(sightings)),),
-                ).fetchall()
-            root, real = os.path.normpath(self._recordings.storage), str(self._recordings.real)
-            keys = {path: self._recording_keys([path], root, real) for path in {str(row[1]) for row in links}}
-            deleted = self.deleted_recordings(set().union(*keys.values()))
+            for incident in incidents:
+                for name in ("scene_objects", "objects"):  # A published incident repeats its objects.
+                    for subject in (incident or {}).get(name) or ():
+                        for sighting in subject.get("observations") or ():
+                            if sighting.get("recording_available"):
+                                sightings.setdefault(sighting["id"], []).append(sighting)
+            gone = self._sightings_without_footage(list(sightings)) if sightings else ()
         except Exception:
-            now = time.monotonic()
-            if now >= self._deleted_recordings_log_after:
-                self._deleted_recordings_log_after = now + 60.0
-                LOGGER.exception("Could not check which recordings were deleted; incidents show their saved links")
+            # Incidents and alerts do not wait for a store that just failed.
+            self._deleted_recordings_check_after = time.monotonic() + 60.0
+            LOGGER.exception("Could not check which recordings were deleted; showing saved links for a minute")
             return
-        for observation_id, path in links:
-            if keys[str(path)] <= deleted:
-                for sighting in sightings[observation_id]:
-                    sighting["recording_available"] = False
+        for observation_id in gone:
+            for sighting in sightings[observation_id]:
+                sighting["recording_available"] = False
+
+    def _sightings_without_footage(self, observation_ids: list[str]) -> list[str]:
+        with self._connect() as conn:
+            links = conn.execute(
+                "select id,recording_path from scene_observations where id in (select value from json_each(?))",
+                (json.dumps(observation_ids),),
+            ).fetchall()
+        # The index has new paths after storage moved. An old link outside the
+        # current recording folders says nothing about the file.
+        links = [row for row in links if self._recordings.within_storage(str(row[1]))]
+        root, real = os.path.normpath(self._recordings.storage), str(self._recordings.real)
+        keys = {path: self._recording_keys([path], root, real) for path in {str(row[1]) for row in links}}
+        deleted = self.deleted_recordings(set().union(*keys.values()))
+        return [str(row[0]) for row in links if keys[str(row[1])] <= deleted]
 
     @staticmethod
     def _metadata_value(conn: sqlite3.Connection, key: str) -> str:

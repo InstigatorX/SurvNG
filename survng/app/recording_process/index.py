@@ -208,6 +208,22 @@ class RecordingIndexMixin:
             connection.execute("PRAGMA journal_mode=WAL")
             connection.execute(
                 """
+                CREATE TABLE IF NOT EXISTS recording_index_metadata (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                )
+                """
+            )
+            if fresh:
+                # Before the recordings table: an interrupted first start is
+                # then still a first start the next time.
+                connection.executemany(
+                    "INSERT OR IGNORE INTO recording_index_metadata(key,value) VALUES(?,?)",
+                    [("recordings_root", str(self.recordings_dir.resolve())), ("created_epoch", str(time.time()))],
+                )
+                connection.commit()
+            connection.execute(
+                """
                 CREATE TABLE IF NOT EXISTS recordings (
                     path TEXT PRIMARY KEY,
                     camera_id TEXT NOT NULL,
@@ -250,25 +266,12 @@ class RecordingIndexMixin:
             connection.execute("DROP INDEX IF EXISTS recordings_retention_expiry")
             connection.execute(
                 """
-                CREATE TABLE IF NOT EXISTS recording_index_metadata (
-                    key TEXT PRIMARY KEY,
-                    value TEXT NOT NULL
-                )
-                """
-            )
-            connection.execute(
-                """
                 CREATE INDEX IF NOT EXISTS recordings_fingerprint_pending
                 ON recordings(start_epoch DESC)
                 WHERE fingerprint_checked = 0
                 """
             )
             migrate_schema(connection, "recordings")
-            if fresh:
-                connection.executemany(
-                    "INSERT OR IGNORE INTO recording_index_metadata(key,value) VALUES(?,?)",
-                    [("recordings_root", str(self.recordings_dir.resolve())), ("created_epoch", str(time.time()))],
-                )
 
     def _rebase_recording_index_paths(self) -> None:
         """Rebase absolute media paths when the same index is used under a new mount."""
@@ -2253,16 +2256,16 @@ class RecordingIndexMixin:
 
         A segment is indexed soon after it closes, so one that is missing later
         was deleted. A new index does not know about footage older than itself.
+        Callers can do without the answer, so a locked index fails at once.
         """
-        try:
-            missing = paths - self.indexed_path_subset(paths)
-            with self._index_connection() as connection:
-                created = connection.execute(
-                    "SELECT value FROM recording_index_metadata WHERE key = 'created_epoch'"
-                ).fetchone()
-        except (OSError, sqlite3.Error):
-            self._log_index_exception("deleted-recordings", "Could not check which recordings were deleted")
-            return set()
+        with connect_database(self.index_path, "recording_index", mode="rw", timeout=0.25) as connection:
+            created = connection.execute(
+                "SELECT value FROM recording_index_metadata WHERE key = 'created_epoch'"
+            ).fetchone()
+            missing = paths - {str(row[0]) for row in connection.execute(
+                "SELECT path FROM recordings WHERE path IN (SELECT value FROM json_each(?))",
+                (json.dumps(list(paths)),),
+            )}
         oldest = float(created[0]) if created else 0.0
         # Cleanup never deletes this footage, and its last segment may be open.
         newest = time.time() - RECENT_RECORDING_PROTECTION_SECONDS - self.segment_seconds
