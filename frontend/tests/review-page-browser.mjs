@@ -23,7 +23,8 @@ try {
   const card = {
     type: "incident", id: "i-garden", t: T, day: "", start_t: T, end_t: null, last_t: NOW - 60, still_going: true,
     cameras: [{ camera: "back_yard", name: "Back yard", kinds: ["person"] }], kinds: ["person"], follow_ons: 2,
-    same_kinds_since: T + 600, cover_picture_id: 7, mark: "", presses: 0, sounds: 1, movement: false,
+    same_kinds_since: T + 600, cover_picture_id: 7,
+    cover: { id: 7, width: 896, height: 672, detections: [{ kind: "person", confidence: 0.87, box: [0.1, 0.2, 0.3, 0.8], in_zone: true, at_spot: false }] }, mark: "", presses: 0, sounds: 1, movement: false,
   };
   await page.route("**/api/**", async (route) => {
     const request = route.request();
@@ -61,8 +62,10 @@ try {
           fact_line: "person: at least 1 · appeared in Lawn · still going", flags: ["still_going", "camera_waking"], presses: 0, follow_on: false,
           pictures: [
             { id: 6, role: "before", n: 1, t: T - 2, width: 896, height: 672, light: "colour", available: false, kept: false, detections: [] },
-            { id: 7, role: "first", n: 2, t: T + 1, width: 896, height: 672, light: "colour", available: true, kept: false, detections: [] },
-            { id: 8, role: "middle", n: 3, t: T + 10, width: 896, height: 672, light: "colour", available: true, kept: false, detections: [] },
+            { id: 7, role: "first", n: 2, t: T + 1, width: 896, height: 672, light: "colour", available: true, kept: false,
+              detections: [{ kind: "person", confidence: 0.87, box: [0.1, 0.2, 0.3, 0.8], in_zone: true, at_spot: false }] },
+            { id: 8, role: "middle", n: 3, t: T + 10, width: 896, height: 672, light: "colour", available: true, kept: false,
+              detections: [{ kind: "person", confidence: 0.6, box: [0.5, 0.1, 0.7, 0.5], in_zone: false, at_spot: false }] },
           ] }] }] } });
     }
     const picture = /^\/api\/incident-records\/pictures\/(\d+)$/.exec(path);
@@ -141,6 +144,19 @@ try {
     panel: img.closest(".review-panel").clientWidth }));
   assert.ok(Math.abs(shape.w / shape.h - shape.nw / shape.nh) < 0.02, JSON.stringify(shape));  // not cropped: 4:3
   assert.ok(shape.w > shape.panel * 0.85, JSON.stringify(shape));  // the panel's width
+  // Boxes: over the large picture at their place, labelled; on thumbnails without labels.
+  const boxIn = (scope) => scope.evaluate((root) => {
+    const img = root.querySelector(".boxed-picture img").getBoundingClientRect();
+    const rect = root.querySelector(".boxed-picture-overlay rect").getBoundingClientRect();
+    return { x: (rect.left - img.left) / img.width, y: (rect.top - img.top) / img.height, w: rect.width / img.width, h: rect.height / img.height };
+  });
+  const largeBox = await boxIn(panel.locator(".review-large"));
+  assert.ok(Math.abs(largeBox.x - 0.1) < 0.01 && Math.abs(largeBox.y - 0.2) < 0.01 && Math.abs(largeBox.h - 0.6) < 0.01, JSON.stringify(largeBox));
+  assert.match(await panel.locator(".review-large .box-label").innerText(), /person 87%/);
+  assert.ok(await panel.locator(".review-thumb .boxed-picture-overlay rect").count() >= 2);
+  assert.equal(await panel.locator(".review-thumb .box-label").count(), 0);
+  // The list cover's boxes too.
+  assert.equal(await list.locator(".review-card").first().locator(".boxed-picture-overlay rect.counted").count(), 1);
   // Thumbnails: buttons, lazy, about 200 px, at their own ratio; clicking one shows it large.
   const thumbs = panel.locator(".review-thumb");
   assert.equal(await thumbs.count(), 3);
@@ -149,6 +165,12 @@ try {
   assert.ok(thumb.width >= 150 && thumb.width <= 200 && Math.abs(thumb.width / thumb.height - 4 / 3) < 0.03, JSON.stringify(thumb));
   await thumbs.nth(2).click();
   assert.match(await large.getAttribute("src"), /\/pictures\/8$/);
+  // The boxes follow the large picture: picture 8's box, dashed (outside zones).
+  await page.waitForFunction(() => document.querySelector(".review-large img")?.naturalWidth > 0);
+  const followed = await boxIn(panel.locator(".review-large"));
+  assert.ok(Math.abs(followed.x - 0.5) < 0.01 && Math.abs(followed.y - 0.1) < 0.01, JSON.stringify(followed));
+  assert.equal(await panel.locator(".review-large rect.ignored").getAttribute("stroke-dasharray"), "6 4");
+  assert.match(await panel.locator(".review-large .box-label").innerText(), /person 60% · outside zones/);
   assert.equal(await thumbs.nth(2).getAttribute("aria-pressed"), "true");
   // Arrow keys move the large picture: back to 7, then to 6, which is no longer kept.
   await panel.locator(".review-large").focus();
@@ -231,6 +253,15 @@ try {
   await page.setViewportSize({ width: 820, height: 900 });
   assert.equal(await page.locator(".review-panel").evaluate((el) => getComputedStyle(el).position), "static");
   assert.equal(await page.locator(".review-panel").evaluate((el) => getComputedStyle(el).overflowY), "visible");
+  // "Show boxes": hides every overlay on the page, and stays off after a reload.
+  await page.getByLabel("Show boxes").uncheck();
+  assert.equal(await page.locator(".boxed-picture-overlay").count(), 0);
+  await page.reload();
+  await page.locator(".review-card .boxed-picture img").first().waitFor();
+  assert.equal(await page.getByLabel("Show boxes").isChecked(), false);
+  assert.equal(await page.locator(".boxed-picture-overlay").count(), 0);
+  await page.getByLabel("Show boxes").check();
+  await page.locator(".review-card .boxed-picture-overlay").first().waitFor();
   await page.setViewportSize({ width: 390, height: 844 });
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1));
   // Phones: the cover spans the card above the text.

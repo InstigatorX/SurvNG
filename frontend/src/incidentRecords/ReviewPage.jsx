@@ -14,6 +14,8 @@ import {
 } from "../reviewView.mjs";
 import { useVisiblePolling } from "../visibilityPolling.mjs";
 import { aspectRatio, firstLargePicture, incidentPictures, stepPicture } from "./pictures.mjs";
+import { BoxedPicture, ShowBoxesContext, ShowBoxesSwitch, useShowBoxes } from "../shadowRun/BoxedPicture.jsx";
+import { boxShapes } from "../shadowRun/boxes.mjs";
 import { reviewCall, reviewPictureUrl } from "./reviewApi.js";
 import "./review.css";
 
@@ -43,7 +45,8 @@ function Card({ row, timeZone, onOpen, selected }) {
   return (
     <button type="button" className={`review-card${selected ? " selected" : ""}${row.mark ? ` marked-${row.mark}` : ""}`} onClick={() => onOpen(row.id)}>
       <span className="review-cover">
-        {row.cover_picture_id ? <img src={reviewPictureUrl(row.cover_picture_id)} alt="" loading="lazy" /> : <span className="review-noimage">no picture</span>}
+        {row.cover_picture_id ? <BoxedPicture src={reviewPictureUrl(row.cover_picture_id)} alt="" loading="lazy"
+          shapes={boxShapes(row.cover?.detections)} /> : <span className="review-noimage">no picture</span>}
       </span>
       <span className="review-card-text">
         <strong>{cardTitle(row)}</strong>
@@ -81,13 +84,11 @@ function LargePicture({ picture, timeZone, onStep }) {
           onStep(event.key === "ArrowRight" ? 1 : -1);
         }
       }}>
-      <span className="review-large-frame" style={{ aspectRatio: aspectRatio(picture) }}>
-        {picture.available ? (
-          <a href={reviewPictureUrl(picture.id)} target="_blank" rel="noopener noreferrer" title="Open the original">
-            <img src={reviewPictureUrl(picture.id)} alt={caption} />
-          </a>
-        ) : <span className="review-noimage">picture no longer kept</span>}
-      </span>
+      {picture.available ? (
+        <a href={reviewPictureUrl(picture.id)} target="_blank" rel="noopener noreferrer" title="Open the original">
+          <BoxedPicture src={reviewPictureUrl(picture.id)} alt={caption} shapes={boxShapes(picture.detections)} />
+        </a>
+      ) : <span className="review-large-frame" style={{ aspectRatio: aspectRatio(picture) }}><span className="review-noimage">picture no longer kept</span></span>}
       <figcaption>{caption}</figcaption>
     </figure>
   );
@@ -160,9 +161,9 @@ function IncidentPanel({ id, timeZone, revision, coverId, onMarked, onClose }) {
                 {part.pictures.length ? part.pictures.map((picture) => (
                   <button type="button" key={picture.id} className={`review-thumb${large?.id === picture.id ? " selected" : ""}`}
                     aria-pressed={large?.id === picture.id} onClick={() => setLargeId(picture.id)} onKeyDown={onArrows}>
-                    <span className="review-thumb-frame" style={{ aspectRatio: aspectRatio(picture) }}>
-                      {picture.available ? <img src={reviewPictureUrl(picture.id)} alt="" loading="lazy" /> : <span className="review-noimage">picture no longer kept</span>}
-                    </span>
+                    {picture.available
+                      ? <BoxedPicture src={reviewPictureUrl(picture.id)} alt="" loading="lazy" labels={false} shapes={boxShapes(picture.detections)} />
+                      : <span className="review-thumb-frame" style={{ aspectRatio: aspectRatio(picture) }}><span className="review-noimage">picture no longer kept</span></span>}
                     <span className="review-thumb-caption">{ROLE_TEXT[picture.role] || picture.role} · {clockText(picture.t, timeZone)}</span>
                   </button>
                 )) : <p className="muted">No pictures.</p>}
@@ -182,6 +183,7 @@ function IncidentPanel({ id, timeZone, revision, coverId, onMarked, onClose }) {
 }
 
 export function ReviewPage({ timeZone }) {
+  const [showBoxes, setShowBoxes] = useShowBoxes();
   const [state, setState] = useState({ loading: true });
   const [movement, setMovement] = useState(false);
   const [selected, setSelected] = useState(selectedFromUrl);
@@ -256,10 +258,12 @@ export function ReviewPage({ timeZone }) {
   const items = body ? listItems(state.rows, { today: body.today }) : [];
   const doneIndex = body?.done_to_t != null ? items.findIndex((item) => item.kind === "row" && item.row.t < body.done_to_t) : -1;
   return (
+    <ShowBoxesContext.Provider value={showBoxes}>
     <main className="review-page">
       {header}
       <div className="review-toolbar">
         <label><input type="checkbox" checked={movement} onChange={(event) => { setMovement(event.target.checked); revisionRef.current = null; }} /> Show Movement (something moved, nothing recognised)</label>
+        <ShowBoxesSwitch show={showBoxes} onChange={setShowBoxes} />
         <button type="button" className="nav-button" onClick={() => { revisionRef.current = null; void load(); }}><RefreshCw size={14} /> Refresh</button>
       </div>
       {state.error && !body ? <Notice tone="bad">{state.error}</Notice> : null}
@@ -287,5 +291,6 @@ export function ReviewPage({ timeZone }) {
         </div>
       )}
     </main>
+    </ShowBoxesContext.Provider>
   );
 }

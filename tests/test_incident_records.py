@@ -312,6 +312,9 @@ def test_the_list_folds_follow_ons_shows_thin_rows_and_hides_movement_by_default
     assert garden["end_t"] > garden["start_t"] + 3000  # folded: to the last follow-on's end
     delivery = next(row for row in body["rows"] if row["type"] == "incident" and len(row["cameras"]) == 2)
     assert [c["name"] for c in delivery["cameras"]] == ["Driveway", "Front door"]
+    # The cover's stored size and detections, for the page's box overlay.
+    assert delivery["cover"]["id"] == delivery["cover_picture_id"] and delivery["cover"]["width"] > 0
+    assert delivery["cover"]["detections"] and "box" in delivery["cover"]["detections"][0]
     assert body["not_done"] == 3
     with_movement = client.get("/api/incident-records/list", params={"movement": "true"}).json()
     assert sum(1 for row in with_movement["rows"] if row.get("movement")) == 1

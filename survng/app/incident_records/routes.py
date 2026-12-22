@@ -103,7 +103,21 @@ def create_incident_records_router(deps: IncidentRecordsRouteDependencies) -> AP
             })
         return out
 
-    def card(root, follow_ons: list, parts: dict[str, list[dict[str, Any]]], names: dict[str, str], zone) -> dict[str, Any]:
+    def covers_of(store, ids: list[int]) -> dict[int, dict[str, Any]]:
+        """Each cover's stored size and detections, so the page can draw its boxes."""
+        ids = [int(i) for i in ids if i is not None]
+        if not ids:
+            return {}
+        marks = ",".join("?" for _ in ids)
+        out = {}
+        for row in store.rows(f"select id, width, height, path, kept_path, detections_json from record_pictures "
+                              f"where id in ({marks})", tuple(ids)):
+            out[int(row["id"])] = {"id": int(row["id"]), "width": row["width"], "height": row["height"],
+                                   "detections": _loads(row["detections_json"], [])}
+        return out
+
+    def card(root, follow_ons: list, parts: dict[str, list[dict[str, Any]]], names: dict[str, str], zone,
+             covers: dict[int, dict[str, Any]] | None = None) -> dict[str, Any]:
         chain = [root] + follow_ons
         cameras: list[dict[str, Any]] = []
         for record in chain:
@@ -128,6 +142,7 @@ def create_incident_records_router(deps: IncidentRecordsRouteDependencies) -> AP
             "last_t": last, "still_going": open_, "cameras": cameras,
             "kinds": _loads(root["kinds_json"], []), "follow_ons": len(follow_ons), "same_kinds_since": same_since,
             "cover_picture_id": root["cover_picture_id"], "mark": root["mark"], "presses": root["presses"],
+            "cover": (covers or {}).get(root["cover_picture_id"]),
             "sounds": root["last_sound_n"], "movement": bool(root["movement"]),
         }
 
@@ -157,7 +172,8 @@ def create_incident_records_router(deps: IncidentRecordsRouteDependencies) -> AP
             ):
                 follow.setdefault(row["follow_on_of"], []).append(row)
         parts = parts_of(store, root_ids + [r["id"] for rows in follow.values() for r in rows])
-        rows = [card(root, follow.get(root["id"], []), parts, names, zone) for root in roots]
+        covers = covers_of(store, [root["cover_picture_id"] for root in roots])
+        rows = [card(root, follow.get(root["id"], []), parts, names, zone, covers) for root in roots]
         for row in store.rows("select * from record_gaps where start_t < ? order by start_t desc limit ?", (edge, limit)):
             rows.append({"type": "gap", "t": row["start_t"], "day": day_of(row["start_t"], zone),
                          "camera": row["camera"], "name": names.get(row["camera"], row["camera"]),

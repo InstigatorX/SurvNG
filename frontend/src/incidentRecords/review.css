@@ -87,3 +87,7 @@
 .review-thumb-caption { font-size: 0.8em; color: var(--muted); }
 .review-keep h4 { margin: 8px 0 4px; }
 .review-keep ul { margin: 0; padding-left: 18px; }
+
+/* The shared box overlay (shadowRun/BoxedPicture.jsx): pictures at their own ratio. */
+.review-thumb .boxed-picture > img { border-radius: 6px; }
+.review-large a { height: auto; }
