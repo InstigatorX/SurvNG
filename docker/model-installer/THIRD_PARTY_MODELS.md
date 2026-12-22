@@ -13,8 +13,8 @@ are SurvNG MIT code.
 | Silero VAD (`--speech` only) | **ONNX** (`silero_vad_openvino_16k.onnx`) | **MIT** | Extracted from the pinned `silero-vad` PyPI wheel; SHA-256 verified. |
 | Whisper base.en / small.en (`--speech` only) | OpenVINO package dir | **MIT** (OpenAI Whisper weights) | Pre-converted int8 packages from the `OpenVINO` Hugging Face organization. |
 
-No face or ReID models are installed here; `--skip-face` and `--skip-reid` are
-still accepted and do nothing.
+No face models are installed here; `--skip-face` is still accepted and does
+nothing.
 
 ## Python packages used during install
 

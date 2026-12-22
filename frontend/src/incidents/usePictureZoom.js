@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { PICTURE_ZOOM_RESET, clampPictureZoom, pinchPictureZoom, zoomPictureAt } from "../incidentNavigation.mjs";
 
 // Mouse-wheel zoom, drag to pan and double-click to reset on an incident
-// picture, as the old incident viewer offered. On touch screens: pinch to
+// picture. On touch screens: pinch to
 // zoom, drag with one finger to pan a zoomed picture and double-tap to zoom
 // in or reset. Give ``ref`` to the picture: it receives the wheel, the drag
 // and the touches, and its unscaled size bounds the pan. The listeners follow

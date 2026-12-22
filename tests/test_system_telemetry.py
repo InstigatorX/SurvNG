@@ -11,6 +11,7 @@ from unittest.mock import Mock, call, patch
 from fastapi.responses import StreamingResponse
 
 from survng.app.config import AppConfig
+from survng.app.object_activity import ObjectActivityAttributor
 from survng.app.system_telemetry import (
     DiagnosticSessionRequest,
     SystemTelemetryDependencies,
@@ -409,6 +410,27 @@ class PersistedHistoryCacheTest(unittest.TestCase):
             events.telemetry_activity.call_args_list,
             [call(hours=24), call(hours=168)],
         )
+
+
+class CameraActivityCountersTest(unittest.TestCase):
+    def test_camera_carries_the_object_admission_counters_health_shows(self) -> None:
+        attributor = ObjectActivityAttributor(mode="shadow")
+        counters = attributor.status()
+        # The names Admin -> Health adds up across cameras.
+        self.assertLessEqual({
+            "mode", "evaluated", "active", "scene_context", "indeterminate",
+            "enforced_suppressions", "detector_admissions", "confidence_rejections",
+            "zone_rejections", "temporal_rejections",
+        }, counters.keys())
+        counters["evaluated"] = 7
+        camera = SystemTelemetryService._camera_payload(
+            {"id": "gate", "incidents": {"object_activity_attribution": counters}}, {}, {},
+        )
+        self.assertEqual(camera["incidents"], {"object_activity_attribution": counters})
+
+    def test_camera_without_incident_status_has_empty_counters(self) -> None:
+        camera = SystemTelemetryService._camera_payload({"id": "gate"}, {}, {})
+        self.assertEqual(camera["incidents"], {"object_activity_attribution": {}})
 
 
 class TelemetryStorageTest(unittest.TestCase):

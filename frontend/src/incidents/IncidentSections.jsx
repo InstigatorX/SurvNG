@@ -76,7 +76,7 @@ export function IncidentSections({ speech, expanded, onExpand, count, sightingsH
     ...(speech ? [{ key: "speech", label: "Speech", content: speech }] : []),
     { key: "sightings", label: `Sightings (${count})`, content: children },
     { key: "cross-camera", label: "Cross camera", content: anchorEventId ? <CrossCameraTracePanel {...matchProps} /> : noEvent },
-    { key: "matches", label: "Matches", content: anchorEventId ? <RelatedIncidents {...matchProps} headingHidden /> : noEvent },
+    { key: "matches", label: "Matches", content: anchorEventId ? <RelatedIncidents {...matchProps} /> : noEvent },
     { key: "evidence", label: `Evidence images (${evidenceFrames.length})`, content: <EvidenceImages frames={evidenceFrames} selectedSrc={selectedEvidenceSrc} onSelect={onSelectEvidence} /> },
   ];
 

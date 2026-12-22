@@ -663,23 +663,6 @@ a.button {
   box-shadow: 0 0 0 2px rgba(244, 114, 182, .14);
 }
 
-.incident-mosaic-source {
-  position: absolute;
-  z-index: 6;
-  top: 4px;
-  right: 4px;
-}
-
-.event-count.incident-source-dot {
-  width: 24px;
-  min-width: 24px;
-  height: 24px;
-  min-height: 24px;
-  border: 0;
-  background: rgba(3, 10, 12, .52);
-  padding: 0;
-}
-
 /* Final Live activity composition: icon-only event kind and compact source dot. */
 .live-activity-item {
   grid-template-columns: minmax(0, 1fr);

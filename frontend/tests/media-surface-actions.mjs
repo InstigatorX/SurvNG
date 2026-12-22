@@ -7,7 +7,6 @@ const directory = dirname(fileURLToPath(import.meta.url));
 const appSource = [
   readFileSync(join(directory, "../src/live/LivePage.jsx"), "utf8"),
   readFileSync(join(directory, "../src/shared/evidence.jsx"), "utf8"),
-  readFileSync(join(directory, "../src/incidents/IncidentCard.jsx"), "utf8"),
   readFileSync(join(directory, "../src/incidents/IncidentsPage.jsx"), "utf8"),
   readFileSync(join(directory, "../src/timeline/TimelinePages.jsx"), "utf8"),
   readFileSync(join(directory, "../src/timeline/AllCamerasGrid.jsx"), "utf8"),
@@ -21,8 +20,6 @@ const styles = [
 
 for (const control of [
   "camera-open-target",
-  "incident-card-open",
-  "incident-preview-media-action",
   "all-cameras-tile-hit",
 ]) {
   const declaration = new RegExp(`className=["'][^"']*${control}[^"']*media-surface-action[^"']*["']`);

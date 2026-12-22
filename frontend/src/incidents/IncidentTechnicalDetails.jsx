@@ -4,7 +4,6 @@ import { formatDuration, formatTimeOnly } from "../shared/format.js";
 import { visualSearchObjects } from "../visualSearch.mjs";
 
 // Box coordinates, trigger, times and the loaded picture's size.
-// Moved from the old incident viewer's inspector for the incident page.
 // ``event`` gives the trigger and the objects whose boxes are listed; objects
 // without a box (scene objects carry theirs on observations) are left out.
 export function IncidentTechnicalDetails({ incident, event = incident, imageSize = null, timeZone }) {

@@ -203,7 +203,6 @@
 .story-sections .incident-related-grid { grid-template-columns: repeat(auto-fill, min(100%, var(--incident-thumbnail-width, clamp(220px, 18vw, 260px)))); gap: 12px; }
 .story-analysis-stats { display: grid; gap: 8px; max-width: 560px; }
 .story-sections .incident-related { display: grid; gap: 6px; }
-.story-sections .incident-related-head:has(h3.sr-only):not(:has(button)) { display: none; }
 .story-sections .incident-detail-frame img,
 .story-sections .incident-related-grid img { aspect-ratio: 16 / 10; }
 .story-frame-tools { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 6px; }

@@ -1,5 +1,5 @@
 import React, { useEffect, useId, useRef, useState } from "react";
-import { UserCheck, UserRound } from "lucide-react";
+import { UserRound } from "lucide-react";
 import { formatTimeOnly } from "../shared/format.js";
 import { appUrl, fetch } from "../shared/api.js";
 
@@ -12,7 +12,7 @@ function faceUrl(faceId) {
 
 const MAX_EVENT_IDS = 500; // the API's largest batch
 
-export async function fetchFacesForEvents(eventIds, signal) {
+async function fetchFacesForEvents(eventIds, signal) {
   const ids = [...new Set((eventIds || []).map(Number).filter((id) => Number.isInteger(id) && id > 0))];
   if (!ids.length) return { events: {}, groups: [] };
   // A page of busy incidents can hold more events than one request takes.
@@ -34,50 +34,6 @@ export async function fetchFacesForEvents(eventIds, signal) {
     }
   }
   return { events, groups: [...groups.values()] };
-}
-
-/** Named people seen in each incident: { [incidentKey]: ["Name", ...] }. */
-export function useIncidentFaceNames(incidents) {
-  const [names, setNames] = useState({});
-  const key = (incidents || []).map((incident) => `${incident.id}:${(incident.events || []).length}`).join("|");
-  useEffect(() => {
-    const controller = new AbortController();
-    const eventsOf = new Map((incidents || []).map((incident) => [String(incident.id), (incident.events || []).map((event) => Number(event.id))]));
-    fetchFacesForEvents([...eventsOf.values()].flat(), controller.signal).then((found) => {
-      if (!found) {
-        // Not allowed to read the People data (viewer role) or it failed:
-        // the names the incidents themselves carry.
-        if (controller.signal.aborted) return;
-        const next = {};
-        for (const incident of incidents || []) {
-          const people = [...new Set((incident.identities || []).map((item) => item?.name).filter(Boolean))];
-          if (people.length) next[String(incident.id)] = people;
-        }
-        setNames(next);
-        return;
-      }
-      const personOf = new Map(found.groups.filter((group) => group.person_name && !group.ignored).map((group) => [group.id, group.person_name]));
-      const next = {};
-      for (const [incidentId, eventIds] of eventsOf) {
-        const people = new Set();
-        for (const eventId of eventIds) for (const groupId of found.events[String(eventId)] || []) {
-          if (personOf.has(groupId)) people.add(personOf.get(groupId));
-        }
-        if (people.size) next[incidentId] = [...people];
-      }
-      setNames(next);
-    }).catch(() => {});
-    return () => controller.abort();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [key]);
-  return names;
-}
-
-export function FaceNameChips({ names }) {
-  if (!names?.length) return null;
-  return <span className="incident-face-names" aria-label="People seen">
-    {names.map((name) => <span key={name} className="incident-face-name"><UserCheck size={12} />{name}</span>)}
-  </span>;
 }
 
 async function fetchFacesForIncident(incidentId, signal) {

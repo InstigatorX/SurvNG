@@ -92,15 +92,6 @@
     min-height: 44px;
   }
 
-  .incidents-page-zone .event-count.incident-source-dot {
-    width: 44px;
-    min-width: 44px;
-    height: 44px;
-    min-height: 44px;
-    padding: 0;
-    background: transparent;
-  }
-
   .faces-page {
     grid-template-columns: minmax(0, 1fr);
     grid-template-rows: auto minmax(0, 1fr);
@@ -196,7 +187,6 @@
   .incident-semantic-search button,
   .incident-filter-selects select,
   .density-control button,
-  .incident-workspace-view-toggle button,
   .faces-filter-group button,
   .faces-toolbar select,
   .settings-section-tree .tree-list button {

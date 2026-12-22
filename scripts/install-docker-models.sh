@@ -77,8 +77,7 @@ Options:
   --skip-detector      Skip YOLO26 OpenVINO export
   --skip-depth         Skip YOLO26-depth OpenVINO export
   --skip-semantic      Skip MobileCLIP2-B Smart Search export
-  --skip-face, --skip-reid, --skip-person-reid, --skip-vehicle-reid
-                       Accepted and ignored: these models are not installed here
+  --skip-face          Accepted and ignored: face models are not installed here
   --speech             Also install speech models (opt-in): Silero VAD plus
                        Whisper English (base.en for CPU; small.en and base.en
                        for GPU). Never enables speech listening in config.json.
@@ -186,9 +185,7 @@ run_installer_container() {
     -e "SURVNG_INSTALLER_REF=${SEMANTIC_EXPORTER_REF}"
   )
 
-  # An installer image older than this script still downloads ReID models
-  # unless told not to; a current one ignores the flag.
-  local -a inner=(--native --device "$DEVICE" --yolo "$YOLO_NAME" --skip-reid)
+  local -a inner=(--native --device "$DEVICE" --yolo "$YOLO_NAME")
   [[ -n "$CACHE_DIR" ]] && inner+=(--cache-dir /cache)
   [[ "$FORCE" -eq 1 ]] && inner+=(--force)
   [[ "$ENABLE" -eq 0 ]] && inner+=(--no-enable)
@@ -797,7 +794,7 @@ while [[ $# -gt 0 ]]; do
     --skip-depth) DO_DEPTH=0; shift ;;
     --skip-semantic) DO_SEMANTIC=0; shift ;;
     # Kept for existing scripts; nothing to skip.
-    --skip-face|--skip-reid|--skip-person-reid|--skip-vehicle-reid) shift ;;
+    --skip-face) shift ;;
     --speech) DO_SPEECH=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *)

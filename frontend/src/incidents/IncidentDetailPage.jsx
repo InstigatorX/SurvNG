@@ -395,7 +395,7 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
   const [reviewError, setReviewError] = useState("");
   const [selectedFrame, setSelectedFrame] = useState(null);
   const zone = timeZone || Intl.DateTimeFormat().resolvedOptions().timeZone;
-  // Replay analysis, zones and related incidents, from the old incident viewer.
+  // Replay analysis, zones and related incidents.
   const [appConfig, setAppConfig] = useState(null);
   const [analysisMode, setAnalysisMode] = useState("clean");
   const [depthLayer, setDepthLayer] = useState("both");

@@ -22,6 +22,10 @@
     `/api/events/{id}/appearance-matches`, `/api/appearance-index/*`,
     `/api/object-tracking/catalog`, and the MQTT topic
     `survng/camera/{id}/object_tracking`.
+  - `scripts/install-docker-models.sh` no longer accepts `--skip-reid`,
+    `--skip-person-reid` or `--skip-vehicle-reid`: a script that still passes
+    one stops with `Unknown option`. An installer image from 3.0 still
+    downloads the ReID models, which this version does not use.
   - **Stored appearance signatures are deleted at the first start and cannot
     be recovered.** Tracks saved with older incidents stay in the database but
     are not shown. Recognized faces and object classifiers are not affected.
@@ -38,6 +42,9 @@
 - **Open pages follow every saved correction and class tag.** When reading the
   incident back failed, the change was reported as not saved, open pages did
   not update and saving again was refused.
+- **Admin → Health shows object activity again.** Activity attribution,
+  context prevented and object admission always read zero, because the server
+  did not send the counters.
 - **Long incidents take less database space.** Each new activity decision
   linked every earlier sample of its incident, so links grew fourfold whenever
   an incident doubled in length. It now links its own samples and the first

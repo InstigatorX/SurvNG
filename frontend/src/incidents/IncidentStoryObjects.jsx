@@ -10,7 +10,7 @@ import {
   objectSummary, observationSnapshotUrl,
 } from "../incidentStory.mjs";
 import { SlidingPanel } from "./IncidentSections.jsx";
-import { VisualSimilarIncidents } from "./IncidentCard.jsx";
+import { VisualSimilarIncidents } from "./VisualSimilarIncidents.jsx";
 
 function ObjectThumb({ object }) {
   const observation = objectBestObservation(object);
@@ -123,7 +123,7 @@ export function PathPanel({ object, cameraName, timeZone, activeCameraId, canCor
         {step.note ? <p className="story-step-note">{step.note}</p> : null}
       </li>)}
     </ol> : null}
-    {similar ? <VisualSimilarIncidents active anchorEventId={Number(object.source_event_id)} objectIndex={object.object_index} objectLabel={object.label}
+    {similar ? <VisualSimilarIncidents anchorEventId={Number(object.source_event_id)} objectIndex={object.object_index} objectLabel={object.label}
       anchorAt={object.first_seen_at || objectBestObservation(object)?.captured_at || null}
       cameraNameById={{ get: cameraName }} timeZone={timeZone}
       onSelect={(row) => onOpenEvent?.(row?.id ?? row?.event_id)} onClear={() => setSimilar(false)} /> : null}

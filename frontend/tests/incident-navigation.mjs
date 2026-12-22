@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { incidentClassOptions, pruneIncidentClassFilter } from "../src/incidentNavigation.mjs";
-import { PICTURE_ZOOM_RESET, clampPictureZoom, pinchPictureZoom, zoomPictureAt, zoomPictureBy, adjacentIncident, createIncidentPageCache, incidentArrowNavigationAllowed, incidentDetectionFrameSize, incidentDetailQuery, incidentEvidenceFrames, incidentGalleryFrames, incidentEvidenceTimeline, incidentImageRenderRect, incidentIndexForEvent, incidentMosaicEvents, incidentMosaicPage, incidentObjectFocusAspect, incidentObjectFocusCropRect, incidentObjectFocusMaxScale, incidentObjectFocusStyle, incidentObjectIconName, incidentOpenedFromHref, incidentProgressiveImageWidth, incidentReturnPath, incidentThumbnailPageSize, incidentZoomLayout, incidentsNewestFirst, incidentTriggerLabel, linkedIncidentEventFilter, normalizeIncidentThumbnailObjectFocus, normalizeIncidentThumbnailObjectFocusZoom, retainFocusedIncident, showIncidentCardAnnotations } from "../src/incidentNavigation.mjs";
+import { PICTURE_ZOOM_RESET, clampPictureZoom, pinchPictureZoom, zoomPictureAt, zoomPictureBy, adjacentIncident, createIncidentPageCache, incidentArrowNavigationAllowed, incidentDetectionFrameSize, incidentDetailQuery, incidentEvidenceFrames, incidentGalleryFrames, incidentImageRenderRect, incidentIndexForEvent, incidentObjectFocusCropRect, incidentObjectFocusMaxScale, incidentObjectFocusStyle, incidentObjectIconName, incidentOpenedFromHref, incidentProgressiveImageWidth, incidentReturnPath, incidentThumbnailPageSize, incidentZoomLayout, incidentsNewestFirst, incidentTriggerLabel, linkedIncidentEventFilter, normalizeIncidentThumbnailObjectFocus, normalizeIncidentThumbnailObjectFocusZoom, retainFocusedIncident } from "../src/incidentNavigation.mjs";
 
 const incidents = [
   { id: 100, events: [{ id: 101 }, { id: 102 }] },
@@ -50,17 +50,6 @@ assert.equal(linkedIncidentEventFilter({ object_event_count: 1 }), "object");
 assert.equal(linkedIncidentEventFilter({ has_objects: true }), "object");
 assert.equal(linkedIncidentEventFilter({ kind: "unknown" }), "motion");
 
-const mosaicEvents = incidentMosaicEvents({ events: [
-  { id: 3, created_at: "2026-08-08T12:00:03Z" },
-  { id: 1, created_at: "2026-08-08T12:00:01Z" },
-  { id: 2, created_at: "2026-08-08T12:00:02Z" },
-  { id: 4, created_at: "invalid" },
-] });
-assert.deepEqual(mosaicEvents.map((event) => event.id), [1, 2, 3, 4]);
-assert.deepEqual(incidentMosaicEvents({}), []);
-assert.deepEqual(incidentMosaicPage(mosaicEvents, 0, 2), { items: mosaicEvents.slice(0, 2), page: 0, pageCount: 2 });
-assert.deepEqual(incidentMosaicPage(mosaicEvents, 99, 2), { items: mosaicEvents.slice(2), page: 1, pageCount: 2 });
-assert.deepEqual(incidentMosaicPage([], 0), { items: [], page: 0, pageCount: 1 });
 const evidenceFrames = incidentEvidenceFrames({
   id: 10,
   created_at: "2026-08-08T12:00:00Z",
@@ -83,46 +72,6 @@ assert.equal(incidentEvidenceFrames({
 })[1].label, "Detected car");
 assert.deepEqual(incidentEvidenceFrames({}), []);
 
-const evidenceTimeline = incidentEvidenceTimeline({
-  id: 99,
-  created_epoch: 1,
-  start_epoch: 1000,
-  last_epoch: 1038,
-  events: [
-    { id: 2, created_epoch: 1010 },
-    { id: 1, created_epoch: 1000 },
-    { id: 3, created_epoch: 1030 },
-  ],
-  motion_observations: [
-    { id: 9, created_epoch: 1020, reason: "event_state_active" },
-    { id: 10, created_at: "bad" },
-    { id: 11, created_epoch: 1038 },
-  ],
-});
-assert.deepEqual(evidenceTimeline.frames.map((frame) => frame.event.id), [1, 2, 3]);
-assert.equal(evidenceTimeline.startEpoch, 1000);
-assert.equal(evidenceTimeline.endEpoch, 1038);
-assert.equal(evidenceTimeline.durationSeconds, 38);
-assert.equal(evidenceTimeline.frames[0].position, 0);
-assert.ok(Math.abs(evidenceTimeline.frames[1].position - (10 / 38)) < 1e-9);
-assert.ok(Math.abs(evidenceTimeline.frames[2].position - (30 / 38)) < 1e-9);
-assert.deepEqual(evidenceTimeline.motionMarks.map((mark) => mark.label), ["Continued motion", "Continued motion"]);
-assert.ok(Math.abs(evidenceTimeline.motionMarks[0].position - (20 / 38)) < 1e-9);
-assert.equal(evidenceTimeline.motionMarks[1].position, 1);
-assert.deepEqual(incidentEvidenceTimeline({}), { frames: [], motionMarks: [], startEpoch: 0, endEpoch: 0, durationSeconds: 0 });
-assert.deepEqual(incidentEvidenceTimeline(null), { frames: [], motionMarks: [], startEpoch: 0, endEpoch: 0, durationSeconds: 0 });
-const singleEvidenceFrame = incidentEvidenceTimeline({ id: 5, created_epoch: 50 });
-assert.equal(singleEvidenceFrame.frames.length, 1);
-assert.equal(singleEvidenceFrame.frames[0].position, 0.5);
-assert.equal(singleEvidenceFrame.durationSeconds, 0);
-const undatedEvidenceFrame = incidentEvidenceTimeline({
-  events: [{ id: 1, created_epoch: 10 }, { id: 2 }],
-});
-assert.equal(undatedEvidenceFrame.frames[1].position, 1);
-
-assert.equal(showIncidentCardAnnotations(false, true), true);
-assert.equal(showIncidentCardAnnotations(false, false), false);
-assert.equal(showIncidentCardAnnotations(true, true), false);
 assert.equal(normalizeIncidentThumbnailObjectFocus("AUTO"), "auto");
 assert.equal(normalizeIncidentThumbnailObjectFocus("button"), "button");
 assert.equal(normalizeIncidentThumbnailObjectFocus("nope"), "off");
@@ -131,9 +80,6 @@ assert.equal(normalizeIncidentThumbnailObjectFocusZoom(2.5), 2.5);
 assert.equal(normalizeIncidentThumbnailObjectFocusZoom(0.5), 0.5);
 assert.equal(normalizeIncidentThumbnailObjectFocusZoom(0.2), 0.25);
 assert.equal(normalizeIncidentThumbnailObjectFocusZoom(9), 5.5);
-assert.deepEqual(incidentObjectFocusAspect(null, true), { width: 16, height: 9 });
-assert.equal(incidentObjectFocusAspect(null, false), null);
-assert.deepEqual(incidentObjectFocusAspect({ width: 16, height: 10 }, true), { width: 16, height: 10 });
 {
   const contain = incidentImageRenderRect({ width: 674, height: 456 }, { width: 2251, height: 1266 }, "contain");
   assert.ok(contain);
@@ -302,32 +248,19 @@ const galleryIncident = { id: "incident-gallery", events: [{ id: 10, created_epo
     objects: [{ label: "cat", confidence: .52, confidence_eligible: false }] })) };
 const galleryFrames = incidentGalleryFrames(galleryIncident);
 assert.equal(galleryFrames.length, 2);
-assert.equal(incidentEvidenceTimeline(galleryIncident).frames.length, 3);
 assert.equal(galleryFrames[0].event.id, 10, "media keeps its real event identity");
 assert.notEqual(galleryFrames[0].event.evidence_image_id, galleryFrames[1].event.evidence_image_id);
 assert.equal(galleryFrames[0].event.objects[0].confidence, .52);
 assert.deepEqual(incidentGalleryFrames({}), []);
 assert.equal(incidentGalleryFrames({ ...galleryIncident, evidence_images: [...galleryIncident.evidence_images, galleryIncident.evidence_images[0]] }).length, 2);
 
-// A cover frame is captured seconds away from the trigger. The strip must
-// order and label it by its capture time, not by created_at.
-import { eventCoverEpoch, eventCoverTime } from "../src/incidentNavigation.mjs";
+// A cover frame is captured seconds away from the trigger. It is
+// placed by its capture time, not by created_at.
+import { eventCoverEpoch } from "../src/incidentNavigation.mjs";
 const lateCover = { id: 20, created_at: "2026-11-11T01:21:50Z", snapshot_captured_at: "2026-11-11T01:21:58.380Z" };
 assert.equal(eventCoverEpoch(lateCover), Date.parse("2026-11-11T01:21:58.380Z") / 1000);
-assert.equal(eventCoverTime(lateCover), "2026-11-11T01:21:58.380Z");
 assert.equal(eventCoverEpoch({ created_epoch: 77 }), 77, "trigger time remains the fallback");
 assert.equal(eventCoverEpoch({ created_epoch: 77, snapshot_captured_at: "bad" }), 77);
-assert.equal(eventCoverTime({ created_at: "2026-11-11T01:21:50Z" }), "2026-11-11T01:21:50Z");
-assert.equal(eventCoverTime({}, "fallback"), "fallback");
-const coverTimeline = incidentEvidenceTimeline({ id: "incident-cover", events: [
-  lateCover,
-  // Triggered later, but its cover was captured before the first event's.
-  { id: 21, created_at: "2026-11-11T01:21:57Z", snapshot_captured_at: "2026-11-11T01:21:56.500Z" },
-  { id: 22, created_at: "2026-11-11T01:21:59Z" },
-] });
-assert.deepEqual(coverTimeline.frames.map((frame) => frame.event.id), [21, 20, 22]);
-assert.equal(coverTimeline.frames[1].epoch, Date.parse("2026-11-11T01:21:58.380Z") / 1000);
-assert.equal(coverTimeline.frames[2].epoch, Date.parse("2026-11-11T01:21:59Z") / 1000);
 const coverFrames = incidentEvidenceFrames({
   ...lateCover,
   objects: [{ label: "car", confidence: 0.9, temporal_sample_offset_seconds: 4 }],
@@ -342,7 +275,7 @@ const gallery = incidentGalleryFrames({
     objects: [],
   }],
 });
-assert.equal(eventCoverTime(gallery[0].event), "2026-11-11T01:22:10Z");
+assert.equal(gallery[0].event.snapshot_captured_at, "2026-11-11T01:22:10Z");
 console.log("incident cover time tests passed");
 
 // Picture zoom on the incident page: bounded scale, anchored at the pointer, never panned off the picture.

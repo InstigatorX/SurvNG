@@ -30,7 +30,7 @@ import {
   X,
 } from "lucide-react";
 import { liveActivityEventId, liveActivityIncidentHref } from "../liveWorkspace.mjs";
-import { adjacentIncident, incidentArrowNavigationAllowed, incidentDetectionFrameSize, incidentImageRenderRect, incidentObjectFocusAspect, incidentObjectFocusCropRect, incidentObjectFocusMaxScale, incidentObjectFocusStyle, incidentObjectIconName, incidentProgressiveImageWidth, incidentZoomLayout, incidentTriggerLabel, normalizeIncidentThumbnailObjectFocus, normalizeIncidentThumbnailObjectFocusZoom } from "../incidentNavigation.mjs";
+import { adjacentIncident, incidentArrowNavigationAllowed, incidentDetectionFrameSize, incidentImageRenderRect, incidentObjectFocusCropRect, incidentObjectFocusMaxScale, incidentObjectFocusStyle, incidentObjectIconName, incidentProgressiveImageWidth, incidentZoomLayout, incidentTriggerLabel, normalizeIncidentThumbnailObjectFocus, normalizeIncidentThumbnailObjectFocusZoom } from "../incidentNavigation.mjs";
 import { appUrl, fetch } from "./api.js";
 import { formatDateTime, formatHudDateTime, formatTimeOnly } from "./format.js";
 import { useStoredState, useModalFocus } from "./hooks.js";
@@ -114,20 +114,12 @@ export function IncidentObjectBadges({ labels, incident = null }) {
   </>;
 }
 
-export function IncidentSourceDot({ trigger, className = "", onClick = null, ariaLabel = "", title = "" }) {
+export function IncidentSourceDot({ trigger, className = "", onClick, ariaLabel = "", title = "" }) {
   const normalized = String(trigger || "Camera").toUpperCase();
   const source = normalized === "EMA" ? "EMA" : normalized === "SPEECH" ? "Speech" : normalized === "DOORBELL" ? "Doorbell" : "Camera";
   const classes = `incident-source-dot source-${source.toLowerCase()} ${className}`.trim();
   const label = ariaLabel || `${source} trigger`;
-  if (onClick) {
-    return <button type="button" className={classes} onClick={onClick} aria-label={label} title={title || label}><span className="sr-only">{source}</span></button>;
-  }
-  return <span className={classes} role="img" aria-label={label} title={title || label} />;
-}
-
-export function hasDetectedObjects(event) {
-  if (typeof event.has_objects === "boolean") return event.has_objects;
-  return eventObjects(event).some((object) => object.label) || incidentLabels(event).length > 0;
+  return <button type="button" className={classes} onClick={onClick} aria-label={label} title={title || label}><span className="sr-only">{source}</span></button>;
 }
 
 export function incidentZones(incident) {
@@ -172,24 +164,26 @@ export function drawableZones(zones) {
   return (Array.isArray(zones) ? zones : []).filter((zone) => zone?.enabled !== false && (zone.points || []).length >= 3);
 }
 
-// A camera's zones over a picture. Zone points are fractions of the image,
-// which is drawn at ``image`` (x, y, width, height) inside a frame of
-// ``frameWidth`` by ``frameHeight``.
-export function ZoneLayer({ zones, frameWidth, frameHeight, image = { x: 0, y: 0, width: frameWidth, height: frameHeight } }) {
+// A camera's zones over a picture of ``frameWidth`` by ``frameHeight``. Zone
+// points are fractions of the picture.
+export function ZoneLayer({ zones, frameWidth, frameHeight }) {
   return <svg className="snapshot-zone-layer" viewBox={`0 0 ${frameWidth} ${frameHeight}`} preserveAspectRatio="none" aria-hidden="true">
     {drawableZones(zones).map((zone) => {
-      const points = zone.points.map((point) => `${image.x + Number(point.x) * image.width},${image.y + Number(point.y) * image.height}`).join(" ");
+      const points = zone.points.map((point) => `${Number(point.x) * frameWidth},${Number(point.y) * frameHeight}`).join(" ");
       const color = zone.color || (zone.behavior === "ignore" ? "#f59e0b" : "#22c55e");
       const anchor = zone.points[0];
       return <g key={zone.name}>
         <polygon points={points} fill={`${color}33`} stroke={color} strokeWidth="2" vectorEffect="non-scaling-stroke" />
-        <text x={image.x + Number(anchor.x) * image.width} y={image.y + Number(anchor.y) * image.height} fill="#fff" fontSize="12" fontWeight="700">{zone.name}</text>
+        <text x={Number(anchor.x) * frameWidth} y={Number(anchor.y) * frameHeight} fill="#fff" fontSize="12" fontWeight="700">{zone.name}</text>
       </g>;
     })}
   </svg>;
 }
 
-export function SnapshotImage({ event, alt, iconSize = 24, className = "", layerStyle = null, zoom = null, allowObjectFocus = true, objectFocusMode = null, objectFocusZoom = 1, objectFocusAspect = { width: 16, height: 9 }, objectFocusControls = true, showAnnotations = true, thumbnail = false, thumbnailWidth = null, progressive = false, fullResolution = false, highQualityZoom = false, zones = null, zonesVisible = false, selectedObjectIndex = null, onSelectObject = null, onRequestFullResolution, onImageSize, children }) {
+// Shape of a crop around the detected objects.
+const OBJECT_FOCUS_ASPECT = { width: 16, height: 9 };
+
+export function SnapshotImage({ event, alt, iconSize = 24, className = "", zoom = null, allowObjectFocus = true, objectFocusMode = null, objectFocusZoom = 1, objectFocusControls = true, showAnnotations = true, thumbnail = false, thumbnailWidth = null, progressive = false, fullResolution = false, highQualityZoom = false, onRequestFullResolution, onImageSize }) {
   const boxes = objectBoxes(event);
   const coordinateSize = incidentDetectionFrameSize(event);
   const progressiveImageKey = `${event?.representative_event_id || event?.id || "none"}:${event?.snapshot_path || "none"}:${event?.snapshot_url || "stored"}`;
@@ -202,7 +196,6 @@ export function SnapshotImage({ event, alt, iconSize = 24, className = "", layer
   const [loadedImageKey, setLoadedImageKey] = useState("");
   const [frameSize, setFrameSize] = useState(null);
   const [objectFocused, setObjectFocused] = useState(focusMode === "auto");
-  const zoneShapes = drawableZones(zones);
   const [progressiveState, setProgressiveState] = useState({ key: "", base: false, intermediate: false, full: false });
   const progressiveReady = progressiveState.key === progressiveImageKey ? progressiveState : { base: false, intermediate: false, full: false };
   const devicePixelRatio = Math.max(1, Math.min(4, Number(window.devicePixelRatio) || 1));
@@ -237,13 +230,12 @@ export function SnapshotImage({ event, alt, iconSize = 24, className = "", layer
   const focusThumbnailWidth = thumbnailWidth
     || Math.max(320, Math.min(1280, Math.ceil((frameSize?.width || 160) * (phoneThumbnail ? Math.min(2, devicePixelRatio) : devicePixelRatio))));
   const focusThumbnailQuality = phoneThumbnail ? 82 : 90;
-  const focusAspect = incidentObjectFocusAspect(objectFocusAspect, useServerObjectCrop);
   const thumbnailSrc = useServerObjectCrop
     ? eventThumbnailUrl(event, focusThumbnailWidth, focusThumbnailQuality, {
       objectFocus: true,
       zoom: focusZoom,
-      aspectWidth: focusAspect?.width,
-      aspectHeight: focusAspect?.height,
+      aspectWidth: OBJECT_FOCUS_ASPECT.width,
+      aspectHeight: OBJECT_FOCUS_ASPECT.height,
       // Saved scene images have no event-side crop; name the boxes' extent.
       focusBox: boxes.length ? {
         x1: Math.min(...boxes.map((box) => box.x1)),
@@ -253,7 +245,7 @@ export function SnapshotImage({ event, alt, iconSize = 24, className = "", layer
       } : null,
     })
     : eventThumbnailUrl(event, thumbnailWidth || undefined);
-  const focusImageKey = `${progressiveImageKey}:object-focus:${focusThumbnailWidth}:${focusZoom}:${focusAspect?.width || 0}x${focusAspect?.height || 0}`;
+  const focusImageKey = `${progressiveImageKey}:object-focus:${focusThumbnailWidth}:${focusZoom}`;
   const imageReady = loadedImageKey === progressiveImageKey
     || (useServerObjectCrop && loadedImageKey === focusImageKey);
   const focusCrop = useMemo(() => {
@@ -265,10 +257,10 @@ export function SnapshotImage({ event, alt, iconSize = 24, className = "", layer
       sourceHeight,
       boxes,
       focusZoom,
-      focusAspect?.width,
-      focusAspect?.height,
+      OBJECT_FOCUS_ASPECT.width,
+      OBJECT_FOCUS_ASPECT.height,
     );
-  }, [coordinateSize?.height, coordinateSize?.width, boxes, focusAspect?.height, focusAspect?.width, focusZoom, imageSize?.height, imageSize?.width, useServerObjectCrop]);
+  }, [coordinateSize?.height, coordinateSize?.width, boxes, focusZoom, imageSize?.height, imageSize?.width, useServerObjectCrop]);
 
   useLayoutEffect(() => {
     setObjectFocused(preferFocused && boxes.length > 0);
@@ -365,7 +357,7 @@ export function SnapshotImage({ event, alt, iconSize = 24, className = "", layer
     width: `${zoomLayout.width}px`,
     height: `${zoomLayout.height}px`,
   } : null;
-  const activeLayerStyle = objectFocused && focusStyle ? focusStyle : zoomLayerStyle || layerStyle;
+  const activeLayerStyle = objectFocused && focusStyle ? focusStyle : zoomLayerStyle;
   const aspect = !useServerObjectCrop && imageSize ? `${imageSize.width} / ${imageSize.height}` : undefined;
   const prefersHighQualityRaster = highQualityZoom || (objectFocused && !useServerObjectCrop);
   const isTransforming = Boolean(activeLayerStyle?.transform);
@@ -411,39 +403,15 @@ export function SnapshotImage({ event, alt, iconSize = 24, className = "", layer
           ) : <RetryingImage key={thumbnail && useServerObjectCrop ? focusImageKey : progressiveImageKey} className={thumbnail ? "snapshot-thumbnail-image" : "snapshot-original-image"} src={thumbnail ? thumbnailSrc : eventSnapshotUrl(event)} alt={alt} loading={thumbnail ? "lazy" : undefined} decoding="async" onLoad={(loadEvent) => onImageLoad(loadEvent, thumbnail && useServerObjectCrop ? focusImageKey : progressiveImageKey)} />
         ) : <div className="empty-thumb"><Camera size={iconSize} /></div>}
         {imageReady && showAnnotations && renderedBoxes.length ? (
-          <div className={`object-box-layer${onSelectObject ? " interactive" : ""}`} aria-hidden={onSelectObject ? undefined : "true"}>
+          <div className="object-box-layer" aria-hidden="true">
             <svg className="object-mask-layer" viewBox={`0 0 ${frameSize.width} ${frameSize.height}`} preserveAspectRatio="none">
               {renderedBoxes.filter((box) => box.maskPoints).map((box, index) => (
                 <polygon key={`mask-${box.label}-${index}`} points={box.maskPoints} />
               ))}
             </svg>
             {renderedBoxes.map((box, index) => {
-              const selected = selectedObjectIndex != null && selectedObjectIndex !== ""
-                && Number(selectedObjectIndex) === Number(box.objectIndex);
               const distanceLabel = Number.isFinite(box.depthMeters) ? ` ~${box.depthMeters.toFixed(1)}m` : "";
               const label = `${box.label}${box.confidence ? ` ${(box.confidence * 100).toFixed(0)}%` : ""}${distanceLabel}`;
-              if (onSelectObject) {
-                return (
-                  <button
-                    type="button"
-                    className={`object-box selectable${selected ? " selected" : ""}${box.uncertain ? " uncertain" : ""}`}
-                    key={`${box.label}-${box.objectIndex}-${box.x1}-${box.y1}`}
-                    style={{ left: `${box.left}px`, top: `${box.top}px`, width: `${box.width}px`, height: `${box.height}px` }}
-                    onClick={(clickEvent) => {
-                      clickEvent.stopPropagation();
-                      onSelectObject({
-                        objectIndex: box.objectIndex,
-                        label: box.label,
-                      });
-                    }}
-                    aria-pressed={selected}
-                    title={`Find similar: ${box.label}`}
-                    aria-label={`Find similar incidents for ${box.label}`}
-                  >
-                    <strong>{label}</strong>
-                  </button>
-                );
-              }
               return (
                 <span
                   className={`object-box${box.uncertain ? " uncertain" : ""}`}
@@ -455,9 +423,6 @@ export function SnapshotImage({ event, alt, iconSize = 24, className = "", layer
               );
             })}
           </div>
-        ) : null}
-        {imageReady && zonesVisible && renderedImage && renderingFrameSize && zoneShapes.length ? (
-          <ZoneLayer zones={zoneShapes} frameWidth={renderingFrameSize.width} frameHeight={renderingFrameSize.height} image={renderedImage} />
         ) : null}
       </div>
       {showFocusButton ? (
@@ -475,7 +440,6 @@ export function SnapshotImage({ event, alt, iconSize = 24, className = "", layer
           <Crop size={14} />
         </button>
       ) : null}
-      {children}
     </div>
   );
 }

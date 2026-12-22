@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { incidentEpisodeClips, incidentEpisodeMediaUrl, incidentSceneObjects, observationBoxStyle, observationImageDescription, observedObjectSummaries, sceneActivityText, sceneCoverageText, sceneEstablishmentText, sceneNotificationSummary, sceneObjectDetection, sceneObjectLabel, canonicalIncidentHref } from "../src/incidentScene.mjs";
+import { incidentEpisodeClips, incidentEpisodeMediaUrl, incidentSceneObjects, observationBoxStyle, observationImageDescription, sceneActivityText, sceneCoverageText, sceneEstablishmentText, sceneNotificationSummary, sceneObjectDetection, sceneObjectLabel, canonicalIncidentHref } from "../src/incidentScene.mjs";
 import { incidentDetailQuery } from "../src/incidentNavigation.mjs";
 
 const canonical = [{ id: "person-1", label: "person", certainty: "supported", observations: [] }];
@@ -10,14 +10,6 @@ assert.equal(sceneObjectDetection({ confidence: 0, observations: [{}] }).confide
 assert.equal(sceneObjectDetection({ confidence: 0, observations: [{ confidence: 0 }] }).confidence, 0);
 assert.deepEqual(sceneObjectDetection({ label: "robot_lawnmower", confidence: 0.433 }), { label: "robot lawnmower", confidence: 0.433 });
 assert.deepEqual(sceneObjectDetection({ label: "person", observations: [{ confidence: 0.2 }, { confidence: 0.75 }] }), { label: "person", confidence: 0.75 });
-assert.deepEqual(observedObjectSummaries([
-  { label: "person", observations: [{ confidence: 0.76 }, { confidence: 0.49 }] },
-  { label: "person", confidence: 0.81 },
-  { label: "car", observations: [{ confidence: 0.32 }, { confidence: 0.54 }, { confidence: 0.43 }, { confidence: 0.70 }] },
-]), [
-  { label: "person", confidence: 0.76 },
-  { label: "car", confidence: 0.485 },
-]);
 assert.equal(sceneObjectLabel({ label: "person", certainty: "possible" }), "Possible person");
 assert.equal(sceneObjectLabel({ label: "person", certainty: "supported", continuity_uncertain: true }), "person");
 assert.equal(sceneEstablishmentText(undefined), null);

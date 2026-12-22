@@ -108,8 +108,6 @@
 .people-visits li small { color: var(--muted); font-size: var(--text-xs); }
 
 /* Faces on incidents */
-.incident-face-names { display: inline-flex; gap: 0.25rem; flex-wrap: wrap; }
-.incident-face-name { display: inline-flex; gap: 0.2rem; align-items: center; padding: 0.05rem 0.4rem; border-radius: 999px; background: rgba(46, 125, 50, 0.85); color: #fff; font-size: 0.75rem; }
 .incident-people ul { list-style: none; margin: 0; padding: 0; }
 .incident-people li + li { border-top: 1px solid var(--line); }
 .incident-person-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 6px; }
