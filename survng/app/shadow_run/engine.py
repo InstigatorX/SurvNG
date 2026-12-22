@@ -58,6 +58,9 @@ class KindLook:
     best_free: float = 0.0  # qualifying and not touching an established spot
     best_any: float = 0.0  # qualifying, touching allowed (never masked)
     best_score: float = 0.0  # picture score: confidence x capped area x sharpness
+    # The same over normal-pass (full-frame) boxes only: a picture ranks a
+    # normal-pass sighting of a kind above a crop-pass one.
+    best_score_full: float = 0.0
     # The same, leaving out boxes at a place that has never had a strong
     # detection: the weak opening rules use these.
     best_free_open: float = 0.0
@@ -569,12 +572,16 @@ class ShadowEngine:
                 "zone": item.zone,
                 "at_spot": bool(match.masked),
                 "light": look.light,
+                "found_by": item.found_by,
             })
             if match.masked or not item.reporting or item.confidence < s.floor_confidence:
                 continue
             kl = summary.kinds.setdefault(item.kind, KindLook())
             area = max(0.0, item.box[2] - item.box[0]) * max(0.0, item.box[3] - item.box[1])
-            kl.best_score = max(kl.best_score, item.confidence * min(area, s.picture_area_cap) * item.sharpness)
+            score = item.confidence * min(area, s.picture_area_cap) * item.sharpness
+            kl.best_score = max(kl.best_score, score)
+            if item.found_by != "crop":
+                kl.best_score_full = max(kl.best_score_full, score)
             kl.count += 1
             kl.boxes.append(item.box)
             if match.spot_id is not None:
@@ -596,6 +603,15 @@ class ShadowEngine:
                 kl.best_any_open = max(kl.best_any_open, item.confidence)
                 if not match.touching:
                     kl.best_free_open = max(kl.best_free_open, item.confidence)
+
+        for index in ignored:
+            # Stored with the picture for the overlay, never counted by anything.
+            det = look.detections[index]
+            summary.frame_dets.append({
+                "kind": s.kind_of(det.label), "confidence": round(det.confidence, 3),
+                "box": [round(v, 4) for v in det.box], "in_zone": bool(det.reporting), "zone": det.zone,
+                "at_spot": False, "light": look.light, "found_by": "crop", "ignored": "crop_unbacked",
+            })
 
         # Presence: strong on this look, or weak here within
         # presence_pair_window_s of a look where the same kind was strong.

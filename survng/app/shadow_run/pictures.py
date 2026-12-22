@@ -41,19 +41,23 @@ LAST = "last"
 AFTER = "after"
 
 
-def picture_rank(summary: Any) -> tuple[int, float]:
-    """(kind rank, score) of a look's best active (else present), non-spot subject; (0, 0) if none.
+def picture_rank(summary: Any) -> tuple[int, int, float]:
+    """(kind rank, normal pass, score) of a look's best active (else present), non-spot subject; zeros if none.
+
+    Within a kind, a subject the normal (full-frame) pass saw ranks above one
+    only the crop pass saw, whatever their scores.
 
     In a stretch only the kinds active on the look count, so a kind in view
     that is not moving (a detector error sitting still) never wins a picture.
     """
-    best = (0, 0.0)
+    best = (0, 0, 0.0)
     active = getattr(summary, "active", None)
     for kind in (active if active is not None else getattr(summary, "present", ())) or ():
         kl = summary.kinds.get(kind)
         if kl is None or not kl.boxes:
             continue
-        candidate = (KIND_RANK.get(kind, 0), float(kl.best_score))
+        full = float(getattr(kl, "best_score_full", kl.best_score))
+        candidate = (KIND_RANK.get(kind, 0), 1, full) if full > 0 else (KIND_RANK.get(kind, 0), 0, float(kl.best_score))
         if candidate > best:
             best = candidate
     return best
@@ -61,7 +65,7 @@ def picture_rank(summary: Any) -> tuple[int, float]:
 
 @dataclass
 class _Pick:
-    rank: tuple[int, float]
+    rank: tuple[int, int, float]
     summary: Any
     # The frame is kept with the pick: the engine drops frames from older
     # look summaries to bound memory, so a pick must not rely on them.
@@ -189,16 +193,16 @@ class StretchPictures:
         rank = picture_rank(summary)
         # A doorbell or Movement First may show nobody; any other First (a
         # follow-on's) waits for a look with a present subject.
-        if self.first_pending and (self.first_doorbell or self.movement or rank > (0, 0.0)):
+        if self.first_pending and (self.first_doorbell or self.movement or rank > (0, 0, 0.0)):
             self.first_pending = False
             self.have_first = True
             reason = "doorbell" if self.first_doorbell else ("movement" if self.movement else "confirmed")
             out.append(self._record(FIRST, FIRST, reason, summary))
         if self.movement:
-            pick = _Pick((1 if summary.motion else 0, summary.t), summary)
+            pick = _Pick((1 if summary.motion else 0, 0, summary.t), summary)
             for window in self.windows:
                 window.offer(pick)
-        elif rank > (0, 0.0):
+        elif rank > (0, 0, 0.0):
             pick = _Pick(rank, summary)
             for window in self.windows:
                 window.offer(pick)

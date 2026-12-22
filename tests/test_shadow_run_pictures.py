@@ -379,3 +379,46 @@ def test_gate_0814_the_cover_shows_the_car_not_the_still_treetop_box():
             assert any(d["kind"] == "vehicle" for d in picture["detections"]), picture["slot"]
     cover = cover_picture(kept, kinds=set(stretch["kinds"]))
     assert cover is not None and any(d["kind"] == "vehicle" for d in cover["detections"])
+
+
+def _passes(feed, camera, t, *dets):
+    """A look whose detections name their pass: (label, conf, box, zone, found_by)."""
+    detections = tuple(Detection(label, conf, box, zone, found_by=found_by) for label, conf, box, zone, found_by in dets)
+    seq = next(feed.seq)
+    return feed.engine.look(Look(camera=camera, t=t, seq=seq, detections=detections, crop=True,
+                                 width=1280, height=720, payload=f"frame-{seq}"))
+
+
+def test_pictures_rank_a_normal_pass_person_above_a_backed_crop_pass_one():
+    # Downstairs, 21-22 Dec: the incident was real, but the picture showed the
+    # zoomed pass's (higher-scoring) box, not the person.
+    feed = Feed()
+    t = T0
+    while t < T0 + 20:
+        _passes(feed, "down", t, ("person", 0.55, walk(PERSON, t), "Hall", "full"))
+        _passes(feed, "down", t + 0.5, ("person", 0.95, walk((0.1, 0.1, 0.4, 0.9), t), "Hall", "crop"))  # backed, bigger
+        t += 1
+    stretch = feed.engine.stretch_open("down")
+    chosen = [r for r in feed.final(stretch.id).values() if r["slot"] in ("middle", "last")]
+    assert chosen
+    assert all(d["found_by"] == "full" for r in chosen for d in r["detections"])
+
+
+def test_a_crop_only_person_after_the_car_is_stored_marked_and_never_a_picture_subject():
+    # Gate, 22 Dec 04:00: the cover showed a false person 18 s after the car had gone.
+    from survng.app.shadow_run.routes import cover_picture
+
+    feed = Feed()
+    t = T0
+    while t < T0 + 6:  # the car drives through (normal pass)
+        _passes(feed, "gate", t, ("car", 0.95, shifted(CAR, 0.06 * (t - T0)), "Driveway", "full"))
+        t += 1
+    while t < T0 + 40:  # gone; the zoomed pass sees a "person" in the hedge
+        _passes(feed, "gate", t, ("person", 0.9, shifted(PERSON, 0.1 * (int(t) % 3)), "Driveway", "crop"))
+        t += 1
+    pictures = list(feed.final().values())
+    marked = [d for r in pictures for d in r["detections"] if d["kind"] == "person"]
+    assert marked and all(d.get("ignored") == "crop_unbacked" for d in marked)
+    shown = [{**r, "id": i, "available": True} for i, r in enumerate(pictures)]
+    cover = cover_picture(shown)
+    assert {d["kind"] for d in cover["detections"] if not d.get("ignored")} == {"vehicle"}

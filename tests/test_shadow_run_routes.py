@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import asyncio
 import importlib.util
 import sys
@@ -217,6 +218,21 @@ def test_a_faint_person_never_outranks_a_clearly_seen_vehicle_for_the_cover():
                      "detections": [{"kind": "person", "confidence": 0.8, "box": [0.5, 0.3, 0.6, 0.8], "in_zone": True}]}
     assert cover_picture([weak_person, strong_vehicle])["id"] == 2
     assert cover_picture([weak_person, strong_vehicle, strong_person])["id"] == 3  # then person first
+
+
+def test_cover_a_normal_pass_person_beats_a_higher_confidence_crop_pass_one():
+    from survng.app.shadow_run.routes import cover_picture
+
+    crop = {"id": 1, "slot": "middle", "available": True,
+            "detections": [{"kind": "person", "confidence": 0.95, "box": [0.1, 0.1, 0.5, 0.9], "in_zone": True, "found_by": "crop"}]}
+    full = {"id": 2, "slot": "middle", "available": True,
+            "detections": [{"kind": "person", "confidence": 0.6, "box": [0.5, 0.3, 0.6, 0.8], "in_zone": True, "found_by": "full"}]}
+    unbacked = {"id": 3, "slot": "last", "available": True,
+                "detections": [{"kind": "person", "confidence": 0.99, "box": [0, 0, 0.5, 0.9], "in_zone": True,
+                                "found_by": "crop", "ignored": "crop_unbacked"}]}
+    assert cover_picture([crop, full])["id"] == 2
+    assert cover_picture([crop, unbacked])["id"] == 1  # an ignored one never wins
+    assert cover_picture([unbacked]) is None
 
 
 def test_gate_case_cover_shows_the_vehicle(tmp_path):
@@ -473,8 +489,9 @@ def test_activity_is_bounded(seeded, monkeypatch):
     assert len(body["looks"]) == 3 and body["truncated"] is True
 
 
-def _det(kind="person", confidence=0.6, out_of_zone=False, at_spot=False):
-    return {"kind": kind, "confidence": confidence, "out_of_zone": out_of_zone, "at_spot": at_spot}
+def _det(kind="person", confidence=0.6, out_of_zone=False, at_spot=False, crop_unbacked=False):
+    return {"kind": kind, "confidence": confidence, "out_of_zone": out_of_zone, "at_spot": at_spot,
+            "crop_unbacked": crop_unbacked}
 
 
 def _seen(*dets, refused=False, still=False):
@@ -490,10 +507,23 @@ def _seen(*dets, refused=False, still=False):
     ([{"t": 1}], [], [], [_seen(_det(confidence=0.3), refused=True)], "weak_refused"),
     ([], [], [{"t": 1}], [_seen(_det(at_spot=True), _det(confidence=0.1))], "at_spot"),
     ([{"t": 1}], [], [], [_seen(_det(), still=True), _seen(_det())], "still"),
+    ([{"t": 1}], [], [], [_seen(_det(crop_unbacked=True)), _seen(_det(at_spot=True), _det(crop_unbacked=True))], "zoomed_only"),
+    ([{"t": 1}], [], [], [_seen(_det(crop_unbacked=True)), _seen(_det())], "rules_not_met"),
     ([{"t": 1}], [], [], [_seen(_det(at_spot=True)), _seen(_det())], "rules_not_met"),
 ])
 def test_why_no_stretch_opened(triggers, gaps, sweeps, looks, code):
     assert explain_missed(triggers, gaps, sweeps, looks, ShadowSettings())["code"] == code
+
+
+def test_the_activity_route_flags_crop_detections_no_normal_pass_backed_up():
+    row = {"t": 1.0, "seq": 1, "outcome": "counted", "source": "live", "role": "", "crop": 1, "present_json": "{}",
+           "detections_json": json.dumps([{"label": "person", "confidence": 0.9, "box": [0, 0, 0.1, 0.3],
+                                           "found_by": "crop", "ignored": "crop_unbacked"},
+                                          {"label": "car", "confidence": 0.9, "box": [0.5, 0.5, 0.9, 0.9], "found_by": "full"}])}
+    look = shadow_routes._activity_look(row, ShadowSettings())
+    assert [d["crop_unbacked"] for d in look["detections"]] == [True, False]
+    reason = explain_missed([{"t": 1}], [], [], [{**look, "detections": look["detections"][:1]}], ShadowSettings())
+    assert reason["code"] == "zoomed_only" and reason["text"].startswith("Only the zoomed pass saw it")
 
 
 def test_cards_and_pairing_date_from_first_sight_and_keep_the_decision_time(tmp_path):
