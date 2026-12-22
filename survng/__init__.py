@@ -7,4 +7,4 @@ import os
 # Only openvino-telemetry 2026.5 and later read it (see requirements.txt).
 os.environ.setdefault("OPENVINO_TELEMETRY_OPTOUT", "1")
 
-__version__ = "3.0.0"
+__version__ = "3.1.0"

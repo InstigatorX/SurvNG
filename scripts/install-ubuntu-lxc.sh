@@ -6,7 +6,7 @@
 # here. Nothing else is expected to exist. Debian 12's default Python is too
 # old; Debian 13 and Ubuntu 24.04 supply Python 3.12 or newer.
 #
-#   curl -fsSL https://raw.githubusercontent.com/InstigatorX/SurvNG/v3.0/scripts/install-ubuntu-lxc.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/InstigatorX/SurvNG/v3.1/scripts/install-ubuntu-lxc.sh | bash
 #   bash scripts/install-ubuntu-lxc.sh --gpu --media-dir /srv/survng/media
 set -euo pipefail
 
@@ -16,7 +16,7 @@ SURVNG_TZ="${SURVNG_TZ:-America/New_York}"
 SURVNG_ROOT="${SURVNG_ROOT:-/opt/survng}"
 SURVNG_MEDIA_DIR="${SURVNG_MEDIA_DIR:-/srv/survng/media}"
 SURVNG_GIT_URL="${SURVNG_GIT_URL:-https://github.com/InstigatorX/SurvNG.git}"
-SURVNG_GIT_BRANCH="${SURVNG_GIT_BRANCH:-v3.0}"
+SURVNG_GIT_BRANCH="${SURVNG_GIT_BRANCH:-v3.1}"
 DEVICE="CPU"
 SKIP_MODELS=0
 SKIP_GO2RTC=0
@@ -41,7 +41,7 @@ Options:
   --root PATH        Checkout directory (default: /opt/survng)
   --media-dir PATH   Recording and snapshot storage (default: /srv/survng/media)
   --url URL          Git remote (default: https://github.com/InstigatorX/SurvNG.git)
-  --branch REF       Branch or tag to check out (default: v3.0)
+  --branch REF       Branch or tag to check out (default: v3.1)
   --gpu              Install models for an Intel GPU and require /dev/dri
   --skip-models      Boot with detection off
   --skip-go2rtc      Do not install the local go2rtc restreamer
