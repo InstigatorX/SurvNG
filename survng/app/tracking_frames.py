@@ -28,6 +28,11 @@ TRACKING_CATCHUP_SECONDS = 10.0
 TRACKING_CATCHUP_FRAME_WIDTH = 640
 # Bound for bridging an unfinalized main-segment tail from live history.
 TRACKING_OPEN_SEGMENT_BRIDGE_SECONDS = 12.0
+# Waits before reading a recording file again after a failed read.
+TRACKING_READ_RETRY_SECONDS = (0.25, 1.0)
+# A read that hung this long is not tried again. It would hold the tracking
+# slot, and stopping the session, for another full timeout.
+TRACKING_READ_RETRY_FAILED_WITHIN_SECONDS = 2.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -291,6 +296,29 @@ class CameraFrameTimeline:
                 _TimelineBoundary(rollover_at, "recorder_epoch_changed", "main")
             )
 
+    def _decode_segment(
+        self, path: Path, **options: Any,
+    ) -> Iterator[tuple[float, np.ndarray] | DecodedVideoFrame]:
+        """Decode one recording file, reading it again after a failure.
+
+        Storage can refuse one read of an intact file. Giving up at once
+        recorded that footage as missing and it was never analyzed.
+        """
+        last_epoch = float("-inf")
+        for delay in (*TRACKING_READ_RETRY_SECONDS, None):
+            waiting_since = time.monotonic()
+            try:
+                for sample in sampled_video_frames(path, **options):
+                    if sample[0] > last_epoch:
+                        last_epoch = sample[0]
+                        yield sample
+                    waiting_since = time.monotonic()
+                return
+            except RuntimeError:
+                hung = time.monotonic() - waiting_since >= TRACKING_READ_RETRY_FAILED_WITHIN_SECONDS
+                if delay is None or hung or self.stop_event.wait(delay):
+                    raise
+
     def read_recorded_frames(
         self,
         start_epoch: float,
@@ -372,7 +400,7 @@ class CameraFrameTimeline:
                 if not path.is_file():
                     continue
                 try:
-                    for sample in sampled_video_frames(
+                    for sample in self._decode_segment(
                         path,
                         start_epoch=sample_start,
                         sample_fps=sample_fps,
@@ -487,7 +515,7 @@ class CameraFrameTimeline:
                 if not path.is_file():
                     continue
                 try:
-                    for sample in sampled_video_frames(
+                    for sample in self._decode_segment(
                         path,
                         start_epoch=sample_start,
                         sample_fps=sample_fps,
