@@ -1204,8 +1204,9 @@ def create_incident_query_router(
                 incident = active.events.scene_incident(incident_id)
             except Exception as exc:
                 LOGGER.exception("could not read an incident after its object was tagged")
+                # Like a conflict, this asks the page to reload the incident.
                 raise HTTPException(
-                    status_code=503, detail="the class was saved, but the incident could not be read; reload it",
+                    status_code=409, detail="the class was saved, but the incident could not be read; reload it",
                 ) from exc
             finally:
                 # The tag is already saved, so open pages must follow it.
