@@ -33,6 +33,9 @@
   footage kept this way that is past its age or space limit.** Incidents keep
   their sightings and images. To keep more, raise the retention days
   before updating.
+- **Admin → Health shows object activity again.** Activity attribution,
+  context prevented and object admission always read zero, because the server
+  did not send the counters.
 - **Long incidents take less database space.** Each new activity decision
   linked every earlier sample of its incident, so links grew fourfold whenever
   an incident doubled in length. It now links its own samples and the first

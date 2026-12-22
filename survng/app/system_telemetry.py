@@ -681,6 +681,7 @@ class SystemTelemetryService:
     ) -> dict[str, Any]:
         camera_id = str(status.get("id") or "")
         motion = status.get("motion_qualification") or {}
+        incidents = status.get("incidents") or {}
         payload = {
             "id": camera_id,
             "name": status.get("name") or camera_id,
@@ -796,6 +797,11 @@ class SystemTelemetryService:
                 ),
                 "active_followup_episode_limited": int(
                     motion.get("active_followup_episode_limited") or 0
+                ),
+            },
+            "incidents": {
+                "object_activity_attribution": dict(
+                    incidents.get("object_activity_attribution") or {}
                 ),
             },
             "capture": dict(status.get("capture_stats") or {}),
