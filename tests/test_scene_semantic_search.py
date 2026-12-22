@@ -86,6 +86,72 @@ def test_ollama_indexes_scene_crops_together(tmp_path):
     assert encoder.batches == [6, 5]
 
 
+def test_missing_scene_image_keeps_healthy_crops_and_recovers_only_the_missing_one(tmp_path):
+    from survng.app.semantic_search import SemanticMediaUnavailable
+
+    store, event, service, encoder = _multi_object_service(tmp_path, "ollama")
+    observations = store.scene_search_observations(event_id=event["id"])
+    missing = observations[2]["id"]
+    with store._connect() as conn:
+        conn.execute("update scene_observations set snapshot_path='absent.png' where id=?", (missing,))
+    queued = service._revision_event(event)
+    queued["_semantic_revision"].historical = True
+    with pytest.raises(SemanticMediaUnavailable, match=missing) as failure:
+        service.index_event(queued)
+    assert encoder.batches == [6, 4]
+    assert not service.projection_current(queued)
+    assert service.index.indexed_observation_keys(event["id"], encoder.identity) == {
+        (row["id"], "frame.png") for row in observations if row["id"] != missing
+    }
+    with patch("survng.app.semantic_search.time.time", return_value=1000) as clock:
+        for _ in range(3):
+            service.index.record_media_failure(encoder.identity, event["id"], failure.value, event=queued)
+        (tmp_path / "absent.png").write_bytes((tmp_path / "frame.png").read_bytes())
+        clock.return_value += 900
+        service._retry_quarantined_media(store)
+    assert encoder.batches == [6, 4, 1]
+    assert service.projection_current(queued)
+    assert not service.index.has_media_failures(encoder.identity)
+
+
+def test_missing_image_cannot_inherit_a_skip_from_older_scene_media(tmp_path):
+    from survng.app.semantic_search import SemanticMediaUnavailable
+
+    store, event, service, encoder = _multi_object_service(tmp_path, "ollama")
+    first, second, *_ = store.scene_search_observations(event_id=event["id"])
+    with store._connect() as conn:
+        conn.execute("update scene_observations set snapshot_path='lost.png' where id=?", (first["id"],))
+    service.index.record_skipped_observations(
+        store.get(event["id"]), encoder.identity, {(first["id"], "lost.png")},
+    )
+    with store._connect() as conn:
+        conn.execute("update events set scene_media_revision=scene_media_revision+1 where id=?", (event["id"],))
+        conn.execute("update scene_observations set payload_json=json_set(payload_json, '$.box.x1', 95, "
+                     "'$.box.x2', 100) where id=?", (second["id"],))
+    current = store.get(event["id"])
+    with pytest.raises(SemanticMediaUnavailable):
+        service._index_scene_observations(current, historical=True)
+    assert service.index.skipped_observation_keys(event["id"], encoder.identity, current["scene_media_revision"]) == {
+        (second["id"], "frame.png")
+    }
+    assert service._scene_projection_missing(event["id"], encoder.identity, current)
+
+
+def test_live_scene_miss_enters_the_same_durable_retry_schedule(tmp_path):
+    store, event, service, encoder = _multi_object_service(tmp_path, "ollama")
+    observation = store.scene_search_observations(event_id=event["id"])[0]
+    with store._connect() as conn:
+        conn.execute("update scene_observations set snapshot_path='absent.png' where id=?", (observation["id"],))
+    with patch("survng.app.semantic_search.time.time", return_value=1000):
+        for _ in range(3):
+            assert service.queue_event(event)
+            service._queue.put_nowait((1, next(service._queue_sequence), None))
+            service._run()
+        assert service.index.media_retry_at(encoder.identity, store.get(event["id"])) == 1900
+        assert not service.queue_event(event)
+    assert encoder.batches == [6, 4]
+
+
 def test_siglip2_indexes_scene_crops_together(tmp_path):
     _store, event, service, encoder = _multi_object_service(tmp_path, "siglip2")
     assert service.index_event(event) == 11

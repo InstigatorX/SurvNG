@@ -60,6 +60,7 @@ MODEL_FINGERPRINT_CHUNK_SIZE = 1024 * 1024
 SEMANTIC_BACKFILL_RETRY_SECONDS = 5.0
 SEMANTIC_MEDIA_QUARANTINE_ATTEMPTS = 3
 SEMANTIC_MEDIA_QUARANTINE_RETRY_SECONDS = 15 * 60.0
+SEMANTIC_MEDIA_RETRY_MAX_SECONDS = 24 * 60 * 60.0
 OLLAMA_SEARCH_QUERY_PREFIX = "task: search result | query: "
 OLLAMA_JPEG_QUALITY = 90
 OLLAMA_MAX_IMAGE_EDGE = 768
@@ -2857,8 +2858,24 @@ class SemanticIndex:
         self, identity: SemanticModelIdentity, event_id: int, error: BaseException,
         *, event: dict[str, Any] | None = None,
     ) -> bool:
-        now = time.time()
+        key = _media_failure_key(event) if event is not None else ""
+        target = (int(event_id), identity.model_fingerprint, identity.preprocessing_fingerprint)
         with self._lock, self._connect() as connection:
+            connection.execute("begin immediate")
+            previous = connection.execute(
+                "select failure_count,evidence_key from semantic_media_failures where event_id=? "
+                "and model_fingerprint=? and preprocessing_fingerprint=?", target,
+            ).fetchone()
+            count = int(previous[0]) + 1 if previous else 1
+            if previous and previous[1] != key:
+                # A replacement gets the initial delay. Keep an existing
+                # quarantine eligible for recovery even without a live outbox.
+                count = min(count, SEMANTIC_MEDIA_QUARANTINE_ATTEMPTS)
+            # Bound the exponent before computing it. Older stores can have
+            # tens of thousands of misses for the same unavailable image.
+            doublings = min(7, max(0, count - SEMANTIC_MEDIA_QUARANTINE_ATTEMPTS))
+            delay = min(SEMANTIC_MEDIA_RETRY_MAX_SECONDS, SEMANTIC_MEDIA_QUARANTINE_RETRY_SECONDS * 2**doublings)
+            now = time.time()
             connection.execute(
                 """
                 insert into semantic_media_failures(
@@ -2866,20 +2883,13 @@ class SemanticIndex:
                     failure_count,last_error,last_attempt_at,next_attempt_at,evidence_key
                 ) values(?,?,?,?,?,?,?,?)
                 on conflict(event_id,model_fingerprint,preprocessing_fingerprint)
-                do update set failure_count=failure_count+1, evidence_key=excluded.evidence_key,
+                do update set failure_count=excluded.failure_count, evidence_key=excluded.evidence_key,
                     last_error=excluded.last_error,last_attempt_at=excluded.last_attempt_at,
                     next_attempt_at=excluded.next_attempt_at
                 """,
-                (int(event_id), identity.model_fingerprint, identity.preprocessing_fingerprint,
-                 1, str(error)[:500], now, now + SEMANTIC_MEDIA_QUARANTINE_RETRY_SECONDS,
-                 _media_failure_key(event) if event is not None else ""),
+                (*target, count, str(error)[:500], now, now + delay, key),
             )
-            count = connection.execute(
-                "select failure_count from semantic_media_failures where event_id=? "
-                "and model_fingerprint=? and preprocessing_fingerprint=?",
-                (int(event_id), identity.model_fingerprint, identity.preprocessing_fingerprint),
-            ).fetchone()[0]
-        return int(count) >= SEMANTIC_MEDIA_QUARANTINE_ATTEMPTS
+        return count >= SEMANTIC_MEDIA_QUARANTINE_ATTEMPTS
 
     def media_retry_at(self, identity: SemanticModelIdentity, event: dict[str, Any]) -> float | None:
         """Share the supervisor deadline with all producers of the same evidence."""
@@ -2892,7 +2902,7 @@ class SemanticIndex:
         if row is None:
             return None
         # A prior build lacked a revision key. Recheck changed or unknown
-        # evidence immediately, but preserve the historical retry count. A
+        # evidence immediately, but preserve quarantine eligibility. A
         # failed recheck still needs a supervisor even without an outbox row.
         if not row[0] or row[0] != _media_failure_key(event) or row[2] < SEMANTIC_MEDIA_QUARANTINE_ATTEMPTS:
             return 0.0
@@ -2965,11 +2975,14 @@ class SemanticIndex:
                     loaded = None
                 if isinstance(loaded, dict):
                     payload = loaded
+            # An old clipped crop can become valid or unavailable on the
+            # next media revision. Only combine skips for this revision.
+            previous_revision = payload.get("skipped_scene_media_revision")
             existing = {
                 (str(item[0]), str(item[1]))
                 for item in payload.get("skipped_observation_keys") or []
                 if isinstance(item, (list, tuple)) and len(item) == 2
-            }
+            } if type(previous_revision) is int and previous_revision == revision else set()
             payload["skipped_observation_keys"] = [
                 [observation_id, path]
                 for observation_id, path in sorted(existing | set(keys))
@@ -4743,7 +4756,7 @@ class SemanticSearchService(DisabledSemanticSearch):
                 self._error = str(exc)
                 if isinstance(revision, _SemanticEventRevision):
                     quarantined = bool(
-                        revision.historical
+                        revision.valid
                         and isinstance(exc, SemanticMediaUnavailable)
                         and self.encoder is not None
                         and self.index.record_media_failure(
@@ -4839,6 +4852,7 @@ class SemanticSearchService(DisabledSemanticSearch):
             for observation in observations
         }
         skipped_keys: set[tuple[str, str]] = set()
+        missing_media: SemanticMediaUnavailable | None = None
         completed = True
         pending: list[tuple[np.ndarray, SemanticEvidence, dict[str, Any]]] = []
         if self.config.implementation == "ollama":
@@ -4891,16 +4905,16 @@ class SemanticSearchService(DisabledSemanticSearch):
                 path = event_snapshot_path(self._storage_dir, image_event, self._media_storage)
             except (FileNotFoundError, PermissionError):
                 self._skipped_missing += 1
-                if historical:
-                    raise SemanticMediaUnavailable(
+                if historical and missing_media is None:
+                    missing_media = SemanticMediaUnavailable(
                         f"semantic observation media is unavailable: {observation['id']}"
                     )
                 continue
             frame = cv2.imread(str(path))
             if frame is None:
                 self._skipped_missing += 1
-                if historical:
-                    raise SemanticMediaUnavailable(
+                if historical and missing_media is None:
+                    missing_media = SemanticMediaUnavailable(
                         f"semantic observation media is unreadable: {observation['id']}"
                     )
                 continue
@@ -4929,14 +4943,20 @@ class SemanticSearchService(DisabledSemanticSearch):
             self.index.reconcile_observation_keys(event, identity, desired)
             if skipped_keys:
                 self.index.record_skipped_observations(event, identity, skipped_keys)
+            # Finish healthy siblings, including a partially filled encoder
+            # batch. Missing images stay in desired and never get a skip receipt.
+            if missing_media is not None:
+                raise missing_media
         return written
 
     def index_event(self, event: dict[str, Any]) -> int:
         written = self._index_current_event(event)
         revision = event.get("_semantic_revision")
+        # Both the live queue and historical backfill need a durable retry
+        # when a retained scene image is missing. Direct tools remain best effort.
         return written + self._index_scene_observations(
             event,
-            historical=isinstance(revision, _SemanticEventRevision) and revision.historical,
+            historical=isinstance(revision, _SemanticEventRevision) and (revision.pending or revision.historical),
         )
 
     def _index_current_event(self, event: dict[str, Any]) -> int:

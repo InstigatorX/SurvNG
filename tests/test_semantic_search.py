@@ -1940,6 +1940,44 @@ class SemanticIndexTest(unittest.TestCase):
             service.index.clear_media_failure(self.identity, 1)
             self.assertTrue(reopen().queue_event(event))
 
+    def test_unchanged_missing_media_backs_off_across_restarts_and_producers(self):
+        from survng.app.config import SemanticSearchConfig
+        from survng.app.semantic_search import SemanticMediaUnavailable
+
+        event = {"id": 1, "snapshot_path": "missing.jpg", "objects": [{"label": "car"}],
+                 "evidence_revision": 5, "scene_media_revision": 8}
+        error = SemanticMediaUnavailable("missing")
+        with patch("survng.app.semantic_search.time.time", return_value=1000) as clock:
+            for _ in range(3):
+                self.index.record_media_failure(self.identity, 1, error, event=event)
+            self.assertEqual(self.index.media_retry_at(self.identity, event), 1900)
+            clock.return_value = 1900
+            self.index.record_media_failure(self.identity, 1, error, event=event)
+            self.assertEqual(self.index.media_retry_at(self.identity, event), 3700)
+            # A persistent failure from an older installation must not overflow.
+            with sqlite3.connect(self.database_path) as conn:
+                conn.execute("update semantic_media_failures set failure_count=63608")
+            clock.return_value = 3700
+            self.index.record_media_failure(self.identity, 1, error, event=event)
+            index = SemanticIndex(self.database_path)
+            service = SemanticSearchService(SemanticSearchConfig(enabled=True), index,
+                                            Path(self.temporary.name), {})
+            service.encoder = Mock(identity=self.identity)
+            deadline = 3700 + 24 * 3600
+            self.assertEqual(index.media_retry_at(self.identity, event), deadline)
+            clock.return_value = deadline - 1
+            self.assertFalse(service.queue_event(event))
+            self.assertFalse(service.refresh_event(event))
+            self.assertEqual(service._consume_backfill_rows(None, [event]), [])
+            self.assertTrue(service._queue.empty())
+            self.assertEqual(index.due_media_failures(self.identity), [])
+            changed = {**event, "scene_media_revision": 9}
+            self.assertTrue(service.queue_event(changed))
+            self.assertTrue(index.record_media_failure(self.identity, 1, error, event=changed))
+            self.assertEqual(index.media_retry_at(self.identity, changed), clock.return_value + 900)
+            clock.return_value += 900
+            self.assertEqual(index.due_media_failures(self.identity), [1])
+
     def test_quarantined_replacement_failure_stays_scheduled_without_outbox(self):
         from survng.app.config import SemanticSearchConfig
         from survng.app.semantic_search import SemanticMediaUnavailable
