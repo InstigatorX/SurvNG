@@ -407,11 +407,10 @@ def _keep_saved_tracks(objects: list[Any], tracking: dict[str, Any]) -> dict[str
     if not saved.get("tracks") and not saved.get("scene_track_resume"):
         return tracking
     if state == "failed":
-        if tracking.get("tracks") and not saved.get("scene_track_resume"):
-            return tracking
-        # The next run starts again from the last saved position, so it needs
-        # the tracks as they were there.
-        return {**tracking, **{key: saved[key] for key in _RESUMED_FIELDS if key in saved}}
+        # Tracks the failed run still reports are newer than the saved ones.
+        return {**tracking, **{
+            key: saved[key] for key in _RESUMED_FIELDS if key in saved and not tracking.get(key)
+        }}
     return {
         # The previous batch of sightings already has its own rows, and how the
         # earlier run ended does not describe this one.

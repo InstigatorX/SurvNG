@@ -257,6 +257,20 @@ def test_failed_run_keeps_the_tracks_already_saved(tmp_path, broken):
     assert len(set(keys)) == 1
 
 
+def test_failed_run_keeps_tracks_it_had_not_saved_yet(tmp_path):
+    store = EventStore(tmp_path)
+    event = create_event(store, 1000)
+    resume = {"tracks": [{"track_id": 1}]}
+    store.update_object_tracking(event["id"], {
+        "state": "active", "tracks": [{"track_id": 1, "box_history": [[1000]]}], "scene_track_resume": resume,
+    })
+    # A failed on-demand analysis is not run again, so this is its only record.
+    newer = [{"track_id": 1, "box_history": [[1000], [1000.5]]}]
+    store.update_object_tracking(event["id"], {"state": "failed", "tracks": newer})
+    failed = _saved_tracking(store, event["id"])
+    assert (failed["state"], failed["tracks"], failed["scene_track_resume"]) == ("failed", newer, resume)
+
+
 def test_capacity_skip_does_not_undo_an_extended_window(tmp_path):
     store = EventStore(tmp_path)
     event = create_event(store, 1000)
