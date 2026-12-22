@@ -83,16 +83,15 @@ over HTTP, then HTTPS. What it does and does not check is in
 
 ## Image tags
 
-The [Docker publishing workflow](https://github.com/InstigatorX/SurvNG/blob/v3.0/.github/workflows/docker-publish-v3.yml)
-runs daily and accepts manual runs on the `v3.0` branch. The `v3.1` branch
-publishes only the model installer, when a push changes something it is built
-from or by a manual run. The images are in `ghcr.io/instigatorx/survng`.
+The [Docker publishing workflow](https://github.com/InstigatorX/SurvNG/blob/v3.1/.github/workflows/docker-publish-v3.yml)
+publishes the two images below to `ghcr.io/instigatorx/survng`. It runs when a
+push to the `v3.1` branch changes something they are built from, and accepts
+manual runs on that branch. The `v3.0` branch publishes its own `v3.0-` tags.
 
 | Tag | Contents |
 | --- | --- |
-| `v3.0-intel` | SurvNG runtime with Intel GPU support |
-| `v3.0-model-installer` | Tool for downloading and preparing models |
-| `v3.1-model-installer` | The same tool for v3.1, which installs no ReID models; the default of `scripts/install-docker-models.sh` |
+| `v3.1-intel` | SurvNG runtime with Intel GPU support |
+| `v3.1-model-installer` | Tool for downloading and preparing models; the default of `scripts/install-docker-models.sh` |
 
 The Intel image also runs without a GPU. The CPU-only `runtime` target is not
 published; build it from a checkout (`docker compose build`) if you want it.
@@ -101,10 +100,11 @@ Pulling needs read access to the package when it is private
 
 ## Upgrades
 
-Before upgrading to v3.0, stop all writers and verify a consistent backup
+Before upgrading to v3.1, stop all writers and verify a consistent backup
 including the matching media. Startup migrates the main database and
-recording index. Set the image to `ghcr.io/instigatorx/survng:v3.0-intel`
-and use the same Compose files as the original installation.
+recording index, and deletes the appearance signatures stored by earlier
+versions. Set the image to `ghcr.io/instigatorx/survng:v3.1-intel` and use
+the same Compose files as the original installation.
 
 ```bash
 cd /opt/survng

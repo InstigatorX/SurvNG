@@ -51,25 +51,29 @@ class RunnerCachePolicyTest(unittest.TestCase):
         publish = (ROOT / ".github/workflows/docker-publish-v3.yml").read_text()
         self.assertNotIn("docker rmi", publish)
 
-    def test_installer_image_is_published_only_from_the_v3_1_branch(self):
+    def test_images_are_published_only_from_the_v3_1_branch(self):
         workflow = ROOT / ".github/workflows/docker-publish-v3.yml"
         config = yaml.safe_load(workflow.read_text())
         job = config["jobs"]["publish"]
         self.assertEqual(job["if"], "github.ref == 'refs/heads/v3.1'")
         self.assertCountEqual(
             [(item["target"], item["tag"]) for item in job["strategy"]["matrix"]["include"]],
-            [("model-installer", "v3.1-model-installer")],
+            [("runtime-intel", "v3.1-intel"), ("model-installer", "v3.1-model-installer")],
         )
         # YAML 1.1 reads the key "on" as true.
         push = config[True]["push"]
         self.assertEqual(push["branches"], ["v3.1"])
-        # Everything the image copies in must start a new build when it changes.
-        dockerfile = (ROOT / "Dockerfile.model-installer").read_text().replace("\\\n", " ")
-        copied = [source for line in dockerfile.splitlines() if line.startswith("COPY ")
-                  for source in line.split()[1:-1]]
+        # Everything the images copy in must start a new build when it changes.
+        copied = []
+        for name in ("Dockerfile", "Dockerfile.model-installer"):
+            copied.append(name)
+            for line in (ROOT / name).read_text().replace("\\\n", " ").splitlines():
+                if line.startswith("COPY ") and "--from=" not in line:
+                    copied += line.split()[1:-1]
+        self.assertIn("survng/", copied)
         self.assertIn("scripts/install-docker-models.sh", copied)
-        for source in [*copied, "Dockerfile.model-installer"]:
-            self.assertTrue((ROOT / source).is_file(), source)
+        for source in copied:
+            self.assertTrue((ROOT / source).exists(), source)
             self.assertTrue(any(fnmatch(source, path) for path in push["paths"]), source)
 
 

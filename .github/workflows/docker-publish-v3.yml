@@ -1,26 +1,25 @@
-name: Publish SurvNG v3.1 installer image
+name: Publish SurvNG v3.1 images
 
 # The v3.0 images are published by this file on the v3.0 branch.
 on:
   # Scheduled runs start only from the default branch, so this branch publishes
-  # when a push changes something the image is built from.
+  # when a push changes something the images are built from.
   push:
     branches: ["v3.1"]
     paths:
       - .dockerignore
       - .github/workflows/docker-publish-v3.yml
+      - Dockerfile
       - Dockerfile.model-installer
-      - docker/config.example.json
-      - docker/model-installer/**
+      - config.example.json
+      - docker/**
+      - docs/**
+      - frontend/**
+      - requirements.lock
+      - requirements.txt
       - scripts/export-mobileclip2-openvino.py
       - scripts/install-docker-models.sh
-      - survng/__init__.py
-      - survng/app/__init__.py
-      - survng/app/config.py
-      - survng/app/config_init.py
-      - survng/app/config_secrets.py
-      - survng/app/proxy.py
-      - survng/app/system_review.py
+      - survng/**
   workflow_dispatch:
 
 permissions:
@@ -41,6 +40,9 @@ jobs:
       max-parallel: 1
       matrix:
         include:
+          - target: runtime-intel
+            tag: v3.1-intel
+            dockerfile: Dockerfile
           - target: model-installer
             tag: v3.1-model-installer
             dockerfile: Dockerfile.model-installer

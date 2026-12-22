@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **Docker images for v3.1.** `ghcr.io/instigatorx/survng:v3.1-intel` and
+  `v3.1-model-installer` are published when the `v3.1` branch changes. The
+  Docker guide installs them; `v3.0-` tags still follow the `v3.0` branch.
 - **Object tracking and appearance matching (ReID) are removed.** SurvNG no
   longer follows objects through a recording after an incident is confirmed,
   and no longer compares people or vehicles by overall appearance.
