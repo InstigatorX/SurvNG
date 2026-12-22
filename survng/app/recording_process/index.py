@@ -20,7 +20,7 @@ from ..config import CameraConfig, RecordingRetentionConfig
 from ..main_database import connect_database, create_index_logged
 from ..media_storage import path_presence
 from ..volume_identity import VolumeGate, VolumeIdentityStore, identity_db_path
-from ..recording_retention import RETENTION_TOTALS_INDEX
+from ..recording_retention import RECENT_RECORDING_PROTECTION_SECONDS, RETENTION_TOTALS_INDEX
 from ..schema_bootstrap import schema_bootstrap
 from ..schema_migrations import migrate_schema, preflight_schema
 from ..recording_media import (
@@ -265,9 +265,9 @@ class RecordingIndexMixin:
             )
             migrate_schema(connection, "recordings")
             if fresh:
-                connection.execute(
-                    "INSERT OR IGNORE INTO recording_index_metadata(key,value) VALUES('recordings_root',?)",
-                    (str(self.recordings_dir.resolve()),),
+                connection.executemany(
+                    "INSERT OR IGNORE INTO recording_index_metadata(key,value) VALUES(?,?)",
+                    [("recordings_root", str(self.recordings_dir.resolve())), ("created_epoch", str(time.time()))],
                 )
 
     def _rebase_recording_index_paths(self) -> None:
@@ -2252,6 +2252,27 @@ class RecordingIndexMixin:
                     )
                 )
         return found
+
+    def deleted_recordings(self, paths: set[str]) -> set[str]:
+        """Paths whose recording was deleted, read without touching media storage.
+
+        A segment is indexed soon after it closes, so one that is missing later
+        was deleted. A new index does not know about footage older than itself.
+        """
+        try:
+            missing = paths - self.indexed_path_subset(paths)
+            with self._index_connection() as connection:
+                created = connection.execute(
+                    "SELECT value FROM recording_index_metadata WHERE key = 'created_epoch'"
+                ).fetchone()
+        except (OSError, sqlite3.Error):
+            self._log_index_exception("deleted-recordings", "Could not check which recordings were deleted")
+            return set()
+        oldest = float(created[0]) if created else 0.0
+        # Cleanup never deletes this footage, and its last segment may be open.
+        newest = time.time() - RECENT_RECORDING_PROTECTION_SECONDS - self.segment_seconds
+        starts = {path: self.recording_start_epoch(Path(path)) for path in missing}
+        return {path for path, start in starts.items() if start is not None and oldest <= start < newest}
 
     @staticmethod
     def _raise_if_cancelled(cancel_event: threading.Event | None) -> None:

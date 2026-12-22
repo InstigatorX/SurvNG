@@ -9,7 +9,8 @@
   **If automatic cleanup is on, the first runs after this update delete the
   footage kept this way that is past its age or space limit.** Incidents keep
   their sightings, tracks and images. To keep more, raise the retention days
-  before updating.
+  before updating. In the incident API and MQTT, a sighting whose footage was
+  deleted now has `recording_available: false`.
 - **Tracking keeps what it already found.** An incident that waited for a
   free tracking slot lost the tracks saved so far. A recording file that could
   not be read once was recorded as missing footage and never analyzed. It is

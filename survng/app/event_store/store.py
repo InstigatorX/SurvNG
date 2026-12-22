@@ -645,6 +645,8 @@ class EventStore(
         self._recordings = RecordingLinks(
             storage_dir, media_storage, recording_locks(storage_dir, self.db_path.parent, media_storage)
         )
+        # Set to the recorder's lookup, which knows what cleanup has deleted.
+        self.deleted_recordings: Callable[[set[str]], set[str]] | None = None
         # Long holds are attributed to the acquiring call site (diagnostic):
         # every camera's event writes queue behind this lock.
         self._lock = TimedLock(
@@ -893,6 +895,36 @@ class EventStore(
                 suffix = lexical[len(configured_root):].lstrip(os.sep)
                 protected.add(os.path.normpath(os.path.join(resolved_root, suffix)))
         return protected
+
+    def mark_deleted_recordings(self, incidents: Iterable[dict[str, Any] | None]) -> None:
+        """Correct ``recording_available`` for footage that no longer exists.
+
+        A sighting keeps its link after cleanup deletes the recording. Call this
+        with no connection open: it also reads the recording index.
+        """
+        if self.deleted_recordings is None:
+            return
+        sightings: dict[str, list[dict[str, Any]]] = {}
+        for incident in incidents:
+            for name in ("scene_objects", "objects"):  # A published incident has both.
+                for subject in (incident or {}).get(name) or ():
+                    for sighting in subject.get("observations") or ():
+                        if sighting.get("recording_available"):
+                            sightings.setdefault(sighting["id"], []).append(sighting)
+        if not sightings:
+            return
+        with self._connect() as conn:
+            links = conn.execute(
+                "select id,recording_path from scene_observations where id in (select value from json_each(?))",
+                (json.dumps(list(sightings)),),
+            ).fetchall()
+        root, real = os.path.normpath(self._recordings.storage), str(self._recordings.real)
+        keys = {path: self._recording_keys([path], root, real) for path in {str(row[1]) for row in links}}
+        deleted = self.deleted_recordings(set().union(*keys.values()))
+        for observation_id, path in links:
+            if keys[str(path)] <= deleted:
+                for sighting in sightings[observation_id]:
+                    sighting["recording_available"] = False
 
     @staticmethod
     def _metadata_value(conn: sqlite3.Connection, key: str) -> str:

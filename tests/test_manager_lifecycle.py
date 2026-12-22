@@ -1066,6 +1066,14 @@ class ManagerLifecycleTest(unittest.TestCase):
             finally:
                 manager.stop_all()
 
+    def test_incident_reads_check_recordings_against_the_recorders_index(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            manager = AppManager(AppConfig(storage_dir=tmpdir))
+            try:
+                self.assertEqual(manager.events.deleted_recordings, manager.recorder.deleted_recordings)
+            finally:
+                manager.stop_all()
+
     def test_real_empty_manager_starts_and_stops_all_background_threads(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             manager = AppManager(AppConfig(storage_dir=tmpdir))

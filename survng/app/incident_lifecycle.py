@@ -90,6 +90,7 @@ class CanonicalIncidentLifecycle:
         try:
             for entry in self._reader.entries(self._stop):
                 self._reader_backoff = 0.0
+                self._events.mark_deleted_recordings([entry["payload"]])
                 yield entry
             self._reader_backoff = 0.0
         except Exception:
