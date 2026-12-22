@@ -18,9 +18,9 @@
   read once, or not to its end, was recorded as missing footage and never
   analyzed. It is now read again up to twice. A live stream that reconnected
   split tracks even though the main recording had no break.
-- **A saved correction or class tag is no longer reported as failed.** When
-  reading the incident back failed, open pages did not update and saving again
-  was refused.
+- **Open pages follow every saved correction and class tag.** When reading the
+  incident back failed, the change was reported as not saved, open pages did
+  not update and saving again was refused.
 - **Long incidents take less database space.** Each new activity decision
   linked every earlier sample of its incident, so links grew fourfold whenever
   an incident doubled in length. It now links its own samples and the first

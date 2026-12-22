@@ -146,7 +146,7 @@ class ObjectClassRoutesTest(unittest.TestCase):
         self.store.scene_incident = Mock(side_effect=sqlite3.OperationalError("disk I/O error"))
         response = self.tag(incident, object_id, "ups")
         self.store.scene_incident = read
-        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.status_code, 409)
         self.assertIn("the class was saved", response.json()["detail"])
         saved = read(incident["id"])
         self.assertEqual(saved["scene_objects"][0]["classifications"][0]["class"], "ups")
