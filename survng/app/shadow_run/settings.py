@@ -114,6 +114,11 @@ class ShadowSettings:
     # that first appeared in the current look window (not a spot that
     # existed before it, so a seated person seen sweep after sweep does not
     # reopen).
+    # A detection found only by the crop (zoomed) pass counts only if a
+    # normal full-frame pass saw the same kind on the camera at
+    # strong_confidence or more within this long (or on the same look);
+    # otherwise the engine ignores it entirely. 0 turns the rule off.
+    crop_backup_s: float = 10.0
     clear_person_confidence: float = 0.90
     clear_person_min_height: float = 0.20
     stretch_max_s: float = 600.0

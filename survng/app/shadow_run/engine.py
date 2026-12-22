@@ -48,6 +48,7 @@ class _Box:
     reporting: bool
     zone_checked: bool
     sharpness: float = 1.0
+    found_by: str = "full"
 
 
 @dataclass
@@ -280,6 +281,9 @@ class CameraState:
     # Downtime (could-not-look gaps): sound absence counts camera-up time only.
     gap_total: float = 0.0
     gap_since: float | None = None
+    # Per kind, the last full-frame (normal-pass) sighting at strong_confidence:
+    # what backs up a crop-pass detection.
+    last_full_strong: dict[str, float] = field(default_factory=dict)
     # Activity: per kind, anchors ([box, last_seen_t]) and when it last moved.
     anchors: dict[str, list[list]] = field(default_factory=dict)
     last_moved: dict[str, float] = field(default_factory=dict)
@@ -295,6 +299,7 @@ class CameraState:
 
 class ShadowEngine:
     _still_look = False
+    _crop_unbacked: list[int] = []
 
     def __init__(self, settings: ShadowSettings | None = None) -> None:
         self.settings = settings or DEFAULT_SETTINGS
@@ -417,6 +422,10 @@ class ShadowEngine:
             self.counters["crop_passes"] += 1
         record = look.to_record()
         record["outcome"] = outcome
+        if outcome == "counted":
+            for index in self._crop_unbacked:
+                record["detections"][index]["ignored"] = "crop_unbacked"  # only the zoomed pass saw it
+        self._crop_unbacked = []
         stretch = cam.stretch
         record["stretch_id"] = self._role_stretch if self._role in ("close",) else (stretch.id if stretch else None)
         if not self._role:
@@ -536,7 +545,12 @@ class ShadowEngine:
         cam.light = look.light
         loose = cam.light_switch_t is not None and look.t - cam.light_switch_t < s.light_switch_loose_s
 
-        boxes = self._boxes(look.detections)
+        kept, ignored = self._backed(cam, look)
+        self._crop_unbacked = ignored
+        if ignored:
+            # The accepted cost: crop-pass sightings no normal pass backed up.
+            self.counters["crop_unbacked"] += len(ignored)
+        boxes = self._boxes(kept)
         matches, events = cam.spots.observe(
             t=look.t, clock=cam.clock, light=look.light, loose=loose,
             detections=[(item.kind, item.box) for item in boxes],
@@ -685,6 +699,34 @@ class ShadowEngine:
             # The accepted cost: a present kind ignored because it did not move.
             self.counters["looks_still_ignored"] += 1
 
+    def _backed(self, cam: CameraState, look: Look) -> tuple[list[Detection], list[int]]:
+        """The look's detections that count, and the indexes of crop-pass ones that do not.
+
+        A detection found only by the crop pass counts when a normal pass saw
+        the same kind on this camera at strong_confidence or more on this look
+        or within crop_backup_s before it. One that does not is ignored by
+        every rule (no opening, joining, extending, count, sound, spot or
+        movement anchor); it stays stored with the look, marked.
+        """
+        s = self.settings
+        for det in look.detections:
+            kind = s.kind_of(det.label)
+            if det.found_by != "crop" and kind and det.confidence >= s.strong_confidence:
+                cam.last_full_strong[kind] = look.t
+        if s.crop_backup_s <= 0:
+            return list(look.detections), []
+        kept: list[Detection] = []
+        ignored: list[int] = []
+        for index, det in enumerate(look.detections):
+            if det.found_by == "crop":
+                kind = s.kind_of(det.label)
+                last = cam.last_full_strong.get(kind) if kind else None
+                if kind and (last is None or look.t - last > s.crop_backup_s):
+                    ignored.append(index)
+                    continue
+            kept.append(det)
+        return kept, ignored
+
     def _boxes(self, detections: Iterable[Detection]) -> list[_Box]:
         s = self.settings
         items = []
@@ -693,7 +735,7 @@ class ShadowEngine:
             if kind is None:
                 continue
             items.append(_Box(kind, float(det.confidence), det.box, det.zone, det.reporting, det.zone_checked,
-                               float(det.sharpness)))
+                              float(det.sharpness), det.found_by))
         return merge_same_kind(items, s.merge_iou)
 
     def _open_rules(self, cam: CameraState) -> dict[str, tuple[str, list[LookSummary]]]:

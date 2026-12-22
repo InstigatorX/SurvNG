@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from .geometry import Box, clamp_box
@@ -30,6 +30,9 @@ class Detection:
     zone_checked: bool = True
     # 0..1, from the frame's pixels inside the box (runtime); 1.0 when unknown.
     sharpness: float = 1.0
+    # Which detector pass found it: "full" (the whole frame) or "crop" (the
+    # zoomed pass around the motion region).
+    found_by: str = "full"
 
     def to_record(self) -> dict[str, Any]:
         return {
@@ -40,6 +43,7 @@ class Detection:
             "zone": self.zone,
             "reporting": bool(self.reporting),
             "zone_checked": bool(self.zone_checked),
+            "found_by": self.found_by,
         }
 
     @classmethod
@@ -55,6 +59,7 @@ class Detection:
             reporting=bool(record.get("reporting", True)),
             zone_checked=bool(record.get("zone_checked", True)),
             sharpness=float(record.get("sharpness", 1.0)),
+            found_by="crop" if record.get("found_by") == "crop" else "full",
         )
 
 
@@ -109,6 +114,10 @@ class Look:
             item for item in (Detection.from_record(raw) for raw in record.get("detections") or ())
             if item is not None
         )
+        if record.get("crop") and not any("found_by" in (raw or {}) for raw in record.get("detections") or ()):
+            # Stored before each detection named its pass: on a look with a crop
+            # pass, every detection is taken as found by the crop pass.
+            detections = tuple(replace(item, found_by="crop") for item in detections)
         return cls(
             camera=str(record["camera"]),
             t=float(record["t"]),
