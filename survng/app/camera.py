@@ -134,8 +134,11 @@ class _AutoStreamAlignment:
             return False
         return str(alignment.get("mode") or "") != "untrusted"
 
-    def reset_attempt_state(self) -> None:
-        """Clear sample/failure counters for a fresh calibration attempt."""
+    def reset_attempt_state(self, *, new_generation: bool = False) -> None:
+        """Keep the current pair for a retry, never across detection generations."""
+        if new_generation:
+            self._frames.clear()
+            self._streams_ready = False
         self._samples.clear()
         self._failures = 0
         self._last_attempt = 0.0
@@ -349,6 +352,7 @@ class CameraWorker:
         self._spatial_alignment_startup_lock = threading.Lock()
         self._spatial_alignment_recheck_armed = False
         self._spatial_alignment_recheck_used = False
+        self._spatial_alignment_next_reference_check = 0.0
         # Epoch after which a reference segment must begin; 0 means no bound.
         self._spatial_alignment_reference_after_epoch = 0.0
         self._spatial_alignment_reference_path: Path | None = None
@@ -652,14 +656,21 @@ class CameraWorker:
         with self.runtime_state.lock:
             already_running = self.runtime_state.phase is CameraLifecyclePhase.RUNNING
             detection_enabled = self.runtime_state.detection_enabled
-        if not already_running:
-            self._spatial_alignment_reference_after_epoch = time.time()
+        if not already_running and self._stream_alignment.is_pending(self._effective_spatial_alignment):
+            self._reset_spatial_alignment_attempts()
         self.lifecycle.start()
         if not already_running and detection_enabled:
             self._spawn_startup_spatial_alignment()
 
     def consider_route_detection_watch(self, watch: Any) -> bool:
         return self.motion_analysis.consider_route_watch(watch)
+
+    def _reset_spatial_alignment_attempts(self) -> None:
+        self._spatial_alignment_reference_after_epoch = time.time()
+        self._spatial_alignment_recheck_armed = False
+        self._spatial_alignment_recheck_used = False
+        self._spatial_alignment_next_reference_check = 0.0
+        self._stream_alignment.reset_attempt_state(new_generation=True)
 
     def _request_spatial_alignment_calibration(self, *, reason: str) -> None:
         """Start (or restart) FOV calibration when geometry is still unresolved."""
@@ -672,10 +683,7 @@ class CameraWorker:
                 return
             # Detection may turn on after a detection-off boot burned the one-shot
             # recheck. Allow a fresh attempt for this enablement.
-            self._spatial_alignment_reference_after_epoch = time.time()
-            self._spatial_alignment_recheck_armed = False
-            self._spatial_alignment_recheck_used = False
-            self._stream_alignment.reset_attempt_state()
+            self._reset_spatial_alignment_attempts()
             if str(self._effective_spatial_alignment.get("mode") or "") == "untrusted":
                 pending = {
                     "mode": "auto",
@@ -944,17 +952,18 @@ class CameraWorker:
         if not self._stream_alignment.is_pending(self._effective_spatial_alignment):
             self._spatial_alignment_recheck_armed = False
             return
-        live = self._stream_alignment._frames.get("live")
-        live_ok = _AutoStreamAlignment._frame_usable(live)
-        recording_ready = bool(self._reference_candidates())
-        if not (
-            self._stream_alignment.streams_ready
-            or live_ok
-            or recording_ready
-        ):
+        # A brief main capture can leave streams_ready set long before a
+        # recording closes. observe() scores capture pairs independently.
+        # Reserve the retry for a current live frame and a fresh recording.
+        with self._spatial_alignment_startup_lock:
+            now = time.monotonic()
+            if now < self._spatial_alignment_next_reference_check:
+                return
+            self._spatial_alignment_next_reference_check = now + SPATIAL_ALIGNMENT_ATTEMPT_INTERVAL_SECONDS
+        if not self._reference_candidates() or not _AutoStreamAlignment._frame_usable(self.capture.latest("live")):
             return
         with self._spatial_alignment_startup_lock:
-            if self._spatial_alignment_startup_active:
+            if self._spatial_alignment_startup_active or not self._spatial_alignment_recheck_armed:
                 return
             if self._spatial_alignment_recheck_used:
                 return

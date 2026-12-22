@@ -7,6 +7,7 @@ import threading
 import time
 import unittest
 from contextlib import ExitStack
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -822,6 +823,7 @@ class CameraWorkerTest(unittest.TestCase):
         )
         worker.capture = Mock()
         worker.capture.request_frame = Mock(return_value=live)
+        worker.capture.latest = Mock(return_value=live)
         worker._effective_spatial_alignment = {"mode": "auto", "reliable": False}
         return worker
 
@@ -917,12 +919,70 @@ class CameraWorkerTest(unittest.TestCase):
             self.assertTrue(worker._effective_spatial_alignment["reliable"])
             self.assertEqual(worker._stream_alignment._failures, 0)
 
+    def test_alignment_saves_recheck_until_long_segment_closes(self) -> None:
+        for brief_main in (False, True):
+            with self.subTest(brief_main=brief_main):
+                self._check_long_segment_alignment(brief_main)
+
+    def _check_long_segment_alignment(self, brief_main: bool) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            worker = self._restart_alignment_worker(root)
+            live = worker.capture.request_frame("live")
+            worker._stream_alignment.observe(live)
+            started = 1_000_000.0
+            worker._spatial_alignment_reference_after_epoch = started
+            segment = root / "long.mp4"
+            segment.touch()
+            row = {"path": str(segment), "start_epoch": started, "duration_seconds": 120.0}
+            clock = 0.0
+
+            def advance(seconds):
+                nonlocal clock
+                clock += seconds
+
+            def run():
+                worker._run_startup_spatial_alignment(worker.runtime_state.generation)
+
+            with (
+                patch("survng.app.camera.time.time", side_effect=lambda: started + clock),
+                patch("survng.app.camera.time.monotonic", side_effect=lambda: clock),
+                patch("survng.app.camera.time.sleep", side_effect=advance),
+                patch.object(worker.motion_object_detector.recorder, "recording_rows", return_value=[row]) as rows,
+                patch("survng.app.camera.decode_recording_still", return_value=live.image) as decode,
+                patch.object(worker._stream_alignment, "_estimate", return_value=(1.0, 1.0, 0.0, 0.0)),
+                patch.object(worker, "_spawn_startup_spatial_alignment", side_effect=run) as spawn,
+            ):
+                if brief_main:
+                    # A brief main capture sets streams_ready permanently for
+                    # this generation, even though no more pairs arrive.
+                    worker._stream_alignment.observe(replace(live, source="main"))
+                    self.assertTrue(worker._stream_alignment.streams_ready)
+                run()
+                spawn.assert_not_called()
+                self.assertTrue(worker._spatial_alignment_recheck_armed)
+                # Live frames keep arriving while the recording is still open.
+                rows.reset_mock()
+                for _ in range(100):
+                    advance(0.1)
+                    worker._maybe_spawn_healthy_spatial_recheck()
+                self.assertLess(rows.call_count, 10)
+                decode.assert_not_called()
+                spawn.assert_not_called()
+                clock = 123.0
+                worker._maybe_spawn_healthy_spatial_recheck()
+                spawn.assert_called_once()
+                decode.assert_called_once()
+                self.assertTrue(worker._effective_spatial_alignment["reliable"])
+
     def test_detection_on_bounds_the_reference_to_segments_after_it(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             worker = self._restart_alignment_worker(Path(temp_dir))
+            worker._stream_alignment._streams_ready = True
             with patch("survng.app.camera.time.time", return_value=1_234.5):
                 worker._request_spatial_alignment_calibration(reason="detection_enabled")
             self.assertEqual(worker._spatial_alignment_reference_after_epoch, 1_234.5)
+            self.assertFalse(worker._stream_alignment.streams_ready)
 
     def test_startup_spatial_alignment_timeout_stays_checking(self) -> None:
         camera = CameraConfig(
@@ -937,17 +997,17 @@ class CameraWorkerTest(unittest.TestCase):
             worker.capture = Mock()
             worker.capture.request_frame = Mock(return_value=None)
             worker._effective_spatial_alignment = {"mode": "auto", "reliable": False}
-            worker._stream_alignment._streams_ready = True
+            worker.capture.latest.return_value = None
             worker._latest_stable_recording_still = Mock(return_value=None)  # type: ignore[method-assign]
             worker._spawn_startup_spatial_alignment = Mock()
-            with patch("survng.app.camera.SPATIAL_ALIGNMENT_STARTUP_SCORE_SECONDS", 0.05):
+            with patch("survng.app.camera.SPATIAL_ALIGNMENT_STARTUP_READY_SECONDS", 0.05):
                 with patch("survng.app.camera.SPATIAL_ALIGNMENT_STARTUP_POLL_SECONDS", 0.01):
                     worker._run_startup_spatial_alignment(worker.runtime_state.generation)
             self.assertEqual(worker._effective_spatial_alignment["mode"], "auto")
             self.assertFalse(worker._effective_spatial_alignment["reliable"])
-            self.assertTrue(worker._spatial_alignment_recheck_used)
-            self.assertFalse(worker._spatial_alignment_recheck_armed)
-            worker._spawn_startup_spatial_alignment.assert_called_once()
+            self.assertFalse(worker._spatial_alignment_recheck_used)
+            self.assertTrue(worker._spatial_alignment_recheck_armed)
+            worker._spawn_startup_spatial_alignment.assert_not_called()
             self.assertFalse(worker._spatial_alignment_startup_active)
             self.assertNotIn(
                 "main",
@@ -959,27 +1019,23 @@ class CameraWorkerTest(unittest.TestCase):
             )
 
     def test_startup_spatial_alignment_rechecks_once_when_healthy(self) -> None:
-        camera = CameraConfig(
-            id="gate",
-            name="Gate",
-            stream_url="rtsp://camera/main",
-            live_stream_url="rtsp://camera/sub",
-        )
         with tempfile.TemporaryDirectory() as temp_dir:
-            worker = make_worker(camera, Path(temp_dir))
-            worker._stop.clear()
-            worker._effective_spatial_alignment = {"mode": "auto", "reliable": False}
+            worker = self._restart_alignment_worker(Path(temp_dir))
             worker._spatial_alignment_recheck_armed = True
-            worker._stream_alignment._streams_ready = True
-            spawned: list[bool] = []
-
-            def spawn() -> None:
-                spawned.append(True)
-
-            worker._spawn_startup_spatial_alignment = spawn  # type: ignore[method-assign]
-            worker._maybe_spawn_healthy_spatial_recheck()
-            worker._maybe_spawn_healthy_spatial_recheck()
-            self.assertEqual(spawned, [True])
+            worker.capture.latest.side_effect = [None, worker.capture.request_frame("live")]
+            with (
+                patch("survng.app.camera.time.monotonic", return_value=0.0) as clock,
+                patch.object(worker, "_reference_candidates", return_value=[(Path("closed.mp4"), 1.0)]),
+                patch.object(worker, "_spawn_startup_spatial_alignment") as spawn,
+            ):
+                worker._maybe_spawn_healthy_spatial_recheck()
+                spawn.assert_not_called()
+                self.assertTrue(worker._spatial_alignment_recheck_armed)
+                clock.return_value = 4.0
+                worker._maybe_spawn_healthy_spatial_recheck()
+                clock.return_value = 8.0
+                worker._maybe_spawn_healthy_spatial_recheck()
+                spawn.assert_called_once()
             self.assertTrue(worker._spatial_alignment_recheck_used)
             self.assertFalse(worker._spatial_alignment_recheck_armed)
 
