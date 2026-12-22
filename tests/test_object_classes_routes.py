@@ -8,7 +8,7 @@ import unittest
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import numpy as np
 from fastapi import FastAPI
@@ -139,6 +139,30 @@ class ObjectClassRoutesTest(unittest.TestCase):
                                      params={"classifier": "delivery_vehicle", "expected_revision": body["revision"]})
         self.assertEqual(cleared.status_code, 200, cleared.text)
         self.assertEqual(cleared.json()["scene_objects"][0]["classifications"][0]["status"], "automatic")
+
+    def test_saved_class_tag_is_published_when_the_incident_cannot_be_read(self):
+        incident, object_id, _observations = self.add_car()
+        read = self.store.scene_incident
+        self.store.scene_incident = Mock(side_effect=sqlite3.OperationalError("disk I/O error"))
+        response = self.tag(incident, object_id, "ups")
+        self.store.scene_incident = read
+        self.assertEqual(response.status_code, 503)
+        self.assertIn("the class was saved", response.json()["detail"])
+        saved = read(incident["id"])
+        self.assertEqual(saved["scene_objects"][0]["classifications"][0]["class"], "ups")
+        self.manager.state_events.publish.assert_called_once_with("incident", {
+            "incident_id": incident["id"], "revision": saved["revision"], "updated": True, "reason": "operator_correction"})
+
+    def test_failed_face_lookup_does_not_fail_a_saved_change(self):
+        incident, object_id, _observations = self.add_car()
+        with patch.object(_Queries, "with_faces", side_effect=sqlite3.OperationalError("disk I/O error")):
+            tagged = self.tag(incident, object_id, "ups")
+            self.assertEqual(tagged.status_code, 200, tagged.text)
+            corrected = self.client.post(f"/api/incidents/{incident['id']}/corrections", json={
+                "expected_revision": tagged.json()["revision"], "operation": "label", "object_id": object_id, "label": "truck"})
+        self.assertEqual(corrected.status_code, 200, corrected.text)
+        self.assertEqual(corrected.json()["scene_objects"][0]["label"], "truck")
+        self.assertEqual(self.manager.state_events.publish.call_count, 2)
 
     def test_classifier_page_reads_use_the_read_scope_and_writes_admin(self):
         for path in ("/api/object-classifiers/x/review", "/api/object-classifiers/x/tagged", "/api/object-classifiers/x/status",
