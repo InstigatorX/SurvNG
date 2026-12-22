@@ -474,11 +474,12 @@ def test_live_capture_restart_is_a_tracking_continuity_boundary() -> None:
     assert batch.interruption == "capture_generation_changed"
 
 
-@pytest.mark.parametrize("rows", [
-    [(95.0, 105.0)],
-    [(91.0, 101.0), (101.2, 111.2)],
+@pytest.mark.parametrize("rows, expected", [
+    ([(95.0, 105.0)], [100.0, 100.5, 101.0, 101.5]),
+    # The next file starts 0.2 s later, so nothing was recorded at 101.0.
+    ([(91.0, 101.0), (101.2, 111.2)], [100.0, 100.5, 101.5]),
 ])
-def test_live_capture_restart_does_not_break_recorded_footage(tmp_path: Path, rows) -> None:
+def test_live_capture_restart_does_not_break_recorded_footage(tmp_path: Path, rows, expected) -> None:
     recorder = Mock()
     clip = tmp_path / "main.mp4"
     clip.write_bytes(b"video")
@@ -496,7 +497,7 @@ def test_live_capture_restart_does_not_break_recorded_footage(tmp_path: Path, ro
     with patch("survng.app.tracking_frames.sampled_video_frames", side_effect=decode):
         batch = service.read_recorded_frames(100.0, 102.0, 2.0, 640)
 
-    assert [sample[0] for sample in batch] == [100.0, 100.5, 101.5] if len(rows) == 2 else [100.0, 100.5, 101.0, 101.5]
+    assert [sample[0] for sample in batch] == expected
     assert batch.interruption is None
 
 
