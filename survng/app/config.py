@@ -486,6 +486,23 @@ class CameraRetentionConfig(BaseModel):
     live_days: int | None = Field(default=None, ge=1, le=3650)
 
 
+class ShadowRunConfig(BaseModel):
+    """Shadow run of the clean-slate incident design (step 1). Off by default.
+
+    When on, the new rules run beside today's system and record, in their own
+    ``shadow-run.sqlite3`` file, what they would have produced. Nothing today's
+    system does or shows changes: no notification, no AI call, no change to
+    incidents, recordings, UI or integrations.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = False
+    # Optional overrides of named thresholds from shadow_run/settings.py, for
+    # tuning during the shadow week. Unknown names are ignored.
+    thresholds: dict[str, float] = Field(default_factory=dict)
+
+
 class DatabaseRetentionConfig(BaseModel):
     """Age out working data that no incident or retained evidence depends on.
 
@@ -1335,6 +1352,7 @@ class AppConfig(BaseModel):
     proxy: ProxyConfig = Field(default_factory=ProxyConfig)
     retention: RecordingRetentionConfig = Field(default_factory=RecordingRetentionConfig)
     database_retention: DatabaseRetentionConfig = Field(default_factory=DatabaseRetentionConfig)
+    shadow_run: ShadowRunConfig = Field(default_factory=ShadowRunConfig)
     motion_qualification: MotionQualificationConfig = Field(default_factory=MotionQualificationConfig)
     audit_ai: AuditAiConfig = Field(default_factory=AuditAiConfig)
     system_review: SystemReviewConfig = Field(default_factory=SystemReviewConfig)

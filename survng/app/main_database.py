@@ -823,6 +823,7 @@ class MainDatabaseConnection(ClosingDatabaseConnection):
 _TIMEOUTS = {
     "jobs": 10.0, "recording_index": 10.0, "exports": 10.0, "face": 10.0,
     "volume_identity": 5.0, "speech": 2.0, "telemetry": 2.0, "ema": 2.0,
+    "shadow": 2.0,
 }
 
 
@@ -843,7 +844,7 @@ def connect_database(
             connection.row_factory = sqlite3.Row
         if domain == "telemetry":
             connection.execute("pragma foreign_keys=on")
-        if domain in {"speech", "telemetry"}:
+        if domain in {"speech", "telemetry", "shadow"}:
             connection.execute("pragma synchronous=normal")
         elif domain in {"jobs", "ema"}:
             connection.execute("pragma synchronous=full")

@@ -159,6 +159,57 @@ RECORDING_DAY_TRIGGERS = (
 
 SEMANTIC_BLOCK_TABLE = "create table if not exists semantic_cache_blocks(block integer primary key, revision blob not null)"
 
+SHADOW_RUN_SCHEMA = (
+    "create table if not exists shadow_looks (camera text not null, t real not null, seq integer not null, "
+    "stream text not null, status text not null, outcome text not null, source text not null, "
+    "width integer not null, height integer not null, light text not null, motion integer not null, "
+    "late integer not null, crop integer not null, stretch_id text, detections_json text not null)",
+    "create index if not exists shadow_looks_time on shadow_looks(t)",
+    "create table if not exists shadow_triggers (camera text not null, t real not null, source text not null, "
+    "absorbed integer not null)",
+    "create index if not exists shadow_triggers_time on shadow_triggers(t)",
+    "create table if not exists shadow_doorbells (camera text not null, t real not null, verdict text not null)",
+    "create table if not exists shadow_stretches (id text primary key, camera text not null, incident_id text, "
+    "opened_t real not null, closed_t real, last_presence_t real, movement integer not null, "
+    "follow_on integer not null, chain_id text not null, end_reason text, would_describe integer, "
+    "zone_not_checked integer not null, fact_line text not null, record_json text not null)",
+    "create index if not exists shadow_stretches_time on shadow_stretches(opened_t)",
+    "create table if not exists shadow_incidents (id text primary key, start_t real not null, closed_t real, "
+    "cameras_json text not null, stretches integer not null, follow_ons integer not null)",
+    "create index if not exists shadow_incidents_time on shadow_incidents(start_t)",
+    "create table if not exists shadow_sounds (t real not null, incident_id text not null, causes_json text not null)",
+    "create table if not exists shadow_spot_events (camera text not null, t real not null, event text not null, "
+    "fact text, spot_json text not null)",
+    "create table if not exists shadow_windows (camera text not null, t real not null, outcome text not null)",
+    "create table if not exists shadow_gaps (id integer primary key, camera text not null, start_t real not null, "
+    "end_t real, reason text not null)",
+    "create table if not exists shadow_ledger (hour integer not null, stage text not null, "
+    "count integer not null default 0, seconds real not null default 0, shed integer not null default 0, "
+    "failed integer not null default 0, primary key (hour, stage)) without rowid",
+    "create table if not exists shadow_state (key text primary key, value text not null)",
+    "create table if not exists shadow_reports (day text primary key, written_t real not null, "
+    "report_json text not null)",
+)
+
+# Every shadow table and the columns its owner reads and writes, so a
+# restored or damaged file is refused like any other store's.
+SHADOW_RUN_REQUIRED = (
+    ("shadow_looks", "camera t seq stream status outcome source width height light motion late crop stretch_id "
+     "detections_json"),
+    ("shadow_triggers", "camera t source absorbed"),
+    ("shadow_doorbells", "camera t verdict"),
+    ("shadow_stretches", "id camera incident_id opened_t closed_t last_presence_t movement follow_on chain_id "
+     "end_reason would_describe zone_not_checked fact_line record_json"),
+    ("shadow_incidents", "id start_t closed_t cameras_json stretches follow_ons"),
+    ("shadow_sounds", "t incident_id causes_json"),
+    ("shadow_spot_events", "camera t event fact spot_json"),
+    ("shadow_windows", "camera t outcome"),
+    ("shadow_gaps", "id camera start_t end_t reason"),
+    ("shadow_ledger", "hour stage count seconds shed failed"),
+    ("shadow_state", "key value"),
+    ("shadow_reports", "day written_t report_json"),
+)
+
 _SPEECH_FTS = Migration("rebuild and verify transcript search", sql=speech_fts.REPAIR)
 
 MIGRATIONS: dict[str, tuple[Migration, ...]] = {
@@ -242,6 +293,8 @@ MIGRATIONS: dict[str, tuple[Migration, ...]] = {
          "score model device reason created_at updated_at content_expired voiced_dbfs noise_dbfs "
          "conversation_id chunk_index conversation_final conversation_interrupted transcript_in_conversation"),
     ), _SPEECH_FTS),
+    # The shadow run's own file (clean-slate incident design, step 1).
+    "shadow": (Migration("shadow run step 1", sql=SHADOW_RUN_SCHEMA),),
     "telemetry": (_baseline(
         ("camera_metric_buckets", "camera_id sampled_at resolution_minutes expected available live_fps "
          "main_fps capture_interruptions ema_frames_sampled ema_frames_superseded ema_credible_episodes "
@@ -378,6 +431,7 @@ _ADOPTED_REQUIREMENTS = {
     ("speech", 1): (("speech_metadata", "key value"),),
     ("telemetry", 1): (("telemetry_metadata", "key value"),),
     ("telemetry", 2): (("database_file_sizes", "hour domain size_bytes"),),
+    ("shadow", 1): SHADOW_RUN_REQUIRED,
 }
 
 # Two supported independent restores can lose optional, additive fields.
