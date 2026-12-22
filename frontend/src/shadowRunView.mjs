@@ -271,17 +271,6 @@ export function liveIncidents(live) {
   return [...byIncident.values()].sort((a, b) => a.start - b.start);
 }
 
-/** Overlay boxes for a picture: percent geometry and a short label. */
-export function overlayBoxes(picture) {
-  return (picture?.detections || []).map((det) => {
-    const [x1, y1, x2, y2] = det.box || [0, 0, 0, 0];
-    return {
-      left: round(x1 * 100), top: round(y1 * 100), width: round((x2 - x1) * 100), height: round((y2 - y1) * 100),
-      label: `${det.kind} ${Math.round((det.confidence || 0) * 100)}%${det.at_spot ? " · parked place" : ""}${det.in_zone ? "" : " · outside zones"}`,
-      tone: det.at_spot ? "spot" : det.in_zone ? det.kind : "outside",
-    };
-  });
-}
 
 /** The selected day as YYYY-MM-DD in the viewer's time zone. */
 export function todayIso(timeZone, now = new Date()) {

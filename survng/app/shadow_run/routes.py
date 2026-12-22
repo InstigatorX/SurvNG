@@ -296,6 +296,9 @@ def create_shadow_run_router(deps: ShadowRunRouteDependencies) -> APIRouter:
                 "status": status,
                 "stretch_ids": [s["id"] for s in members],
                 "cover_picture_id": cover["id"] if cover else None,
+                # The cover's stored size and detections, so the page can draw its boxes.
+                "cover": {"id": cover["id"], "width": cover["width"], "height": cover["height"],
+                          "detections": cover["detections"]} if cover else None,
                 "follow_ons": sum(1 for s in members if s["follow_on"]),
             }
         return cards
