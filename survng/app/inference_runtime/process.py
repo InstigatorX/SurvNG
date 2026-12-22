@@ -146,10 +146,6 @@ def _inference_worker_main(
 
                 capture_engine = FaceCaptureEngine(config)
             engine = None
-        elif role == "reid":
-            from ..person_reidentification import OpenVinoAppearanceReidentifier
-
-            engine = OpenVinoAppearanceReidentifier(config)
         elif role == "depth":
             from ..depth_estimation import OpenVinoDepthEstimator
 
@@ -193,8 +189,6 @@ def _inference_worker_main(
                 if operation in {
                     "detect",
                     "capture_faces",
-                    "embed_person",
-                    "embed_reid",
                     "estimate_depth",
                 }:
                     shape = tuple(int(value) for value in request.get("shape") or ())
@@ -220,13 +214,6 @@ def _inference_worker_main(
                         if capture_engine is None:
                             raise ValueError("face capture is disabled in the face worker")
                         result = capture_engine.capture(frame, embed=bool(request.get("embed", True)))
-                    elif operation == "embed_person" and role == "reid":
-                        result = engine.embed(frame).astype(np.float32).tolist()
-                    elif operation == "embed_reid" and role == "reid":
-                        result = engine.embed_for_label(
-                            str(request.get("label") or ""),
-                            frame,
-                        ).astype(np.float32).tolist()
                     elif operation == "estimate_depth" and role == "depth":
                         objects = request.get("objects") or []
                         frame_offset_s = request.get("frame_offset_s")

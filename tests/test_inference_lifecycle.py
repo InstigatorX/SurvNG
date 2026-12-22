@@ -8,7 +8,7 @@ import pytest
 
 from survng.app.config import AppConfig, DetectorConfig
 from survng.app.config_application import TargetedConfigApplication
-from survng.app.inference import InferenceRollbackIncomplete, InferenceSupervisor, IsolatedPersonReidentifier
+from survng.app.inference import InferenceRollbackIncomplete, InferenceSupervisor
 from survng.app.inference_lifecycle import InferenceLifecycle
 
 
@@ -18,21 +18,11 @@ def _lifecycle() -> InferenceLifecycle:
     service.storage_dir = Path("/storage")
     service.events = Mock()
     service.events.db_path = Path("/database/survng.sqlite3")
-    service.appearance_index = Mock()
     service.semantic_index = Mock()
-    service.event_publisher = Mock()
-    service.tracking_burst_guard = Mock(return_value=True)
-    service.database_dir = Path("/database")
     service.detector = Mock()
     service.detector.object_model_unavailable.return_value = False
     service.detector.config = config
-    service.person_reidentifier = Mock()
     service.semantic_search = Mock()
-    service.tracking_limiter = Mock()
-    service.tracking_factory = Mock()
-    service.appearance_backfill = Mock()
-    service._workers = {}
-    service._workers_bound = False
     service._lock = threading.RLock()
     service._core_started = False
     service._auxiliary_started = False
@@ -41,69 +31,24 @@ def _lifecycle() -> InferenceLifecycle:
     return service
 
 
-def test_enabling_reid_updates_existing_proxy_tracking_and_backfill() -> None:
-    service = _lifecycle()
-    service.detector = InferenceSupervisor(AppConfig().detector)
-    proxy = IsolatedPersonReidentifier(service.detector)
-    service.person_reidentifier = proxy
-    service.tracking_window_provider = None
-    service._auxiliary_started = True
-    old_backfill = service.appearance_backfill
-    new_backfill = Mock()
-    incoming = service.detector.config.model_copy(deep=True)
-    incoming.tracking.reid_enabled = True
-    incoming.tracking.reid_model_path = "person.xml"
-    incoming.tracking.vehicle_reid_enabled = True
-    incoming.tracking.vehicle_reid_model_path = "vehicle.xml"
-    assert not proxy.enabled
-    with (
-        patch.object(service.detector._reid, "stop"),
-        patch.object(service.detector._reid, "start", return_value=True),
-        patch.object(service, "_build_backfill", return_value=new_backfill) as build,
-    ):
-        service.reconfigure_roles(incoming, {"reid"}, refresh_tracking=True)
-    assert proxy.enabled
-    assert proxy.config is service.detector.config.tracking
-    assert service.tracking_factory.appearance_encoder is proxy
-    assert service.tracking_factory.config.appearance_reid_enabled
-    build.assert_called_once_with(incoming)
-    new_backfill.start.assert_called_once_with()
-    old_backfill.close.assert_called_once_with()
-
-
-def test_constructor_failure_closes_every_completed_dependency() -> None:
+def test_constructor_failure_stops_the_detector() -> None:
     detector = Mock()
-    semantic = Mock()
     with (
-        patch(
-            "survng.app.inference_lifecycle.InferenceSupervisor",
-            return_value=detector,
-        ),
-        patch("survng.app.inference_lifecycle.IsolatedPersonReidentifier"),
+        patch("survng.app.inference_lifecycle.InferenceSupervisor", return_value=detector),
         patch(
             "survng.app.inference_lifecycle.build_semantic_search",
-            return_value=semantic,
+            side_effect=RuntimeError("search construction failed"),
         ),
-        patch.object(
-            InferenceLifecycle,
-            "_build_backfill",
-            side_effect=RuntimeError("backfill construction failed"),
-        ),
-        pytest.raises(RuntimeError, match="backfill construction failed"),
+        pytest.raises(RuntimeError, match="search construction failed"),
     ):
         InferenceLifecycle(
             config=AppConfig().detector,
             semantic_config=AppConfig().semantic_search,
             storage_dir=Path("/storage"),
             events=Mock(),
-            appearance_index=Mock(),
             semantic_index=Mock(),
-            event_publisher=Mock(),
-            tracking_burst_guard=Mock(return_value=True),
-            database_dir=Path("/database"),
         )
 
-    semantic.close.assert_called_once_with()
     detector.stop.assert_called_once_with()
 
 
@@ -160,7 +105,7 @@ def test_missing_object_model_recovers_when_it_appears(tmp_path: Path, recovery:
         assert service.detector.isolation_status()["alive_workers"] == 2
         for _ in range(2):
             assert service.detector.detect_initial(frame)[0]["status"] == "detector_unavailable"
-            assert service.detector.detect_tracking(frame)[0]["status"] == "detector_unavailable"
+            assert service.detector.detect_enrichment(frame)[0]["status"] == "detector_unavailable"
         assert all(
             worker.isolation_status()["ipc"]["frame_copy_bytes_total"] == 0
             for worker in service.detector._object_workers
@@ -197,7 +142,7 @@ def test_maintenance_recovers_unloaded_respawn(tmp_path: Path, restore_before_ma
     service = _lifecycle()
     service.detector = InferenceSupervisor(DetectorConfig(
         enabled=True, model_path=str(model), cache_enabled=False,
-        object_worker_count=1, tracking={"enabled": False},
+        object_worker_count=1,
     ))
     [worker] = service.detector._object_workers
     frame = np.full((32, 32, 3), 255, dtype=np.uint8)
@@ -272,13 +217,13 @@ def test_maintenance_does_not_reopen_fenced_inference(fence: str) -> None:
         assert not service.detector.workload_status()["accepting"]
 
 
-@pytest.mark.parametrize("failure", ["face", "resize_face", "tracking", "policy"])
+@pytest.mark.parametrize("failure", ["face", "resize_face", "restart", "policy"])
 def test_rejected_recovery_restores_missing_model(tmp_path: Path, failure: str) -> None:
     from tests.test_detector_model_settings import export_test_model
 
     current = AppConfig.model_validate({"detector": {
         "enabled": True, "model_path": str(tmp_path / "absent.xml"),
-        "object_worker_count": 1, "cache_enabled": False, "tracking": {"enabled": False},
+        "object_worker_count": 1, "cache_enabled": False,
     }})
     incoming = current.model_copy(deep=True)
     incoming.detector.model_path = str(export_test_model(tmp_path))
@@ -286,7 +231,6 @@ def test_rejected_recovery_restores_missing_model(tmp_path: Path, failure: str) 
         incoming.detector.object_worker_count = 2
     service = _lifecycle()
     service.detector = InferenceSupervisor(current.detector)
-    service.reconfigure_tracking = Mock()
     try:
         service.start_core()
         assert not service.status()["core_ready"]
@@ -302,9 +246,9 @@ def test_rejected_recovery_restores_missing_model(tmp_path: Path, failure: str) 
                     lock=threading.RLock(), save=Mock(), active_exports=lambda: [],
                 )
                 application.apply(current, incoming, runtime, persist=False)
-            elif failure == "tracking":
-                service.reconfigure_tracking.side_effect = error
-                service.reconfigure_roles(incoming.detector, {"object"}, refresh_tracking=True)
+            elif failure == "restart":
+                with patch.object(service.detector, "start", side_effect=error):
+                    service.reconfigure_roles(incoming.detector, {"object"})
             else:
                 with patch.object(service.detector._face, "reconfigure", side_effect=error):
                     service.reconfigure_roles(incoming.detector, {"object", "face"})
@@ -322,7 +266,7 @@ def test_targeted_compensation_restores_inference_admission_after_failed_inner_r
     import numpy as np
 
     current = AppConfig.model_validate({
-        "detector": {"enabled": False, "object_worker_count": 1, "tracking": {"enabled": False}},
+        "detector": {"enabled": False, "object_worker_count": 1},
     })
     incoming = current.model_copy(deep=True)
     incoming.detector.device = "GPU"
@@ -371,27 +315,14 @@ def test_targeted_compensation_restores_inference_admission_after_failed_inner_r
         service.close()
 
 
-def test_workers_bind_once_before_start() -> None:
-    service = _lifecycle()
-    worker = Mock()
-
-    service.bind_workers({"gate": worker})
-
-    assert service.status()["bound_cameras"] == 1
-    with pytest.raises(RuntimeError, match="already bound"):
-        service.bind_workers({"yard": Mock()})
-
-
-def test_auxiliary_start_rolls_back_backfill_when_search_fails() -> None:
+def test_auxiliary_start_closes_search_when_it_fails() -> None:
     service = _lifecycle()
     service.semantic_search.start.side_effect = RuntimeError("search failed")
 
     with pytest.raises(RuntimeError, match="search failed"):
         service.start_auxiliary()
 
-    service.appearance_backfill.start.assert_called_once_with()
     service.semantic_search.close.assert_called_once_with()
-    service.appearance_backfill.close.assert_called_once_with()
     assert not service.status()["auxiliary_started"]
 
 
@@ -405,7 +336,6 @@ def test_close_attempts_every_owned_and_retired_generation() -> None:
         service.close()
 
     service.semantic_search.close.assert_called_once_with()
-    service.appearance_backfill.close.assert_called_once_with()
     service.detector.stop.assert_called_once_with()
     retired.assert_called_once_with()
     assert service.status()["closed"]
@@ -432,36 +362,6 @@ def test_close_does_not_chain_secret_bearing_dependency_error() -> None:
     assert raised.value.__cause__ is None
 
 
-def test_tracking_reconfiguration_commits_one_coherent_generation() -> None:
-    service = _lifecycle()
-    worker = Mock()
-    worker.camera.id = "gate"
-    previous_session = Mock()
-    replacement = Mock()
-    worker.create_object_tracking_session.return_value = replacement
-    worker.replace_object_tracking_session.return_value = previous_session
-    service._workers = {"gate": worker}
-    next_limiter = Mock()
-    next_factory = Mock()
-    next_backfill = Mock()
-    service._build_limiter = Mock(return_value=next_limiter)
-    service._build_tracking_factory = Mock(return_value=next_factory)
-    service._build_backfill = Mock(return_value=next_backfill)
-    service._auxiliary_started = True
-    next_config = AppConfig().detector.model_copy(deep=True)
-    next_config.tracking.sample_fps = 3.0
-
-    service.reconfigure_tracking(next_config)
-
-    worker.create_object_tracking_session.assert_called_once_with(next_factory)
-    worker.replace_object_tracking_session.assert_called_once_with(replacement)
-    service.detector.update_runtime_config.assert_called_once_with(next_config)
-    next_backfill.start.assert_called_once_with()
-    assert service.tracking_limiter is next_limiter
-    assert service.tracking_factory is next_factory
-    assert service.appearance_backfill is next_backfill
-
-
 def test_policy_reconfiguration_updates_the_detector_config() -> None:
     service = _lifecycle()
     next_config = service.detector.config.model_copy(deep=True)
@@ -470,80 +370,6 @@ def test_policy_reconfiguration_updates_the_detector_config() -> None:
     service.reconfigure_policy(next_config)
 
     service.detector.update_runtime_config.assert_called_once_with(next_config)
-
-
-def test_tracking_swap_failure_restores_previous_and_closes_unbound_sessions() -> None:
-    service = _lifecycle()
-    first = Mock()
-    first.camera.id = "gate"
-    second = Mock()
-    second.camera.id = "yard"
-    old_first = Mock()
-    replacement_first = Mock()
-    replacement_second = Mock()
-    first.create_object_tracking_session.return_value = replacement_first
-    second.create_object_tracking_session.return_value = replacement_second
-    first.replace_object_tracking_session.side_effect = [old_first, replacement_first]
-    second.replace_object_tracking_session.side_effect = RuntimeError("swap failed")
-    service._workers = {"gate": first, "yard": second}
-    next_backfill = Mock()
-    service._build_limiter = Mock(return_value=Mock())
-    service._build_tracking_factory = Mock(return_value=Mock())
-    service._build_backfill = Mock(return_value=next_backfill)
-
-    with pytest.raises(RuntimeError, match="swap failed"):
-        service.reconfigure_tracking(AppConfig().detector)
-
-    assert first.replace_object_tracking_session.call_args_list == [
-        call(replacement_first),
-        call(old_first),
-    ]
-    replacement_second.stop.assert_called_once_with()
-    replacement_first.stop.assert_called_once_with()
-    next_backfill.close.assert_called_once_with()
-    assert service.appearance_backfill is not next_backfill
-
-
-def test_failed_previous_backfill_retirement_does_not_rollback_committed_state() -> None:
-    service = _lifecycle()
-    previous_backfill = service.appearance_backfill
-    previous_backfill.close.side_effect = RuntimeError("busy")
-    next_limiter = Mock()
-    next_factory = Mock()
-    next_backfill = Mock()
-    service._build_limiter = Mock(return_value=next_limiter)
-    service._build_tracking_factory = Mock(return_value=next_factory)
-    service._build_backfill = Mock(return_value=next_backfill)
-
-    service.reconfigure_tracking(AppConfig().detector)
-
-    assert service.appearance_backfill is next_backfill
-    assert service.status()["retired_cleanup_pending"] == 1
-
-
-def test_role_refresh_rolls_back_inference_and_resumes_tracking() -> None:
-    service = _lifecycle()
-    worker = Mock()
-    worker.camera.id = "gate"
-    service._workers = {"gate": worker}
-    previous = service.detector.config
-    next_config = previous.model_copy(deep=True)
-    next_config.device = "GPU"
-    service.reconfigure_tracking = Mock(side_effect=RuntimeError("tracking failed"))
-
-    with pytest.raises(RuntimeError, match="tracking failed"):
-        service.reconfigure_roles(
-            next_config,
-            {"object"},
-            refresh_tracking=True,
-        )
-
-    assert service.detector.reconfigure_roles.call_args_list == [
-        call(next_config, {"object"}, restore_degraded=False),
-        call(previous, {"object"}, restore_degraded=False),
-    ]
-    assert worker.pause_object_tracking_session.call_count == 2
-    worker.resume_object_tracking_session.assert_called_once_with()
 
 
 def test_semantic_replacement_start_failure_preserves_previous() -> None:

@@ -20,7 +20,6 @@ from .config import AppConfig
 from .manager import AppManager
 from .performance_health import camera_performance_health
 from .process_memory import process_memory_status
-from .tracking_capacity_history import TrackingCapacityHistory
 from .telemetry_interruptions import (
     classify_telemetry_interruptions,
     summarize_interruptions,
@@ -256,9 +255,6 @@ class SystemTelemetryService:
         ),
         init=False,
     )
-    _tracking_history: TrackingCapacityHistory = field(
-        default_factory=TrackingCapacityHistory, init=False
-    )
     _activity_cache: StaleWhileRefreshCache = field(
         default_factory=lambda: StaleWhileRefreshCache(
             "event activity telemetry", ttl_seconds=30.0
@@ -270,13 +266,11 @@ class SystemTelemetryService:
         """Stop background telemetry refreshes; called at application shutdown."""
         self._persisted_cache.close()
         self._activity_cache.close()
-        self._tracking_history.close()
 
     def reopen(self) -> None:
         """Allow background refreshes again; called at application startup."""
         self._persisted_cache.reopen()
         self._activity_cache.reopen()
-        self._tracking_history.reopen()
 
     def system_status(
         self, manager: AppManager, *, include_runtime_details: bool = True,
@@ -651,9 +645,6 @@ class SystemTelemetryService:
                     hours=168, bucket_minutes=15, camera_id=camera_id
                 ),
             },
-            "tracking": self._tracking_history.series(
-                event_store, camera_id=camera_id
-            ),
             "memory": (
                 {
                     "short": telemetry_store.memory_history(
@@ -690,7 +681,6 @@ class SystemTelemetryService:
     ) -> dict[str, Any]:
         camera_id = str(status.get("id") or "")
         motion = status.get("motion_qualification") or {}
-        tracking = status.get("object_tracking") or {}
         payload = {
             "id": camera_id,
             "name": status.get("name") or camera_id,
@@ -807,38 +797,6 @@ class SystemTelemetryService:
                 "active_followup_episode_limited": int(
                     motion.get("active_followup_episode_limited") or 0
                 ),
-            },
-            "tracking": {
-                "active": bool(tracking.get("active")),
-                "frames_processed": int(tracking.get("frames_processed") or 0),
-                "track_count": int(tracking.get("track_count") or 0),
-                "coverage_gap_count": int(tracking.get("coverage_gap_count") or 0),
-                "coverage_interruption": tracking.get("coverage_interruption"),
-                "coverage_interruption_counts": dict(
-                    tracking.get("coverage_interruption_counts") or {}
-                ),
-                "capacity_requests": int(tracking.get("capacity_requests") or 0),
-                "capacity_waits": int(tracking.get("capacity_waits") or 0),
-                "capacity_timeouts": int(tracking.get("capacity_timeouts") or 0),
-                "capacity_wait_seconds_total": float(tracking.get("capacity_wait_seconds_total") or 0.0),
-                "capacity_wait_seconds_max": float(tracking.get("capacity_wait_seconds_max") or 0.0),
-                "capacity_wait_seconds_last": float(tracking.get("capacity_wait_seconds_last") or 0.0),
-                "reid_attempts": int(tracking.get("reid_attempts") or 0),
-                "reid_successes": int(tracking.get("reid_successes") or 0),
-                "reid_failures": int(tracking.get("reid_failures") or 0),
-                "reid_average_ms": float(tracking.get("reid_average_ms") or 0.0),
-                "reid_attempts_by_label": dict(tracking.get("reid_attempts_by_label") or {}),
-                "reid_attempts_by_reason": dict(tracking.get("reid_attempts_by_reason") or {}),
-                "reid_recoveries": int(tracking.get("reid_recoveries") or 0),
-                "reid_recoveries_by_label": dict(tracking.get("reid_recoveries_by_label") or {}),
-                "reid_avoided_geometry_matches": int(
-                    tracking.get("reid_avoided_geometry_matches") or 0
-                ),
-                "reid_avoided_by_label": dict(tracking.get("reid_avoided_by_label") or {}),
-                "prewarm_failures": int(tracking.get("prewarm_failures") or 0),
-                "last_prewarm_failure": tracking.get("last_prewarm_failure"),
-                "handoff_failures": int(tracking.get("handoff_failures") or 0),
-                "last_handoff_failure": tracking.get("last_handoff_failure"),
             },
             "capture": dict(status.get("capture_stats") or {}),
             "lifecycle": dict(status.get("lifecycle") or {}),
@@ -991,40 +949,11 @@ class SystemTelemetryService:
             "gpu": gpu,
             "history": history,
             "runtime_history": persisted["runtime"],
-            "tracking_capacity_history": persisted["tracking"],
             "process_memory_history": persisted["memory"],
             "interruptions": persisted["interruptions"],
             "interruption_summary": persisted["interruption_summary"],
             "diagnostics": manager.runtime_monitor.diagnostic_status(),
             "operational_events": manager.telemetry.operational_event_history(hours=24),
-            "tracking_capacity": {
-                "limit": int(config.detector.tracking.max_active_cameras),
-                "burst_limit": int(config.detector.tracking.burst_max_active_cameras),
-                "adaptive_burst_enabled": bool(
-                    config.detector.tracking.adaptive_burst_enabled
-                ),
-                "wait_seconds": float(config.detector.tracking.capacity_wait_seconds),
-                "active": sum(1 for item in cameras if item["tracking"]["active"]),
-                "requests_since_restart": sum(
-                    item["tracking"]["capacity_requests"] for item in cameras
-                ),
-                "waits_since_restart": sum(
-                    item["tracking"]["capacity_waits"] for item in cameras
-                ),
-                "timeouts_since_restart": sum(
-                    item["tracking"]["capacity_timeouts"] for item in cameras
-                ),
-                "limiter": (
-                    manager.inference.tracking_limiter.status()
-                    if hasattr(manager, "inference")
-                    else {}
-                ),
-            },
-            "appearance_backfill": (
-                manager.appearance_backfill.status()
-                if hasattr(manager, "appearance_backfill")
-                else {"enabled": False, "running": False, "counts": {}}
-            ),
             "activity": activity,
             "cameras": cameras,
         }

@@ -176,18 +176,6 @@ class DockerPackagingTest(unittest.TestCase):
         self.assertTrue(script.is_file())
         self.assertTrue(os.access(script, os.X_OK))
         text = script.read_text(encoding="utf-8")
-        self.assertIn(
-            "https://storage.openvinotoolkit.org/repositories/open_model_zoo/2023.0/models_bin/1/person-reidentification-retail-0286/FP16",
-            text,
-        )
-        self.assertIn(
-            "https://storage.openvinotoolkit.org/repositories/open_model_zoo/public/2022.1/vehicle-reid-0001/osnet_ain_x1_0_vehicle_reid.onnx",
-            text,
-        )
-        self.assertIn(
-            "4aaad3e5db648618b0df3d2ff21c61323985ff9e50194c3d2edd4fb87c92d91f",
-            text,
-        )
         self.assertIn("yolo26s_openvino_model", text)
         self.assertIn("/models/", text)
         self.assertIn("mobileclip2-b-openvino-fp16", text)
@@ -339,25 +327,16 @@ class DockerPackagingTest(unittest.TestCase):
             models = tmp_path / "models"
             config_path = tmp_path / "config" / "config.json"
             detector = models / "yolo26s_openvino_model"
-            person = models / "person_reid_model"
-            vehicle = models / "vehicle_reid_model"
             semantic = models / "mobileclip2-b-openvino-fp16"
             face = models / "face_model"
             face_det = models / "face_detector"
             detector.mkdir(parents=True)
-            person.mkdir()
-            vehicle.mkdir()
             semantic.mkdir()
             face.mkdir()
             face_det.mkdir()
             (detector / "yolo26s.xml").write_text("<net name='det'></net>\n", encoding="utf-8")
             (detector / "yolo26s.bin").write_bytes(b"det")
             (detector / "classes.txt").write_text("person\ncar\n", encoding="utf-8")
-            (person / "person-reidentification-retail-0286.xml").write_text(
-                "<net name='reid'></net>\n", encoding="utf-8"
-            )
-            (person / "person-reidentification-retail-0286.bin").write_bytes(b"reid")
-            (vehicle / "vehicle-reid-0001.onnx").write_bytes(b"onnx")
             (semantic / "semantic_model.json").write_text("{}\n", encoding="utf-8")
             (semantic / "image_encoder.xml").write_text("<net></net>\n", encoding="utf-8")
             (face / "face-recognition-resnet100-arcface-onnx.xml").write_text(
@@ -415,17 +394,7 @@ class DockerPackagingTest(unittest.TestCase):
             )
             self.assertEqual(updated["detector"]["device"], "GPU")
             self.assertEqual(updated["detector"]["cache_dir"], "/data/openvino-cache")
-            tracking = updated["detector"]["tracking"]
-            self.assertTrue(tracking["reid_enabled"])
-            self.assertEqual(
-                tracking["reid_model_path"],
-                "/models/person_reid_model/person-reidentification-retail-0286.xml",
-            )
-            self.assertTrue(tracking["vehicle_reid_enabled"])
-            self.assertEqual(
-                tracking["vehicle_reid_model_path"],
-                "/models/vehicle_reid_model/vehicle-reid-0001.onnx",
-            )
+            self.assertNotIn("tracking", updated["detector"])
             self.assertTrue(updated["semantic_search"]["enabled"])
             self.assertEqual(
                 updated["semantic_search"]["model_dir"],
@@ -446,19 +415,10 @@ class DockerPackagingTest(unittest.TestCase):
             models = tmp_path / "models"
             config_path = tmp_path / "config" / "config.json"
             detector = models / "yolo26s_openvino_model"
-            person = models / "person_reid_model"
-            vehicle = models / "vehicle_reid_model"
             detector.mkdir(parents=True)
-            person.mkdir()
-            vehicle.mkdir()
             (detector / "yolo26s.xml").write_text("<net name='det'></net>\n", encoding="utf-8")
             (detector / "yolo26s.bin").write_bytes(b"det")
             (detector / "classes.txt").write_text("person\ncar\n", encoding="utf-8")
-            (person / "person-reidentification-retail-0286.xml").write_text(
-                "<net name='reid'></net>\n", encoding="utf-8"
-            )
-            (person / "person-reidentification-retail-0286.bin").write_bytes(b"reid")
-            (vehicle / "vehicle-reid-0001.onnx").write_bytes(b"onnx")
 
             completed = subprocess.run(
                 [
@@ -487,9 +447,7 @@ class DockerPackagingTest(unittest.TestCase):
                 updated["detector"]["model_path"],
                 "/models/yolo26s_openvino_model/yolo26s.xml",
             )
-            tracking = updated["detector"]["tracking"]
-            self.assertTrue(tracking["reid_enabled"])
-            self.assertTrue(tracking["vehicle_reid_enabled"])
+            self.assertNotIn("tracking", updated["detector"])
             self.assertFalse(updated["semantic_search"]["enabled"])
             self.assertEqual(updated["semantic_search"]["model_dir"], "")
             self.assertFalse(updated["detector"].get("face_recognition_enabled", False))
@@ -507,7 +465,6 @@ class DockerPackagingTest(unittest.TestCase):
         models_doc = ROOT / "docker" / "model-installer" / "THIRD_PARTY_MODELS.md"
         self.assertTrue(notice.is_file())
         self.assertTrue(models_doc.is_file())
-        self.assertIn("vehicle-reid-0001", models_doc.read_text(encoding="utf-8"))
         self.assertIn("ONNX", models_doc.read_text(encoding="utf-8"))
 
 

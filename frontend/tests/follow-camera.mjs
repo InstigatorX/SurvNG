@@ -4,9 +4,9 @@
 import assert from "node:assert/strict";
 import {
   DETECTION_LOST_MS, DETECTION_MOVING_HOLD_MS, FOLLOW_MAX_SCALE, FULL_VIEW, MANUAL_MAX_SCALE,
-  advanceView, clampView, createDetectionGate, followIncidentsAt, followLayout, followTargetView, followTrackSets, followedSubjects,
-  movingDetectionSubjects, panView, stagePointToFrame, storedSubjectsAt, storedTracksCover, subjectAtPoint,
-  viewTransform, withLookahead, zoomViewAround,
+  advanceView, clampView, createDetectionGate, followLayout, followTargetView, followedSubjects,
+  movingDetectionSubjects, panView, stagePointToFrame, subjectAtPoint,
+  viewTransform, zoomViewAround,
 } from "../src/followCamera.mjs";
 
 const near = (actual, expected, message, tolerance = 1e-9) => assert.ok(Math.abs(actual - expected) <= tolerance, `${message}: ${actual} is not ${expected}`);
@@ -110,71 +110,6 @@ assert.deepEqual(followedSubjects(subjects, "person").map(({ id }) => id), ["per
 assert.deepEqual(followedSubjects(subjects, null).map(({ id }) => id), ["car", "person"]);
 assert.deepEqual(followedSubjects(subjects, "gone").map(({ id }) => id), ["car", "person"], "a lock on an object not on show frames them all");
 
-// Stored tracks: a walking person and a parked car, as an incident holds them.
-const T = 1_800_000_000;
-const walk = Array.from({ length: 11 }, (_, index) => [T + index * 0.5, 100 + index * 60, 300, 160 + index * 60, 480]);
-const parked = Array.from({ length: 11 }, (_, index) => [T + index * 0.5, 900 + (index % 2), 200, 1200, 400]);
-const incident = {
-  id: 77, camera_id: "gate", created_at: new Date(T * 1000).toISOString(), start_epoch: T, last_epoch: T + 5,
-  object_tracking: {
-    state: "complete", frame_width: 1280, frame_height: 720, sample_fps: 2,
-    tracks: [
-      { track_id: 1, label: "person", box: { x1: 700, y1: 300, x2: 760, y2: 480 }, box_history: walk },
-      { track_id: 2, label: "car", box: { x1: 900, y1: 200, x2: 1200, y2: 400 }, box_history: parked },
-    ],
-  },
-};
-const sets = followTrackSets(incident, "gate");
-assert.equal(sets.length, 1);
-assert.deepEqual(sets[0].tracks.map(({ label, moved }) => [label, moved]), [["person", true], ["car", false]]);
-assert.equal(followTrackSets(incident, "yard"), null, "another camera's incident holds nothing to follow here");
-assert.equal(followTrackSets({ id: 5, camera_id: "gate", created_at: new Date(T * 1000).toISOString() }, "gate"), null, "an incident without tracks");
-assert.equal(followTrackSets(null, "gate"), null);
-
-assert.equal(storedTracksCover(sets, T - 5), false);
-assert.equal(storedTracksCover(sets, T - 1), true, "covered from just before the first sample");
-assert.equal(storedTracksCover(sets, T + 2.5), true);
-assert.equal(storedTracksCover(sets, T + 9), false);
-assert.equal(storedTracksCover(sets, NaN), false);
-assert.equal(storedTracksCover([], T), false);
-
-// Between two samples the box is where the object would be; the parked car is left out.
-const midway = storedSubjectsAt(sets, T + 0.25);
-assert.deepEqual(midway.map(({ label }) => label), ["person"]);
-near(midway[0].box.x1, 130 / 1280, "a box between samples is interpolated", 1e-9);
-near(midway[0].box.y2, 480 / 720, "boxes are fractions of the tracking frame", 1e-9);
-assert.deepEqual(storedSubjectsAt(sets, T - 3), [], "nothing before the tracks begin");
-assert.deepEqual(storedSubjectsAt(sets, T + 20), [], "nothing after the tracks end");
-// Only the car on show: it is followed rather than nothing.
-const carOnly = [{ ...sets[0], tracks: sets[0].tracks.filter((track) => track.label === "car") }];
-assert.deepEqual(storedSubjectsAt(carOnly, T + 1).map(({ label }) => label), ["car"]);
-// Where the person will be shortly is framed too.
-const ahead = withLookahead(midway, storedSubjectsAt(sets, T + 0.85));
-near(ahead[0].box.x1, 130 / 1280, "the lookahead keeps where the object is");
-near(ahead[0].box.x2, (160 + 0.85 * 120) / 1280, "the lookahead adds where it is going", 1e-6);
-assert.deepEqual(withLookahead(midway, []), midway);
-
-// An episode longer than one clip repeats its events: its tracks are followed once.
-const long = followTrackSets({
-  ...incident, object_tracking: undefined, events: [incident],
-  episodes: [{ id: "e1", camera_id: "gate", start_at: new Date((T - 100) * 1000).toISOString(), end_at: new Date((T + 1700) * 1000).toISOString(), event_ids: [77] }],
-}, "gate");
-assert.equal(long.flatMap((set) => set.tracks).length, 2, "tracks repeated across an episode's clips are kept once");
-
-// A track lost and found again is followed where it was seen, not across the gap.
-const resumed = followTrackSets({
-  ...incident,
-  object_tracking: { ...incident.object_tracking, tracks: [{
-    track_id: 7, label: "person", box: { x1: 900, y1: 300, x2: 960, y2: 480 },
-    box_history: [...walk.slice(0, 3), [T + 20, 900, 300, 960, 480], [T + 20.5, 930, 300, 990, 480]],
-  }] },
-}, "gate");
-assert.equal(resumed[0].tracks.length, 2, "a long gap splits a track into the stretches it was seen");
-assert.equal(new Set(resumed[0].tracks.map(({ id }) => id)).size, 1, "which stay one object");
-assert.equal(storedTracksCover(resumed, T + 10), false, "the gap is not covered, so the detector may look");
-assert.deepEqual(storedSubjectsAt(resumed, T + 10), [], "and nothing is followed across it");
-assert.equal(storedSubjectsAt(resumed, T + 20.25).length, 1);
-
 // The detector's answers: only what has moved is followed.
 const frame = { width: 960, height: 540 };
 const detected = (x) => [
@@ -226,20 +161,5 @@ assert.deepEqual(movingDetectionSubjects(createDetectionGate(), detected(100), n
 gate = createDetectionGate();
 movingDetectionSubjects(gate, [{ label: "car", box: { x1: 100, y1: 200, x2: 300, y2: 320 } }], frame, 0);
 assert.deepEqual(movingDetectionSubjects(gate, [{ label: "person", box: { x1: 260, y1: 200, x2: 300, y2: 320 } }], frame, 400), [], "another kind of object is a new object");
-
-// Which incidents may hold tracks for a time: this camera's, near that time.
-const incidents = [
-  { id: 1, camera_id: "gate", start_epoch: T, last_epoch: T + 30 },
-  { id: 2, camera_id: "yard", start_epoch: T, last_epoch: T + 30 },
-  { id: 3, camera_id: "gate", start_epoch: T + 600, last_epoch: T + 620 },
-  { id: 4, camera_id: "gate", start_at: new Date((T + 40) * 1000).toISOString() },
-];
-assert.deepEqual(followIncidentsAt(incidents, "gate", T + 10).map(({ id }) => id), [1]);
-assert.deepEqual(followIncidentsAt(incidents, "gate", T + 35).map(({ id }) => id), [1, 4], "incidents just before and after, nearest first");
-assert.deepEqual(followIncidentsAt(incidents, "gate", T - 15).map(({ id }) => id), [1], "tracks begin a little before an incident does");
-assert.deepEqual(followIncidentsAt(incidents, "gate", T + 300), []);
-assert.deepEqual(followIncidentsAt(incidents, "gate", NaN), []);
-assert.deepEqual(followIncidentsAt(incidents, "", T), []);
-assert.equal(followIncidentsAt(Array.from({ length: 9 }, (_, index) => ({ id: index, camera_id: "gate", start_epoch: T, last_epoch: T + 30 })), "gate", T + 5).length, 3, "no more than a few incidents are asked for at once");
 
 console.log("Follow camera checks passed.");

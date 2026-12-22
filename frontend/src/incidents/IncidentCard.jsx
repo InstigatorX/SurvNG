@@ -12,19 +12,14 @@ import {
   Play,
   X,
 } from "lucide-react";
-import { incidentReplayTracking } from "../objectTrackReplay.mjs";
 import { incidentSceneObjects, observedObjectSummaries } from "../incidentScene.mjs";
 import { eventCoverTime, incidentEvidenceTimeline, incidentMosaicEvents, incidentMosaicPage, incidentTriggerLabel, showIncidentCardAnnotations } from "../incidentNavigation.mjs";
 import { relatedIncidentThumbnailPath } from "../relatedIncidents.mjs";
 import {
-  appearanceCapableLabel,
-  appearanceMatchesPath,
-  hybridFindSimilarSubtitle,
-  hybridMatchLabel,
+  findSimilarResults,
   isValidObjectIndex,
-  mergeHybridFindSimilarResults,
   mergeVisualSearchPeriods,
-  resolveObjectTrackId,
+  visualMatchLabel,
   visualSearchObjects,
   visualSearchRequest,
 } from "../visualSearch.mjs";
@@ -42,8 +37,8 @@ import {
   incidentLabels,
 } from "../shared/evidence.jsx";
 import { IncidentRecordingPlayer, incidentRecordingBounds } from "./IncidentRecordingPlayer.jsx";
-import { ReplayAnalysisControls, ReplayAnalysisStats } from "./IncidentReplayAnalysis.jsx";
-import { RelatedAppearanceIncidents } from "./RelatedIncidents.jsx";
+import { ReplayAnalysisControls, ReplayAnalysisStats, depthReplayConfigured } from "./IncidentReplayAnalysis.jsx";
+import { RelatedIncidents } from "./RelatedIncidents.jsx";
 import { apiErrorDetail } from "../shared/apiErrors.mjs";
 import { isObjectIncident } from "../incidentKind.mjs";
 
@@ -68,7 +63,7 @@ function EvidenceTimeline({ incident, hero, timeline, timeZone, stripRef, onSele
   return (
     <div className="incident-evidence" role="group" aria-label={`Incident evidence timeline, ${summary}`}>
       <div className="incident-evidence-hero">
-        <SnapshotImage event={heroEvent} alt="Selected evidence frame" objectFocusMode="off" objectFocusControls={false} showAnnotations showTracking={false}>
+        <SnapshotImage event={heroEvent} alt="Selected evidence frame" objectFocusMode="off" objectFocusControls={false} showAnnotations>
           <div className="incident-snapshot-hud">
             <div className="incident-snapshot-main">
               <strong>{heroEvent.camera_id || incident.camera_id}</strong>
@@ -100,7 +95,7 @@ function EvidenceTimeline({ incident, hero, timeline, timeZone, stripRef, onSele
                 aria-label={`Show ${labelText} at ${time}`}
                 onClick={(clickEvent) => { clickEvent.stopPropagation(); onSelect(frame); }}
               >
-                <SnapshotImage event={frame.event} alt="" thumbnail objectFocusMode="off" objectFocusControls={false} showAnnotations={false} showTracking={false} />
+                <SnapshotImage event={frame.event} alt="" thumbnail objectFocusMode="off" objectFocusControls={false} showAnnotations={false} />
                 <time dateTime={eventCoverTime(frame.event) || undefined}>{time}</time>
                 <span>{labelText}</span>
               </button>
@@ -168,7 +163,6 @@ export function IncidentCard({ incident, faceNames = null, scenePlayback, timeZo
     ? "focus"
     : workspaceView === "evidence" && !canShowEvidence ? "focus" : workspaceView;
   const showZoneToggle = desktopWorkspace && expanded && activeWorkspaceView === "focus" && zoneShapes.length > 0;
-  const trackingPreview = incidentReplayTracking(scenePlayback?.clip || preview, incident) || preview;
   const labels = incidentLabels(incident);
   const eventCount = incident.event_count || rawEvents.length || 1;
   const observationCount = Number(incident.motion_observation_count || motionObservations.length || 0);
@@ -409,7 +403,7 @@ export function IncidentCard({ incident, faceNames = null, scenePlayback, timeZo
                   onClick={(clickEvent) => { clickEvent.stopPropagation(); selectMosaicEvent(event); }}
                   aria-label={`Focus event at ${formatTimeOnly(eventCoverTime(event, incident.created_at), timeZone)}`}
                 >
-                  <SnapshotImage event={event} alt="incident event snapshot" className="incident-mosaic-snapshot" progressive thumbnail objectFocusMode={thumbnailObjectFocus} objectFocusZoom={thumbnailObjectFocusZoom} objectFocusAspect={null} objectFocusControls={false} showAnnotations showTracking={false}>
+                  <SnapshotImage event={event} alt="incident event snapshot" className="incident-mosaic-snapshot" progressive thumbnail objectFocusMode={thumbnailObjectFocus} objectFocusZoom={thumbnailObjectFocusZoom} objectFocusAspect={null} objectFocusControls={false} showAnnotations>
                     <IncidentSourceDot trigger={eventTrigger} className="incident-mosaic-source" />
                     <div className="incident-mosaic-hud">
                       <time>{formatTimeOnly(eventCoverTime(event, incident.created_at), timeZone)}</time>
@@ -449,7 +443,6 @@ export function IncidentCard({ incident, faceNames = null, scenePlayback, timeZo
             objectFocusZoom={thumbnailObjectFocusZoom}
             objectFocusAspect={(!desktopWorkspace || !expanded) ? { width: 16, height: 10 } : null}
             showAnnotations={desktopWorkspace && expanded ? true : showIncidentCardAnnotations(expanded, thumbnailAnnotations)}
-            showTracking={false}
             zones={desktopWorkspace && expanded ? zones : null}
             zonesVisible={zonesVisible}
             thumbnail={!desktopWorkspace || !expanded}
@@ -477,7 +470,6 @@ export function IncidentCard({ incident, faceNames = null, scenePlayback, timeZo
               <IncidentRecordingPlayer
                 key={scenePlayback?.selection?.key || preview.id || "preview"}
                 {...playbackBounds}
-                trackingEvent={trackingPreview}
                 analysisMode={analysisMode}
                 depthLayer={depthLayer}
                 timeZone={timeZone}
@@ -543,10 +535,8 @@ export function VisualSimilarIncidents({
   active = true,
   anchorEventId,
   visualAnchorEventId = anchorEventId,
-  appearanceAnchorEventId = anchorEventId,
   objectIndex,
   objectLabel,
-  trackId = null,
   event = null,
   anchorAt = event?.created_at ?? null,
   cameraNameById,
@@ -559,20 +549,14 @@ export function VisualSimilarIncidents({
   const [results, setResults] = useState([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
-  const [usedAppearance, setUsedAppearance] = useState(false);
-  const [usedVisual, setUsedVisual] = useState(false);
   // The period searched first ({ startAt, windowDays, older }), and the
   // search of the time before it: null when not offered, then
   // { loading, error }, then { done: true }.
   const [searchWindow, setSearchWindow] = useState(null);
   const [further, setFurther] = useState(null);
-  const partsRef = useRef(null);
+  const foundRef = useRef(null);
   const furtherRequestRef = useRef(null);
   const anchorMs = anchorAt == null || anchorAt === "" ? null : Date.parse(String(anchorAt));
-  const resolvedTrackId = Number.isInteger(Number(trackId)) && Number(trackId) > 0
-    ? Number(trackId)
-    : resolveObjectTrackId({ label: objectLabel, track_id: trackId }, event);
-  const preferAppearance = appearanceCapableLabel(objectLabel);
   const searchActive = Boolean(active)
     && Number.isInteger(Number(anchorEventId)) && Number(anchorEventId) > 0
     && isValidObjectIndex(objectIndex);
@@ -581,52 +565,25 @@ export function VisualSimilarIncidents({
     if (!searchActive) {
       setResults([]);
       setError("");
-      setUsedAppearance(false);
-      setUsedVisual(false);
       setLoading(false);
       setSearchWindow(null);
       setFurther(null);
-      partsRef.current = null;
+      foundRef.current = null;
       return undefined;
     }
     const controller = new AbortController();
     let cancelled = false;
     setLoading(true);
     setError("");
-    setUsedAppearance(false);
-    setUsedVisual(false);
     setSearchWindow(null);
     setFurther(null);
-    partsRef.current = null;
+    foundRef.current = null;
 
     async function load() {
-      const appearancePromise = preferAppearance
-        ? fetch(appUrl(appearanceMatchesPath(appearanceAnchorEventId, {
-          hours: 24,
-          limit: 12,
-          trackId: resolvedTrackId,
-          crossCameraOnly: false,
-        })), { signal: controller.signal })
-          .then(async (response) => {
-            const payload = await response.json().catch(() => ({}));
-            if (!response.ok) {
-              throw new Error(apiErrorDetail(payload, "Appearance search unavailable"));
-            }
-            return Array.isArray(payload.matches) ? payload.matches : [];
-          })
-          .catch((requestError) => {
-            if (requestError?.name === "AbortError") throw requestError;
-            return { error: requestError.message || "Appearance search unavailable", matches: [] };
-          })
-        : Promise.resolve({ skipped: true, matches: [] });
-
       const plan = visualSearchWindow(await semanticSearchStatus(), anchorMs);
-      if (cancelled) {
-        appearancePromise.catch(() => {});
-        return;
-      }
+      if (cancelled) return;
       setSearchWindow(plan);
-      const visualPromise = fetch(appUrl("/api/semantic-search/visual"), {
+      const response = await fetch(appUrl("/api/semantic-search/visual"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         signal: controller.signal,
@@ -636,51 +593,14 @@ export function VisualSimilarIncidents({
           startAt: plan.startAt,
           limit: 16,
         })),
-      })
-        .then(async (response) => {
-          const payload = await response.json().catch(() => ({}));
-          if (!response.ok) {
-            throw new Error(apiErrorDetail(payload, "Visual search unavailable"));
-          }
-          return Array.isArray(payload.results) ? payload.results : [];
-        })
-        .catch((requestError) => {
-          if (requestError?.name === "AbortError") throw requestError;
-          return { error: requestError.message || "Visual search unavailable", results: [] };
-        });
-
-      const [appearanceOutcome, visualOutcome] = await Promise.all([appearancePromise, visualPromise]);
-      if (cancelled) return;
-
-      const appearanceMatches = Array.isArray(appearanceOutcome)
-        ? appearanceOutcome
-        : (appearanceOutcome.matches || []);
-      const visualResults = Array.isArray(visualOutcome)
-        ? visualOutcome
-        : (visualOutcome.results || []);
-      const appearanceError = appearanceOutcome?.error || "";
-      const visualError = visualOutcome?.error || "";
-      const appearanceOk = preferAppearance && !appearanceOutcome?.skipped && !appearanceError;
-      const visualOk = !visualError;
-      const merged = mergeHybridFindSimilarResults({
-        appearanceMatches: appearanceOk ? appearanceMatches : [],
-        visualResults: visualOk ? visualResults : [],
-        limit: 16,
       });
-      setUsedAppearance(appearanceOk && appearanceMatches.some((match) => match?.visually_similar));
-      setUsedVisual(visualOk && visualResults.length > 0);
-      partsRef.current = {
-        appearanceMatches: appearanceOk ? appearanceMatches : [],
-        visualResults: visualOk ? visualResults : [],
-      };
-      setFurther(visualOk && plan.windowDays > 0 ? { loading: false, error: "" } : null);
-      setResults(merged);
-      if (!merged.length) {
-        const messages = [appearanceError, visualError].filter(Boolean);
-        setError(messages[0] || "");
-      } else {
-        setError("");
-      }
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(apiErrorDetail(payload, "Visual search unavailable"));
+      if (cancelled) return;
+      const found = Array.isArray(payload.results) ? payload.results : [];
+      foundRef.current = found;
+      setFurther(plan.windowDays > 0 ? { loading: false, error: "" } : null);
+      setResults(findSimilarResults(found, 16));
     }
 
     load().catch((requestError) => {
@@ -698,12 +618,12 @@ export function VisualSimilarIncidents({
       furtherRequestRef.current?.abort();
       furtherRequestRef.current = null;
     };
-  }, [searchActive, visualAnchorEventId, appearanceAnchorEventId, objectIndex, objectLabel, preferAppearance, resolvedTrackId, anchorMs]);
+  }, [searchActive, visualAnchorEventId, objectIndex, anchorMs]);
 
   // The time before the window, merged into the list by score.
   async function searchFurtherBack() {
-    const parts = partsRef.current;
-    if (!parts || !searchWindow?.startAt || !further || further.loading || further.done) return;
+    const found = foundRef.current;
+    if (!found || !searchWindow?.startAt || !further || further.loading || further.done) return;
     furtherRequestRef.current?.abort();
     const controller = new AbortController();
     furtherRequestRef.current = controller;
@@ -723,12 +643,8 @@ export function VisualSimilarIncidents({
       const payload = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(apiErrorDetail(payload, "Visual search unavailable"));
       if (furtherRequestRef.current !== controller) return;
-      const visualResults = mergeVisualSearchPeriods(parts.visualResults, Array.isArray(payload.results) ? payload.results : [], 16);
-      partsRef.current = { ...parts, visualResults };
-      const merged = mergeHybridFindSimilarResults({ appearanceMatches: parts.appearanceMatches, visualResults, limit: 16 });
-      setUsedVisual(visualResults.length > 0);
-      setResults(merged);
-      if (merged.length) setError("");
+      foundRef.current = mergeVisualSearchPeriods(found, Array.isArray(payload.results) ? payload.results : [], 16);
+      setResults(findSimilarResults(foundRef.current, 16));
       setFurther({ done: true });
     } catch (requestError) {
       if (requestError?.name === "AbortError" || furtherRequestRef.current !== controller) return;
@@ -751,20 +667,15 @@ export function VisualSimilarIncidents({
       <div className="incident-related-head">
         <div>
           <h3>Find similar</h3>
-          <small>{hybridFindSimilarSubtitle({
-            objectLabel,
-            usedAppearance,
-            usedVisual,
-            trackId: resolvedTrackId,
-          })}</small>
+          <small>Visually similar to {String(objectLabel || "object").trim() || "object"}</small>
         </div>
         {onClear ? <button type="button" onClick={onClear}>Clear</button> : null}
       </div>
-      {loading ? <p>Searching appearance and visual indexes…</p> : null}
+      {loading ? <p>Searching for similar objects…</p> : null}
       {slowNote ? <small className="incident-visual-similar-note">{slowNote}</small> : null}
       {error ? <p className="incident-visual-similar-error">{error}</p> : null}
       {!loading && !error && !results.length
-        ? <p>{offerFurther ? `No similar incidents in the last ${windowDays} days.` : "No similar incidents in the indexes yet."}</p>
+        ? <p>{offerFurther ? `No similar incidents in the last ${windowDays} days.` : "No similar incidents found."}</p>
         : null}
       {results.length ? (
         <div className="incident-related-grid">
@@ -774,17 +685,16 @@ export function VisualSimilarIncidents({
             const selected = eventId === Number(selectedEventId);
             const pending = eventId === Number(loadingEventId);
             const context = incidentRecordingContext(eventRow);
-            const matchLabel = hybridMatchLabel(result);
-            const modeLabel = result.query_mode === "appearance" ? "Appearance" : "Visual";
+            const matchLabel = visualMatchLabel(result.match_strength);
             return (
-              <div className={`incident-visual-similar-card${selected ? " selected" : ""}`} key={`${result.query_mode}-${eventId}`}>
+              <div className={`incident-visual-similar-card${selected ? " selected" : ""}`} key={eventId}>
                 <button
                   type="button"
                   className={selected ? "selected" : ""}
                   onClick={() => onSelect?.(eventRow)}
                   disabled={pending}
                   aria-pressed={selected}
-                  title={`${modeLabel}: ${matchLabel} · ${cameraNameById.get(eventRow.camera_id) || eventRow.camera_id}`}
+                  title={`${matchLabel} · ${cameraNameById.get(eventRow.camera_id) || eventRow.camera_id}`}
                 >
                   <img
                     src={appUrl(relatedIncidentThumbnailPath(eventId))}
@@ -793,7 +703,6 @@ export function VisualSimilarIncidents({
                   />
                   <strong>{cameraNameById.get(eventRow.camera_id) || eventRow.camera_id}</strong>
                   <small>
-                    <span className={`incident-visual-mode ${result.query_mode || "visual"}`}>{modeLabel}</span>
                     {pending ? "Loading…" : `${matchLabel} · ${formatDateTime(eventRow.created_at, timeZone)}`}
                   </small>
                 </button>
@@ -832,7 +741,7 @@ export function VisualSimilarIncidents({
   );
 }
 
-export function IncidentInspector({ open = false, incident, faceEvent, searchEvent = null, anchorEventId, visualAnchorEventId = anchorEventId, appearanceAnchorEventId = anchorEventId, selectedRelatedEventId, relatedLoadingEventId, relatedError = "", cameraNameById, appConfig, timeZone, analysisMode = "clean", depthLayer = "both", analysisStats, analysisPanel = null, selectedObjectIndex = null, findSimilarObjectIndex = null, onSelectObject = null, onFindSimilar = null, onAnalysisModeChange, onDepthLayerChange, onRelatedSelect, onRelatedReturn, onClose }) {
+export function IncidentInspector({ open = false, incident, faceEvent, searchEvent = null, anchorEventId, visualAnchorEventId = anchorEventId, selectedRelatedEventId, relatedLoadingEventId, relatedError = "", cameraNameById, appConfig, timeZone, analysisMode = "clean", depthLayer = "both", analysisStats, selectedObjectIndex = null, findSimilarObjectIndex = null, onSelectObject = null, onFindSimilar = null, onAnalysisModeChange, onDepthLayerChange, onRelatedSelect, onRelatedReturn, onClose }) {
   const inspectorRef = useRef(null);
   useEffect(() => {
     if (!open) return undefined;
@@ -865,9 +774,6 @@ export function IncidentInspector({ open = false, incident, faceEvent, searchEve
   const selectedSearchObject = findSimilarActive
     ? searchableObjects[Number(findSimilarObjectIndex)]
     : (isValidObjectIndex(selectedObjectIndex) ? searchableObjects[Number(selectedObjectIndex)] : null);
-  const selectedTrackId = resolveObjectTrackId(selectedSearchObject, findSimilarSourceEvent);
-  const incidentTracking = incidentReplayTracking(inspectedEvent, incident)?.object_tracking;
-
   const eventId = Number(inspectedEvent.representative_event_id || inspectedEvent.id);
   const findSimilarAnchorId = Number(
     anchorEventId
@@ -876,10 +782,7 @@ export function IncidentInspector({ open = false, incident, faceEvent, searchEve
   );
   const before = Number(appConfig?.event_clip_before_seconds ?? 5);
   const after = Number(appConfig?.event_clip_after_seconds ?? 5);
-  const depthConfigured = Boolean(
-    appConfig?.detector?.depth?.enabled
-    && String(appConfig?.detector?.depth?.model_path || "").trim(),
-  );
+  const depthConfigured = depthReplayConfigured(appConfig);
   // Do not name this `window` — it shadows the DOM global and crashes the
   // open-focus effect (requestAnimationFrame) when Find similar / Details opens.
   const clipWindow = incidentClipWindow(incident, before, after);
@@ -908,30 +811,24 @@ export function IncidentInspector({ open = false, incident, faceEvent, searchEve
               eventId: Number(findSimilarSourceEvent?.representative_event_id || findSimilarSourceEvent?.id),
               objectIndex: index,
               label: object.label,
-              trackId: resolveObjectTrackId(object, findSimilarSourceEvent),
             })}
           >Find similar: {object.label}{searchableObjects.length > 1 ? ` (object ${index + 1})` : ""}</button>)}
         </div> : null}
       </section>
       <section className="incident-replay-analysis">
         <h3>Replay analysis</h3>
-        <ReplayAnalysisControls tracking={incidentTracking} analysisMode={analysisMode} depthLayer={depthLayer} depthConfigured={depthConfigured}
+        <ReplayAnalysisControls analysisMode={analysisMode} depthLayer={depthLayer} depthConfigured={depthConfigured}
           onAnalysisModeChange={onAnalysisModeChange} onDepthLayerChange={onDepthLayerChange} />
-        <ReplayAnalysisStats tracking={incidentTracking} analysisMode={analysisMode} analysisStats={analysisStats} timeZone={timeZone} />
+        <ReplayAnalysisStats analysisMode={analysisMode} analysisStats={analysisStats} />
       </section>
-      {analysisPanel ? <section className="incident-inspector-extra-analysis">
-        {analysisPanel}
-      </section> : null}
       {relatedError ? <p role="alert">{relatedError}</p> : null}
-      <RelatedAppearanceIncidents anchorEventId={anchorEventId} selectedEventId={selectedRelatedEventId} loadingEventId={relatedLoadingEventId} cameraNameById={cameraNameById} timeZone={timeZone} onSelect={onRelatedSelect} onReturn={onRelatedReturn} />
+      <RelatedIncidents anchorEventId={anchorEventId} selectedEventId={selectedRelatedEventId} loadingEventId={relatedLoadingEventId} cameraNameById={cameraNameById} timeZone={timeZone} onSelect={onRelatedSelect} onReturn={onRelatedReturn} />
       <VisualSimilarIncidents
         active={findSimilarActive}
         anchorEventId={Number.isInteger(findSimilarAnchorId) && findSimilarAnchorId > 0 ? findSimilarAnchorId : null}
         visualAnchorEventId={visualAnchorEventId}
-        appearanceAnchorEventId={appearanceAnchorEventId}
         objectIndex={findSimilarObjectIndex}
         objectLabel={selectedSearchObject?.label || ""}
-        trackId={selectedTrackId}
         event={findSimilarSourceEvent}
         cameraNameById={cameraNameById}
         timeZone={timeZone}

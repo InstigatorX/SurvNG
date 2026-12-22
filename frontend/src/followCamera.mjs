@@ -1,21 +1,19 @@
 // The Timeline player's view of its picture: how far it is zoomed and which
 // point of the frame sits at the centre of the player. A person sets it by
-// hand (wheel, pinch, drag), or Follow sets it from where tracked objects are.
+// hand (wheel, pinch, drag), or Follow sets it from where moving objects are.
 //
 // A view is { scale, cx, cy }: `scale` 1 shows the whole picture, and
 // (cx, cy) is the frame point at the centre of the player, each 0..1 of the
 // frame. A layout is the player's size and the size the whole picture is
 // drawn at inside it (contained, so one of the two matches the player).
 // Boxes are { x1, y1, x2, y2 }, each 0..1 of the frame.
-import { incidentEpisodeClips } from "./incidentScene.mjs";
-import { incidentReplayTracking, storedObjectTracks, trackFrameAt } from "./objectTrackReplay.mjs";
 
 export const FULL_VIEW = Object.freeze({ scale: 1, cx: 0.5, cy: 0.5 });
 export const MANUAL_MAX_SCALE = 6;
 export const FOLLOW_MAX_SCALE = 4;
 // Room left around the followed objects, as a share of an object's larger side.
-// Stored tracks are sampled about twice a second, so the picture must leave
-// room for where an object is between samples.
+// The detector is asked only a few times a second, so the picture must leave
+// room for where an object is between answers.
 export const FOLLOW_PADDING = 0.5;
 // Below this a zoom is not worth the movement.
 export const FOLLOW_MIN_SCALE = 1.15;
@@ -28,13 +26,6 @@ export const DETECTION_MOVING_HOLD_MS = 4000;
 const DETECTION_REACH = 0.12;
 // An object the detector has not reported for this long is forgotten.
 export const DETECTION_LOST_MS = 1500;
-// Stored tracks are known ahead of the picture: frame where each object is going too.
-export const FOLLOW_LOOKAHEAD_SECONDS = 0.6;
-// A stored track with no sample for this long was lost and found again:
-// nothing says where the object was in between, so nothing is followed there.
-export const FOLLOW_TRACK_GAP_SECONDS = 3;
-// Stored tracks start and end a little outside the incident's own times.
-export const FOLLOW_INCIDENT_MARGIN_SECONDS = 20;
 
 const clamp = (value, minimum, maximum) => Math.max(minimum, Math.min(maximum, value));
 const positive = (value) => (Number.isFinite(Number(value)) && Number(value) > 0 ? Number(value) : 0);
@@ -179,114 +170,6 @@ export function followedSubjects(subjects, lockedId) {
   return subjects;
 }
 
-function historyMoved(history) {
-  if (history.length < 2) return false;
-  const first = history[0];
-  const firstX = (first[1] + first[3]) / 2;
-  const firstY = (first[2] + first[4]) / 2;
-  let travel = 0;
-  let smallest = Infinity;
-  let largest = 0;
-  let diagonal = 0;
-  for (const sample of history) {
-    const width = sample[3] - sample[1];
-    const height = sample[4] - sample[2];
-    travel = Math.max(travel, Math.hypot((sample[1] + sample[3]) / 2 - firstX, (sample[2] + sample[4]) / 2 - firstY));
-    smallest = Math.min(smallest, width * height);
-    largest = Math.max(largest, width * height);
-    diagonal += Math.hypot(width, height) / history.length;
-  }
-  // Across the picture, or toward or away from the camera.
-  return travel >= diagonal * 0.5 || largest >= smallest * 1.5;
-}
-
-/**
- * The stored tracks of one incident on one camera, ready to follow: null when
- * the incident holds none. `incident` is a Timeline incident or its detail.
- */
-export function followTrackSets(incident, cameraId) {
-  if (!incident || !cameraId) return null;
-  const sets = [];
-  const seen = new Set();
-  for (const episode of incidentEpisodeClips(incident)) {
-    if (!episode.clip || episode.camera_id !== cameraId) continue;
-    const replay = incidentReplayTracking(episode.clip, incident);
-    const tracking = replay?.object_tracking;
-    const width = positive(tracking?.frame_width);
-    const height = positive(tracking?.frame_height);
-    if (!width || !height) continue;
-    const tracks = storedObjectTracks(replay).flatMap((track) => {
-      const history = track.boxHistory;
-      if (!history.length) return [];
-      // An episode longer than one clip repeats its tracks in each part.
-      const key = `${track.replay_key || track.trackId}:${history[0][0]}:${history.at(-1)[0]}:${history.length}`;
-      if (seen.has(key)) return [];
-      seen.add(key);
-      // One object, in the stretches it was really seen.
-      const stretches = [[]];
-      for (const sample of history) {
-        const stretch = stretches.at(-1);
-        if (stretch.length && sample[0] - stretch.at(-1)[0] > FOLLOW_TRACK_GAP_SECONDS) stretches.push([sample]);
-        else stretch.push(sample);
-      }
-      const moved = historyMoved(history);
-      return stretches.map((stretch) => ({
-        id: `stored:${key}`, label: String(track.label || "object"), boxHistory: stretch, trajectory: [], recoveryHistory: [],
-        start: stretch[0][0], end: stretch.at(-1)[0], moved,
-      }));
-    });
-    if (tracks.length) sets.push({ width, height, sampleFps: positive(tracking.sample_fps) || 2, tracks });
-  }
-  return sets.length ? sets : null;
-}
-
-/** Whether stored tracks say what is in the picture at `epoch` (so nothing else need look). */
-export function storedTracksCover(sets, epoch, marginSeconds = 2) {
-  if (!Number.isFinite(epoch)) return false;
-  return (sets || []).some((set) => set.tracks.some((track) => epoch >= track.start - marginSeconds && epoch <= track.end + marginSeconds));
-}
-
-/**
- * What stored tracks show at `epoch`: [{ id, label, box }]. Tracks that never
- * moved (a parked car) are left out while one that did is on show.
- */
-export function storedSubjectsAt(sets, epoch, holdSeconds = 1) {
-  const subjects = [];
-  for (const set of sets || []) {
-    for (const track of set.tracks) {
-      if (epoch < track.start || epoch > track.end + holdSeconds) continue;
-      const frame = trackFrameAt(track, epoch, { holdSeconds, sampleFps: set.sampleFps });
-      if (!frame) continue;
-      subjects.push({
-        id: track.id, label: track.label, moved: track.moved,
-        box: {
-          x1: clamp(frame.box[0] / set.width, 0, 1), y1: clamp(frame.box[1] / set.height, 0, 1),
-          x2: clamp(frame.box[2] / set.width, 0, 1), y2: clamp(frame.box[3] / set.height, 0, 1),
-        },
-      });
-    }
-  }
-  const usable = subjects.filter(({ box }) => box.x2 > box.x1 && box.y2 > box.y1);
-  const moving = usable.filter((subject) => subject.moved);
-  return (moving.length ? moving : usable).map(({ id, label, box }) => ({ id, label, box }));
-}
-
-/** `subjects` widened to where each will be shortly (`ahead`), so a view that trails them still holds them. */
-export function withLookahead(subjects, ahead) {
-  const later = new Map((ahead || []).map((subject) => [subject.id, subject.box]));
-  return subjects.map((subject) => {
-    const next = later.get(subject.id);
-    if (!next) return subject;
-    return {
-      ...subject,
-      box: {
-        x1: Math.min(subject.box.x1, next.x1), y1: Math.min(subject.box.y1, next.y1),
-        x2: Math.max(subject.box.x2, next.x2), y2: Math.max(subject.box.y2, next.y2),
-      },
-    };
-  });
-}
-
 /** A fresh memory for movingDetectionSubjects: what the detector has seen, and where. */
 export function createDetectionGate() {
   return { objects: [], nextId: 1 };
@@ -359,20 +242,4 @@ export function movingDetectionSubjects(gate, detections, frame, now) {
   // An object the detector missed this time is remembered a little longer.
   gate.objects = [...objects, ...gate.objects.filter((object, index) => !taken.has(index) && now - object.seenAt <= DETECTION_LOST_MS)];
   return subjects.filter(({ box }) => box.x2 > box.x1 && box.y2 > box.y1);
-}
-
-/** The camera's incidents that may hold tracks for `epoch`, nearest first (at most `limit`). */
-export function followIncidentsAt(incidents, cameraId, epoch, limit = 3) {
-  if (!Number.isFinite(epoch) || !cameraId) return [];
-  return (incidents || []).flatMap((incident) => {
-    if (incident?.camera_id !== cameraId) return [];
-    const start = Number.isFinite(Number(incident.start_epoch)) ? Number(incident.start_epoch)
-      : Date.parse(incident.start_at || incident.created_at || "") / 1000;
-    const lastEpoch = Number(incident.last_epoch);
-    const endAt = Date.parse(incident.end_at || "") / 1000;
-    const end = Number.isFinite(lastEpoch) ? lastEpoch : Number.isFinite(endAt) ? endAt : start;
-    if (!Number.isFinite(start)) return [];
-    if (epoch < start - FOLLOW_INCIDENT_MARGIN_SECONDS || epoch > Math.max(start, end) + FOLLOW_INCIDENT_MARGIN_SECONDS) return [];
-    return [{ incident, distance: epoch < start ? start - epoch : epoch > end ? epoch - end : 0 }];
-  }).sort((a, b) => a.distance - b.distance).slice(0, limit).map(({ incident }) => incident);
 }

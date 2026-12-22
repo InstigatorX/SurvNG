@@ -1,11 +1,11 @@
 import React, { useEffect, useState } from "react";
 import { SearchProgress } from "../shared/SearchProgress.jsx";
 import { RelatedIncidentCard } from "./RelatedIncidentCard.jsx";
-import { relatedEvidenceReasons, relatedIncidentsPath, visibleRelatedAppearances } from "../relatedIncidents.mjs";
+import { relatedEvidenceReasons, relatedIncidentsPath, visibleRelatedIncidents } from "../relatedIncidents.mjs";
 import { appUrl, fetch } from "../shared/api.js";
 
-// Incidents near this one in time that look alike, share a route or are linked.
-export function RelatedAppearanceIncidents({
+// Incidents on other cameras near this one in time, first those on an expected route.
+export function RelatedIncidents({
   anchorEventId,
   selectedEventId,
   loadingEventId,
@@ -37,7 +37,7 @@ export function RelatedAppearanceIncidents({
     })
       .then((response) => response.ok ? response.json() : Promise.reject(new Error("Related incidents unavailable")))
       .then((payload) => {
-        if (!cancelled) setMatches(visibleRelatedAppearances(payload, anchorEventId, 8));
+        if (!cancelled) setMatches(visibleRelatedIncidents(payload, anchorEventId, 8));
       })
       .catch((requestError) => {
         if (!cancelled && requestError?.name !== "AbortError") {

@@ -8,18 +8,14 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from survng.app.config import AppConfig, CameraConfig, DepthConfig, DetectorConfig, ObjectTrackingConfig
+from survng.app.config import AppConfig, CameraConfig, DepthConfig, DetectorConfig
 from survng.app.config_application import (
     DEPTH_ENGINE_FIELDS,
     DEPTH_HOT_POLICY_FIELDS,
     DETECTOR_FACE_ENGINE_FIELDS,
     DETECTOR_HOT_POLICY_FIELDS,
     DETECTOR_OBJECT_ENGINE_FIELDS,
-    DETECTOR_OBJECT_TRACKING_RESET_FIELDS,
     DETECTOR_SHARED_ENGINE_FIELDS,
-    TRACKING_REID_ENGINE_FIELDS,
-    TRACKING_SESSION_FIELDS,
-    TRACKING_VISIT_POLICY_FIELDS,
 )
 from survng.app import main
 from survng.app.manager import ManagerShutdownIncompleteError
@@ -167,13 +163,7 @@ class ConfigReloadTest(unittest.TestCase):
             DETECTOR_OBJECT_ENGINE_FIELDS,
             DETECTOR_FACE_ENGINE_FIELDS,
             DETECTOR_SHARED_ENGINE_FIELDS,
-            frozenset({"tracking"}),
             frozenset({"depth"}),
-        )
-        tracking_groups = (
-            TRACKING_SESSION_FIELDS,
-            TRACKING_REID_ENGINE_FIELDS,
-            TRACKING_VISIT_POLICY_FIELDS,
         )
         depth_groups = (
             DEPTH_ENGINE_FIELDS,
@@ -189,24 +179,12 @@ class ConfigReloadTest(unittest.TestCase):
             len(set().union(*detector_groups)),
         )
         self.assertEqual(
-            set().union(*tracking_groups),
-            set(ObjectTrackingConfig.model_fields),
-        )
-        self.assertEqual(
-            sum(len(group) for group in tracking_groups),
-            len(set().union(*tracking_groups)),
-        )
-        self.assertEqual(
             set().union(*depth_groups),
             set(DepthConfig.model_fields),
         )
         self.assertEqual(
             sum(len(group) for group in depth_groups),
             len(set().union(*depth_groups)),
-        )
-        self.assertLessEqual(
-            DETECTOR_OBJECT_TRACKING_RESET_FIELDS,
-            DETECTOR_OBJECT_ENGINE_FIELDS,
         )
 
     def test_face_capture_engine_field_restarts_only_face_engine(self) -> None:
@@ -220,21 +198,20 @@ class ConfigReloadTest(unittest.TestCase):
         with patch("survng.app.main.reload_manager") as reload, patch("survng.app.main.save_config"):
             effective, result = main.apply_config_update(incoming)
         reload.assert_not_called()
-        active.reconfigure_inference.assert_called_once_with(effective.detector, {"face"}, refresh_tracking=False)
+        active.reconfigure_inference.assert_called_once_with(effective.detector, {"face"})
         self.assertEqual(result["subsystems_restarted"], ["face_inference"])
 
-    def test_visit_policy_does_not_restart_active_tracking_sessions(self) -> None:
+    def test_related_sequence_window_applies_without_restarting_anything(self) -> None:
         active = Mock()
         current = AppConfig()
         active.config = current
         main.config = current
         main.manager = active
         incoming = current.model_copy(deep=True)
-        incoming.detector.tracking.visit_match_threshold = .95
+        incoming.detector.related_sequence_window_seconds = 45
         with patch("survng.app.main.reload_manager") as reload, patch("survng.app.main.save_config"):
             effective, result = main.apply_config_update(incoming)
         reload.assert_not_called()
-        active.reconfigure_object_tracking.assert_not_called()
         active.reconfigure_inference.assert_not_called()
         active.reconfigure_detector_policy.assert_called_once_with(effective)
         self.assertEqual(result["apply_mode"], "hot")
@@ -1207,7 +1184,6 @@ class ConfigReloadTest(unittest.TestCase):
         active.reconfigure_inference.assert_called_once_with(
             effective.detector,
             {"object"},
-            refresh_tracking=False,
         )
         active.reconfigure_detector_policy.assert_not_called()
         self.assertEqual(result["subsystems_restarted"], ["object_inference"])
@@ -1232,129 +1208,9 @@ class ConfigReloadTest(unittest.TestCase):
         active.reconfigure_inference.assert_called_once_with(
             effective.detector,
             {"object"},
-            refresh_tracking=False,
         )
         self.assertEqual(result["subsystems_restarted"], ["object_inference"])
         self.assertFalse(result["camera_workers_restarted"])
-
-    def test_tracking_sample_rate_change_reloads_capture_processes(self) -> None:
-        active = Mock()
-        current = AppConfig()
-        active.config = current
-        main.config = current
-        main.manager = active
-        incoming = current.model_copy(deep=True)
-        incoming.detector.tracking.sample_fps = 3.0
-
-        with (
-            patch(
-                "survng.app.main.reload_manager",
-                return_value=incoming,
-            ) as reload,
-            patch("survng.app.main.save_config"),
-        ):
-            effective, result = main.apply_config_update(incoming)
-
-        reload.assert_called_once_with(incoming, assign_ids=False, persist=True, keep_unapplied=False)
-        active.reconfigure_object_tracking.assert_not_called()
-        self.assertIs(effective, incoming)
-        self.assertEqual(result["apply_mode"], "manager_reload")
-        self.assertTrue(result["camera_workers_restarted"])
-
-    def test_other_tracking_session_changes_rebuild_only_tracking_sessions(self) -> None:
-        active = Mock()
-        current = AppConfig()
-        active.config = current
-        main.config = current
-        main.manager = active
-        incoming = current.model_copy(deep=True)
-        incoming.detector.tracking.max_active_cameras = 4
-
-        with (
-            patch("survng.app.main.reload_manager") as reload,
-            patch("survng.app.main.save_config"),
-        ):
-            effective, result = main.apply_config_update(incoming)
-
-        reload.assert_not_called()
-        active.reconfigure_object_tracking.assert_called_once_with(effective.detector)
-        active.reconfigure_detector_policy.assert_not_called()
-        self.assertEqual(result["apply_mode"], "targeted")
-        self.assertEqual(result["subsystems_restarted"], ["tracking_sessions"])
-        self.assertFalse(result["camera_workers_restarted"])
-
-    def test_tracking_engine_change_restarts_reid_and_tracking_sessions(self) -> None:
-        active = Mock()
-        current = AppConfig()
-        active.config = current
-        main.config = current
-        main.manager = active
-        incoming = current.model_copy(deep=True)
-        incoming.detector.tracking.reid_device = "GPU"
-        with (
-            patch("survng.app.main.reload_manager") as reload,
-            patch("survng.app.main.save_config"),
-        ):
-            effective, result = main.apply_config_update(incoming)
-
-        reload.assert_not_called()
-        active.reconfigure_inference.assert_called_once_with(
-            effective.detector,
-            {"reid"},
-            refresh_tracking=True,
-        )
-        active.reconfigure_object_tracking.assert_not_called()
-        self.assertEqual(
-            result["subsystems_restarted"],
-            ["tracking_sessions", "reid_inference"],
-        )
-        self.assertFalse(result["camera_workers_restarted"])
-
-    def test_disabling_each_reid_switch_refreshes_all_tracking_owners(self) -> None:
-        for field in ("reid_enabled", "vehicle_reid_enabled"):
-            with self.subTest(field=field):
-                active = Mock()
-                current = AppConfig()
-                current.detector.tracking.reid_model_path = "person.xml"
-                current.detector.tracking.vehicle_reid_model_path = "vehicle.xml"
-                setattr(current.detector.tracking, field, True)
-                active.config = current
-                main.config = current
-                main.manager = active
-                incoming = current.model_copy(deep=True)
-                setattr(incoming.detector.tracking, field, False)
-                with patch("survng.app.main.save_config"):
-                    effective, _ = main.apply_config_update(incoming)
-                active.reconfigure_inference.assert_called_once_with(
-                    effective.detector, {"reid"}, refresh_tracking=True,
-                )
-
-    def test_enabling_reid_or_changing_vehicle_labels_refreshes_worker_and_tracking(self) -> None:
-        changes = (
-            {"reid_enabled": True},
-            {"vehicle_reid_enabled": True},
-            {"reid_enabled": True, "vehicle_reid_enabled": True},
-            {"vehicle_reid_labels": ["car", "truck", "bus", "motorcycle", "bicycle"]},
-        )
-        for change in changes:
-            with self.subTest(change=change):
-                active = Mock()
-                current = AppConfig()
-                current.detector.tracking.reid_model_path = "person.xml"
-                current.detector.tracking.vehicle_reid_model_path = "vehicle.xml"
-                if "vehicle_reid_labels" in change:
-                    current.detector.tracking.vehicle_reid_enabled = True
-                active.config = current
-                main.config = current
-                main.manager = active
-                incoming = current.model_copy(deep=True)
-                for field, value in change.items():
-                    setattr(incoming.detector.tracking, field, value)
-                with patch("survng.app.main.save_config"):
-                    effective, _ = main.apply_config_update(incoming)
-                active.reconfigure_inference.assert_called_once_with(
-                    effective.detector, {"reid"}, refresh_tracking=True,
-                )
 
     def test_shared_inference_cache_change_restarts_all_inference_roles(self) -> None:
         active = Mock()
@@ -1374,8 +1230,7 @@ class ConfigReloadTest(unittest.TestCase):
         reload.assert_not_called()
         active.reconfigure_inference.assert_called_once_with(
             effective.detector,
-            {"object", "face", "reid", "depth"},
-            refresh_tracking=False,
+            {"object", "face", "depth"},
         )
         self.assertEqual(result["apply_mode"], "targeted")
         self.assertEqual(
@@ -1383,7 +1238,6 @@ class ConfigReloadTest(unittest.TestCase):
             [
                 "object_inference",
                 "face_inference",
-                "reid_inference",
                 "depth_inference",
             ],
         )
@@ -1408,13 +1262,12 @@ class ConfigReloadTest(unittest.TestCase):
         active.reconfigure_inference.assert_called_once_with(
             effective.detector,
             {"depth"},
-            refresh_tracking=False,
         )
         active.reconfigure_detector_policy.assert_called_once_with(effective)
         self.assertEqual(result["subsystems_restarted"], ["depth_inference"])
         self.assertIn("detector_policy", result["hot_updated"])
 
-    def test_model_change_restarts_object_inference_and_tracking_sessions(self) -> None:
+    def test_model_change_restarts_only_object_inference(self) -> None:
         active = Mock()
         current = AppConfig()
         active.config = current
@@ -1433,38 +1286,12 @@ class ConfigReloadTest(unittest.TestCase):
         active.reconfigure_inference.assert_called_once_with(
             effective.detector,
             {"object"},
-            refresh_tracking=True,
         )
         self.assertEqual(
             result["subsystems_restarted"],
-            ["tracking_sessions", "object_inference"],
+            ["object_inference"],
         )
         self.assertFalse(result["camera_workers_restarted"])
-
-    def test_failed_tracking_session_apply_rolls_back_runtime(self) -> None:
-        active = Mock()
-        current = AppConfig()
-        active.config = current
-        main.config = current
-        main.manager = active
-        incoming = current.model_copy(deep=True)
-        incoming.detector.tracking.lost_timeout_seconds = 4.0
-        active.reconfigure_object_tracking.side_effect = [
-            RuntimeError("tracking failed"),
-            None,
-        ]
-
-        with patch("survng.app.main.save_config") as save:
-            with self.assertRaisesRegex(RuntimeError, "tracking failed"):
-                main.apply_config_update(incoming)
-
-        self.assertEqual(active.reconfigure_object_tracking.call_args_list, [
-            unittest.mock.call(incoming.detector),
-            unittest.mock.call(current.detector),
-        ])
-        self.assertEqual(save.call_count, 2)
-        self.assertIs(main.config, current)
-        self.assertIs(active.config, current)
 
     def test_failed_detector_policy_hot_apply_rolls_back_runtime_and_persistence(self) -> None:
         active = Mock()

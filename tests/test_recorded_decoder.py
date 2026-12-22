@@ -297,13 +297,13 @@ def test_codec_error_warnings_are_rate_limited_per_recording_directory(tmp_path,
     caplog.set_level(logging.WARNING, logger="survng.app.recorded_decoder")
 
     for name in ("a.mp4", "b.mp4", "c.mp4"):
-        assert warn_decoder_errors("tracking", tmp_path / name, "cpu", stderr) == {"h264": 2}
-    assert warn_decoder_errors("tracking", tmp_path / "a.mp4", "cpu", b"") == {}
+        assert warn_decoder_errors("best-cover", tmp_path / name, "cpu", stderr) == {"h264": 2}
+    assert warn_decoder_errors("best-cover", tmp_path / "a.mp4", "cpu", b"") == {}
     assert len(caplog.records) == 1
-    assert "consumer=tracking" in caplog.text and "h264=2" in caplog.text
+    assert "consumer=best-cover" in caplog.text and "h264=2" in caplog.text
 
     clock[0] += recorded_decoder.DECODER_WARNING_INTERVAL_SECONDS + 1
-    warn_decoder_errors("tracking", tmp_path / "d.mp4", "cpu", stderr)
+    warn_decoder_errors("best-cover", tmp_path / "d.mp4", "cpu", stderr)
     assert len(caplog.records) == 2
     assert "(suppressed=2)" in caplog.records[1].getMessage()
 
@@ -388,7 +388,7 @@ def test_batch_timestamps_match_the_frames_they_are_paired_with(clips):
         assert np.array_equal(single, item.frame)
 
 
-def test_tracking_sampler_surfaces_stream_corruption(clips, caplog, monkeypatch):
+def test_sampler_surfaces_stream_corruption(clips, caplog, monkeypatch):
     monkeypatch.setattr(recorded_decoder, "_warning_state", {})
     caplog.set_level(logging.WARNING, logger="survng.app.recorded_decoder")
     samples = list(sampled_video_frames(
@@ -398,7 +398,7 @@ def test_tracking_sampler_surfaces_stream_corruption(clips, caplog, monkeypatch)
     # The decoder conceals the damage and keeps producing frames; before the
     # shared decoder this left no trace anywhere.
     assert samples
-    assert "recorded decoder errors consumer=tracking" in caplog.text
+    assert "recorded decoder errors consumer=best-cover" in caplog.text
     assert "h264=" in caplog.text
 
 
@@ -415,7 +415,7 @@ def test_sampler_and_exact_frame_agree_through_the_shared_decoder(clips):
         assert exact is not None and np.array_equal(exact.frame, sample.frame)
 
 
-def test_tracking_sampler_gives_up_on_a_decoder_that_stops_producing(tmp_path, monkeypatch):
+def test_sampler_gives_up_on_a_decoder_that_stops_producing(tmp_path, monkeypatch):
     # Stands in for FFmpeg blocked on storage: it starts and then never writes.
     hung = tmp_path / "hung-ffmpeg"
     hung.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(60)\n")
@@ -526,7 +526,7 @@ def test_a_malformed_timestamp_is_skipped_without_stopping_the_parser():
 def test_torn_lines_count_as_decoder_errors(tmp_path, caplog, monkeypatch):
     monkeypatch.setattr(recorded_decoder, "_warning_state", {})
     caplog.set_level(logging.WARNING, logger="survng.app.recorded_decoder")
-    counts = warn_decoder_errors("tracking", tmp_path / "a.mp4", "cpu", b"", interleaved_lines=3)
+    counts = warn_decoder_errors("best-cover", tmp_path / "a.mp4", "cpu", b"", interleaved_lines=3)
     assert counts == {"interleaved": 3}
     assert "interleaved=3" in caplog.text
 

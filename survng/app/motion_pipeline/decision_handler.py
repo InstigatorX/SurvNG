@@ -458,8 +458,8 @@ class MotionDecisionHandler:
         if callable(gallery_capacity):
             capacity = self.events.scene_evidence_capacity(existing_event_id)
             remaining = max(0, int((capacity or {}).get("remaining") or 0))
-            from ..evidence_gallery import MAX_DETECTION_IMAGES
-            reserve_count = min(MAX_DETECTION_IMAGES, remaining)
+            from ..evidence_gallery import MAX_GALLERY_IMAGES
+            reserve_count = min(MAX_GALLERY_IMAGES, remaining)
             if callable(reserve_slots) and existing_event_id is not None and reserve_count:
                 gallery_reservation = reserve_slots(existing_event_id, reserve_count)
                 if gallery_reservation:
@@ -1001,7 +1001,7 @@ class MotionDecisionHandler:
             release_gallery_reservation()
             return MotionDecisionOutcome(
                 # The canonical event belongs to the winning decision. Do not
-                # make this alternate job link its episode/audit/tracker to it.
+                # make this alternate job link its episode or audit to it.
                 event_id=None,
                 snapshot_path="",
                 object_detected=False,
@@ -1070,10 +1070,9 @@ class MotionDecisionHandler:
                     incident_objects=tuple(eligible_objects),
                 ).to_payload(),
             )
-        # The outcome feeds the post-persistence tracking handoff together with
-        # this snapshot. Off-frame evidence remains in durable/event payloads,
-        # but its box must never seed tracking against the representative frame.
-        tracking_seed_objects = tuple(
+        # The outcome describes this snapshot. Off-frame evidence remains in the
+        # durable/event payloads.
+        snapshot_objects = tuple(
             detected
             for detected in scene_objects
             if not snapshot_adoption_refused and detected.get("snapshot_visible") is not False
@@ -1084,7 +1083,7 @@ class MotionDecisionHandler:
             snapshot_path=snapshot_path,
             object_detected=has_scene_evidence if detection_completed else None,
             scene_activity_decision_id=acquisition["decision_id"] if acquisition else None,
-            detected_objects=tracking_seed_objects,
+            detected_objects=snapshot_objects,
             motion_correlation=correlation,
             refinement_pending=bool(
                 getattr(provider_result, "refinement_pending", False)
@@ -1148,7 +1147,6 @@ class MotionDecisionHandler:
         self._publish("zone_occupancy_source", {
             "camera_id": self.camera_id,
             "timestamp": observed_at.isoformat(),
-            "source": "scene",
             "objects": labeled_zone_observations(objects),
         })
 

@@ -227,8 +227,6 @@ or robust new appearance combined with reliable aligned EMA overlap. New appeara
 motion. Unreliable stream alignment may preserve an already-standard object when temporal evidence is
 unavailable, but it must never promote a subthreshold rescue candidate. Use
 semantic_rescue_admitted and incident_admission_reason as the final policy outcome.
-Object tracking starts only after the initial detector decision. Treat object_tracking as useful
-downstream evidence about persistence and identity, never as evidence that caused the initial trigger.
 
 Stationary-object handling is deliberately layered. EMA background learning gradually absorbs stable
 visual foreground; EMA scoring penalizes stationary or jittering motion regions; and semantic scene

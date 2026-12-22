@@ -297,23 +297,6 @@ def test_frame_observer_failure_does_not_reconnect_healthy_source() -> None:
     assert status["capture_stats"]["live"]["observer_p99_ms"] >= 0.0
 
 
-def test_source_started_notification_precedes_first_frame() -> None:
-    order: list[str] = []
-    backend = FakeBackend([[np.ones((10, 20, 3), dtype=np.uint8)]])
-    service = _service(
-        backend,
-        source_started_observer=lambda source: order.append(f"start:{source}"),
-        frame_observer=lambda frame: order.append(f"frame:{frame.source}"),
-    )
-
-    assert service.start()
-    _wait_until(lambda: len(order) >= 2)
-    service.request_stop()
-    service.wait_stopped(1.0)
-
-    assert order[:2] == ["start:live", "frame:live"]
-
-
 def test_start_rejects_lingering_thread_from_previous_stop() -> None:
     service = _service()
     lingering = threading.Thread(target=lambda: time.sleep(0.1))

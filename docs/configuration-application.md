@@ -8,7 +8,7 @@ SurvNG applies each saved change at the narrowest part of the running service th
 | --- | --- |
 | `apply_mode` | `unchanged`, `hot` (applied in place), `targeted` (some subsystems or cameras restarted), `manager_reload` (all cameras reloaded), `restart_pending` or `restart_required` (saved; the process must restart to apply it) |
 | `hot_updated` | Settings applied in place |
-| `subsystems_restarted` | For example `recorders`, `mqtt`, `semantic_search`, `speech`, `tracking_sessions`, `object_inference`, `face_inference`, `reid_inference`, `depth_inference`, or `camera:<id>` |
+| `subsystems_restarted` | For example `recorders`, `mqtt`, `semantic_search`, `speech`, `object_inference`, `face_inference`, `depth_inference`, or `camera:<id>` |
 | `camera_workers_restarted`, `camera_ids_restarted` | Whether, and which, camera workers restarted |
 
 ## Applied in place
@@ -35,18 +35,16 @@ Zone edits are saved through `PUT /api/config/cameras/{id}/zones` and applied to
 | MQTT | The MQTT client and its workers |
 | Smart Search | The semantic search generation |
 | Speech, site-wide or per camera | Speech listeners |
-| Object model, backend, output format, input layout or labels | Object detector workers and tracking sessions |
+| Object model, backend, output format, input layout or labels | Object detector workers |
 | Object device or worker count | Object detector workers |
 | Face engine settings | The face inference worker |
-| ReID models, devices or vehicle labels | The ReID worker |
 | Depth distance range, incident distance limit or heatmap | The depth worker |
 | Compiled model cache | All inference workers |
-| Tracking settings except **Tracking detail** | Tracking sessions |
 | Motion behavior, analysis pipeline, **Analysis size**, **Sample FPS**, **ONVIF background upkeep**, window values | Only the affected cameras' motion workers |
 
 ## Full reload
 
-Everything else that is built into the camera workers reloads all cameras: stream URLs, **Record** and **Fragmented recording segments**, ONVIF and doorbell settings, camera name, adding or removing a camera, a camera's own **Incident eligibility**, **Tracking detail**, turning depth estimation on or off, or changing its model, device or input size, the FFmpeg path, and storage and database locations. Admin batches camera saves so a reload happens once per save.
+Everything else that is built into the camera workers reloads all cameras: stream URLs, **Record** and **Fragmented recording segments**, ONVIF and doorbell settings, camera name, adding or removing a camera, a camera's own **Incident eligibility**, turning depth estimation on or off, or changing its model, device or input size, the FFmpeg path, and storage and database locations. Admin batches camera saves so a reload happens once per save.
 
 The service keeps serving pages during a reload. A replacement camera fleet is admitted progressively, so an unreachable camera does not block the save. If an old camera does not stop within its deadline, SurvNG will not start a replacement beside it: the change is saved and the process restarts (`restart_pending`) under a supervisor such as systemd or Docker, or waits for a manual restart (`restart_required`).
 
@@ -68,5 +66,5 @@ Start and stop of a camera, its recording and its detection (from Live, the API 
 | `CameraFleetLifecycle` | Camera admission, power changes and two-phase fleet stop |
 | `RecordingLifecycle` | Recorder processes, indexer and watchdog, recorder cutover |
 | `MqttLifecycle` | MQTT client generations |
-| `InferenceLifecycle` | Detector, face, ReID and depth workers, tracking cutover, semantic search generations |
+| `InferenceLifecycle` | Detector, face and depth workers, semantic search generations |
 | `CameraControlService` | Runtime camera, recording and detection state |

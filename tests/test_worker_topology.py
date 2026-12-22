@@ -42,17 +42,10 @@ class WorkerTopologyTests(unittest.TestCase):
                     "PERFORMANCE_HINT": "LATENCY", "NUM_STREAMS": "1",
                 })
 
-    def test_object_worker_count_defaults_to_protected_tracking_lane(self) -> None:
+    def test_object_worker_count_defaults_to_a_protected_incident_lane(self) -> None:
         self.assertEqual(DetectorConfig().object_worker_count, 2)
         self.assertEqual(
-            DetectorConfig(object_worker_count=1).object_worker_count,
-            2,
-        )
-        self.assertEqual(
-            DetectorConfig(
-                object_worker_count=1,
-                tracking={"enabled": False},
-            ).effective_object_worker_count(),
+            DetectorConfig(object_worker_count=1).effective_object_worker_count(),
             1,
         )
         self.assertEqual(

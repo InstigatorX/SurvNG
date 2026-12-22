@@ -89,7 +89,7 @@ function cameraEvents(incidents) {
         id: event.id, camera_id: CAMERA, kind: event.kind, topic: "tns1:RuleEngine/CellMotionDetector/Motion",
         message: "", snapshot_path: "available", snapshot_size_bytes: 148_000, recording_path: "available",
         created_at: event.created_at, detection_intent_id: null, evidence_revision: event.evidence_revision ?? 1,
-        trigger_source: event.trigger_source || "camera", object_tracking: null, camera_semantics: { reports: [] },
+        trigger_source: event.trigger_source || "camera", camera_semantics: { reports: [] },
         objects, snapshot_captured_at: event.snapshot_captured_at, has_objects: labels.length > 0, labels,
         zones: [...new Set(objects.flatMap((item) => item.zones || []))].sort(),
       };

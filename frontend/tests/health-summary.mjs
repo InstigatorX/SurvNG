@@ -5,7 +5,6 @@ import {
   latestValue,
   memoryTrendBytesPerHour,
   seriesValues,
-  trackingCapacitySummary,
   unavailableMinutes,
 } from "../src/healthSummary.mjs";
 
@@ -22,7 +21,6 @@ const data = {
   ],
   interruption_summary: { unexpected: 1 },
   detector: { runtime: { failed_inferences: 3 } },
-  tracking_capacity_history: { short: [{ skipped: 1 }, { skipped: 2 }, { skipped: null }] },
 };
 const availability = {
   front: slots([100, 100, 100]),
@@ -47,7 +45,6 @@ assert.deepEqual(findings.map((item) => [item.id, item.severity]), [
   ["interruptions-gate", "warning"],
   ["restarts", "warning"],
   ["detector-failures", "warning"],
-  ["tracking-skipped", "warning"],
 ]);
 assert.equal(findings[0].title, "Garage is offline now");
 assert.equal(findings[0].detail.startsWith("73.3% available over 24 h (about 48 min unavailable) with 6 stream interruptions."), true);
@@ -55,7 +52,6 @@ assert.equal(findings[0].detail.startsWith("73.3% available over 24 h (about 48 
 const recovered = healthFindings({ data: {}, rows: healthCameraRows({ cameras: [data.cameras[0]] }, { front: slots([100, 95, 100]) }, "", END) });
 assert.deepEqual(recovered.map((item) => [item.severity, item.title]), [["warning", "Front Door was unavailable for about 3 min in the last 24 h"]]);
 assert.equal(findings[1].title, "Side Gate: 4 stream interruptions in the last 24 h");
-assert.equal(findings[4].title, "Object tracking skipped 3 sessions in the last 2 h");
 assert.deepEqual(healthFindings({ data: {}, rows: healthCameraRows({ cameras: data.cameras.slice(0, 1) }, availability, "", END) }), []);
 // A low current hour from an outage that already ended is not "offline now".
 const reconnected = healthCameraRows({ cameras: [{ id: "garage", name: "Garage", connected: true }] }, { garage: slots([100, 100, 20]) }, "", END);
@@ -75,26 +71,5 @@ const memory = [
 ];
 assert.equal(memoryTrendBytesPerHour(memory), 4 * 1024 ** 2);
 assert.equal(memoryTrendBytesPerHour(memory.slice(0, 1)), null);
-
-// Object tracking: share of requests that started without waiting.
-{
-  const summary = trackingCapacitySummary([
-    { attempts: 10, waited: 0, skipped: 0, wait_seconds_max: 0 },
-    // Skips waited first (limit above zero): late = waits.
-    { attempts: 5, waited: 3, skipped: 1, wait_seconds_max: 5 },
-    // Limit of zero: skips never wait, so late = skips.
-    { attempts: 5, waited: 0, skipped: 2, wait_seconds_max: 0 },
-  ]);
-  assert.deepEqual(summary.lateSeries, [0, 3, 2]);
-  assert.equal(summary.requests, 20);
-  assert.equal(summary.waited, 3);
-  assert.equal(summary.skipped, 3);
-  assert.equal(summary.onTimePercent, 75);
-  assert.equal(summary.longestWaitSeconds, 5);
-  assert.equal(trackingCapacitySummary([{ attempts: 0 }]).onTimePercent, null);
-  assert.equal(trackingCapacitySummary(null).requests, 0);
-  // Bad counts never push a bucket past its own requests.
-  assert.deepEqual(trackingCapacitySummary([{ attempts: 1, waited: 4, skipped: -2 }]).lateSeries, [1]);
-}
 
 console.log("health summary tests passed");

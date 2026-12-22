@@ -473,29 +473,6 @@ def create_system_router(deps: SystemRouteDependencies) -> SystemRouteBundle:
     def detector_status() -> dict:
         return deps.get_manager().detector_status()
 
-    @router.get("/api/object-tracking/catalog")
-    def object_tracking_catalog() -> dict:
-        return {
-            "active": "survng_sparse_identity",
-            "implementations": [
-                {
-                    "id": "survng_sparse_identity",
-                    "name": "SurvNG Sparse Identity",
-                    "available": True,
-                    "description": (
-                        "Production identity-retention tracker with cascaded "
-                        "association, quality-gated ReID galleries, and entity relink."
-                    ),
-                },
-                {
-                    "id": "survng_hybrid",
-                    "name": "SurvNG Hybrid",
-                    "available": True,
-                    "description": "Lightweight geometry tracking with SurvNG appearance recovery.",
-                },
-            ],
-        }
-
     @router.get("/api/detector/models")
     def detector_models() -> dict:
         active_manager = deps.get_manager()
@@ -582,7 +559,7 @@ def create_system_router(deps: SystemRouteDependencies) -> SystemRouteBundle:
         for name, value in locals().items()
         if callable(value) and name in {
             "cameras", "home_assistant_metadata", "application_event_stream", "get_motion_pipeline_catalog",
-            "accelerator", "detector_status", "object_tracking_catalog",
+            "accelerator", "detector_status", 
             "detector_models", "event_clip_settings", "recording_cache_status",
         }
     }

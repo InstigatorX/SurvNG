@@ -21,7 +21,6 @@ from .types import (
     INFERENCE_STATUS_TIMEOUT_SECONDS,
     LOGGER,
     MAX_INFERENCE_FRAME_BYTES,
-    PERSON_REID_REQUEST_TIMEOUT_SECONDS,
     InferenceRollbackIncomplete,
     InferenceShed,
     InferenceUnavailable,
@@ -124,12 +123,6 @@ class InferenceSupervisor:
             self._base_face_status(),
             start_enabled=config.face_worker_enabled(),
         )
-        self._reid = _InferenceWorker(
-            config,
-            "reid",
-            self._base_reid_status(),
-            start_enabled=bool(config.tracking.appearance_reid_enabled),
-        )
         self._depth = _InferenceWorker(
             config,
             "depth",
@@ -137,7 +130,7 @@ class InferenceSupervisor:
             start_enabled=bool(config.depth.enabled and config.depth.resolved_model_path()),
         )
         # The depth role has one process/infer request. Do not let optional
-        # tracking or replay callers build a FIFO in front of later security
+        # enrichment or replay callers build a FIFO in front of later security
         # inference; callers can retry with a fresh frame.
         self._depth_optional_slot = threading.BoundedSemaphore(1)
 
@@ -165,7 +158,7 @@ class InferenceSupervisor:
         with self._config_lock:
             workers = list(self._object_workers)
         with self._object_route_lock:
-            if workload >= InferenceWorkload.TRACKING and len(workers) > 1:
+            if workload >= InferenceWorkload.ENRICHMENT and len(workers) > 1:
                 # Worker zero is the protected incident lane. Lower-priority
                 # work remains on the rest of the pool and cannot queue ahead
                 # of a newly received security event.
@@ -515,7 +508,7 @@ class InferenceSupervisor:
             )
         )
         with self._config_lock:
-            for worker in (*self._object_workers, self._face, self._reid, self._depth):
+            for worker in (*self._object_workers, self._face, self._depth):
                 worker.update_config_reference(next_config)
             self.config = next_config
             self.labels = next_labels
@@ -574,7 +567,7 @@ class InferenceSupervisor:
         restore_degraded: bool,
     ) -> None:
         """Restart only selected inference processes, transactionally."""
-        invalid = roles - {"object", "face", "reid", "depth"}
+        invalid = roles - {"object", "face", "depth"}
         if invalid:
             raise ValueError(f"unknown inference roles: {', '.join(sorted(invalid))}")
         if not roles:
@@ -617,24 +610,18 @@ class InferenceSupervisor:
                         self._base_face_status(),
                         self.config.face_worker_enabled(),
                     )
-                if role == "depth":
-                    return (
-                        self._depth,
-                        self._base_depth_status(),
-                        bool(
-                            self.config.depth.enabled
-                            and self.config.depth.resolved_model_path()
-                        ),
-                    )
                 return (
-                    self._reid,
-                    self._base_reid_status(),
-                    bool(self.config.tracking.appearance_reid_enabled),
+                    self._depth,
+                    self._base_depth_status(),
+                    bool(
+                        self.config.depth.enabled
+                        and self.config.depth.resolved_model_path()
+                    ),
                 )
 
             apply_supervisor_config(next_config, next_labels, next_enabled)
             try:
-                for role in ("object", "face", "reid", "depth"):
+                for role in ("object", "face", "depth"):
                     if role not in roles:
                         continue
                     if role == "object":
@@ -652,8 +639,6 @@ class InferenceSupervisor:
                         worker.update_config_reference(next_config)
                 if "face" not in roles:
                     self._face.update_config_reference(next_config)
-                if "reid" not in roles:
-                    self._reid.update_config_reference(next_config)
                 if "depth" not in roles:
                     self._depth.update_config_reference(next_config)
             except BaseException as reconfigure_error:
@@ -688,8 +673,6 @@ class InferenceSupervisor:
                     rollback_failures.append("object model")
                 if "face" not in completed:
                     self._face.update_config_reference(previous_config)
-                if "reid" not in completed:
-                    self._reid.update_config_reference(previous_config)
                 if "depth" not in completed:
                     self._depth.update_config_reference(previous_config)
                 if rollback_failures:
@@ -803,33 +786,6 @@ class InferenceSupervisor:
             "error": "Face inference worker has not started.",
         }
 
-    def _base_reid_status(self) -> dict[str, Any]:
-        return {
-            "enabled": bool(self.config.tracking.appearance_reid_enabled),
-            "ready": False,
-            "error": "Person ReID inference worker has not started.",
-            "device": self.config.tracking.reid_device,
-            "model_path": self.config.tracking.reid_model_path,
-            "model_fingerprint": "",
-            "input_shape": [],
-            "embedding_size": 0,
-            "model_load_ms": None,
-            "match_threshold": self.config.tracking.reid_match_threshold,
-            "person": {
-                "enabled": bool(self.config.tracking.reid_enabled),
-                "ready": False,
-                "model_path": self.config.tracking.reid_model_path,
-            },
-            "vehicle": {
-                "enabled": bool(self.config.tracking.vehicle_reid_enabled),
-                "ready": False,
-                "device": self.config.tracking.vehicle_reid_device,
-                "model_path": self.config.tracking.vehicle_reid_model_path,
-                "labels": list(self.config.tracking.vehicle_reid_labels),
-                "match_threshold": self.config.tracking.vehicle_reid_match_threshold,
-            },
-        }
-
     def _base_depth_status(self) -> dict[str, Any]:
         depth = self.config.depth
         return {
@@ -875,9 +831,8 @@ class InferenceSupervisor:
             object_ready = worker.start() and object_ready
         model_ready = self._object_pool_ready(self.config, self._object_workers)
         face_ready = self._face.start()
-        reid_ready = self._reid.start()
         depth_ready = self._depth.start()
-        transport_ready = object_ready and face_ready and reid_ready and depth_ready
+        transport_ready = object_ready and face_ready and depth_ready
         ready = transport_ready and model_ready
         with self._device_condition:
             self._stopping = False
@@ -898,7 +853,6 @@ class InferenceSupervisor:
         failures: list[tuple[str, BaseException]] = []
         workers = [
             ("depth", self._depth),
-            ("reid", self._reid),
             ("face", self._face),
             *(
                 (f"object-{index + 1}", worker)
@@ -973,17 +927,6 @@ class InferenceSupervisor:
     ) -> list[dict[str, Any]]:
         return self.detect(frame, confidence_threshold)
 
-    def detect_tracking(
-        self,
-        frame: np.ndarray,
-        confidence_threshold: float | None = None,
-    ) -> list[dict[str, Any]]:
-        return self._detect_for_workload(
-            frame,
-            confidence_threshold,
-            InferenceWorkload.TRACKING,
-        )
-
     def detect_enrichment(
         self,
         frame: np.ndarray,
@@ -993,7 +936,7 @@ class InferenceSupervisor:
             frame,
             confidence_threshold,
             InferenceWorkload.ENRICHMENT,
-            source="tracking_cover_verification",
+            source="person_detection",
         )
 
     def _detect_for_workload(
@@ -1014,7 +957,6 @@ class InferenceSupervisor:
             source = "evidence_unattributed"
         shed_optional = workload in {
             InferenceWorkload.INTERACTIVE,
-            InferenceWorkload.TRACKING,
             InferenceWorkload.ENRICHMENT,
         }
         route = _OptionalObjectRoute() if shed_optional else None
@@ -1114,7 +1056,7 @@ class InferenceSupervisor:
     ) -> list[dict[str, Any]]:
         if recovering_cover:
             raise EvidenceWorkPreempted()
-        if workload >= InferenceWorkload.TRACKING:
+        if workload >= InferenceWorkload.ENRICHMENT:
             return [{
                 "status": "inference_deferred",
                 "error": f"{workload.name.lower()} inference deferred for device capacity",
@@ -1151,43 +1093,6 @@ class InferenceSupervisor:
             raise InferenceShed("face capture shed for incident inference")
         try:
             return list(self._face.request("capture_faces", frame=crop, embed=embed, workload=workload) or [])
-        finally:
-            self._leave_device_workload(workload)
-
-    def embed_person(self, person: np.ndarray) -> np.ndarray:
-        if not self.config.tracking.reid_enabled:
-            raise InferenceUnavailable("Person ReID is disabled.")
-        workload = InferenceWorkload.ENRICHMENT
-        if not self._enter_device_workload(workload, source="person_reid"):
-            raise InferenceUnavailable("person ReID shed for incident inference")
-        try:
-            result = self._reid.request(
-                "embed_person",
-                frame=person,
-                timeout=PERSON_REID_REQUEST_TIMEOUT_SECONDS,
-                workload=workload,
-            )
-            return np.asarray(result, dtype=np.float32)
-        finally:
-            self._leave_device_workload(workload)
-
-    def embed_reid(self, label: str, crop: np.ndarray) -> np.ndarray:
-        label = str(label or "").strip().lower()
-        if not self.config.tracking.reid_enabled_for_label(label):
-            raise InferenceUnavailable(f"ReID is disabled for label {label!r}.")
-        workload = InferenceWorkload.ENRICHMENT
-        source = "person_reid" if label == "person" else "vehicle_reid"
-        if not self._enter_device_workload(workload, source=source):
-            raise InferenceUnavailable("object ReID shed for incident inference")
-        try:
-            result = self._reid.request(
-                "embed_reid",
-                frame=crop,
-                label=label,
-                timeout=PERSON_REID_REQUEST_TIMEOUT_SECONDS,
-                workload=workload,
-            )
-            return np.asarray(result, dtype=np.float32)
         finally:
             self._leave_device_workload(workload)
 
@@ -1367,15 +1272,11 @@ class InferenceSupervisor:
         # rather than multiplying that delay by the configured worker count.
         with self._config_lock:
             object_workers = tuple(self._object_workers)
-            reid_worker = self._reid
         with ThreadPoolExecutor(
-            max_workers=len(object_workers) + 1,
+            max_workers=len(object_workers),
             thread_name_prefix="inference-status",
         ) as executor:
-            object_futures = [executor.submit(worker.status) for worker in object_workers]
-            reid_future = executor.submit(reid_worker.status)
-            statuses = [future.result() for future in object_futures]
-            reid_status = reid_future.result()
+            statuses = list(executor.map(lambda worker: worker.status(), object_workers))
         status = self._aggregate_object_status(statuses)
         runtime = dict(status.get("runtime") or {})
         isolation = self.isolation_status()
@@ -1386,16 +1287,11 @@ class InferenceSupervisor:
         status["runtime"] = runtime
         status["isolation"] = isolation
         status["configured_device"] = self.config.device
-        status["reid"] = self._current_reid_status(reid_status)
         status["workers"] = self.worker_status()
         return status
 
-    def object_inference_idle(self) -> bool:
-        """Read only scheduling counters. Never wait on a worker IPC lock."""
-        return not any(worker.pending_requests() for worker in self._object_workers)
-
     def cached_object_status(self) -> dict[str, Any]:
-        """Read cached diagnostics. Scheduling uses object_inference_idle to avoid IPC locks."""
+        """Read cached diagnostics without waiting on a worker."""
         statuses = [worker.cached_status() for worker in self._object_workers]
         status = self._aggregate_object_status(statuses)
         runtime = dict(status.get("runtime") or {})
@@ -1405,34 +1301,6 @@ class InferenceSupervisor:
         runtime["workloads"] = self.workload_status()
         status["runtime"] = runtime
         return status
-
-    def reid_status(self) -> dict[str, Any]:
-        return self._current_reid_status(self._reid.status())
-
-    def cached_reid_status(self) -> dict[str, Any]:
-        return self._current_reid_status(self._reid.cached_status())
-
-    def _current_reid_status(self, status: dict[str, Any]) -> dict[str, Any]:
-        """Overlay hot matching policy on engine-owned worker status."""
-        current = dict(status)
-        current["enabled"] = bool(self.config.tracking.appearance_reid_enabled)
-        current["match_threshold"] = self.config.tracking.reid_match_threshold
-        person = current.get("person")
-        if isinstance(person, dict):
-            current["person"] = {
-                **person,
-                "enabled": bool(self.config.tracking.reid_enabled),
-                "match_threshold": self.config.tracking.reid_match_threshold,
-            }
-        vehicle = current.get("vehicle")
-        if isinstance(vehicle, dict):
-            current["vehicle"] = {
-                **vehicle,
-                "enabled": bool(self.config.tracking.vehicle_reid_enabled),
-                "labels": list(self.config.tracking.vehicle_reid_labels),
-                "match_threshold": self.config.tracking.vehicle_reid_match_threshold,
-            }
-        return current
 
     def probe_devices(self) -> dict[str, Any]:
         try:
@@ -1506,6 +1374,5 @@ class InferenceSupervisor:
         return {
             "object": self.isolation_status(),
             "face": self._face.isolation_status(),
-            "reid": self._reid.isolation_status(),
             "depth": self._depth.isolation_status(),
         }

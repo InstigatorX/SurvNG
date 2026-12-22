@@ -1,16 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { fetch } from "../shared/api.js";
 import {
-  FOLLOW_HOLD_SECONDS, FOLLOW_LOOKAHEAD_SECONDS, FOLLOW_MAX_SCALE, FULL_VIEW, MANUAL_MAX_SCALE,
-  advanceView, clampView, createDetectionGate, followLayout, followTargetView, followTrackSets, followedSubjects,
-  movingDetectionSubjects, panView, sameView, stagePointToFrame, storedSubjectsAt, storedTracksCover,
-  subjectAtPoint, viewTransform, withLookahead, zoomViewAround,
+  FOLLOW_HOLD_SECONDS, FOLLOW_MAX_SCALE, FULL_VIEW, MANUAL_MAX_SCALE,
+  advanceView, clampView, createDetectionGate, followLayout, followTargetView, followedSubjects,
+  movingDetectionSubjects, panView, sameView, stagePointToFrame, subjectAtPoint, viewTransform, zoomViewAround,
 } from "../followCamera.mjs";
-import { timelineIdentityDetailEventId } from "../timelineWorkspace.mjs";
 
-// Detector requests while following footage that has no stored tracks: one
-// at a time, and no more often than this. The detector is shared with the
-// cameras' own analysis, so this stays slower than the AI overlay.
+// Detector requests while following: one at a time, and no more often than
+// this. The detector is shared with the cameras' own analysis, so this stays
+// slower than the AI overlay.
 const DETECTION_SAMPLE_MS = 400;
 const DETECTION_CONFIDENCE = 0.45;
 const DETECTION_FRAME_WIDTH = 960;
@@ -24,16 +22,7 @@ const SEEK_SECONDS = 3;
 const DETECTION_STALE_MS = 3000;
 // A locked object that has been gone this long is given up.
 const LOCK_LOST_MS = 3000;
-const TRACK_CACHE_LIMIT = 40;
-// An incident whose tracks could not be loaded is not asked for again sooner
-// than this, nor waited for longer than the timeout.
-const TRACK_RETRY_MS = 60_000;
-const TRACK_TIMEOUT_MS = 15_000;
 
-const incidentKey = (incident) => {
-  const eventId = timelineIdentityDetailEventId(incident);
-  return eventId ? `${eventId}:${incident.last_epoch ?? ""}:${incident.event_count ?? ""}:${incident.revision ?? ""}` : "";
-};
 const sameLayout = (a, b) => Boolean(a && b) && a.stageWidth === b.stageWidth && a.stageHeight === b.stageHeight
   && a.pictureWidth === b.pictureWidth && a.pictureHeight === b.pictureHeight;
 
@@ -44,9 +33,8 @@ const onPicture = (event, stage) => event.target === stage || ["VIDEO", "CANVAS"
  * Zoom and pan of the Timeline player's picture (the camera selected, not
  * the grid). By hand: wheel or pinch to zoom, drag to move, double-click for
  * the whole picture. With `following`, the view frames the objects in the
- * picture and moves with them: from the tracks stored with the camera's
- * incidents where there are any, else from the detector run on the playing
- * picture. A click on an object follows that one alone.
+ * picture and moves with them, from the detector run on the playing picture.
+ * A click on an object follows that one alone.
  *
  * The view is written to the player element as CSS variables (timeline.css
  * moves the picture), so playback does not render the page.
@@ -55,14 +43,13 @@ const onPicture = (event, stage) => event.target === stage || ["VIDEO", "CANVAS"
  * `following`     Follow is on
  * `onManual()`    a person moved the view themselves: Follow should go off
  * `scope`         changes when the picture becomes another camera's
- * `incidents`     the camera's incidents near the picture's time
  * `currentEpoch()` the time of the picture on show
  * `detecting`     the picture is playing, so the detector may be asked
  * `sharedDetections` the AI overlay is on: it asks the detector while the
  *                 picture plays and passes what it finds to `acceptDetections`
  */
 export function useFollowCamera({
-  stageRef, videoRef, available, following, onManual, cameraId, scope, incidents, currentEpoch, detecting, sharedDetections,
+  stageRef, videoRef, available, following, onManual, scope, currentEpoch, detecting, sharedDetections,
 }) {
   const [zoomed, setZoomed] = useState(false);
   const [status, setStatus] = useState("off");
@@ -72,23 +59,14 @@ export function useFollowCamera({
   const subjectsRef = useRef([]);
   const lockRef = useRef({ id: null, lostAt: null });
   const keepViewRef = useRef(false);
-  const cacheRef = useRef(new Map());
-  const setsRef = useRef([]);
-  const loadingRef = useRef(false);
   const frameRef = useRef(null);
-  const wantedRef = useRef([]);
-  const requestsRef = useRef(new Set());
-  const trackFailuresRef = useRef({ at: new Map(), warned: false });
   const shownLayoutRef = useRef(null);
   const reportedRef = useRef({ zoomed: false, status: "off" });
   // `clears` counts each time what the detector saw stopped applying, so an
   // answer still on its way from before is recognised and dropped.
   const detectionRef = useRef({ subjects: [], gate: createDetectionGate(), answeredAt: -Infinity, failures: 0, unavailable: false, denied: false, clears: 0 });
-  const [retry, setRetry] = useState(0);
-  const retryTimerRef = useRef(null);
-  const latestSetsRef = useRef(new Map());
   const live = useRef({});
-  live.current = { following, onManual, cameraId, incidents, currentEpoch, detecting, sharedDetections };
+  live.current = { following, onManual, currentEpoch, detecting, sharedDetections };
 
   const layout = useCallback(() => {
     const stage = stageRef.current;
@@ -97,9 +75,7 @@ export function useFollowCamera({
     // The player has no size of its own while it loads the next stretch of
     // the recording: the picture is then the size it last was.
     if (video?.videoWidth > 0 && video?.videoHeight > 0) frameRef.current = { width: video.videoWidth, height: video.videoHeight };
-    const stored = setsRef.current[0];
-    const frame = frameRef.current || (stored ? { width: stored.width, height: stored.height } : null);
-    return followLayout({ width: stage.clientWidth, height: stage.clientHeight }, frame);
+    return followLayout({ width: stage.clientWidth, height: stage.clientHeight }, frameRef.current);
   }, [stageRef, videoRef]);
 
   const show = useCallback((view, currentLayout) => {
@@ -159,94 +135,6 @@ export function useFollowCamera({
     resetView();
   }, [available, scope, clearDetections, clearLock, resetView]);
 
-  // Stored tracks of the incidents near the picture's time.
-  // A request outlives the incidents wanted when it was made (the picture
-  // moves on and comes back), so only leaving the page abandons one.
-  const incidentKeys = (incidents || []).map(incidentKey).filter(Boolean).join(",");
-  useEffect(() => {
-    const requests = requestsRef.current;
-    return () => {
-      for (const request of requests) request.abort();
-      requests.clear();
-      window.clearTimeout(retryTimerRef.current);
-    };
-  }, []);
-  useEffect(() => {
-    const cache = cacheRef.current;
-    const failures = trackFailuresRef.current;
-    const wanted = !following || !available || !cameraId ? [] : (live.current.incidents || []).flatMap((incident) => {
-      const key = incidentKey(incident);
-      return key ? [{ incident, key: `${cameraId}:${key}`, eventKey: `${cameraId}:${timelineIdentityDetailEventId(incident)}` }] : [];
-    });
-    wantedRef.current = wanted;
-    const refresh = () => {
-      setsRef.current = wantedRef.current.flatMap(({ key }) => cache.get(key)?.sets || []);
-      // Waiting matters only where nothing is known yet.
-      loadingRef.current = wantedRef.current.some(({ key }) => cache.get(key)?.loading && !cache.get(key).sets);
-    };
-    const now = Date.now();
-    for (const { incident, key, eventKey } of wanted) {
-      if (cache.has(key)) continue;
-      // The Timeline's own copy of the incident may already hold its tracks.
-      const local = followTrackSets(incident, cameraId);
-      if (local) {
-        cache.set(key, { sets: local });
-        continue;
-      }
-      // Its tracks could not be loaded a moment ago: leave it be for now.
-      // (A running incident is a new key at every update, so this is by event.)
-      if (now - (failures.at.get(eventKey) ?? -Infinity) < TRACK_RETRY_MS) continue;
-      // A running incident is asked for again as it grows: until the answer
-      // comes, what was known of it goes on being followed.
-      const entry = { sets: latestSetsRef.current.get(eventKey) || null, loading: true };
-      cache.set(key, entry);
-      const request = new AbortController();
-      let timedOut = false;
-      const timeout = window.setTimeout(() => { timedOut = true; request.abort(); }, TRACK_TIMEOUT_MS);
-      requestsRef.current.add(request);
-      fetch(`/api/incidents/by-event/${encodeURIComponent(timelineIdentityDetailEventId(incident))}`, { signal: request.signal })
-        .then((response) => {
-          if (!response.ok) throw new Error(`HTTP ${response.status}`);
-          return response.json();
-        })
-        .then((detail) => {
-          entry.sets = followTrackSets(detail, cameraId);
-          entry.loading = false;
-          if (entry.sets) latestSetsRef.current.set(eventKey, entry.sets);
-          else latestSetsRef.current.delete(eventKey);
-          failures.at.delete(eventKey);
-          failures.warned = false;
-        })
-        .catch((error) => {
-          // Left out of the cache, so that the incident is asked for again
-          // once the picture is near it after the wait above.
-          cache.delete(key);
-          if (error.name === "AbortError" && !timedOut) return;
-          failures.at.set(eventKey, Date.now());
-          // Said once per run of failures: Follow goes on without these tracks.
-          if (!failures.warned) console.warn("Follow could not load an incident's stored tracks", timedOut ? "timed out" : error);
-          failures.warned = true;
-          // Try again after the wait, even if the picture stays where it is.
-          window.clearTimeout(retryTimerRef.current);
-          retryTimerRef.current = window.setTimeout(() => setRetry((count) => count + 1), TRACK_RETRY_MS + 250);
-        })
-        .finally(() => {
-          window.clearTimeout(timeout);
-          requestsRef.current.delete(request);
-          if (!request.signal.aborted || timedOut) refresh();
-        });
-    }
-    // Forget the oldest tracks, never ones the picture is at.
-    const keep = new Set(wanted.map(({ key }) => key));
-    for (const key of cache.keys()) {
-      if (cache.size <= TRACK_CACHE_LIMIT) break;
-      if (!keep.has(key)) cache.delete(key);
-    }
-    while (failures.at.size > TRACK_CACHE_LIMIT) failures.at.delete(failures.at.keys().next().value);
-    while (latestSetsRef.current.size > TRACK_CACHE_LIMIT) latestSetsRef.current.delete(latestSetsRef.current.keys().next().value);
-    refresh();
-  }, [available, cameraId, following, incidentKeys, retry]);
-
   const noteDetections = useCallback((detections, frame, now) => {
     const detection = detectionRef.current;
     // `now` is when the frame was taken; the answer has only just come.
@@ -254,15 +142,15 @@ export function useFollowCamera({
     detection.subjects = movingDetectionSubjects(detection.gate, detections, frame, now);
   }, []);
 
-  /** What the AI overlay found in the picture (its tracks, in pixels of `frame`). */
-  const acceptDetections = useCallback((tracks, frame) => {
+  /** What the AI overlay found in the picture (in pixels of `frame`). */
+  const acceptDetections = useCallback((detections, frame) => {
     if (!live.current.following || !live.current.sharedDetections || !frame) return;
     detectionRef.current.failures = 0;
     detectionRef.current.unavailable = false;
-    noteDetections(tracks, frame, performance.now());
+    noteDetections(detections, frame, performance.now());
   }, [noteDetections]);
 
-  // The detector, for footage that has no stored tracks.
+  // The detector, asked about the picture as it plays.
   useEffect(() => {
     // What the overlay saw and what this hook saw are remembered apart.
     if (following) clearDetections();
@@ -276,9 +164,7 @@ export function useFollowCamera({
     const again = (delay) => { if (!disposed) timer = window.setTimeout(sample, delay); };
     async function sample() {
       const video = videoRef.current;
-      const epoch = live.current.currentEpoch?.();
-      if (!live.current.detecting || !video || video.readyState < 2 || video.paused || document.hidden
-        || loadingRef.current || storedTracksCover(setsRef.current, epoch)) {
+      if (!live.current.detecting || !video || video.readyState < 2 || video.paused || document.hidden) {
         again(DETECTION_SAMPLE_MS);
         return;
       }
@@ -299,7 +185,7 @@ export function useFollowCamera({
         });
         if (response.status === 401 || response.status === 403) {
           // The detector is an administrator's to use (as the AI overlay
-          // is): this account follows stored tracks only.
+          // is): this account cannot follow.
           detection.denied = true;
           clearDetections();
           return;
@@ -309,8 +195,8 @@ export function useFollowCamera({
         if (disposed) return;
         detection.failures = 0;
         detection.unavailable = false;
-        // The picture has moved on since this frame was sent (a seek, or
-        // stored tracks took over): what was in it no longer applies.
+        // The picture has moved on since this frame was sent (a seek):
+        // what was in it no longer applies.
         if (detection.clears === clears) {
           noteDetections(payload.objects || [], { width: payload.width || width, height: payload.height || height }, startedAt);
         }
@@ -362,25 +248,19 @@ export function useFollowCamera({
       // (At 4x on a slow machine a frame of playing covers a lot of time.)
       if (lastEpoch !== null && Math.abs(epoch - lastEpoch) > SEEK_SECONDS + elapsed * 4) clearDetections();
       lastEpoch = epoch;
-      const sets = setsRef.current;
       const detection = detectionRef.current;
-      const stored = storedTracksCover(sets, epoch);
-      // What the detector saw before these tracks began is not what follows them.
-      if (stored && detection.gate.objects.length) clearDetections();
       // The detector has gone quiet while the picture plays on (it failed,
       // or the AI overlay that was asking it did): what it last saw is no
       // longer what is in the picture.
       if (!live.current.detecting) detectingSince = null;
       else if (detectingSince === null) detectingSince = now;
       const quiet = detectingSince !== null && now - Math.max(detectingSince, detection.answeredAt) > DETECTION_STALE_MS;
-      if (quiet && !stored && detection.gate.objects.length) clearDetections();
-      const subjects = stored
-        ? withLookahead(storedSubjectsAt(sets, epoch), storedSubjectsAt(sets, epoch + FOLLOW_LOOKAHEAD_SECONDS))
-        : detection.subjects;
+      if (quiet && detection.gate.objects.length) clearDetections();
+      const { subjects } = detection;
       subjectsRef.current = subjects;
       const shared = live.current.sharedDetections;
-      report(stored ? "tracks" : detection.denied && !shared ? "denied" : (shared ? quiet : detection.unavailable) ? "unavailable"
-        : live.current.detecting && !loadingRef.current ? "detection" : "waiting");
+      report(detection.denied && !shared ? "denied" : (shared ? quiet : detection.unavailable) ? "unavailable"
+        : live.current.detecting ? "detection" : "waiting");
       const lock = lockRef.current;
       if (lock.id !== null) {
         if (subjects.some((subject) => subject.id === lock.id)) lock.lostAt = null;

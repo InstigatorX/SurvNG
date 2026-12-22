@@ -64,7 +64,6 @@ class CameraIntelligenceTest(unittest.TestCase):
                 "summary": "A person appears to have been missed.",
                 "visible_subjects": ["person"],
                 "detector_assessment": "missed",
-                "tracking_assessment": "unavailable",
                 "image_url": f"/api/events/{index}/thumbnail.jpg",
                 "changes": ([{
                     "scope": "camera",

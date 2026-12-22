@@ -358,8 +358,10 @@ def _database_snapshot(
 
 
 def _camera_snapshot(raw: dict[str, Any]) -> dict[str, Any]:
-    tracking = raw.get("object_tracking")
-    tracking = tracking if isinstance(tracking, dict) else {}
+    incidents = raw.get("incidents")
+    incidents = incidents if isinstance(incidents, dict) else {}
+    activity = incidents.get("object_activity_attribution")
+    activity = activity if isinstance(activity, dict) else {}
     lifecycle = raw.get("lifecycle")
     lifecycle = lifecycle if isinstance(lifecycle, dict) else {}
     alignment = raw.get("spatial_alignment")
@@ -389,7 +391,7 @@ def _camera_snapshot(raw: dict[str, Any]) -> dict[str, Any]:
             _number(raw.get("onvif_prompt_empty_poll_pauses"))
         ),
         "lifecycle_generation": _optional_number(lifecycle.get("generation")),
-        "motion": _motion_snapshot(raw.get("motion_qualification"), tracking),
+        "motion": _motion_snapshot(raw.get("motion_qualification"), incidents),
         "spatial_alignment": {
             "mode": str(alignment.get("mode") or "untrusted"),
             "reliable": bool(alignment.get("reliable")),
@@ -402,33 +404,10 @@ def _camera_snapshot(raw: dict[str, Any]) -> dict[str, Any]:
             "failed_samples": int(_number(alignment.get("failed_samples"))),
             "last_attempt_seconds_ago": _optional_number(alignment.get("last_attempt_seconds_ago")),
         },
-        "tracking": {
-            "active": bool(tracking.get("active")),
-            "running": bool(tracking.get("running")),
-            "capacity_requests": int(_number(tracking.get("capacity_requests"))),
-            "capacity_waits": int(_number(tracking.get("capacity_waits"))),
-            "capacity_timeouts": int(_number(tracking.get("capacity_timeouts"))),
-            "capacity_wait_seconds_last": float(
-                _number(tracking.get("capacity_wait_seconds_last"))
-            ),
-            "coverage_gap_count": int(_number(tracking.get("coverage_gap_count"))),
-            "coverage_interruption": tracking.get("coverage_interruption"),
-            "coverage_interruption_counts": dict(
-                tracking.get("coverage_interruption_counts") or {}
-            ),
-            "scene_context_entries": int(_number(
-                (tracking.get("object_activity_attribution") or {}).get("scene_context_memory_entries")
-                if isinstance(tracking.get("object_activity_attribution"), dict)
-                else 0
-            )),
-            "scene_context_mode": str(
-                (tracking.get("object_activity_attribution") or {}).get("mode") or ""
-            ) if isinstance(tracking.get("object_activity_attribution"), dict) else "",
-            "scene_context_enforced_suppressions": int(_number(
-                (tracking.get("object_activity_attribution") or {}).get("enforced_suppressions")
-                if isinstance(tracking.get("object_activity_attribution"), dict)
-                else 0
-            )),
+        "scene_context": {
+            "entries": int(_number(activity.get("scene_context_memory_entries"))),
+            "mode": str(activity.get("mode") or ""),
+            "enforced_suppressions": int(_number(activity.get("enforced_suppressions"))),
         },
     }
 
@@ -516,7 +495,6 @@ def _detector_snapshot(config: AppConfig, raw: dict[str, Any]) -> dict[str, Any]
             "closed": bool(lifecycle.get("closed")),
         },
         "device_gate": _device_gate_snapshot(runtime.get("workloads")),
-        "reid": _reid_snapshot(raw.get("reid")),
     }
 
 
@@ -584,34 +562,6 @@ def _enrichment_sources_snapshot(raw: object) -> dict[str, Any]:
         for key, value in list(raw.items())[:MAX_DEVICE_GATE_CLASSES]
         if _motion_identifier(key) is not None and isinstance(value, dict)
     }
-
-
-def _device_name(value: object) -> str:
-    text = str(value or "")[:32]
-    return text if all(char.isalnum() or char in "._:()-," for char in text) else ""
-
-
-def _reid_snapshot(raw: object) -> dict[str, Any]:
-    """Report where ReID actually executes; AUTO may move from CPU to GPU."""
-    if not isinstance(raw, dict):
-        return {}
-    engines: dict[str, Any] = {}
-    for kind in ("person", "vehicle"):
-        engine = raw.get(kind)
-        if not isinstance(engine, dict):
-            continue
-        devices = engine.get("execution_devices")
-        engines[kind] = {
-            "enabled": bool(engine.get("enabled")),
-            "ready": bool(engine.get("ready")),
-            "device": _device_name(engine.get("device")),
-            "execution_devices": [
-                name
-                for name in (_device_name(item) for item in list(devices)[:4])
-                if name
-            ] if isinstance(devices, (list, tuple)) else [],
-        }
-    return {"enabled": bool(raw.get("enabled")), **engines}
 
 
 def _retention_timing_snapshot(manager: Any) -> dict[str, Any]:
@@ -840,7 +790,7 @@ def _resource_processes(raw_detector: dict[str, Any], semantic_pid: object) -> l
     objects = workers.get("object") if isinstance(workers.get("object"), dict) else {}
     for pid in objects.get("worker_pids") or ():
         processes.append(("object", pid))
-    for role in ("reid", "face", "depth"):
+    for role in ("face", "depth"):
         worker = workers.get(role)
         if isinstance(worker, dict):
             processes.append((role, worker.get("worker_pid")))
@@ -1046,16 +996,6 @@ def build_runtime_status(
         raw_retention = {}
 
     try:
-        limiter = manager.inference.tracking_limiter.status()
-        limiter = limiter if isinstance(limiter, dict) else {}
-    except Exception as error:
-        LOGGER.warning(
-            "local observability could not read tracking capacity (%s)",
-            type(error).__name__,
-        )
-        limiter = {}
-
-    try:
         raw_speech = manager.speech_status()
     except Exception as error:
         LOGGER.warning(
@@ -1078,10 +1018,6 @@ def build_runtime_status(
         databases = {}
 
     retention_timing = _retention_timing_snapshot(manager)
-    tracking_config = config.detector.tracking
-    active_camera_ids = [
-        camera["id"] for camera in cameras if camera["tracking"]["active"]
-    ]
     return {
         "schema_version": PROTOCOL_VERSION,
         "generated_at": datetime.now(timezone.utc).isoformat(),
@@ -1090,46 +1026,6 @@ def build_runtime_status(
             "pid": os.getpid(),
             "uptime_seconds": round(max(0.0, float(uptime_seconds)), 1),
             "stopping": bool(stopping),
-        },
-        "tracking": {
-            "settings": {
-                "enabled": bool(tracking_config.enabled),
-                "analysis_mode": tracking_config.analysis_mode,
-                "max_active_cameras": int(tracking_config.max_active_cameras),
-                "adaptive_burst_enabled": bool(tracking_config.adaptive_burst_enabled),
-                "burst_max_active_cameras": int(
-                    tracking_config.burst_max_active_cameras
-                ),
-                "capacity_wait_seconds": float(tracking_config.capacity_wait_seconds),
-                "deferred_reid_enabled": bool(tracking_config.deferred_reid_enabled),
-            },
-            "capacity": {
-                "active": int(_number(limiter.get("active"))),
-                "baseline": int(
-                    _number(limiter.get("baseline"), tracking_config.max_active_cameras)
-                ),
-                "burst_limit": int(
-                    _number(
-                        limiter.get("burst_limit"),
-                        tracking_config.burst_max_active_cameras,
-                    )
-                ),
-                "burst_enabled": bool(
-                    limiter.get("burst_enabled", tracking_config.adaptive_burst_enabled)
-                ),
-                "burst_admissions": int(_number(limiter.get("burst_admissions"))),
-                "burst_denials": int(_number(limiter.get("burst_denials"))),
-                "active_camera_ids": active_camera_ids,
-            },
-            "activity_since_restart": {
-                "requests": sum(
-                    camera["tracking"]["capacity_requests"] for camera in cameras
-                ),
-                "waits": sum(camera["tracking"]["capacity_waits"] for camera in cameras),
-                "timeouts": sum(
-                    camera["tracking"]["capacity_timeouts"] for camera in cameras
-                ),
-            },
         },
         "detector": _detector_snapshot(config, raw_detector),
         "resources": _resources_snapshot(

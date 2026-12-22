@@ -13,7 +13,7 @@ def source_clip(tmp_path_factory):
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         pytest.skip("ffmpeg unavailable")
-    path = tmp_path_factory.mktemp("tracking-audit") / "sample.mp4"
+    path = tmp_path_factory.mktemp("frame-sampling") / "sample.mp4"
     subprocess.run([
         ffmpeg, "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
         "testsrc2=size=96x64:rate=10:duration=5", "-c:v", "libx264", "-y", str(path),

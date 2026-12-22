@@ -31,7 +31,11 @@ decision stores the zone settings it used, so later zone edits do not rewrite
 past incidents.
 
 An incident ends after 45 seconds without activity on a camera. Unchanged
-stationary objects do not keep it open.
+stationary objects do not keep it open, and neither do recording padding or
+background observations. A confirmed sequence that began within those 45
+seconds joins the earlier incident even if its confirmation arrives later: the
+earlier link stays valid and the newer one redirects to it. Manual splits stay
+in place.
 
 ## Things that don't move
 

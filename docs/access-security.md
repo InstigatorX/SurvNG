@@ -37,7 +37,7 @@ Browser roles map to API scopes: **Admin** has `admin`, **Viewer** has `read`. A
 | `GET /api/health`, `GET /api/auth/session`, `POST /api/auth/login`, `POST /api/auth/logout`, `POST /api/auth/bootstrap`; HomeKit encoder-node routes (`GET`/`POST /api/homekit/enroll/{token}`, `POST /api/homekit/nodes/sync`, `/media`, `/snapshot`; `GET /api/homekit/nodes/releases`, `/agent`, `/ffmpeg`, `/runtime`), which check their own one-time enrollment token or node secret | None |
 | Other `GET` requests | `read` |
 | `POST /api/semantic-search`, `/visual`, `/visual-frame` (queries only) | `read` |
-| `POST /api/incidents/{id}/analysis` (starts analysis of a server-chosen window, once) | `read` |
+| `POST /api/incidents/{id}/ai-review` (reviews server-chosen evidence) | `read` |
 | Camera start/stop, recording and detection switches, per-camera and zone notification switches, `PUT /api/incident-notifications` | `camera:control` |
 | Everything else that changes state | `admin` |
 | `/api/logs`, `/api/support-bundle`, `/api/config/changes`, `/api/tls*`, `/api/speech/segments*`, `/api/face-capture*`, `/api/face-groups*`, `/api/face-people*`, other `/api/homekit*`, other `/api/auth/*` | `admin`, even for `GET` |

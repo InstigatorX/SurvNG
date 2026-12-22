@@ -144,27 +144,6 @@
       "max_incident_distance_m": null,
       "store_heatmap": false,
       "heatmap_max_width": 192
-    },
-    "tracking": {
-      "enabled": true,
-      "implementation": "survng_hybrid",
-      "excluded_labels": ["face"],
-      "sample_fps": 2.0,
-      "max_session_seconds": 15.0,
-      "lost_timeout_seconds": 3.0,
-      "min_confirmations": 2,
-      "low_confidence_threshold": 0.25,
-      "match_iou_threshold": 0.2,
-      "match_center_distance_ratio": 0.65,
-      "max_active_cameras": 2,
-      "max_tracks_per_session": 100,
-      "reid_enabled": false,
-      "reid_model_path": "",
-      "reid_device": "AUTO",
-      "reid_match_threshold": 0.7,
-      "reid_max_age_seconds": 30.0,
-      "reid_max_embeddings_per_frame": 8,
-      "reid_refresh_interval_frames": 8
     }
   },
   "cameras": []

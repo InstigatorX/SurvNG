@@ -563,7 +563,7 @@ class MotionAnalysisService:
             target_width = max(1, round(width * scale))
             target_height = max(1, round(height * scale))
             # Live capture is software bgr24, and submit_frame already keeps a
-            # private frozen copy because detection and tracking share the
+            # private frozen copy because detection shares the
             # original. A same-size resize is a second color copy. Reuse the
             # frozen buffer. A larger frame still downscales here.
             reuse_color = (
@@ -1167,7 +1167,7 @@ class MotionAnalysisService:
             history_frame_count = len(ring)
             # The qualification stages are stateful and consume each frame
             # once; older frames in the ring only cost repeated full-frame work
-            # that the tracker then discards. Resume from the newest frame the
+            # that the pipeline then discards. Resume from the newest frame the
             # same runtime generation already processed, keeping it as the
             # pair anchor. A reset runtime, or an anchor that left the ring,
             # replays the whole ring so the scene model warms up as before.

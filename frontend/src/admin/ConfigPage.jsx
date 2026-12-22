@@ -39,6 +39,7 @@ import {
   Radio,
   RefreshCcw,
   RotateCcw,
+  Route,
   Save,
   ScanFace,
   ShieldCheck,
@@ -512,23 +513,13 @@ export function TelemetryViewer({ data, cameraId, timeZone }) {
   const hourly = activity?.hourly || [];
   const runtimeShort = data.runtime_history?.short || [];
   const runtimeLong = data.runtime_history?.long || [];
-  const capacityShort = data.tracking_capacity_history?.short || [];
-  const capacityLong = data.tracking_capacity_history?.long || [];
   const memoryShort = data.process_memory_history?.short || [];
   const memoryLong = data.process_memory_history?.long || [];
-  const appearanceBackfill = data.appearance_backfill || {};
-  const backfillCounts = appearanceBackfill.counts || {};
-  const capacityTotals = capacityShort.reduce((total, point) => ({
-    attempts: total.attempts + Number(point.attempts || 0),
-    waited: total.waited + Number(point.waited || 0),
-    skipped: total.skipped + Number(point.skipped || 0),
-    waitMax: Math.max(total.waitMax, Number(point.wait_seconds_max || 0)),
-  }), { attempts: 0, waited: 0, skipped: 0, waitMax: 0 });
   const maxHourly = Math.max(1, ...hourly.map((item) => Number(item.events) || 0));
   const topLabels = Object.entries(lastDay.labels || {}).sort((left, right) => right[1] - left[1]).slice(0, 5);
   const shownCameras = selected ? [selected] : (data.cameras || []);
   const activityAttribution = shownCameras.reduce((total, camera) => {
-    const status = camera.object_tracking?.object_activity_attribution || {};
+    const status = camera.incidents?.object_activity_attribution || {};
     total.evaluated += Number(status.evaluated || 0);
     total.active += Number(status.active || 0);
     total.sceneContext += Number(status.scene_context || 0);
@@ -585,7 +576,6 @@ export function TelemetryViewer({ data, cameraId, timeZone }) {
           {selected ? <>
             <article><span>Live video</span><strong>{cameraConnectivityLabel(cameraCaptureConnectivity(selected))}</strong><small>Last frame {formatAge(selected.last_frame_age_seconds)}{Number(selected.capture_reconnects || 0) ? ` · ${Number(selected.capture_reconnects).toLocaleString()} reconnects since restart` : ""}{selected.last_error ? ` · ${selected.last_error}` : ""}</small></article>
             <article><span>Stream interruptions · since restart</span><strong>{(selectedReadFailures + selectedOpenFailures).toLocaleString()}</strong><small>{selectedReadFailures.toLocaleString()} interrupted reads · {selectedOpenFailures.toLocaleString()} failed connections</small></article>
-            <article><span>Tracking · 2h</span><strong>{capacityTotals.skipped ? `${capacityTotals.skipped} skipped` : "No skips"}</strong><small>{capacityTotals.attempts} sessions · {capacityTotals.waited} waited · longest {capacityTotals.waitMax.toFixed(1)}s</small></article>
             <article><span>EMA coverage · 2h</span><strong>{analysisTotal ? formatCoverage(analysisCoverage) : "Not active"}</strong><small>{runtimeTotals.eventLoss ? `${runtimeTotals.eventLoss} events lost` : "No events lost"}</small></article>
             <article className="telemetry-memory-card"><span>Recorded decode memory</span><strong>{formatBytes(selected.recorded_decode?.reserved_bytes)}</strong><small>{selected.recorded_decode?.active_workflows ? `${selected.recorded_decode.active_workflows} active refinement${selected.recorded_decode.active_workflows === 1 ? "" : "s"}` : "No active refinement"}{selected.recorded_decoder_errors?.hevc_error_lines ? ` · ${selected.recorded_decoder_errors.hevc_error_lines} HEVC decode lines` : ""}</small></article>
           </> : <>
@@ -594,7 +584,6 @@ export function TelemetryViewer({ data, cameraId, timeZone }) {
             <article><span>Detector response</span><strong>{formatMilliseconds(runtime.average_inference_ms)}</strong><small>{objectWorkers.alive_workers || (objectWorkers.worker_alive ? 1 : 0)}/{objectWorkers.configured_workers || 1} workers online · {Number(runtime.failed_inferences || 0) ? `${Number(runtime.failed_inferences).toLocaleString()} failures` : "no failures"}</small></article>
             <article><span>GPU</span><strong>{gpu.available ? "Available" : "Unavailable"}</strong><small>{Number.isFinite(gpu.utilization_percent) ? `${gpu.utilization_percent}% busy now` : "Collecting activity"}</small></article>
             <article><span>Storage free</span><strong>{formatBytes(storage.free_bytes)}</strong><small>{storage.used_percent || 0}% used of {formatBytes(storage.total_bytes)}</small></article>
-            <article><span>Tracking · 2h</span><strong>{capacityTotals.skipped ? `${capacityTotals.skipped} skipped` : "No skips"}</strong><small>{capacityTotals.waited} delayed · {Number(backfillCounts.completed || 0).toLocaleString()} recovered · {Number(backfillCounts.queued || 0).toLocaleString()} waiting</small></article>
             <article><span>SurvNG uptime</span><strong>{formatServerUptime(Number(data.system?.uptime_seconds || 0))}</strong><small>Since the last service start</small></article>
             <article><span>CPU demand</span><strong>{data.system?.load_average?.one ?? "--"}</strong><small>Across {data.system?.cpu_count || 1} cores</small></article>
             <article className="telemetry-memory-card"><span>Host memory</span><strong>{formatBytes(memory.available_bytes)}</strong><small>{memory.used_percent || 0}% currently used</small></article>
@@ -635,14 +624,6 @@ export function TelemetryViewer({ data, cameraId, timeZone }) {
             ))}
           </div>
           <div className="telemetry-legend"><span><i /> Events</span><span><i className="objects" /> Object incidents</span></div>
-        </section>
-
-        <section className="telemetry-section">
-          <div className="telemetry-section-head"><div><h3>{selected ? `${selected.name} object tracking` : "Object tracking"}</h3></div></div>
-          <div className="telemetry-trend-grid two-column">
-            <TelemetryTrend title="Tracking · 2 hours" history={capacityShort} timeZone={timeZone} valueFormatter={(value) => Math.round(value).toLocaleString()} series={[{ key: "attempts", label: "Requested", className: "rate" }, { key: "waited", label: "Delayed", className: "warning" }, { key: "skipped", label: "Skipped", className: "danger" }]} />
-            <TelemetryTrend title="Tracking · 7 days" history={capacityLong} timeZone={timeZone} valueFormatter={(value) => Math.round(value).toLocaleString()} series={[{ key: "attempts", label: "Requested", className: "rate" }, { key: "waited", label: "Delayed", className: "warning" }, { key: "skipped", label: "Skipped", className: "danger" }]} />
-          </div>
         </section>
 
         <section className="telemetry-section">
@@ -714,7 +695,7 @@ export function TelemetryViewer({ data, cameraId, timeZone }) {
               const performance = camera.performance || {};
               const analyzed = Number(analysisRuntime.frames_sampled || 0);
               const superseded = Number(analysisRuntime.mailbox_replacements || camera.motion?.analysis_frames_dropped || 0);
-              const objectActivity = camera.object_tracking?.object_activity_attribution || {};
+              const objectActivity = camera.incidents?.object_activity_attribution || {};
               const onvifIssues = Number(camera.onvif?.poll_errors || 0) + Number(camera.onvif?.poll_timeouts || 0) + Number(camera.onvif?.renewal_errors || 0);
               const expected = camera.expected_enabled ?? (camera.lifecycle?.enabled !== false);
               const connectivity = cameraCaptureConnectivity(camera);
@@ -754,15 +735,13 @@ export function TelemetryViewer({ data, cameraId, timeZone }) {
                     <div><dt>Event queue peak / evicted / rejected / retry lost</dt><dd>{camera.motion?.event_runtime?.queue_high_water || 0} / {camera.motion?.event_runtime?.evicted || 0} / {camera.motion?.event_runtime?.rejected || 0} / {camera.motion?.event_runtime?.retries_dropped || 0}</dd></div>
                     <div><dt>EMA requests · admitted / merged / failed</dt><dd>{camera.motion?.event_runtime?.episode?.decision_counts?.request_admitted || 0} / {camera.motion?.event_runtime?.episode?.decision_counts?.merged_with_request || 0} / {camera.motion?.event_runtime?.episode?.decision_counts?.detector_failed || 0}</dd></div>
                     <div><dt>ONVIF notices / renewals / issues</dt><dd>{camera.onvif?.notifications || 0} / {camera.onvif?.renewals || 0} / {onvifIssues}</dd></div>
-                    <div><dt>Tracking waits / longest / timeouts</dt><dd>{camera.tracking?.capacity_waits || 0} / {Number(camera.tracking?.capacity_wait_seconds_max || 0).toFixed(1)}s / {camera.tracking?.capacity_timeouts || 0}</dd></div>
-                    <div><dt>ReID checks / recoveries / failures</dt><dd>{camera.tracking?.reid_attempts || 0} / {camera.tracking?.reid_recoveries || 0} / {camera.tracking?.reid_failures || 0}</dd></div>
                   </dl>
                 </details>
               </article>
             })}
           </div>
         </section> : null}
-        <p className="telemetry-footnote">Availability, interruptions, EMA coverage, event delivery, and tracking capacity are the primary health signals. “Stale skipped” means a newer frame replaced an older pending sample so analysis stayed current; it matters only when coverage drops persistently. One-minute detail is retained for 48 hours, with compact summaries retained longer.</p>
+        <p className="telemetry-footnote">Availability, interruptions, EMA coverage, and event delivery are the primary health signals. “Stale skipped” means a newer frame replaced an older pending sample so analysis stayed current; it matters only when coverage drops persistently. One-minute detail is retained for 48 hours, with compact summaries retained longer.</p>
       </div>
     </TelemetryInterruptionsContext.Provider>
   );
@@ -1855,9 +1834,7 @@ export function ConfigPage({ timeZone, setTimeZone, theme, setTheme, textSize = 
                 ? "Saved. Recorder processes restarted; cameras kept running."
                 : payload.subsystems_restarted?.includes("mqtt")
                   ? "Saved. MQTT reconnected; cameras kept running."
-                  : payload.subsystems_restarted?.some((name) => (
-                    name === "tracking_sessions" || name.endsWith("_inference")
-                  ))
+                  : payload.subsystems_restarted?.some((name) => name.endsWith("_inference"))
                     ? "Saved. Detection services refreshed; camera streams kept running."
                     : "Saved without interrupting cameras.",
         }
@@ -3814,11 +3791,10 @@ export function GeneralSettings({ config, updateConfig, commitImmediateConfig, o
   const [storageSection, setStorageSection] = useState("locations");
   const [apiSection, setApiSection] = useState("tokens");
   const mediaLocations = config.media_storage?.locations || [];
-  const reidStatus = detectorStatus?.reid || null;
-  const cameraTransitionRoutes = config.detector?.tracking?.camera_transition_routes || [];
+  const cameraTransitionRoutes = config.detector?.camera_transition_routes || [];
   const routeCameras = config.cameras || [];
   const updateCameraRoute = (index, field, value) => updateConfig(
-    ["detector", "tracking", "camera_transition_routes"],
+    ["detector", "camera_transition_routes"],
     cameraTransitionRoutes.map((route, routeIndex) => routeIndex === index ? { ...route, [field]: value } : route),
   );
   const addCameraRoute = () => {
@@ -3835,7 +3811,7 @@ export function GeneralSettings({ config, updateConfig, commitImmediateConfig, o
       if (pair) break;
     }
     if (!pair) return;
-    updateConfig(["detector", "tracking", "camera_transition_routes"], [
+    updateConfig(["detector", "camera_transition_routes"], [
       ...cameraTransitionRoutes,
       { from_camera: pair[0], to_camera: pair[1], min_seconds: 0, max_seconds: 30, bidirectional: false, enabled: true, name: "" },
     ]);
@@ -3857,12 +3833,6 @@ export function GeneralSettings({ config, updateConfig, commitImmediateConfig, o
     ...(activeModel?.classes || []),
     ...Object.keys(eventClassConfirmations),
     ...Object.keys(eventClassConfidences),
-  ].map((label) => String(label).trim().toLowerCase()).filter(Boolean))]
-    .sort((left, right) => left.localeCompare(right));
-  const trackingExcludedLabels = config.detector?.tracking?.excluded_labels || ["face"];
-  const trackingClassOptions = [...new Set([
-    ...(activeModel?.classes || []),
-    ...trackingExcludedLabels,
   ].map((label) => String(label).trim().toLowerCase()).filter(Boolean))]
     .sort((left, right) => left.localeCompare(right));
   const refinementStagePresets = {
@@ -4507,7 +4477,7 @@ export function GeneralSettings({ config, updateConfig, commitImmediateConfig, o
       {section === "detection" ? (
         <div className="detection-settings subsection-workspace">
           <nav className="admin-section-tabs camera-section-tabs detection-subsection-tabs" aria-label="Intelligence and detection settings">
-            {[["object", "Object Detection", Cpu], ["tracking", "Tracking & ReID", Activity], ["depth", "Depth Estimation", Layers], ["search", "Smart Search", Search], ["motion", "Motion Validation", Gauge], ["faces", "Faces", ScanFace], ["speech", "Speech", Mic]].map(([value, label, Icon]) => <button type="button" className={detectionSection === value ? "active" : ""} aria-pressed={detectionSection === value} onClick={() => setDetectionSection(value)} key={value}><Icon size={15} />{label}</button>)}
+            {[["object", "Object Detection", Cpu], ["routes", "Camera Routes", Route], ["depth", "Depth Estimation", Layers], ["search", "Smart Search", Search], ["motion", "Motion Validation", Gauge], ["faces", "Faces", ScanFace], ["speech", "Speech", Mic]].map(([value, label, Icon]) => <button type="button" className={detectionSection === value ? "active" : ""} aria-pressed={detectionSection === value} onClick={() => setDetectionSection(value)} key={value}><Icon size={15} />{label}</button>)}
           </nav>
           <div className="detection-settings-content">
           {detectionSection === "speech" ? <SpeechSettings config={config} updateConfig={updateConfig} /> : null}
@@ -4532,11 +4502,11 @@ export function GeneralSettings({ config, updateConfig, commitImmediateConfig, o
                 {deviceOptions.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
               </select></label>
               <label>Parallel detectors<select value={String(config.detector?.object_worker_count ?? 2)} onChange={(event) => updateConfig(["detector", "object_worker_count"], Number(event.target.value))} disabled={detectorBackend !== "openvino"}>
-                <option value="1" disabled={config.detector?.tracking?.enabled !== false}>1 detector</option>
+                <option value="1">1 detector</option>
                 <option value="2">2 detectors</option>
                 <option value="3">3 detectors</option>
                 <option value="4">4 detectors</option>
-              </select><small>Independent OpenVINO workers process simultaneous camera events. Tracking keeps at least 2 so a live incident check is not stuck behind overlay work. More workers use more accelerator and memory.</small></label>
+              </select><small>Independent OpenVINO workers process simultaneous camera events. Two or more keep a live incident check from waiting behind background work. More workers use more accelerator and memory.</small></label>
               <label>Recorded decode processes<input type="number" min="1" max="16" step="1" value={config.detector?.recorded_decode_max_processes ?? 2} onChange={(event) => updateConfig(["detector", "recorded_decode_max_processes"], Number(event.target.value))} /><small>The shared decoded-frame budget is calculated from this count, the active refinement window, and each recording’s video dimensions.</small></label>
               <SettingsGroupTitle>Incident rules</SettingsGroupTitle>
               <label>Incident confidence<input type="number" min="0.01" max="0.99" step="0.01" value={config.detector?.confidence_threshold ?? 0.45} onChange={(event) => updateConfig(["detector", "confidence_threshold"], Number(event.target.value))} /><small>A single detection must meet this confidence. Repeated candidates can still qualify through confirmation.</small></label>
@@ -4556,6 +4526,9 @@ export function GeneralSettings({ config, updateConfig, commitImmediateConfig, o
                 <option value="true">Zones</option>
                 <option value="false">Zones + Full Frame</option>
               </select><small>Default for cameras using the global rule.</small></label>
+              <SettingsGroupTitle>Incident cover</SettingsGroupTitle>
+              <label className="compact-toggle"><input type="checkbox" checked={config.detector?.best_cover_pass_enabled ?? false} onChange={(event) => updateConfig(["detector", "best_cover_pass_enabled"], event.target.checked)} /><span>Pick the best cover after activity ends</span><small>Once an incident's activity window closes, samples it at a low rate and replaces the cover only with a clearly better view saved from the main recording. Changes the picture only; no new alert is sent.</small></label>
+              <label>Best cover frames<input type="number" min="1" max="60" step="1" value={config.detector?.best_cover_max_frames ?? 12} disabled={!(config.detector?.best_cover_pass_enabled ?? false)} onChange={(event) => updateConfig(["detector", "best_cover_max_frames"], Number(event.target.value))} /><small>Most frames checked per incident window; each runs object detection once.</small></label>
             </div>
             <details className="detection-compact-details">
               <summary>Model paths and startup options</summary>
@@ -4597,103 +4570,23 @@ export function GeneralSettings({ config, updateConfig, commitImmediateConfig, o
             <p className="settings-note">Fixed areas stay explicit: zones with Objects set to Ignore suppress only their chosen classes, and zones with Motion set to Ignore remove all visual motion in that polygon.</p>
           </SettingsCard> : null}
 
-          {detectionSection === "tracking" ? <SettingsCard icon={Activity} title="Continuous tracking">
+          {detectionSection === "routes" ? <SettingsCard icon={Route} title="Movement between cameras">
             <div className="detection-field-grid">
-              <label className="wide-field">When to analyze extra details<select value={config.detector?.tracking?.analysis_mode ?? "eager"} onChange={(event) => updateConfig(["detector", "tracking", "analysis_mode"], event.target.value)}><option value="eager">Automatically (current behavior)</option><option value="on_demand">When asked for on an incident (experimental)</option></select><small>On-demand mode defers detailed recorded tracking, not initial alert verification or recording. Additional objects and details may not be searchable until someone selects Analyze on the incident. Saved results are reused.</small></label>
-              <label className="compact-toggle"><input type="checkbox" checked={config.detector?.best_cover_pass_enabled ?? false} onChange={(event) => updateConfig(["detector", "best_cover_pass_enabled"], event.target.checked)} /><span>Pick the best cover after activity ends</span><small>Once an incident's activity window closes, samples it at a low rate and replaces the cover only with a clearly better view saved from the main recording. Works without tracking, including on-demand mode. Changes the picture only; no new alert is sent.</small></label>
-              <label>Best cover frames<input type="number" min="1" max="60" step="1" value={config.detector?.best_cover_max_frames ?? 12} disabled={!(config.detector?.best_cover_pass_enabled ?? false)} onChange={(event) => updateConfig(["detector", "best_cover_max_frames"], Number(event.target.value))} /><small>Most frames checked per incident window; each runs object detection once.</small></label>
-              <label>Tracking detail<select value={String(config.detector?.tracking?.sample_fps ?? 2)} onChange={(event) => updateConfig(["detector", "tracking", "sample_fps"], Number(event.target.value))}><option value="1">Lower CPU (1 frame/sec)</option><option value="2">Balanced (2 frames/sec)</option><option value="3">Smoother (3 frames/sec)</option><option value="5">Maximum detail (5 frames/sec)</option></select><small>OpenVINO runs once for every analyzed tracking frame.</small></label>
-              <div className="zone-class-field tracking-class-field">
-                <span>Do not track</span>
-                <details className="zone-class-dropdown">
-                  <summary>{trackingExcludedLabels.length ? trackingExcludedLabels.join(", ") : "Track all classes"}</summary>
-                  <div className="zone-class-menu">
-                    <label><input type="checkbox" checked={!trackingExcludedLabels.length} onChange={() => updateConfig(["detector", "tracking", "excluded_labels"], [])} /> Track all classes</label>
-                    {trackingClassOptions.map((label) => {
-                      const checked = trackingExcludedLabels.includes(label);
-                      return <label key={label}><input type="checkbox" checked={checked} onChange={() => updateConfig(["detector", "tracking", "excluded_labels"], checked ? trackingExcludedLabels.filter((item) => item !== label) : [...trackingExcludedLabels, label])} /> {label}</label>;
-                    })}
-                  </div>
-                </details>
-                <small>Select classes to exclude. Face detection continues normally; excluded classes simply do not receive track IDs.</small>
+              <label>Nearby-camera window<input type="number" min="1" max="300" step="1" value={config.detector?.related_sequence_window_seconds ?? 30} onChange={(event) => updateConfig(["detector", "related_sequence_window_seconds"], Number(event.target.value))} /><small>Seconds on either side used to show clearly labeled sequence candidates. Time alone never claims identity.</small></label>
+              <div className="detection-settings-subhead camera-route-heading"><div><strong>Expected camera routes</strong><small>Describe physically plausible camera-to-camera movement. Direction follows event time; routes strengthen ordering but never establish identity by themselves.</small></div><button type="button" onClick={addCameraRoute} disabled={routeCameras.length < 2}>Add route</button></div>
+              <div className="camera-route-list">
+                {cameraTransitionRoutes.length ? cameraTransitionRoutes.map((route, index) => <div className="camera-route-row" key={`${route.from_camera}-${route.to_camera}-${index}`}>
+                  <label>From<select value={route.from_camera} onChange={(event) => updateCameraRoute(index, "from_camera", event.target.value)}>{routeCameras.map((camera) => <option value={camera.id} key={camera.id}>{camera.name || camera.id}</option>)}</select></label>
+                  <span className="camera-route-arrow">→</span>
+                  <label>To<select value={route.to_camera} onChange={(event) => updateCameraRoute(index, "to_camera", event.target.value)}>{routeCameras.map((camera) => <option value={camera.id} key={camera.id}>{camera.name || camera.id}</option>)}</select></label>
+                  <label>Earliest<input type="number" min="0" max="299" step="1" value={route.min_seconds ?? 0} onChange={(event) => updateCameraRoute(index, "min_seconds", Number(event.target.value))} /><small>seconds</small></label>
+                  <label>Latest<input type="number" min="1" max="300" step="1" value={route.max_seconds ?? 30} onChange={(event) => updateCameraRoute(index, "max_seconds", Number(event.target.value))} /><small>seconds</small></label>
+                  <label className="compact-toggle"><input type="checkbox" checked={route.bidirectional ?? false} onChange={(event) => updateCameraRoute(index, "bidirectional", event.target.checked)} /><span>Both directions</span></label>
+                  <label className="compact-toggle"><input type="checkbox" checked={route.enabled ?? true} onChange={(event) => updateCameraRoute(index, "enabled", event.target.checked)} /><span>Enabled</span></label>
+                  <button type="button" className="danger" onClick={() => updateConfig(["detector", "camera_transition_routes"], cameraTransitionRoutes.filter((_item, routeIndex) => routeIndex !== index))}>Remove</button>
+                </div>) : <p className="settings-help">No expected routes yet. Nearby incidents still appear as general sequence candidates.</p>}
               </div>
-              <label>Maximum duration (s)<input type="number" min="3" max="120" step="1" value={config.detector?.tracking?.max_session_seconds ?? 15} onChange={(event) => updateConfig(["detector", "tracking", "max_session_seconds"], Number(event.target.value))} /><small>From the initial detection.</small></label>
-              <label>Lost-object grace<input type="number" min="0.5" max="15" step="0.5" value={config.detector?.tracking?.lost_timeout_seconds ?? 3} onChange={(event) => updateConfig(["detector", "tracking", "lost_timeout_seconds"], Number(event.target.value))} /><small>Seconds to retain an obstructed object.</small></label>
-              <label>Baseline camera limit<input type="number" min="1" max="16" step="1" value={config.detector?.tracking?.max_active_cameras ?? 2} onChange={(event) => updateConfig(["detector", "tracking", "max_active_cameras"], Number(event.target.value))} /><small>Normal simultaneous tracking sessions.</small></label>
-              <label className="compact-toggle"><input type="checkbox" checked={config.detector?.tracking?.adaptive_burst_enabled ?? true} onChange={(event) => updateConfig(["detector", "tracking", "adaptive_burst_enabled"], event.target.checked)} /><span>Allow an extra tracker when healthy</span><small>Temporarily uses the burst limit only while inference has no backlog and system memory is healthy.</small></label>
-              <label>Burst camera limit<input type="number" min={config.detector?.tracking?.max_active_cameras ?? 2} max="16" step="1" value={config.detector?.tracking?.burst_max_active_cameras ?? 3} onChange={(event) => updateConfig(["detector", "tracking", "burst_max_active_cameras"], Number(event.target.value))} /><small>Maximum only during a healthy short burst.</small></label>
-              <label>Wait for tracking capacity<input type="number" min="0" max="30" step="0.5" value={config.detector?.tracking?.capacity_wait_seconds ?? 5} onChange={(event) => updateConfig(["detector", "tracking", "capacity_wait_seconds"], Number(event.target.value))} /><small>Wait briefly for a busy tracking slot, then recover the gap from recordings. Zero skips immediately.</small></label>
             </div>
-            <details className="detection-compact-details">
-              <summary>Association tuning</summary>
-              <div className="detection-field-grid advanced-tracking-grid">
-                <label className="compact-toggle"><input type="checkbox" checked={config.detector?.tracking?.enabled ?? true} onChange={(event) => updateConfig(["detector", "tracking", "enabled"], event.target.checked)} /><span>Enable core tracking</span><small>Runs after recorded confirmation. Use it for cover selection and review overlays, not to catch more incidents. Disable if this hardware cannot sustain the extra detector work.</small></label>
-                <div className="detection-settings-subhead"><strong>Production tracker</strong><small>Sparse Identity is the default and extends Hybrid for identity retention. Hybrid remains available.</small></div>
-                <label>Tracker implementation<select value={config.detector?.tracking?.implementation ?? "survng_sparse_identity"} onChange={(event) => updateConfig(["detector", "tracking", "implementation"], event.target.value)}><option value="survng_sparse_identity">Sparse Identity (default)</option><option value="survng_hybrid">Hybrid</option></select><small>Applies on config reload for new tracking sessions.</small></label>
-                <label>Retention profile<select value={config.detector?.tracking?.tracking_profile ?? "default"} onChange={(event) => updateConfig(["detector", "tracking", "tracking_profile"], event.target.value)}><option value="default">Default</option><option value="person_retention">Person retention</option></select><small>Person retention raises lost-track grace floors and enables entity relink. Enable person ReID separately.</small></label>
-                <label className="compact-toggle"><input type="checkbox" checked={config.detector?.tracking?.entity_relink_enabled ?? false} onChange={(event) => updateConfig(["detector", "tracking", "entity_relink_enabled"], event.target.checked)} /><span>Entity relink after long gaps</span><small>Assigns a durable entity ID to a new tracklet after long-gap ReID recovery without pretending the trajectory stayed continuous.</small></label>
-                <label>Confirm after detections<input type="number" min="1" max="10" step="1" value={config.detector?.tracking?.min_confirmations ?? 2} onChange={(event) => updateConfig(["detector", "tracking", "min_confirmations"], Number(event.target.value))} /><small>New objects found during an active session need this many matching observations. Incident-starting objects have already passed the event-frame confirmation above.</small></label>
-                <label>Tracking confidence floor<input type="number" min="0.01" max="0.95" step="0.01" value={config.detector?.tracking?.low_confidence_threshold ?? 0.25} onChange={(event) => updateConfig(["detector", "tracking", "low_confidence_threshold"], Number(event.target.value))} /><small>Allows an existing track to survive weaker detections without creating a new incident object.</small></label>
-                <label>Box match overlap<input type="number" min="0.05" max="0.9" step="0.05" value={config.detector?.tracking?.match_iou_threshold ?? 0.2} onChange={(event) => updateConfig(["detector", "tracking", "match_iou_threshold"], Number(event.target.value))} /><small>How much predicted and detected boxes must overlap to retain an ID.</small></label>
-                <label>Movement match distance<input type="number" min="0.1" max="2" step="0.05" value={config.detector?.tracking?.match_center_distance_ratio ?? 0.65} onChange={(event) => updateConfig(["detector", "tracking", "match_center_distance_ratio"], Number(event.target.value))} /><small>Reconnects nearby boxes when overlap changes because someone moves quickly or approaches the camera.</small></label>
-                <label>Maximum tracks per incident<input type="number" min="1" max="1000" step="10" value={config.detector?.tracking?.max_tracks_per_session ?? 100} onChange={(event) => updateConfig(["detector", "tracking", "max_tracks_per_session"], Number(event.target.value))} /><small>Safety limit for unusually noisy detector output.</small></label>
-              </div>
-            </details>
-            <details className="detection-compact-details">
-              <summary>Appearance matching (ReID)</summary>
-              <div className="detection-field-grid advanced-tracking-grid">
-                <div className="detection-settings-subhead"><strong>Person appearance matching</strong><small>Reconnect a person after geometry briefly loses them.</small></div>
-                <label className="compact-toggle"><input type="checkbox" checked={config.detector?.tracking?.reid_enabled ?? false} onChange={(event) => updateConfig(["detector", "tracking", "reid_enabled"], event.target.checked)} /><span>Person ReID enabled</span></label>
-                <label>Person ReID model<input value={config.detector?.tracking?.reid_model_path ?? ""} onChange={(event) => updateConfig(["detector", "tracking", "reid_model_path"], event.target.value)} placeholder="person-reidentification-retail-0286.xml" /><small>OpenVINO whole-person embedding model. Intel's 0286 model is the recommended accuracy-focused option; face-recognition models are not compatible.</small></label>
-                <label>ReID device<input value={config.detector?.tracking?.reid_device ?? "AUTO"} onChange={(event) => updateConfig(["detector", "tracking", "reid_device"], event.target.value)} /><small>Runs in a separate isolated inference worker.</small></label>
-                <label>Appearance similarity<input type="number" min="0" max="1" step="0.01" value={config.detector?.tracking?.reid_match_threshold ?? 0.7} onChange={(event) => updateConfig(["detector", "tracking", "reid_match_threshold"], Number(event.target.value))} /><small>0.70 is the conservative default. Higher values reduce accidental joins but make lost identities harder to recover.</small></label>
-                <label>Remember lost appearance<input type="number" min="1" max="300" step="1" value={config.detector?.tracking?.reid_max_age_seconds ?? 30} onChange={(event) => updateConfig(["detector", "tracking", "reid_max_age_seconds"], Number(event.target.value))} /><small>Seconds a lost person can recover the same track ID.</small></label>
-                <div className="detection-settings-subhead"><strong>Vehicle appearance matching</strong><small>Use vehicle appearance to recover car, truck, bus, and motorcycle identities.</small></div>
-                <label className="compact-toggle"><input type="checkbox" checked={config.detector?.tracking?.vehicle_reid_enabled ?? false} onChange={(event) => updateConfig(["detector", "tracking", "vehicle_reid_enabled"], event.target.checked)} /><span>Vehicle ReID enabled</span></label>
-                <label>Vehicle ReID model<input value={config.detector?.tracking?.vehicle_reid_model_path ?? ""} onChange={(event) => updateConfig(["detector", "tracking", "vehicle_reid_model_path"], event.target.value)} placeholder="vehicle-reid-0001.xml" /><small>OpenVINO whole-vehicle embedding model. This is separate from the person model.</small></label>
-                <label>Vehicle labels<input value={(config.detector?.tracking?.vehicle_reid_labels || ["car", "truck", "bus", "motorcycle"]).join(", ")} onChange={(event) => updateConfig(["detector", "tracking", "vehicle_reid_labels"], event.target.value.split(",").map((value) => value.trim().toLowerCase()).filter(Boolean))} /><small>Comma-separated detector labels that use vehicle appearance matching.</small></label>
-                <label>Vehicle ReID device<input value={config.detector?.tracking?.vehicle_reid_device ?? "AUTO"} onChange={(event) => updateConfig(["detector", "tracking", "vehicle_reid_device"], event.target.value)} /><small>Shares the isolated appearance worker but uses its own OpenVINO model.</small></label>
-                <label>Vehicle appearance similarity<input type="number" min="0" max="1" step="0.01" value={config.detector?.tracking?.vehicle_reid_match_threshold ?? 0.8} onChange={(event) => updateConfig(["detector", "tracking", "vehicle_reid_match_threshold"], Number(event.target.value))} /><small>Higher values reduce accidental merging of similar-looking vehicles.</small></label>
-                <label>Maximum appearance checks<input type="number" min="1" max="64" step="1" value={config.detector?.tracking?.reid_max_embeddings_per_frame ?? 8} onChange={(event) => updateConfig(["detector", "tracking", "reid_max_embeddings_per_frame"], Number(event.target.value))} /><small>Bounds combined person and vehicle ReID work in a crowded frame.</small></label>
-                <label>Refresh appearance every<input type="number" min="1" max="120" step="1" value={config.detector?.tracking?.reid_refresh_interval_frames ?? 8} onChange={(event) => updateConfig(["detector", "tracking", "reid_refresh_interval_frames"], Number(event.target.value))} /><small>Matched samples between appearance refreshes. Geometry handles the intervening frames; lower values use more GPU.</small></label>
-                <div className="detection-settings-subhead"><strong>Missed-session recovery</strong><small>Recover durable appearance evidence from the saved incident image after full tracking finishes or is skipped.</small></div>
-                <label className="compact-toggle"><input type="checkbox" checked={config.detector?.tracking?.deferred_reid_enabled ?? true} onChange={(event) => updateConfig(["detector", "tracking", "deferred_reid_enabled"], event.target.checked)} /><span>Recover missed appearance evidence</span></label>
-                <label>Recovery delay<input type="number" min="0" max="300" step="1" value={config.detector?.tracking?.deferred_reid_delay_seconds ?? 20} onChange={(event) => updateConfig(["detector", "tracking", "deferred_reid_delay_seconds"], Number(event.target.value))} /><small>Waits for stronger multi-frame tracking evidence before using a single saved snapshot.</small></label>
-                <label>Nearby-camera window<input type="number" min="1" max="300" step="1" value={config.detector?.tracking?.related_sequence_window_seconds ?? 30} onChange={(event) => updateConfig(["detector", "tracking", "related_sequence_window_seconds"], Number(event.target.value))} /><small>Seconds on either side used to show clearly labeled sequence candidates. Time alone never claims identity.</small></label>
-                <div className="detection-settings-subhead camera-route-heading"><div><strong>Expected camera routes</strong><small>Describe physically plausible camera-to-camera movement. Direction follows event time; routes strengthen ordering but never establish identity by themselves.</small></div><button type="button" onClick={addCameraRoute} disabled={routeCameras.length < 2}>Add route</button></div>
-                <div className="camera-route-list">
-                  {cameraTransitionRoutes.length ? cameraTransitionRoutes.map((route, index) => <div className="camera-route-row" key={`${route.from_camera}-${route.to_camera}-${index}`}>
-                    <label>From<select value={route.from_camera} onChange={(event) => updateCameraRoute(index, "from_camera", event.target.value)}>{routeCameras.map((camera) => <option value={camera.id} key={camera.id}>{camera.name || camera.id}</option>)}</select></label>
-                    <span className="camera-route-arrow">→</span>
-                    <label>To<select value={route.to_camera} onChange={(event) => updateCameraRoute(index, "to_camera", event.target.value)}>{routeCameras.map((camera) => <option value={camera.id} key={camera.id}>{camera.name || camera.id}</option>)}</select></label>
-                    <label>Earliest<input type="number" min="0" max="299" step="1" value={route.min_seconds ?? 0} onChange={(event) => updateCameraRoute(index, "min_seconds", Number(event.target.value))} /><small>seconds</small></label>
-                    <label>Latest<input type="number" min="1" max="300" step="1" value={route.max_seconds ?? 30} onChange={(event) => updateCameraRoute(index, "max_seconds", Number(event.target.value))} /><small>seconds</small></label>
-                    <label className="compact-toggle"><input type="checkbox" checked={route.bidirectional ?? false} onChange={(event) => updateCameraRoute(index, "bidirectional", event.target.checked)} /><span>Both directions</span></label>
-                    <label className="compact-toggle"><input type="checkbox" checked={route.enabled ?? true} onChange={(event) => updateCameraRoute(index, "enabled", event.target.checked)} /><span>Enabled</span></label>
-                    <button type="button" className="danger" onClick={() => updateConfig(["detector", "tracking", "camera_transition_routes"], cameraTransitionRoutes.filter((_item, routeIndex) => routeIndex !== index))}>Remove</button>
-                  </div>) : <p className="settings-help">No expected routes yet. Nearby incidents still appear as general sequence candidates.</p>}
-                </div>
-              </div>
-              {config.detector?.tracking?.reid_enabled ? (
-                reidStatus?.enabled ? (
-                  <div className={`probe-result ${(reidStatus.person?.ready ?? reidStatus.ready) ? "ok" : "bad"}`}>
-                    <strong>{(reidStatus.person?.ready ?? reidStatus.ready) ? "Person appearance matching is ready" : "Person appearance matching is unavailable"}</strong>
-                    <span>{(reidStatus.person?.ready ?? reidStatus.ready) ? `${reidStatus.person?.device || reidStatus.device || "AUTO"} · ${reidStatus.person?.embedding_size || reidStatus.embedding_size || 0}-value appearance signature` : reidStatus.person?.error || reidStatus.error || "The isolated ReID worker did not start."}</span>
-                    {(reidStatus.person?.ready ?? reidStatus.ready) && (reidStatus.person?.model_load_ms ?? reidStatus.model_load_ms) != null ? <span>Model loaded in {Math.round(reidStatus.person?.model_load_ms ?? reidStatus.model_load_ms)} ms</span> : null}
-                  </div>
-                ) : <div className="probe-result"><strong>Person appearance matching is not active yet</strong><span>Save the configuration and restart SurvNG to start its isolated model worker.</span></div>
-              ) : null}
-              {config.detector?.tracking?.vehicle_reid_enabled ? (
-                reidStatus?.enabled ? (
-                  <div className={`probe-result ${reidStatus.vehicle?.ready ? "ok" : "bad"}`}>
-                    <strong>{reidStatus.vehicle?.ready ? "Vehicle appearance matching is ready" : "Vehicle appearance matching is unavailable"}</strong>
-                    <span>{reidStatus.vehicle?.ready ? `${reidStatus.vehicle.device || "AUTO"} · ${reidStatus.vehicle.embedding_size || 0}-value vehicle signature · ${(reidStatus.vehicle.labels || []).join(", ")}` : reidStatus.vehicle?.error || "The vehicle ReID model did not start."}</span>
-                    {reidStatus.vehicle?.ready && reidStatus.vehicle.model_load_ms != null ? <span>Model loaded in {Math.round(reidStatus.vehicle.model_load_ms)} ms</span> : null}
-                  </div>
-                ) : <div className="probe-result"><strong>Vehicle appearance matching is not active yet</strong><span>Save the configuration and restart SurvNG to start the model.</span></div>
-              ) : null}
-            </details>
-            <p className="settings-note">Tracking adds identities and path overlays after an incident is confirmed; it never decides whether an incident is kept.</p>
           </SettingsCard> : null}
 
           {detectionSection === "search" ? <SettingsCard

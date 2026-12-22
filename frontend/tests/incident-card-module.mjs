@@ -17,11 +17,10 @@ assert.match(incidentCard, /window\.requestAnimationFrame\(/);
 assert.match(incidentCard, /incident-workspace-chrome/);
 assert.match(incidentCard, /active=\{findSimilarActive\}/);
 assert.match(incidentCard, /visualAnchorEventId=\{visualAnchorEventId\}/);
-assert.match(incidentCard, /appearanceAnchorEventId=\{appearanceAnchorEventId\}/);
-assert.match(incidentCard, /incident-inspector-extra-analysis[\s\S]*<RelatedAppearanceIncidents anchorEventId=\{anchorEventId\}/);
+assert.match(incidentCard, /<RelatedIncidents anchorEventId=\{anchorEventId\}/);
 // Names are on the object cards and the People section now, not an inspector box.
 assert.doesNotMatch(incidentCard, /<h3>Faces<\/h3>/);
-assert.doesNotMatch(incidentCard, /<RelatedAppearanceIncidents[^>]*\bactive=/);
+assert.doesNotMatch(incidentCard, /<RelatedIncidents[^>]*\bactive=/);
 assert.match(incidentCard, /isValidObjectIndex\(findSimilarObjectIndex\)/);
 assert.doesNotMatch(
   incidentCard,
@@ -34,14 +33,14 @@ assert.doesNotMatch(incidentCard, /incident-events-toggle|subEventsOpen|showSubE
 const relatedIncidents = readFileSync(join(directory, "../src/incidents/RelatedIncidents.jsx"), "utf8");
 const replayAnalysis = readFileSync(join(directory, "../src/incidents/IncidentReplayAnalysis.jsx"), "utf8");
 const incidentPage = readFileSync(join(directory, "../src/incidents/IncidentDetailPage.jsx"), "utf8");
-assert.match(relatedIncidents, /export function RelatedAppearanceIncidents\(/);
+assert.match(relatedIncidents, /export function RelatedIncidents\(/);
 assert.match(replayAnalysis, /export function ReplayAnalysisControls\(/);
-assert.doesNotMatch(incidentCard, /export function RelatedAppearanceIncidents\(|<h3>Replay analysis<\/h3>\s*<div className="incident-analysis-modes"/);
-assert.match(incidentCard, /import \{ RelatedAppearanceIncidents \} from "\.\/RelatedIncidents\.jsx"/);
+assert.doesNotMatch(incidentCard, /export function RelatedIncidents\(|<h3>Replay analysis<\/h3>\s*<div className="incident-analysis-modes"/);
+assert.match(incidentCard, /import \{ RelatedIncidents \} from "\.\/RelatedIncidents\.jsx"/);
 const relatedViews = readFileSync(join(directory, "../src/incidents/IncidentSections.jsx"), "utf8");
 assert.match(incidentPage, /<ReplayAnalysisControls /);
 assert.match(incidentPage, /<IncidentSections /);
-assert.match(relatedViews, /<RelatedAppearanceIncidents /);
+assert.match(relatedViews, /<RelatedIncidents /);
 // The cross-camera trace, technical details, snapshot download and Ask
 // assistant moved to the incident page; the unmounted inspector no longer has them.
 const crossCameraTrace = readFileSync(join(directory, "../src/incidents/CrossCameraTrace.jsx"), "utf8");
@@ -72,7 +71,7 @@ assert.doesNotMatch(evidence, /playback\.mimeType === "video\/mp4" \? <video/);
 
 // The incident list is the gallery; the old side-by-side viewer is gone, and a
 // link to one incident opens the same preview overlay a picture does.
-assert.doesNotMatch(incidentsPage, /IncidentCard|IncidentInspector|IncidentAnalysisStatus|galleryExpanded/);
+assert.doesNotMatch(incidentsPage, /IncidentCard|IncidentInspector|galleryExpanded/);
 assert.match(incidentsPage, /setSelectedEvent\(detail\)/);
 assert.match(livePage, /import \{ IncidentListItem, EventOverlay \} from "\.\.\/shared\/evidence\.jsx"/);
 assert.match(livePage, /data\?\.reason === "operator_correction"/);

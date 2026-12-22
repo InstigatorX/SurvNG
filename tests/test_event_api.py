@@ -136,38 +136,6 @@ class EventApiSerializationTest(unittest.TestCase):
             )
         self.assertEqual(raised.exception.status_code, 400)
 
-    def test_appearance_match_endpoint_bounds_window_and_keeps_vectors_private(self) -> None:
-        events = SimpleNamespace(get=lambda event_id: {
-            "id": event_id,
-            "created_at": "2026-08-01T12:00:00+00:00",
-        })
-        appearance_index = SimpleNamespace(matches=Mock(return_value=[{
-            "event_id": 8,
-            "camera_id": "foyer",
-            "similarity": 0.91,
-            "visually_similar": True,
-        }]))
-        active_manager = SimpleNamespace(
-            events=events,
-            appearance_index=appearance_index,
-        )
-        with patch.object(main, "manager", active_manager):
-            response = main._appearance_route_bundle.handlers["event_appearance_matches"](
-                7,
-                hours=1000,
-                limit=500,
-            )
-
-        self.assertEqual(response["hours"], 720.0)
-        self.assertEqual(response["matches"][0]["similarity"], 0.91)
-        self.assertNotIn("embedding", response["matches"][0])
-        call = appearance_index.matches.call_args
-        self.assertEqual(call.kwargs["limit"], 100)
-        self.assertEqual(
-            call.kwargs["start_at"],
-            "2026-07-02T12:00:00+00:00",
-        )
-
     def test_related_incidents_promotes_configured_directional_camera_route(self) -> None:
         car_objects = json.dumps([{"label": "car", "incident_eligible": True}])
         anchor = {
@@ -187,8 +155,7 @@ class EventApiSerializationTest(unittest.TestCase):
                 {"id": "back-left", "name": "Back Left", "stream_url": "rtsp://example.invalid/a"},
                 {"id": "gate", "name": "Gate", "stream_url": "rtsp://example.invalid/b"},
             ],
-            "detector": {"tracking": {
-                "vehicle_reid_labels": ["car"],
+            "detector": {
                 "camera_transition_routes": [{
                     "from_camera": "back-left",
                     "to_camera": "gate",
@@ -196,7 +163,7 @@ class EventApiSerializationTest(unittest.TestCase):
                     "max_seconds": 10,
                     "name": "Back yard to gate",
                 }],
-            }},
+            },
         })
         events = SimpleNamespace(
             get=lambda event_id: anchor if event_id == 7 else None,
@@ -204,7 +171,6 @@ class EventApiSerializationTest(unittest.TestCase):
         )
         active_manager = SimpleNamespace(
             events=events,
-            appearance_index=SimpleNamespace(matches=Mock(return_value=[])),
             config=app_config,
         )
 
@@ -216,7 +182,7 @@ class EventApiSerializationTest(unittest.TestCase):
                 return_value={"id": "incident-gate-8", "representative_event_id": 8},
             ),
         ):
-            response = main._appearance_route_bundle.handlers["event_related_incidents"](7)
+            response = main._event_image_route_bundle.handlers["event_related_incidents"](7)
 
         self.assertEqual(response["configured_routes"], 1)
         self.assertEqual(response["matches"][0]["relation_type"], "expected_route")
@@ -253,14 +219,14 @@ class EventApiSerializationTest(unittest.TestCase):
                 {"id": "upper-garage", "name": "Upper Garage", "stream_url": "rtsp://example.invalid/a"},
                 {"id": "front-door", "name": "Front Door", "stream_url": "rtsp://example.invalid/b"},
             ],
-            "detector": {"tracking": {
+            "detector": {
                 "camera_transition_routes": [{
                     "from_camera": "upper-garage",
                     "to_camera": "front-door",
                     "min_seconds": 0,
                     "max_seconds": 30,
                 }],
-            }},
+            },
         })
         events = SimpleNamespace(
             get=lambda event_id: anchor if event_id == 7 else None,
@@ -268,7 +234,6 @@ class EventApiSerializationTest(unittest.TestCase):
         )
         active_manager = SimpleNamespace(
             events=events,
-            appearance_index=SimpleNamespace(matches=Mock(return_value=[])),
             config=app_config,
         )
 
@@ -282,7 +247,7 @@ class EventApiSerializationTest(unittest.TestCase):
             patch.object(main, "manager", active_manager),
             patch.object(main.INCIDENT_QUERIES, "resolve_event", side_effect=resolve_event),
         ):
-            response = main._appearance_route_bundle.handlers["event_related_incidents"](7)
+            response = main._event_image_route_bundle.handlers["event_related_incidents"](7)
 
         self.assertEqual([match["event_id"] for match in response["matches"]], [8])
         self.assertEqual(response["matches"][0]["incident_id"], "incident-front-door-8")
@@ -492,7 +457,6 @@ class EventApiSerializationTest(unittest.TestCase):
                 ),
                 events=SimpleNamespace(
                     telemetry_activity=Mock(return_value=activity),
-                    tracking_capacity_samples=Mock(return_value=[]),
                 ),
                 telemetry=SimpleNamespace(
                     operational_history=Mock(return_value=[]),
@@ -535,32 +499,6 @@ class EventApiSerializationTest(unittest.TestCase):
                         "visual_backup_onvif_matches": 3,
                         "visual_backup_rate_limited": 2,
                     },
-                    "object_tracking": {
-                        "reid_attempts": 7,
-                        "reid_successes": 6,
-                        "reid_failures": 1,
-                        "reid_average_ms": 4.25,
-                        "reid_attempts_by_label": {"car": 7},
-                        "reid_attempts_by_reason": {
-                            "track_seed": 2,
-                            "geometry_recovery": 5,
-                        },
-                        "reid_recoveries": 2,
-                        "reid_recoveries_by_label": {"car": 2},
-                        "reid_avoided_geometry_matches": 19,
-                        "reid_avoided_by_label": {"car": 19},
-                        "prewarm_failures": 1,
-                        "last_prewarm_failure": {
-                            "timestamp": "2026-08-06T11:59:00+00:00",
-                            "error": "main capture unavailable",
-                        },
-                        "handoff_failures": 2,
-                        "last_handoff_failure": {
-                            "event_id": 41,
-                            "timestamp": "2026-08-06T12:00:00+00:00",
-                            "error": "decoder unavailable",
-                        },
-                    },
                 }]),
             )
 
@@ -585,45 +523,19 @@ class EventApiSerializationTest(unittest.TestCase):
                 payload["cameras"][0]["recording_timestamps"]["main"]["epoch_rollovers"],
                 2,
             )
-            self.assertEqual(payload["cameras"][0]["tracking"]["reid_attempts"], 7)
-            self.assertEqual(payload["cameras"][0]["tracking"]["reid_recoveries"], 2)
-            self.assertEqual(
-                payload["cameras"][0]["tracking"]["reid_avoided_geometry_matches"],
-                19,
-            )
-            self.assertEqual(
-                payload["cameras"][0]["tracking"]["reid_attempts_by_reason"]["geometry_recovery"],
-                5,
-            )
-            self.assertEqual(payload["cameras"][0]["tracking"]["handoff_failures"], 2)
-            self.assertEqual(payload["cameras"][0]["tracking"]["prewarm_failures"], 1)
-            self.assertEqual(
-                payload["cameras"][0]["tracking"]["last_handoff_failure"]["event_id"],
-                41,
-            )
             fake_manager.events.telemetry_activity.assert_called_once_with(hours=24)
             self.assertEqual(fake_manager.telemetry.operational_history.call_count, 2)
             for call in fake_manager.telemetry.operational_history.call_args_list:
                 self.assertEqual(call.kwargs["camera_id"], "gate")
-            # One read of all cameras' tracking attempts; the camera scope is
-            # applied in memory so switching cameras reads nothing again.
-            fake_manager.events.tracking_capacity_samples.assert_called_once()
-            self.assertNotIn(
-                "camera_id",
-                fake_manager.events.tracking_capacity_samples.call_args.kwargs,
-            )
 
     def test_telemetry_history_survives_interruption_annotation_failure(self) -> None:
-        events = SimpleNamespace(
-            tracking_capacity_samples=Mock(return_value=[]),
-        )
         telemetry = SimpleNamespace(
             sample_times=Mock(side_effect=RuntimeError("database busy")),
             operational_history=Mock(return_value=[{"sampled_at": "2026-08-07T10:00:00+00:00"}]),
             memory_history=Mock(return_value=[]),
             lifecycle_events=Mock(return_value=[]),
         )
-        fake_manager = SimpleNamespace(events=events, telemetry=telemetry)
+        fake_manager = SimpleNamespace(events=SimpleNamespace(), telemetry=telemetry)
 
         service = SystemTelemetryService()
         with patch("survng.app.system_telemetry.time.monotonic", return_value=1234.0):
@@ -635,16 +547,13 @@ class EventApiSerializationTest(unittest.TestCase):
         self.assertEqual(telemetry.operational_history.call_count, 2)
 
     def test_camera_telemetry_omits_system_interruption_annotations(self) -> None:
-        events = SimpleNamespace(
-            tracking_capacity_samples=Mock(return_value=[]),
-        )
         telemetry = SimpleNamespace(
             sample_times=Mock(return_value=["2026-08-07T10:00:00+00:00"]),
             operational_history=Mock(return_value=[]),
             memory_history=Mock(return_value=[]),
             lifecycle_events=Mock(return_value=[]),
         )
-        fake_manager = SimpleNamespace(events=events, telemetry=telemetry)
+        fake_manager = SimpleNamespace(events=SimpleNamespace(), telemetry=telemetry)
 
         service = SystemTelemetryService()
         with patch("survng.app.system_telemetry.time.monotonic", return_value=2345.0):
@@ -654,17 +563,6 @@ class EventApiSerializationTest(unittest.TestCase):
         self.assertEqual(history["interruption_summary"]["total"], 0)
         telemetry.sample_times.assert_not_called()
         telemetry.lifecycle_events.assert_not_called()
-
-    def test_object_tracking_catalog_exposes_safe_production_backends(self) -> None:
-        catalog = main._system_route_bundle.handlers["object_tracking_catalog"]()
-        implementations = {
-            item["id"]: item for item in catalog["implementations"]
-        }
-
-        self.assertEqual(catalog["active"], "survng_sparse_identity")
-        self.assertTrue(implementations["survng_sparse_identity"]["available"])
-        self.assertTrue(implementations["survng_hybrid"]["available"])
-        self.assertEqual(set(implementations), {"survng_sparse_identity", "survng_hybrid"})
 
     def test_manual_detection_stays_on_one_manager_generation_during_reload(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -848,15 +746,6 @@ class EventApiSerializationTest(unittest.TestCase):
                 "temporal_peak_confidence": 0.91,
                 "temporal_peak_confidence_offset_seconds": 8.0,
                 "temporal_label_votes": {"robot_lawnmower": 2, "car": 1},
-                "track_id": 7,
-                "track_state": "confirmed",
-                "track_observations": 5,
-            }, {
-                "status": "object_tracking",
-                "object_tracking": {
-                    "state": "complete",
-                    "tracks": [{"track_id": 7, "label": "robot_lawnmower", "observations": 5}],
-                },
             }]),
         }
         events = SimpleNamespace(
@@ -885,8 +774,6 @@ class EventApiSerializationTest(unittest.TestCase):
         self.assertEqual(detected["temporal_required_observations"], 3)
         self.assertEqual(detected["temporal_label_votes"]["car"], 1)
         self.assertEqual(detected["temporal_peak_confidence_offset_seconds"], 8.0)
-        self.assertEqual(detected["track_id"], 7)
-        self.assertEqual(context["object_tracking"]["state"], "complete")
         self.assertEqual(context["effective_settings"]["object_confirmation_frames"], 2)
         self.assertEqual(
             context["effective_settings"]["object_class_confirmation_frames"],
@@ -986,7 +873,7 @@ class EventApiSerializationTest(unittest.TestCase):
         for aspect_w, aspect_h in ((float("nan"), 9.0), (16.0, float("inf"))):
             with self.subTest(aspect_w=aspect_w, aspect_h=aspect_h):
                 with self.assertRaises(HTTPException) as invalid:
-                    main._appearance_route_bundle.handlers["event_thumbnail"](
+                    main._event_image_route_bundle.handlers["event_thumbnail"](
                         1,
                         object_focus=True,
                         aspect_w=aspect_w,
@@ -1008,9 +895,9 @@ class EventApiSerializationTest(unittest.TestCase):
             )
 
             with patch.object(main, "manager", fake_manager):
-                first = main._appearance_route_bundle.handlers["event_thumbnail"](1, width=320, quality=80)
+                first = main._event_image_route_bundle.handlers["event_thumbnail"](1, width=320, quality=80)
                 with patch.object(cv2, "imread", side_effect=AssertionError("cache miss")):
-                    second = main._appearance_route_bundle.handlers["event_thumbnail"](1, width=320, quality=80)
+                    second = main._event_image_route_bundle.handlers["event_thumbnail"](1, width=320, quality=80)
 
             cached = cv2.imread(str(first.path))
             self.assertIsNotNone(cached)
@@ -1031,7 +918,7 @@ class EventApiSerializationTest(unittest.TestCase):
             )
 
             with patch.object(main, "manager", fake_manager):
-                response = main._appearance_route_bundle.handlers["event_thumbnail"](1, width=9000, quality=100)
+                response = main._event_image_route_bundle.handlers["event_thumbnail"](1, width=9000, quality=100)
 
             cached = cv2.imread(str(response.path))
             self.assertIsNotNone(cached)
@@ -1064,8 +951,8 @@ class EventApiSerializationTest(unittest.TestCase):
             )
 
             with patch.object(main, "manager", fake_manager):
-                full = main._appearance_route_bundle.handlers["event_thumbnail"](1, width=640, quality=90)
-                focused = main._appearance_route_bundle.handlers["event_thumbnail"](1, width=640, quality=90, object_focus=True, zoom=1.0)
+                full = main._event_image_route_bundle.handlers["event_thumbnail"](1, width=640, quality=90)
+                focused = main._event_image_route_bundle.handlers["event_thumbnail"](1, width=640, quality=90, object_focus=True, zoom=1.0)
 
             full_image = cv2.imread(str(full.path))
             focused_image = cv2.imread(str(focused.path))
@@ -1097,8 +984,8 @@ class EventApiSerializationTest(unittest.TestCase):
             )
 
             with patch.object(main, "manager", fake_manager):
-                full = main._appearance_route_bundle.handlers["event_thumbnail"](1, width=640, quality=90)
-                focused = main._appearance_route_bundle.handlers["event_thumbnail"](
+                full = main._event_image_route_bundle.handlers["event_thumbnail"](1, width=640, quality=90)
+                focused = main._event_image_route_bundle.handlers["event_thumbnail"](
                     1,
                     width=640,
                     quality=90,
@@ -1106,7 +993,7 @@ class EventApiSerializationTest(unittest.TestCase):
                     aspect_w=16,
                     aspect_h=11,
                 )
-                tight = main._appearance_route_bundle.handlers["event_thumbnail"](
+                tight = main._event_image_route_bundle.handlers["event_thumbnail"](
                     1,
                     width=640,
                     quality=90,
@@ -1129,7 +1016,7 @@ class EventApiSerializationTest(unittest.TestCase):
             self.assertNotEqual(focused.path, tight.path)
 
     def test_object_focus_crop_rect_tightens_with_zoom(self) -> None:
-        from survng.app.appearance_routes import object_focus_crop_rect
+        from survng.app.event_image_routes import object_focus_crop_rect
 
         boxes = [(900, 150, 1100, 250)]
         loose = object_focus_crop_rect(2000, 400, boxes, zoom=0.5)
@@ -1146,7 +1033,7 @@ class EventApiSerializationTest(unittest.TestCase):
         self.assertGreater(fitted_area, tight_area)
 
     def test_object_focus_can_exclude_non_qualifying_boxes(self) -> None:
-        from survng.app.appearance_routes import _event_object_boxes
+        from survng.app.event_image_routes import _event_object_boxes
 
         event = {
             "objects_json": json.dumps([
@@ -1160,7 +1047,7 @@ class EventApiSerializationTest(unittest.TestCase):
         )
 
     def test_object_focus_crop_rect_biases_vertical_padding(self) -> None:
-        from survng.app.appearance_routes import object_focus_crop_rect
+        from survng.app.event_image_routes import object_focus_crop_rect
 
         boxes = [(400, 200, 600, 500)]
         crop = object_focus_crop_rect(1920, 1080, boxes, zoom=1.0)
@@ -1172,7 +1059,7 @@ class EventApiSerializationTest(unittest.TestCase):
         self.assertGreater(pad_top, pad_left)
 
     def test_object_focus_crop_rect_expands_to_target_aspect(self) -> None:
-        from survng.app.appearance_routes import object_focus_crop_rect
+        from survng.app.event_image_routes import object_focus_crop_rect
 
         boxes = [(400, 200, 600, 500)]
         crop = object_focus_crop_rect(
@@ -1203,8 +1090,8 @@ class EventApiSerializationTest(unittest.TestCase):
             )
 
             with patch.object(main, "manager", fake_manager):
-                inline = main._appearance_route_bundle.handlers["event_snapshot"](1)
-                downloaded = main._appearance_route_bundle.handlers["event_snapshot"](1, download=True)
+                inline = main._event_image_route_bundle.handlers["event_snapshot"](1)
+                downloaded = main._event_image_route_bundle.handlers["event_snapshot"](1, download=True)
 
             self.assertEqual(inline.media_type, "image/webp")
             self.assertNotIn("content-disposition", inline.headers)
@@ -1317,10 +1204,6 @@ class EventApiSerializationTest(unittest.TestCase):
 
         payload = _incident_list_payload(incident)
 
-        self.assertEqual(payload["object_tracking"], {
-            "frame_width": 1920,
-            "frame_height": 1080,
-        })
         self.assertNotIn("faces", payload)
         self.assertNotIn("motion_observations", payload)
         self.assertEqual(payload["snapshot_path"], "available")
@@ -1331,10 +1214,9 @@ class EventApiSerializationTest(unittest.TestCase):
             "box": [1, 2, 30, 40],
         }])
         self.assertEqual(payload["events"][0]["id"], 7)
-        self.assertEqual(payload["events"][0]["object_tracking"], {
-            "frame_width": 1920,
-            "frame_height": 1080,
-        })
+        # Results saved by the removed object tracker are not published.
+        self.assertNotIn("object_tracking", payload)
+        self.assertNotIn("object_tracking", payload["events"][0])
         self.assertNotIn("temporal_samples", payload["events"][0]["objects"][0])
 
     def test_incident_exposes_source_that_opened_incident(self) -> None:
@@ -1632,106 +1514,6 @@ class EventApiSerializationTest(unittest.TestCase):
         self.assertEqual(incident["end_at"], "2026-07-27T12:17:16+00:00")
         self.assertEqual(incident["motion_observations"][0]["id"], 3278)
 
-    def test_object_tracking_extends_same_incident_and_exposes_track_ids(self) -> None:
-        event = _event_row({
-            "id": 43,
-            "camera_id": "gate",
-            "created_at": "2026-07-27T12:17:07+00:00",
-            "objects_json": json.dumps([
-                {
-                    "label": "person",
-                    "confidence": 0.9,
-                    "incident_eligible": True,
-                    "track_id": 1,
-                    "track_state": "confirmed",
-                    "track_observations": 4,
-                },
-                {
-                    "status": "object_tracking",
-                    "object_tracking": {
-                        "state": "complete",
-                        "updated_at": "2026-07-27T12:17:15+00:00",
-                        "tracks": [{
-                            "track_id": 1,
-                            "label": "person",
-                            "state": "confirmed",
-                            "observations": 4,
-                        }, {
-                            "track_id": 2,
-                            "label": "car",
-                            "state": "confirmed",
-                            "observations": 2,
-                            "zones": ["driveway"],
-                        }],
-                    },
-                },
-            ]),
-        })
-
-        incident = _incident_row("gate", [event])
-
-        self.assertEqual(incident["event_count"], 1)
-        self.assertEqual(incident["duration_seconds"], 8.0)
-        self.assertEqual(incident["end_at"], "2026-07-27T12:17:15+00:00")
-        self.assertEqual(incident["object_tracking"]["tracks"][0]["track_id"], 1)
-        self.assertEqual(incident["events"][0]["objects"][0]["track_id"], 1)
-        self.assertEqual(incident["labels"], ["car", "person"])
-        self.assertEqual(incident["zones"], ["driveway"])
-
-    def test_capacity_skip_does_not_extend_incident_duration(self) -> None:
-        event = _event_row({
-            "id": 43,
-            "camera_id": "gate",
-            "created_at": "2026-07-27T12:17:07+00:00",
-            "objects_json": json.dumps([{
-                "label": "person",
-                "confidence": 0.9,
-                "incident_eligible": True,
-            }, {
-                "status": "object_tracking",
-                "object_tracking": {
-                    "state": "skipped_capacity",
-                    "updated_at": "2026-07-27T12:17:17+00:00",
-                    "tracks": [],
-                },
-            }]),
-        })
-
-        incident = _incident_row("gate", [event])
-
-        self.assertEqual(incident["duration_seconds"], 0.0)
-        self.assertEqual(incident["end_at"], "2026-07-27T12:17:07+00:00")
-
-    def test_incident_tracking_matches_representative_event_not_latest_event(self) -> None:
-        representative = {
-            "id": 43,
-            "camera_id": "foyer",
-            "created_at": "2026-07-27T12:17:07+00:00",
-            "has_objects": True,
-            "labels": ["person"],
-            "zones": [],
-            "objects": [{"label": "person", "confidence": 0.95}],
-            "object_tracking": {"state": "complete", "tracks": [{"track_id": 1}]},
-        }
-        later = {
-            "id": 44,
-            "camera_id": "foyer",
-            "created_at": "2026-07-27T12:17:20+00:00",
-            "has_objects": True,
-            "labels": ["person"],
-            "zones": [],
-            "objects": [{"label": "person", "confidence": 0.80}],
-            "object_tracking": {
-                "state": "complete",
-                "tracks": [{"track_id": index} for index in range(1, 5)],
-            },
-        }
-
-        incident = _incident_row("foyer", [representative, later])
-
-        self.assertEqual(incident["representative_event_id"], 43)
-        self.assertEqual(len(incident["object_tracking"]["tracks"]), 1)
-
     def test_incident_payload_keeps_annotation_fields_without_detector_diagnostics(self) -> None:
         payload = _incident_event_payload({
             "id": 42,
@@ -1746,9 +1528,6 @@ class EventApiSerializationTest(unittest.TestCase):
                 "zones": ["yard"],
                 "mask_polygon": [[1, 2], [3, 4]],
                 "incident_eligible": True,
-                "track_id": 3,
-                "track_state": "confirmed",
-                "track_observations": 5,
                 "temporal_consensus": True,
                 "temporal_sample_offset_seconds": 0.5,
                 "temporal_observations": 3,
@@ -1767,7 +1546,6 @@ class EventApiSerializationTest(unittest.TestCase):
         self.assertNotIn("message", payload)
         self.assertEqual(payload["objects"][0]["label"], "person")
         self.assertEqual(payload["objects"][0]["zones"], ["yard"])
-        self.assertEqual(payload["objects"][0]["track_id"], 3)
         self.assertEqual(payload["objects"][0]["detection_frame_width"], 2560)
         self.assertEqual(payload["objects"][0]["detection_frame_height"], 1920)
         self.assertEqual(payload["objects"][0]["temporal_observations"], 3)

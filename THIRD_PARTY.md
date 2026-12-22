@@ -61,7 +61,7 @@ license when redistributing the worker dependencies.
 
 | Component | Notes |
 |-----------|--------|
-| Ultralytics (YOLO model export) | AGPL-3.0 — installed only in the model installer's separate export environment (`scripts/install-docker-models.sh`); not part of the SurvNG runtime. The former optional tracking-comparison backend has been removed. |
+| Ultralytics (YOLO model export) | AGPL-3.0 — installed only in the model installer's separate export environment (`scripts/install-docker-models.sh`); not part of the SurvNG runtime. |
 | OpenAI / other AI providers | Used only when configured; subject to their API terms |
 
 ## Model installer image (`survng-model-installer`)

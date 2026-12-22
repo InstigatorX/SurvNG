@@ -45,7 +45,7 @@ assert.equal(canonicalIncidentHref({ incident_id: "scene-1" }), "/incidents?inci
 assert.equal(incidentDetailQuery({ incident_id: "scene-1", revision: 2, events: [] }), "incident_id=scene-1");
 const start = "2026-09-24T20:25:00Z";
 const clips = incidentEpisodeClips({ camera_id: "a", events: [
-  { id: 1, camera_id: "a", created_at: start, object_tracking: { window_start_epoch: 0, window_end_epoch: 9999999999 } },
+  { id: 1, camera_id: "a", created_at: start },
   { id: 2, camera_id: "b", created_at: "2026-09-24T20:26:00Z" },
 ], episodes: [
   { id: "second", camera_id: "b", start_at: "2026-09-24T20:26:00Z", end_at: "2026-09-24T20:26:12Z", event_ids: [2] },

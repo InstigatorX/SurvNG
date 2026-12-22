@@ -1,4 +1,4 @@
-"""Event imagery and cross-camera appearance HTTP boundary."""
+"""Event imagery and related-incident HTTP boundary."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ from .manager_access import ManagerAccessCoordinator
 
 
 @dataclass(frozen=True, slots=True)
-class AppearanceRouteDependencies:
+class EventImageRouteDependencies:
     get_manager: Callable[[], AppManager]
     manager_lock: threading.RLock
     manager_access: ManagerAccessCoordinator | None = None
@@ -30,7 +30,7 @@ class AppearanceRouteDependencies:
 
 
 @dataclass(frozen=True, slots=True)
-class AppearanceRouteBundle:
+class EventImageRouteBundle:
     router: APIRouter
     handlers: dict[str, Callable[..., Any]]
 
@@ -324,7 +324,10 @@ def _object_focus_thumbnail_frame(
     return focused if focused.size else frame
 
 
-def _appearance_family_labels(event: dict[str, Any], tracking: Any) -> set[str]:
+_VEHICLE_LABELS = frozenset({"car", "truck", "bus", "motorcycle"})
+
+
+def _subject_kinds(event: dict[str, Any]) -> set[str]:
     try:
         objects = json.loads(str(event.get("objects_json") or "[]"))
     except (TypeError, ValueError, json.JSONDecodeError):
@@ -336,13 +339,12 @@ def _appearance_family_labels(event: dict[str, Any], tracking: Any) -> set[str]:
         for item in objects
         if isinstance(item, dict) and item.get("label")
     }
-    families: set[str] = set()
+    kinds: set[str] = set()
     if "person" in labels:
-        families.add("person")
-    vehicle_labels = set(getattr(tracking, "vehicle_reid_labels", []) or [])
-    if labels & vehicle_labels:
-        families.add("vehicle")
-    return families
+        kinds.add("person")
+    if labels & _VEHICLE_LABELS:
+        kinds.add("vehicle")
+    return kinds
 
 
 def _collapse_related_route_observations(
@@ -351,11 +353,10 @@ def _collapse_related_route_observations(
     retained: list[dict[str, Any]] = []
     seen: dict[tuple[str, str, str, str, str], datetime] = {}
     for match in matches:
-        relation_type = str(match.get("relation_type") or "")
         recording_path = str(match.get("_recording_path") or "")
         created_at = match.get("_created_at")
         if (
-            relation_type not in {"expected_route", "appearance_route"}
+            match.get("relation_type") != "expected_route"
             or not recording_path
             or not isinstance(created_at, datetime)
         ):
@@ -363,7 +364,7 @@ def _collapse_related_route_observations(
             continue
         key = (
             str(match.get("camera_id") or ""),
-            str(match.get("model_kind") or ""),
+            str(match.get("subject_kind") or ""),
             str(match.get("route_from_camera") or ""),
             str(match.get("route_to_camera") or ""),
             recording_path,
@@ -376,7 +377,7 @@ def _collapse_related_route_observations(
     return retained
 
 
-def create_appearance_router(deps: AppearanceRouteDependencies) -> AppearanceRouteBundle:
+def create_event_image_router(deps: EventImageRouteDependencies) -> EventImageRouteBundle:
     router = APIRouter()
 
     def with_manager(operation: Callable[[AppManager], Any]) -> Any:
@@ -509,59 +510,12 @@ def create_appearance_router(deps: AppearanceRouteDependencies) -> AppearanceRou
 
         return with_manager(response)
 
-    @router.get("/api/events/{event_id}/appearance-matches")
-    def event_appearance_matches(
-        event_id: int,
-        hours: float = 24.0,
-        limit: int = 12,
-        cross_camera_only: bool = True,
-        track_id: int | None = None,
-    ) -> dict[str, Any]:
-        bounded_hours = max(0.25, min(float(hours), 24.0 * 30.0))
-        bounded_limit = max(1, min(int(limit), 100))
-
-        def matches(active_manager: AppManager) -> dict[str, Any]:
-            event = active_manager.events.get(event_id)
-            if event is None:
-                raise HTTPException(status_code=404, detail="event not found")
-            try:
-                anchor_at = datetime.fromisoformat(
-                    str(event.get("created_at") or "").replace("Z", "+00:00")
-                )
-            except ValueError as exc:
-                raise HTTPException(
-                    status_code=422, detail="event timestamp is invalid"
-                ) from exc
-            if anchor_at.tzinfo is None:
-                anchor_at = anchor_at.replace(tzinfo=timezone.utc)
-            result = active_manager.appearance_index.matches(
-                event_id,
-                start_at=(anchor_at - timedelta(hours=bounded_hours)).isoformat(),
-                end_at=(anchor_at + timedelta(hours=bounded_hours)).isoformat(),
-                cross_camera_only=bool(cross_camera_only),
-                limit=bounded_limit,
-                track_id=track_id,
-            )
-            response = {
-                "event_id": event_id,
-                "hours": bounded_hours,
-                "cross_camera_only": bool(cross_camera_only),
-                "matches": result,
-            }
-            if track_id is not None:
-                response["track_id"] = int(track_id)
-            return response
-
-        return with_manager(matches)
-
     @router.get("/api/events/{event_id}/related-incidents")
     def event_related_incidents(
         event_id: int,
-        hours: float = 24.0,
         sequence_seconds: float | None = None,
         limit: int = 16,
     ) -> dict[str, Any]:
-        bounded_hours = max(0.25, min(float(hours), 24.0 * 30.0))
         bounded_limit = max(1, min(int(limit), 100))
 
         def related(active_manager: AppManager) -> dict[str, Any]:
@@ -578,14 +532,14 @@ def create_appearance_router(deps: AppearanceRouteDependencies) -> AppearanceRou
                 ) from exc
             if anchor_at.tzinfo is None:
                 anchor_at = anchor_at.replace(tzinfo=timezone.utc)
-            tracking = active_manager.config.detector.tracking
+            detector = active_manager.config.detector
             base_window = max(
                 1.0,
                 min(
                     float(
                         sequence_seconds
                         if sequence_seconds is not None
-                        else tracking.related_sequence_window_seconds
+                        else detector.related_sequence_window_seconds
                     ),
                     300.0,
                 ),
@@ -593,31 +547,19 @@ def create_appearance_router(deps: AppearanceRouteDependencies) -> AppearanceRou
             route_window = max(
                 (
                     route.max_seconds
-                    for route in tracking.camera_transition_routes
+                    for route in detector.camera_transition_routes
                     if route.enabled
                 ),
                 default=0.0,
             )
             window = min(300.0, max(base_window, route_window))
-            anchor_families = _appearance_family_labels(event, tracking)
-            visual_matches = active_manager.appearance_index.matches(
-                event_id,
-                start_at=(anchor_at - timedelta(hours=bounded_hours)).isoformat(),
-                end_at=(anchor_at + timedelta(hours=bounded_hours)).isoformat(),
-                cross_camera_only=True,
-                limit=100,
-            )
+            anchor_kinds = _subject_kinds(event)
             temporal = active_manager.events.between(
                 (anchor_at - timedelta(seconds=window)).isoformat(),
                 (anchor_at + timedelta(seconds=window, microseconds=1)).isoformat(),
                 limit=500,
             )
-            visual_by_event = {int(item["event_id"]): item for item in visual_matches}
-            combined: dict[int, dict[str, Any]] = {
-                int(match["event_id"]): {**match, "relation_type": "appearance"}
-                for match in visual_matches
-                if match.get("visually_similar")
-            }
+            related_events: list[dict[str, Any]] = []
             for candidate in temporal:
                 candidate_id = int(candidate.get("id") or 0)
                 if (
@@ -627,10 +569,8 @@ def create_appearance_router(deps: AppearanceRouteDependencies) -> AppearanceRou
                     == str(event.get("camera_id") or "")
                 ):
                     continue
-                shared_families = sorted(
-                    anchor_families & _appearance_family_labels(candidate, tracking)
-                )
-                if not shared_families:
+                shared_kinds = sorted(anchor_kinds & _subject_kinds(candidate))
+                if not shared_kinds:
                     continue
                 try:
                     candidate_at = datetime.fromisoformat(
@@ -648,46 +588,24 @@ def create_appearance_router(deps: AppearanceRouteDependencies) -> AppearanceRou
                     route_from = str(event.get("camera_id") or "")
                     route_to = str(candidate.get("camera_id") or "")
                 route = match_camera_route(
-                    tracking.camera_transition_routes, route_from, route_to, delta
+                    detector.camera_transition_routes, route_from, route_to, delta
                 )
-                visual = visual_by_event.get(candidate_id)
-                similar = bool(visual and visual.get("visually_similar"))
-                relation_type = (
-                    "appearance_route"
-                    if route is not None and similar
-                    else "expected_route"
-                    if route is not None
-                    else "appearance_sequence"
-                    if similar
-                    else "sequence_candidate"
-                )
-                combined[candidate_id] = {
-                    **(visual or {}),
+                related_events.append({
                     "event_id": candidate_id,
                     "camera_id": str(candidate.get("camera_id") or ""),
                     "created_at": str(candidate.get("created_at") or ""),
                     "_created_at": candidate_at,
                     "_recording_path": str(candidate.get("recording_path") or ""),
-                    "model_kind": shared_families[0],
+                    "subject_kind": shared_kinds[0],
                     "sequence_delta_seconds": round(delta, 3),
-                    "relation_type": relation_type,
-                    "visually_similar": similar,
+                    "relation_type": "expected_route" if route is not None else "sequence_candidate",
                     **(route.as_dict() if route is not None else {}),
-                }
+                })
             ordered = sorted(
-                combined.values(),
+                related_events,
                 key=lambda item: (
-                    0
-                    if item.get("relation_type") == "appearance_route"
-                    else 1
-                    if item.get("relation_type") == "appearance_sequence"
-                    else 2
-                    if item.get("relation_type") == "expected_route"
-                    else 3
-                    if item.get("relation_type") == "appearance"
-                    else 4,
-                    float(item.get("sequence_delta_seconds") or 1e12),
-                    -float(item.get("similarity") or 0.0),
+                    item["relation_type"] != "expected_route",
+                    item["sequence_delta_seconds"],
                 ),
             )
             resolved: dict[str, dict[str, Any]] = {}
@@ -706,8 +624,7 @@ def create_appearance_router(deps: AppearanceRouteDependencies) -> AppearanceRou
                     representative_event_id = int(
                         incident.get("representative_event_id") or candidate_id
                     )
-                existing = resolved.get(incident_id)
-                if existing is not None:
+                if incident_id in resolved:
                     continue
                 resolved[incident_id] = {
                     **item,
@@ -724,10 +641,9 @@ def create_appearance_router(deps: AppearanceRouteDependencies) -> AppearanceRou
             ]
             return {
                 "event_id": event_id,
-                "hours": bounded_hours,
                 "sequence_seconds": window,
                 "configured_routes": sum(
-                    1 for route in tracking.camera_transition_routes if route.enabled
+                    1 for route in detector.camera_transition_routes if route.enabled
                 ),
                 "matches": ordered,
                 "identity_notice": (
@@ -737,57 +653,9 @@ def create_appearance_router(deps: AppearanceRouteDependencies) -> AppearanceRou
 
         return with_manager(related)
 
-    @router.get("/api/appearance-index/status")
-    def appearance_index_status() -> dict[str, Any]:
-        return with_manager(lambda active: active.appearance_index.status())
-
-    @router.post("/api/appearance-index/backfill")
-    def queue_appearance_backfill(start_at: str, end_at: str) -> dict[str, Any]:
-        try:
-            start = datetime.fromisoformat(str(start_at).replace("Z", "+00:00"))
-            end = datetime.fromisoformat(str(end_at).replace("Z", "+00:00"))
-        except ValueError as exc:
-            raise HTTPException(
-                status_code=422, detail="backfill timestamps are invalid"
-            ) from exc
-        if start.tzinfo is None:
-            start = start.replace(tzinfo=timezone.utc)
-        if end.tzinfo is None:
-            end = end.replace(tzinfo=timezone.utc)
-        if end <= start or (end - start) > timedelta(days=1):
-            raise HTTPException(
-                status_code=422,
-                detail="backfill window must be between 0 and 24 hours",
-            )
-
-        def queue(active_manager: AppManager) -> dict[str, Any]:
-            events = active_manager.events.between(
-                start.isoformat(), end.isoformat(), limit=10_000
-            )
-            queued = [
-                int(event["id"])
-                for event in events
-                if _appearance_family_labels(
-                    event, active_manager.config.detector.tracking
-                )
-                and active_manager.appearance_backfill.enqueue(
-                    int(event["id"]),
-                    str(event.get("camera_id") or ""),
-                    delay_seconds=0,
-                )
-            ]
-            return {
-                "queued": len(queued),
-                "event_ids": sorted(queued),
-                "start_at": start.isoformat(),
-                "end_at": end.isoformat(),
-            }
-
-        return with_manager(queue)
-
     handlers: dict[str, Callable[..., Any]] = {
         name: value
         for name, value in locals().copy().items()
         if callable(value) and name not in {"with_manager"}
     }
-    return AppearanceRouteBundle(router=router, handlers=handlers)
+    return EventImageRouteBundle(router=router, handlers=handlers)

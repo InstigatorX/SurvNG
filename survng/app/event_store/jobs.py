@@ -618,7 +618,7 @@ class EventStoreJobsMixin:
                 "select 1 from motion_audits where related_event_id is not null limit 1"
             ).fetchone():
                 return counts
-        if startup_event_links_intact(self._connect, self.db_path, "event_store"):
+        if startup_event_links_intact(self._connect, self.db_path):
             return counts
         with self._connect() as conn:
             # A healthy restart needs only the two partial audit indexes and
@@ -752,37 +752,6 @@ class EventStoreJobsMixin:
             ).fetchone()[0]
         due = [float(value) for value in (detection, main) if value is not None]
         return max(0.0, min(due) - now) if due else None
-
-    def next_scene_analysis_delay_seconds(self, camera_id: str) -> float | None:
-        """Return the next time recorded scene analysis can be claimed."""
-        now = time.time()
-        with polling_connection(self.db_path) as conn:
-            due = conn.execute(
-                """with blockers as (
-                    select
-                        coalesce(max(case
-                            when camera_id=? and state='running' and lease_expires>?
-                            then lease_expires end),0) as camera_lease,
-                        coalesce(max(case
-                            when admission='demand' and state='running' and lease_expires>?
-                            then lease_expires end),0) as demand_lease
-                    from scene_analysis_jobs
-                )
-                select min(case
-                    when job.state='running' then
-                        max(job.lease_expires,blockers.camera_lease)
-                    when job.admission='automatic' then
-                        max(job.retry_at,blockers.camera_lease)
-                    else max(job.retry_at,blockers.camera_lease,blockers.demand_lease)
-                end)
-                from scene_analysis_jobs job cross join blockers
-                where job.camera_id=? and job.state in ('queued','running')
-                  and (job.admission='automatic' or
-                       (job.requested_until>? and
-                        job.request_end_epoch>job.start_epoch))""",
-                (camera_id, now, now, camera_id, now),
-            ).fetchone()[0]
-        return max(0.0, float(due) - now) if due is not None else None
 
     def claim_detection_job(
         self,

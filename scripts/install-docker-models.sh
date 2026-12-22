@@ -9,8 +9,7 @@
 # SURVNG_CONFIG_DIR (or pass --models-dir / --config) for Docker host paths.
 #
 # None of these weights ship in the public MIT GHCR image. YOLO26s is
-# Ultralytics AGPL-3.0; MobileCLIP2-B is Apple ML Research (non-commercial);
-# person ReID is Intel Open Model Zoo Apache-2.0; vehicle ReID is MIT.
+# Ultralytics AGPL-3.0; MobileCLIP2-B is Apple ML Research (non-commercial).
 # License summaries: docker/model-installer/THIRD_PARTY_MODELS.md
 set -euo pipefail
 
@@ -34,8 +33,6 @@ NATIVE=0
 LXC_APPARMOR=0
 DO_DETECTOR=1
 DO_DEPTH=1
-DO_PERSON_REID=1
-DO_VEHICLE_REID=1
 DO_SEMANTIC=1
 DO_SPEECH=0
 PYTHON_BIN=""
@@ -44,10 +41,6 @@ IN_CONTAINER="${SURVNG_INSTALLER_IN_CONTAINER:-0}"
 INSTALLER_IMAGE="${SURVNG_MODEL_INSTALLER_IMAGE:-ghcr.io/instigatorx/survng:v3.0-model-installer}"
 INSTALL_FAILURES=0
 
-PERSON_NAME="person-reidentification-retail-0286"
-PERSON_URL="https://storage.openvinotoolkit.org/repositories/open_model_zoo/2023.0/models_bin/1/person-reidentification-retail-0286/FP16"
-VEHICLE_URL="https://storage.openvinotoolkit.org/repositories/open_model_zoo/public/2022.1/vehicle-reid-0001/osnet_ain_x1_0_vehicle_reid.onnx"
-VEHICLE_SHA256="4aaad3e5db648618b0df3d2ff21c61323985ff9e50194c3d2edd4fb87c92d91f"
 SILERO_VAD_VERSION="6.2.3"
 SILERO_VAD_MEMBER="silero_vad/data/silero_vad_openvino_16k.onnx"
 SILERO_VAD_SHA256="7776b81ad1b0350c15d7f1555943b9232eb53e9ca5d989c6d0cea9ebc8664d87"
@@ -57,7 +50,7 @@ usage() {
   cat <<'EOF'
 Usage: install-docker-models.sh [options]
 
-Download object-detection, person/vehicle ReID, and Smart Search models into the Docker models directory, then patch config.json with
+Download object-detection, depth, and Smart Search models into the Docker models directory, then patch config.json with
 container paths under /models. Existing cameras and unrelated settings are
 left untouched.
 
@@ -83,11 +76,9 @@ Options:
   --skip-config        Download only; do not create or patch config.json
   --skip-detector      Skip YOLO26 OpenVINO export
   --skip-depth         Skip YOLO26-depth OpenVINO export
-  --skip-reid          Skip person and vehicle ReID downloads
-  --skip-person-reid   Skip person ReID only
-  --skip-vehicle-reid  Skip vehicle ReID only
   --skip-semantic      Skip MobileCLIP2-B Smart Search export
-  --skip-face          Accepted and ignored: no face models are installed here
+  --skip-face, --skip-reid, --skip-person-reid, --skip-vehicle-reid
+                       Accepted and ignored: these models are not installed here
   --speech             Also install speech models (opt-in): Silero VAD plus
                        Whisper English (base.en for CPU; small.en and base.en
                        for GPU). Never enables speech listening in config.json.
@@ -102,8 +93,6 @@ Environment:
 Licenses (not SurvNG MIT; not baked into GHCR images):
   YOLO26s              Ultralytics AGPL-3.0
   MobileCLIP2-B        Apple ML Research Model terms (research/non-commercial)
-  person-reid-0286     Intel Open Model Zoo Apache-2.0
-  vehicle-reid-0001    MIT (OSNet / Open Model Zoo public)
   Silero VAD (--speech)          MIT
   Whisper base.en/small.en       MIT (OpenAI); OpenVINO int8 packages
 
@@ -123,8 +112,6 @@ Default layout under the models directory (container /models):
   yolo26s_openvino_model/yolo26s.xml
   yolo26s_openvino_model/classes.txt
   yolo26n-depth_openvino_model/yolo26n-depth.xml
-  person_reid_model/person-reidentification-retail-0286.xml
-  vehicle_reid_model/vehicle-reid-0001.onnx
   mobileclip2-b-openvino-fp16/
   speech/silero_vad_openvino_16k.onnx        (--speech)
   speech/whisper/whisper-base.en/            (--speech)
@@ -199,16 +186,15 @@ run_installer_container() {
     -e "SURVNG_INSTALLER_REF=${SEMANTIC_EXPORTER_REF}"
   )
 
-  local -a inner=(--native --device "$DEVICE" --yolo "$YOLO_NAME")
+  # An installer image older than this script still downloads ReID models
+  # unless told not to; a current one ignores the flag.
+  local -a inner=(--native --device "$DEVICE" --yolo "$YOLO_NAME" --skip-reid)
   [[ -n "$CACHE_DIR" ]] && inner+=(--cache-dir /cache)
   [[ "$FORCE" -eq 1 ]] && inner+=(--force)
   [[ "$ENABLE" -eq 0 ]] && inner+=(--no-enable)
   [[ "$WRITE_CONFIG" -eq 0 ]] && inner+=(--skip-config)
   [[ "$DO_DETECTOR" -eq 0 ]] && inner+=(--skip-detector)
   [[ "$DO_DEPTH" -eq 0 ]] && inner+=(--skip-depth)
-  [[ "$DO_PERSON_REID" -eq 0 && "$DO_VEHICLE_REID" -eq 0 ]] && inner+=(--skip-reid)
-  [[ "$DO_PERSON_REID" -eq 0 ]] && inner+=(--skip-person-reid)
-  [[ "$DO_VEHICLE_REID" -eq 0 ]] && inner+=(--skip-vehicle-reid)
   [[ "$DO_SEMANTIC" -eq 0 ]] && inner+=(--skip-semantic)
   [[ "$DO_SPEECH" -eq 1 ]] && inner+=(--speech)
 
@@ -297,14 +283,6 @@ download_file() {
 
 sha256_of() {
   sha256sum "$1" | awk '{print $1}'
-}
-
-require_openvino_ir() {
-  local xml="$1"
-  if ! grep -q '<net ' "$xml"; then
-    err "Downloaded model is not a valid OpenVINO IR: $xml"
-    exit 1
-  fi
 }
 
 # Host-native and container runs must not share venvs: shebangs and symlinks
@@ -557,48 +535,6 @@ PY
   log "Installed depth model: $model_dir"
 }
 
-install_person_reid() {
-  local model_dir="$MODELS_DIR/person_reid_model"
-  local xml="$model_dir/${PERSON_NAME}.xml"
-  local bin="$model_dir/${PERSON_NAME}.bin"
-  if [[ -f "$xml" && -f "$bin" && "$FORCE" -eq 0 ]]; then
-    log "Person ReID already present: $model_dir"
-    return
-  fi
-  need_cmd curl
-  log "Downloading person ReID ${PERSON_NAME} (Intel OMZ Apache-2.0)..."
-  mkdir -p "$model_dir"
-  download_file "${PERSON_URL}/${PERSON_NAME}.xml" "$xml"
-  download_file "${PERSON_URL}/${PERSON_NAME}.bin" "$bin"
-  require_openvino_ir "$xml"
-  log "Installed person ReID: $xml"
-}
-
-install_vehicle_reid() {
-  local model_dir="$MODELS_DIR/vehicle_reid_model"
-  local onnx="$model_dir/vehicle-reid-0001.onnx"
-  if [[ -f "$onnx" && "$FORCE" -eq 0 ]]; then
-    log "Vehicle ReID already present: $onnx"
-    return
-  fi
-  need_cmd curl
-  log "Downloading vehicle ReID vehicle-reid-0001.onnx (MIT)..."
-  log "  OMZ publishes vehicle-reid-0001 as ONNX only; OpenVINO loads it directly."
-  log "  Person ReID uses pre-built IR (xml+bin)."
-  mkdir -p "$model_dir"
-  download_file "$VEHICLE_URL" "$onnx"
-  local actual
-  actual="$(sha256_of "$onnx")"
-  if [[ "$actual" != "$VEHICLE_SHA256" ]]; then
-    err "vehicle-reid-0001.onnx SHA-256 mismatch:"
-    err "  expected $VEHICLE_SHA256"
-    err "  actual   $actual"
-    rm -f "$onnx"
-    exit 1
-  fi
-  log "Installed vehicle ReID: $onnx"
-}
-
 install_semantic() {
   local model_dir="$MODELS_DIR/mobileclip2-b-openvino-fp16"
   local exporter
@@ -721,19 +657,15 @@ patch_config() {
   pick_python
   local detector_xml="$MODELS_DIR/${YOLO_NAME}_openvino_model/${YOLO_NAME}.xml"
   local labels="$MODELS_DIR/${YOLO_NAME}_openvino_model/classes.txt"
-  local person_xml="$MODELS_DIR/person_reid_model/${PERSON_NAME}.xml"
-  local vehicle_onnx="$MODELS_DIR/vehicle_reid_model/vehicle-reid-0001.onnx"
   local semantic_dir="$MODELS_DIR/mobileclip2-b-openvino-fp16"
   local depth_xml="$MODELS_DIR/${DEPTH_NAME}_openvino_model/${DEPTH_NAME}.xml"
   local speech_vad="$MODELS_DIR/speech/silero_vad_openvino_16k.onnx"
   local speech_whisper="$MODELS_DIR/speech/whisper"
 
-  local detector_container="" labels_container="" person_container=""
-  local vehicle_container="" semantic_container="" depth_container=""
+  local detector_container="" labels_container=""
+  local semantic_container="" depth_container=""
   [[ -f "$detector_xml" ]] && detector_container="$(container_path "$detector_xml")"
   [[ -f "$labels" ]] && labels_container="$(container_path "$labels")"
-  [[ -f "$person_xml" ]] && person_container="$(container_path "$person_xml")"
-  [[ -f "$vehicle_onnx" ]] && vehicle_container="$(container_path "$vehicle_onnx")"
   if [[ -f "$semantic_dir/semantic_model.json" ]]; then
     semantic_container="$(container_path "$semantic_dir")"
   fi
@@ -744,7 +676,7 @@ patch_config() {
     speech_whisper_container="$(container_path "$speech_whisper")"
   fi
 
-  if [[ -z "$detector_container$person_container$vehicle_container$semantic_container$depth_container$speech_vad_container" ]]; then
+  if [[ -z "$detector_container$semantic_container$depth_container$speech_vad_container" ]]; then
     err "No installed models found under $MODELS_DIR; not writing config.json"
     exit 1
   fi
@@ -761,8 +693,7 @@ patch_config() {
       -m survng.app.config_init --template "$config_template" --config "$CONFIG_PATH" || return
   fi
   "$PYTHON_BIN" - "$CONFIG_PATH" "$DEVICE" "$ENABLE" \
-    "$detector_container" "$labels_container" "$person_container" \
-    "$vehicle_container" "$semantic_container" \
+    "$detector_container" "$labels_container" "$semantic_container" \
     "$depth_container" "$speech_vad_container" "$speech_whisper_container" <<'PY' || return
 import json
 import os
@@ -775,13 +706,11 @@ enable = sys.argv[3] == "1"
 (
     detector_xml,
     labels,
-    person_xml,
-    vehicle_onnx,
     semantic_dir,
     depth_xml,
     speech_vad,
     speech_whisper,
-) = sys.argv[4:12]
+) = sys.argv[4:10]
 
 payload = json.loads(config_path.read_text(encoding="utf-8"))
 
@@ -808,19 +737,6 @@ if detector_xml:
     detector.setdefault("cache_enabled", True)
     if enable:
         detector["enabled"] = True
-
-if person_xml or vehicle_onnx:
-    tracking = section("detector", "tracking")
-    if person_xml:
-        tracking["reid_model_path"] = person_xml
-        tracking.setdefault("reid_device", "AUTO")
-        if enable:
-            tracking["reid_enabled"] = True
-    if vehicle_onnx:
-        tracking["vehicle_reid_model_path"] = vehicle_onnx
-        tracking.setdefault("vehicle_reid_device", "AUTO")
-        if enable:
-            tracking["vehicle_reid_enabled"] = True
 
 if semantic_dir:
     semantic = section("semantic_search")
@@ -879,11 +795,9 @@ while [[ $# -gt 0 ]]; do
     --skip-config) WRITE_CONFIG=0; shift ;;
     --skip-detector) DO_DETECTOR=0; shift ;;
     --skip-depth) DO_DEPTH=0; shift ;;
-    --skip-reid) DO_PERSON_REID=0; DO_VEHICLE_REID=0; shift ;;
-    --skip-person-reid) DO_PERSON_REID=0; shift ;;
-    --skip-vehicle-reid) DO_VEHICLE_REID=0; shift ;;
     --skip-semantic) DO_SEMANTIC=0; shift ;;
-    --skip-face) shift ;;  # kept for existing scripts; nothing to skip
+    # Kept for existing scripts; nothing to skip.
+    --skip-face|--skip-reid|--skip-person-reid|--skip-vehicle-reid) shift ;;
     --speech) DO_SPEECH=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *)
@@ -926,7 +840,7 @@ log "  config: $CONFIG_PATH"
 log "  device: $DEVICE"
 log "  mode:   $([[ "$IN_CONTAINER" -eq 1 ]] && echo container || echo native)"
 log "YOLO26s is AGPL-3.0. MobileCLIP2-B is Apple research/non-commercial."
-log "Person ReID is Apache-2.0. Vehicle ReID is MIT. These are not in GHCR."
+log "Neither is in GHCR."
 log "Attributions: docker/model-installer/THIRD_PARTY_MODELS.md"
 
 if [[ "$DO_DETECTOR" -eq 1 ]]; then
@@ -934,12 +848,6 @@ if [[ "$DO_DETECTOR" -eq 1 ]]; then
 fi
 if [[ "$DO_DEPTH" -eq 1 ]]; then
   run_step "depth export" install_depth
-fi
-if [[ "$DO_PERSON_REID" -eq 1 ]]; then
-  run_step "person ReID download" install_person_reid
-fi
-if [[ "$DO_VEHICLE_REID" -eq 1 ]]; then
-  run_step "vehicle ReID download" install_vehicle_reid
 fi
 if [[ "$DO_SEMANTIC" -eq 1 ]]; then
   run_step "MobileCLIP2-B export" install_semantic

@@ -941,10 +941,7 @@ def _speech_runtime(store, provider, *, vehicle=False, evidence_ready_at=None):
         object_serializer=json.dumps, establishment_zone_policy=restricting,
     )
     service = MotionIncidentService(
-        camera_id="gate", decision_processor=handler,
-        tracking_enabled=lambda: False, has_trackable_objects=lambda _: False,
-        start_tracking=lambda *_: False, prewarm_tracking=lambda: None,
-        image_reader=lambda _: None, refinement_store=store,
+        camera_id="gate", decision_processor=handler, refinement_store=store,
         evidence_ready_at=evidence_ready_at,
     )
     return service, at

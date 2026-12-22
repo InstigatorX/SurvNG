@@ -118,7 +118,6 @@ def test_discovery_persists_observations_without_creating_an_incident(tmp_path):
     assert len(events.scene_acquired_observations("gate", 999, 1001)) == 1
     occupancy = [payload for kind, payload in published if kind == "zone_occupancy_source"]
     assert len(occupancy) == 1
-    assert occupancy[0]["source"] == "scene"
     assert {"label": "person", "zones": ["Driveway"]} in occupancy[0]["objects"]
 
 

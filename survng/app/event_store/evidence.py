@@ -135,7 +135,7 @@ class EventStoreEvidenceMixin:
         self._evidence_outbox(conn, row, "cover_required", policy_version=1, deadline_epoch=now + 300)
 
     def _finish_evidence_commit(self, conn, event_id, before, *, reason, cover_satisfied=False,
-                                notify=True, activity=True, zone_alert_objects=None, retrospective=False):
+                                notify=True, activity=True, zone_alert_objects=None):
         """Finish a writer's transaction; bytes/annotations/revision advance together."""
         row = conn.execute("select * from events where id=?", (event_id,)).fetchone()
         if row is None:
@@ -145,34 +145,15 @@ class EventStoreEvidenceMixin:
         changed = (before["snapshot_path"] or "") != (row["snapshot_path"] or "") or (
             self._presentation_evidence(before_objects) != self._presentation_evidence(after_objects)
         )
-        if reason == "tracking_updated":
-            tracking = next((item.get("object_tracking") for item in after_objects if item.get("status") == "object_tracking"), {})
-            # Only a current persisted demand lease grants retrospective work
-            # its non-alerting semantics. Capture it before checkpointing can
-            # release that lease, and use it for both projection passes.
-            demand = self.is_demand_scene_tracking(tracking.get("scene_analysis_job"), conn=conn)
-            notify = activity = not demand
-            # Its alert decisions update the incident but never notify: the
-            # viewer asked for analysis after the fact.
-            self._scene_ingest(conn, row, force_revision=True, objects=after_objects,
-                               notify=notify, activity=activity, retrospective=demand)
-            # An extended episode window can now contain acquired context.
-            if self._checkpoint_scene_tracking(conn, event_id, tracking):
-                self._scene_ingest(conn, row, objects=after_objects,
-                                   notify=notify, activity=activity, retrospective=demand)
-        else:
-            self._scene_ingest(conn, row, force_revision=changed, objects=after_objects,
-                               notify=notify, activity=activity, zone_alert_objects=zone_alert_objects,
-                               retrospective=retrospective)
+        self._scene_ingest(conn, row, force_revision=changed, objects=after_objects,
+                           notify=notify, activity=activity, zone_alert_objects=zone_alert_objects)
         if changed:
             conn.execute("update events set evidence_revision=evidence_revision+1 where id=?", (event_id,))
             row = conn.execute("select * from events where id=?", (event_id,)).fetchone()
             self._evidence_outbox(conn, row, "evidence_updated", reason=reason, notify=notify)
-        elif reason != "tracking_updated" and (
-            before_objects != after_objects or before["recording_path"] != row["recording_path"]
-        ):
-            # Tracking progress already has its own callback. Metadata updates
-            # reach clients without re-encoding unchanged image embeddings.
+        elif before_objects != after_objects or before["recording_path"] != row["recording_path"]:
+            # Metadata updates reach clients without re-encoding unchanged
+            # image embeddings.
             self._evidence_outbox(conn, row, "incident_metadata_updated", reason=reason, notify=notify)
         if cover_satisfied:
             settled = conn.execute("update event_cover_requirements set state='satisfied', reason=?, "

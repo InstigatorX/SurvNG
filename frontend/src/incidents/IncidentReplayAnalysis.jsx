@@ -1,25 +1,25 @@
 import React from "react";
-import { Activity, Layers, ListTree, Play } from "lucide-react";
-import { replayModeAvailability, trackingCoverageLabel } from "../objectTrackReplay.mjs";
-import { formatTimeOnly } from "../shared/format.js";
+import { Activity, Layers, Play } from "lucide-react";
 import { formatDepthMeters } from "../shared/evidence.jsx";
 
 const MODES = [
   { mode: "clean", label: "Clean", Icon: Play, title: "Replay without an analysis overlay" },
-  { mode: "tracks", label: "Tracks", Icon: ListTree, title: "Replay stored object tracks" },
   { mode: "ai", label: "AI", Icon: Activity, title: "Run OpenVINO detection while replaying" },
   { mode: "depth", label: "Depth", Icon: Layers, title: "Run detection with monocular depth while replaying" },
 ];
 
-// How a recording replay is drawn: plain, with stored tracks, or with
-// detection (and depth) run on the frames as they play. Choosing a mode
-// requests no incident analysis; AI and Depth run only while the recording plays.
-export function ReplayAnalysisControls({ tracking, analysisMode = "clean", depthLayer = "both", depthConfigured = false, onAnalysisModeChange, onDepthLayerChange }) {
-  const availability = replayModeAvailability(tracking, depthConfigured);
+export function depthReplayConfigured(config) {
+  return Boolean(config?.detector?.depth?.enabled && String(config?.detector?.depth?.model_path || "").trim());
+}
+
+// How a recording replay is drawn: plain, or with detection (and depth) run
+// on the frames as they play. AI and Depth run only while the recording plays.
+export function ReplayAnalysisControls({ analysisMode = "clean", depthLayer = "both", depthConfigured = false, onAnalysisModeChange, onDepthLayerChange }) {
+  const unavailable = (mode) => mode === "depth" && !depthConfigured;
   return <>
     <div className="incident-analysis-modes" role="group" aria-label="Replay analysis mode">
       {MODES.map(({ mode, label, Icon, title }) => <button key={mode} type="button" className={analysisMode === mode ? "active" : ""} aria-pressed={analysisMode === mode}
-        aria-label={label} onClick={() => onAnalysisModeChange?.(mode)} disabled={!availability[mode].enabled} title={availability[mode].reason || title}><Icon size={14} aria-hidden="true" /><span>{label}</span></button>)}
+        aria-label={label} onClick={() => onAnalysisModeChange?.(mode)} disabled={unavailable(mode)} title={unavailable(mode) ? "Enable depth estimation in Intelligence settings" : title}><Icon size={14} aria-hidden="true" /><span>{label}</span></button>)}
     </div>
     {analysisMode === "depth" ? (
       <div className="incident-depth-layers" role="group" aria-label="Depth overlay layers">
@@ -31,17 +31,8 @@ export function ReplayAnalysisControls({ tracking, analysisMode = "clean", depth
   </>;
 }
 
-export function ReplayAnalysisStats({ tracking, analysisMode, analysisStats, timeZone }) {
-  const objectTracks = tracking?.tracks || [];
-  const trackingWindowSeconds = Number(tracking?.window_end_epoch) - Number(tracking?.window_start_epoch);
-  const analyzedSeconds = tracking?.analyzed_through
-    ? Date.parse(tracking.analyzed_through) / 1000 - Number(tracking.window_start_epoch) : 0;
+export function ReplayAnalysisStats({ analysisMode, analysisStats }) {
   return <>
-    {analysisMode === "tracks" && trackingWindowSeconds > 0 ? <progress
-      className="incident-tracking-progress" aria-label="Tracking analysis coverage"
-      max={trackingWindowSeconds} value={Math.max(0, Math.min(trackingWindowSeconds, analyzedSeconds))}
-    /> : null}
-    {analysisMode === "tracks" ? <small>{trackingCoverageLabel(tracking)}{tracking?.analyzed_through ? ` · analyzed through ${formatTimeOnly(tracking.analyzed_through, timeZone)}` : ""} · {objectTracks.length} stored track{objectTracks.length === 1 ? "" : "s"} · {Number(tracking?.sample_fps || 0) || "?"} FPS</small> : null}
     {analysisMode === "ai" && analysisStats ? <small className={analysisStats.error ? "analysis-error" : ""}>{analysisStats.error || `${analysisStats.inferenceMs ?? "--"} ms · ${analysisStats.objects ?? 0} current objects`}</small> : null}
     {analysisMode === "depth" && analysisStats ? (
       <small className={analysisStats.error || analysisStats.depthError ? "analysis-error" : ""}>

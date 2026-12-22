@@ -16,10 +16,8 @@ from typing import Any, Callable
 
 from .camera_capture import CameraCaptureService
 from .motion_runtime import MotionRuntimeService
-from .object_tracking_lifecycle import ObjectTrackingLifecycle
 from .onvif_events import OnvifEventListener, OnvifStopTicket
 from .security import redact_secret_text
-from .tracking_frames import CameraFrameTimeline
 
 LOGGER = logging.getLogger(__name__)
 MOTION_THREAD_STOP_TIMEOUT_SECONDS = 22.0
@@ -119,17 +117,13 @@ class CameraLifecycleService:
         state: CameraRuntimeState,
         capture: CameraCaptureService,
         onvif: OnvifEventListener,
-        tracking: ObjectTrackingLifecycle,
         motion_runtime: MotionRuntimeService,
-        tracking_frames: CameraFrameTimeline,
     ) -> None:
         self.camera_id = camera_id
         self.state = state
         self.capture = capture
         self.onvif = onvif
-        self.tracking = tracking
         self.motion_runtime = motion_runtime
-        self.tracking_frames = tracking_frames
         # Serialize lifecycle commands without blocking state readers. This may
         # be held across joins and camera I/O; state.lock may not.
         self._operation_lock = threading.Lock()
@@ -173,7 +167,6 @@ class CameraLifecycleService:
                 detection_enabled = self.state.detection_enabled
                 self._transition_locked(CameraLifecyclePhase.STARTING)
             try:
-                self.tracking.sync_accepting()
                 # Clear previous-run state before any producer can enqueue new work.
                 if detection_enabled:
                     self.motion_runtime.start(threading.Event())
@@ -301,7 +294,6 @@ class CameraLifecycleService:
         # wait budget instead of nesting their individual timeout budgets.
         attempt("capture", self.capture.request_stop)
         attempt("ONVIF", self.onvif.request_stop)
-        attempt("object tracking", self.tracking.request_stop)
         attempt("motion runtime", self.motion_runtime.request_stop)
         self._pending_shutdown = _PendingCameraShutdown(
             ticket=ticket,
@@ -348,10 +340,6 @@ class CameraLifecycleService:
                 )
                 return None
 
-        tracking_stopped = attempt(
-            "object tracking wait",
-            lambda: self.tracking.wait_stopped(remaining()),
-        ) is True
         motion_workers_stopped = attempt(
             "motion runtime wait",
             lambda: self.motion_runtime.wait_stopped(
@@ -375,7 +363,6 @@ class CameraLifecycleService:
             lambda: self.onvif.wait_stopped(remaining()),
         ) is True
 
-        attempt("tracking frame history", self.tracking_frames.clear)
         shutdown_failures: list[str] = []
         if alive:
             shutdown_failures.append(f"capture sources: {', '.join(alive)}")
@@ -385,10 +372,6 @@ class CameraLifecycleService:
             "ONVIF status", lambda: self.onvif.running
         ) is not False:
             shutdown_failures.append("ONVIF worker")
-        if not tracking_stopped or attempt(
-            "object tracking status", self.tracking.running
-        ) is not False:
-            shutdown_failures.append("object tracking worker")
         shutdown_failures.extend(
             f"{label} cleanup"
             for label, _error in shutdown_errors
@@ -550,7 +533,6 @@ class CameraLifecycleService:
             self._pending_detection_join = None
             if not self.motion_runtime.wait_stopped(analysis_timeout=0, decision_timeout=0):
                 return
-            self.tracking_frames.clear(reason="detection_disabled")
             self._start_disabled_drain()
             self._detection_recovery_required = False
             LOGGER.info("completed delayed detection shutdown for %s", self.camera_id)
@@ -573,7 +555,6 @@ class CameraLifecycleService:
                 with self.state.lock:
                     self._pending_detection_join = (self.state.generation, self.state.detection_generation)
             raise RuntimeError(f"motion runtime did not stop for {self.camera_id}")
-        self.tracking_frames.clear(reason="detection_disabled")
 
     def set_detection_enabled(self, enabled: bool) -> None:
         with self._operation_lock:
@@ -599,9 +580,6 @@ class CameraLifecycleService:
                     self.motion_runtime.request_stop()
                     if not self.state.wait_detection_idle(MOTION_THREAD_STOP_TIMEOUT_SECONDS):
                         raise RuntimeError(f"detection frame work did not stop for {self.camera_id}")
-                    self.tracking.sync_accepting()
-                    if self.tracking.running():
-                        raise RuntimeError(f"object tracking did not stop for {self.camera_id}")
                     if phase is CameraLifecyclePhase.RUNNING or self._detection_recovery_required:
                         self.onvif.stop()
                         self._stop_detection_runtime(
@@ -615,7 +593,6 @@ class CameraLifecycleService:
                     with self.state.lock:
                         self.state.detection_enabled = True
                         self.state.detection_generation += 1
-                self.tracking.sync_accepting()
                 if phase is CameraLifecyclePhase.RUNNING:
                     motion_changed = True
                     # Motion cancellation must not stop live capture.
@@ -644,14 +621,6 @@ class CameraLifecycleService:
                     self.state.detection_enabled = previous
                     self.state.detection_generation += 1
                 rollback_failed = False
-                try:
-                    self.tracking.sync_accepting()
-                except BaseException:
-                    rollback_failed = True
-                    LOGGER.exception(
-                        "object tracking eligibility rollback failed for %s",
-                        self.camera_id,
-                    )
                 if phase is CameraLifecyclePhase.RUNNING:
                     if motion_changed:
                         try:
@@ -801,7 +770,6 @@ class CameraLifecycleService:
                     ),
                 ),
                 ("ONVIF", self.onvif.running),
-                ("object tracking", self.tracking.running()),
             )
             if running
         )

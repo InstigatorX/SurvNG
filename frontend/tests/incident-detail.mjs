@@ -316,7 +316,6 @@ async function storyChecks(width) {
   })), "object labels and icons sit in the vertical middle of each row");
   assert.deepEqual(await detectionRows.allTextContents(), ["Car82%", "Person82%"]);
   assert.equal(await detectionRows.locator("svg").count(), 2, "each frame detection has its object icon");
-  assert.match(await page.locator(".story-chips").innerText(), /Side Yard analysis pending/);
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   // Shortcuts are review-mode only.
   await page.keyboard.press("e");
@@ -828,12 +827,6 @@ async function reviewToolsChecks() {
   const errors = [];
   page.on("pageerror", (error) => errors.push(error.message));
   const incident = storyIncident();
-  const posts = [];
-  let failStart = false;
-  // Side Yard never got a job; the other views are done.
-  const episodes = incident.episodes.map((episode) => ({ episode_id: episode.id, camera_id: episode.camera_id, admission: episode.camera_id === "side-yard" ? null : "automatic",
-    status: episode.camera_id === "side-yard" ? "unavailable" : "complete", startable: episode.camera_id === "side-yard", can_start: episode.camera_id === "side-yard" }));
-  let analysis = { status: "partial", mode: "eager", enabled: false, remaining: 0, episodes };
   // A 4:3 picture, while the fixture's detection frames are 16:9.
   const tall = '<svg xmlns="http://www.w3.org/2000/svg" width="800" height="600"><rect width="800" height="600" fill="#30483d"/></svg>';
   await page.route("**/api/**", async (route) => {
@@ -843,17 +836,6 @@ async function reviewToolsChecks() {
     if (path.endsWith("/api/cameras")) return route.fulfill({ json: CAMERAS });
     if (path.includes("/incidents/notification/")) return route.fulfill({ json: { incident, notification: { state: "complete", revision: incident.revision }, camera_name: "Front Driveway" } });
     if (path.endsWith("/incidents/review-queue")) return route.fulfill({ json: queueFor(incident.incident_id) });
-    if (path.endsWith("/analysis")) {
-      if (route.request().method() === "POST") {
-        posts.push(url.search);
-        if (failStart) return route.fulfill({ status: 500, json: {} });
-        if (url.searchParams.get("start") === "true") {
-          analysis = { ...analysis, status: "queued", enabled: true, episodes: episodes.map((episode) => episode.camera_id === "side-yard"
-            ? { ...episode, admission: "demand", status: "queued", startable: false, can_start: false } : episode) };
-        }
-      }
-      return route.fulfill({ json: analysis });
-    }
     if (path.includes("/incidents/observations/") || path.endsWith(".jpg")) return route.fulfill({ contentType: "image/svg+xml", body: tall });
     return route.fulfill({ json: {} });
   });
@@ -866,24 +848,6 @@ async function reviewToolsChecks() {
   // The picture is shown in its own 4:3 shape, not stretched to the 16:9 detection frame.
   await page.waitForFunction(() => { const image = document.querySelector(".story-frame-image img"); return image?.complete && image.naturalWidth === 800; });
   await page.waitForFunction(() => { const box = document.querySelector(".story-frame-image").getBoundingClientRect(); return Math.abs(box.width / box.height - 4 / 3) < 0.02; });
-
-  // The view that was never analyzed says so on a button; pressing it asks for the work.
-  const chip = page.getByRole("button", { name: /Side Yard not analyzed/ });
-  await chip.waitFor();
-  assert.equal(await page.locator(".story-chip.action").count(), 1, "finished views offer nothing to start");
-  // A start that fails says so and leaves the button to press again.
-  failStart = true;
-  await chip.click();
-  await page.getByText("Could not start the analysis", { exact: false }).waitFor();
-  await chip.waitFor();
-  // Focus is back on the button that is still there.
-  await page.waitForFunction(() => document.activeElement?.classList.contains("story-chip"));
-  failStart = false;
-  await chip.click();
-  await page.locator(".story-chip", { hasText: "Side Yard analysis queued" }).waitFor();
-  assert.deepEqual(posts, ["?start=true", "?start=true"]);
-  assert.equal(await page.locator(".story-chip.action").count(), 0);
-  await page.waitForFunction(() => document.activeElement?.classList.contains("story-chips"));
 
   // Each disclosure belongs to the selected image; opening or editing it leaves the object list in place.
   await sightingsToggle(page).click();
@@ -933,45 +897,6 @@ async function reviewToolsChecks() {
   await page.getByRole("button", { name: "Clear selection" }).click();
   await page.getByRole("complementary", { name: "Incident details" }).getByRole("heading", { name: "Observed objects" }).waitFor();
   assert.deepEqual(errors, []);
-  await page.close();
-}
-
-// On-demand mode: opening the incident asks for nothing; the chip's button does.
-async function onDemandStartChecks() {
-  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
-  page.setDefaultTimeout(10000);
-  const incident = storyIncident();
-  const posts = [];
-  let analysis = { status: "deferred", mode: "on_demand", enabled: true, remaining: 1,
-    episodes: incident.episodes.map((episode) => ({ episode_id: episode.id, camera_id: episode.camera_id, admission: episode.camera_id === "side-yard" ? "deferred" : "automatic",
-      status: episode.camera_id === "side-yard" ? "deferred" : "complete", startable: false, can_start: episode.camera_id === "side-yard" })) };
-  await page.route("**/api/**", async (route) => {
-    const url = new URL(route.request().url());
-    const path = url.pathname;
-    if (path.endsWith("/auth/session")) return route.fulfill({ json: { enabled: false } });
-    if (path.endsWith("/api/cameras")) return route.fulfill({ json: CAMERAS });
-    if (path.includes("/incidents/notification/")) return route.fulfill({ json: { incident, notification: { state: "complete", revision: incident.revision }, camera_name: "Front Driveway" } });
-    if (path.endsWith("/incidents/review-queue")) return route.fulfill({ json: queueFor(incident.incident_id) });
-    if (path.endsWith("/analysis")) {
-      if (route.request().method() === "POST") {
-        posts.push(url.search);
-        analysis = { ...analysis, status: "queued", remaining: 0, episodes: analysis.episodes.map((episode) => episode.status === "deferred" ? { ...episode, admission: "demand", status: "queued", can_start: false } : episode) };
-      }
-      return route.fulfill({ json: analysis });
-    }
-    if (path.includes("/incidents/observations/") || path.endsWith(".jpg")) return route.fulfill({ contentType: "image/svg+xml", body: svg });
-    return route.fulfill({ json: {} });
-  });
-  await page.goto(`${origin}/survng/incidents/${incident.incident_id}`);
-  const chip = page.getByRole("button", { name: /Side Yard analysis pending/ });
-  await chip.waitFor();
-  // Long enough for the first status reads; an automatic start would have posted by now.
-  await page.waitForTimeout(1500);
-  assert.deepEqual(posts, [], "opening the incident starts nothing");
-  assert.equal(await page.getByRole("button", { name: "Analyze extra details" }).count(), 0, "the chip is the one control");
-  await chip.click();
-  await page.locator(".story-chip", { hasText: "Side Yard analysis queued" }).waitFor();
-  assert.deepEqual(posts, ["?start=true"]);
   await page.close();
 }
 
@@ -1025,8 +950,7 @@ async function checkHudGeometry(frame) {
 }
 
 // Moved from the old incident viewer: replay analysis, related incidents, zones and zoom.
-// Each control shows when its data exists, is off with a reason (or absent) when it does not,
-// and nothing here asks for incident analysis.
+// Each control shows when its data exists, and is off with a reason (or absent) when it does not.
 async function viewerToolsChecks(width) {
   for (const withData of [false, true]) {
     const page = await browser.newPage({ viewport: { width, height: 900 } });
@@ -1037,9 +961,6 @@ async function viewerToolsChecks(width) {
     // With data: a saved snapshot and searchable sightings. Without: neither, and a viewer's session.
     if (withData) incident.snapshot_path = "available";
     else for (const object of incident.scene_objects) object.source_event_id = null;
-    if (withData) incident.events[0].object_tracking = { state: "complete", frame_width: 1280, frame_height: 720, sample_fps: 2,
-      window_start_epoch: BASE, window_end_epoch: BASE + 60, analyzed_through: new Date((BASE + 45) * 1000).toISOString(),
-      tracks: [{ track_id: 1, label: "car", box: { x1: 154, y1: 288, x2: 486, y2: 533 } }] };
     const config = withData ? { detector: { depth: { enabled: true, model_path: "/models/depth.xml" } }, cameras: [{ id: "front-driveway", live_view: { lens: { projection: "fisheye" } }, zones: [
       { name: "Driveway", points: [{ x: .05, y: .55 }, { x: .6, y: .5 }, { x: .7, y: .95 }] },
       { name: "Street", behavior: "ignore", points: [{ x: .6, y: .2 }, { x: .98, y: .2 }, { x: .98, y: .45 }] }] }] } : { detector: {}, cameras: [] };
@@ -1052,7 +973,7 @@ async function viewerToolsChecks(width) {
       if (path.endsWith("/cross-camera-trace")) {
         traceRequests.push(path);
         return withData
-          ? route.fulfill({ json: { summary: "One match on another camera.", matches: [{ event_id: 931, camera_id: "front-door", start_at: incident.start_at, match_strength: "appearance_similarity", appearance_similarity: .8 }], limitations: [] } })
+          ? route.fulfill({ json: { summary: "One match on another camera.", matches: [{ event_id: 931, camera_id: "front-door", start_at: incident.start_at, match_strength: "context_candidate" }], limitations: [] } })
           : route.fulfill({ status: 503, json: { detail: "Cross-camera trace is busy" } });
       }
       if (path.endsWith("/semantic-search/visual")) {
@@ -1070,7 +991,7 @@ async function viewerToolsChecks(width) {
       if (path.endsWith("/incidents/review-queue")) return route.fulfill({ json: queueFor(incident.incident_id) });
       if (path.endsWith("/related-incidents")) {
         relatedRequests.push(path);
-        return route.fulfill({ json: { matches: [931, 932].map((id) => ({ event_id: id, camera_id: "front-door", created_at: incident.start_at, visually_similar: true })) } });
+        return route.fulfill({ json: { matches: [931, 932].map((id) => ({ event_id: id, camera_id: "front-door", created_at: incident.start_at, relation_type: "sequence_candidate", sequence_delta_seconds: 12 })) } });
       }
       if (path.endsWith("/api/events/931")) return route.fulfill({ json: { id: 931, camera_id: "front-door",
         objects: [{ label: "bicycle", confidence: .94, snapshot_detection_confidence: .73 },
@@ -1095,23 +1016,14 @@ async function viewerToolsChecks(width) {
     await play.waitFor();
     await checkHudGeometry(frame);
     const technical = frame.locator("details.story-technical");
-    const tracks = modes.getByRole("button", { name: "Tracks" });
     const depth = modes.getByRole("button", { name: "Depth" });
-    assert.equal(await tracks.isEnabled(), withData);
     assert.equal(await depth.isEnabled(), withData);
     if (!withData) {
-      assert.match(await tracks.getAttribute("title"), /No stored tracks/);
       assert.match(await depth.getAttribute("title"), /depth estimation/);
     } else {
       await depth.click();
       await hud.getByRole("group", { name: "Depth overlay layers" }).getByRole("button", { name: "Heatmap" }).click();
       await checkHudGeometry(frame);
-      await tracks.click();
-      assert.equal(await hud.getByRole("group", { name: "Depth overlay layers" }).count(), 0);
-      await technical.locator("summary").click();
-      await technical.getByRole("progressbar", { name: "Tracking analysis coverage" }).waitFor();
-      assert.match(await technical.innerText(), /analyzed through .* 1 stored track · 2 FPS/);
-      await technical.locator("summary").click();
       const phone = width <= 760;
       // The video and the camera/time chips above it, which must not move on a phone.
       const mediaTop = async () => {
@@ -1121,12 +1033,11 @@ async function viewerToolsChecks(width) {
       };
       const stillTop = phone ? await mediaTop() : null;
       await play.click();
-      await page.locator('.story-frame .incident-recording-player[data-analysis-mode="tracks"]').waitFor();
+      await page.locator('.story-frame .incident-recording-player[data-analysis-mode="depth"]').waitFor();
       if (phone) assert.equal(await mediaTop(), stillTop, "the video stays put when the playback drawer slides out");
       // On a phone the pressed mode button shows the mode; the chip would wrap a new line.
-      await page.locator(".story-frame-chip", { hasText: "Tracks" }).waitFor({ state: phone ? "attached" : "visible" });
-      if (phone) assert.equal(await tracks.getAttribute("aria-pressed"), "true");
-      await depth.click();
+      await page.locator(".story-frame-chip", { hasText: "Depth" }).waitFor({ state: phone ? "attached" : "visible" });
+      if (phone) assert.equal(await depth.getAttribute("aria-pressed"), "true");
       await checkHudGeometry(frame);
       await modes.getByRole("button", { name: "Clean" }).click();
       await frame.locator('.incident-recording-player[data-analysis-mode="clean"]').waitFor();
@@ -1194,7 +1105,7 @@ async function viewerToolsChecks(width) {
     assert.equal(await tiles.count(), 2);
     await checkThumbnailSize(tiles.first().locator("img"));
     assert.equal(await tiles.first().innerText(), "");
-    assert.match(await tiles.first().getAttribute("aria-label"), /Front Door.*Appearance match/);
+    assert.match(await tiles.first().getAttribute("aria-label"), /Front Door.*Nearby in time/);
     await tiles.first().click();
     const relatedImage = frame.locator('.story-frame-image img[src*="/events/931/thumbnail.jpg"]:visible');
     await relatedImage.waitFor();
@@ -1246,7 +1157,7 @@ async function viewerToolsChecks(width) {
       assert.ok(visualSearches[0].start_at, "the first search covers the window");
       assert.equal(visualSearches[0].end_at, "");
       await aside.getByRole("button", { name: "Search further back" }).click();
-      await aside.getByText("No similar incidents in the indexes yet.").waitFor();
+      await aside.getByText("No similar incidents found.").waitFor();
       assert.equal(visualSearches.length, 2);
       assert.equal(visualSearches[1].start_at, "");
       assert.equal(visualSearches[1].end_at, visualSearches[0].start_at, "further back ends where the window starts");
@@ -1268,7 +1179,7 @@ async function viewerToolsChecks(width) {
       await checkThumbnailSize(image);
       assert.equal(new URL(await image.getAttribute("src"), origin).pathname, "/survng/api/events/931/thumbnail.jpg");
       assert.equal(await match.innerText(), "");
-      assert.match(await match.getAttribute("aria-label"), /Visually similar 80%/);
+      assert.match(await match.getAttribute("aria-label"), /Nearby matching class/);
       await match.click();
       await relatedImage.waitFor();
       assert.equal(await match.getAttribute("aria-pressed"), "true");
@@ -1315,7 +1226,6 @@ async function viewerToolsChecks(width) {
       await page.getByRole("button", { name: "Close SurvNG Assistant" }).first().click();
     }
 
-    assert.deepEqual(posts.filter((path) => /\/api\/incidents\/[^/]+\/analysis$/.test(path)), [], "nothing here asks for incident analysis");
     assert.deepEqual(posts.filter((path) => !/\/semantic-search\/visual$|\/assistant\/chat$/.test(path)), [], "the only requests sent are the ones asked for");
     assert.deepEqual(errors, []);
     await page.close();
@@ -1363,7 +1273,6 @@ async function signOutChecks() {
 try {
   await signOutChecks();
   await reviewToolsChecks();
-  await onDemandStartChecks();
   await viewerToolsChecks(1440);
   await viewerToolsChecks(1024);
   await viewerToolsChecks(390);

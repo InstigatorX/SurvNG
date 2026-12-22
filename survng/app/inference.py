@@ -1,9 +1,6 @@
 from __future__ import annotations
 
-from .inference_runtime.adapters import (
-    IsolatedDepthEstimator,
-    IsolatedPersonReidentifier,
-)
+from .inference_runtime.adapters import IsolatedDepthEstimator
 from .inference_runtime.process import (
     load_detector_labels,
     stop_multiprocessing_resource_tracker,
@@ -16,7 +13,6 @@ from .inference_runtime.types import (
     INCIDENT_INITIAL_WORKER_TIMEOUT_SECONDS,
     INFERENCE_REQUEST_TIMEOUT_SECONDS,
     INFERENCE_START_TIMEOUT_SECONDS,
-    PERSON_REID_REQUEST_TIMEOUT_SECONDS,
     InferenceRollbackIncomplete,
     InferenceUnavailable,
     InferenceWorkload,
@@ -33,8 +29,6 @@ __all__ = [
     "InferenceUnavailable",
     "InferenceWorkload",
     "IsolatedDepthEstimator",
-    "IsolatedPersonReidentifier",
-    "PERSON_REID_REQUEST_TIMEOUT_SECONDS",
     "_InferenceWorker",
     "_disable_worker_core_dumps",
     "_set_worker_process_name",

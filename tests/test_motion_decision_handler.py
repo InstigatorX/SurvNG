@@ -331,10 +331,10 @@ class MotionDecisionHandlerTest(unittest.TestCase):
                     "motion", "test", datetime(2026, 9, 13, tzinfo=timezone.utc), {}, existing_event_id=42)
                 self.assertEqual(outcome.snapshot_path, expected)
 
-    def test_refinement_whose_frame_was_not_kept_seeds_no_tracking(self) -> None:
-        # The store deleted that frame; its boxes must not seed tracking without it.
+    def test_outcome_of_a_refinement_whose_frame_was_not_kept_lists_no_objects(self) -> None:
+        # The store deleted that frame; its boxes describe no picture that exists.
         person = {"label": "person", "confidence": 0.31, "box": {"x1": 1, "y1": 1, "x2": 9, "y2": 9}}
-        for kept, seeded in ((True, []), (False, ["person"])):
+        for kept, listed in ((True, []), (False, ["person"])):
             with self.subTest(cover_kept=kept):
                 events = Mock()
                 events.refine_event_evidence.return_value = {"id": 42, **({"cover_kept": True} if kept else {})}
@@ -347,7 +347,7 @@ class MotionDecisionHandlerTest(unittest.TestCase):
                 )
                 outcome = handler.refine(
                     "motion", "test", datetime(2026, 9, 13, tzinfo=timezone.utc), {}, existing_event_id=42)
-                self.assertEqual([item["label"] for item in outcome.detected_objects], seeded)
+                self.assertEqual([item["label"] for item in outcome.detected_objects], listed)
 
     def test_failed_refinement_preserves_existing_provisional_evidence(self) -> None:
         events = Mock()
@@ -1644,7 +1644,7 @@ class EligibleObjectRequirementTest(unittest.TestCase):
                 "label": "person", "confidence": 0.9, "box": dict(base_box),
                 "incident_eligible": False,
             },
-            # Eligible but not explained by the motion: tracking can promote it.
+            # Eligible but not explained by the motion: the incident is kept.
             "object_not_motion_correlated": _garage_zoned({
                 "label": "person", "confidence": 0.9,
                 "box": {"x1": 60, "y1": 5, "x2": 80, "y2": 40},
@@ -1802,8 +1802,7 @@ class EligibleObjectRequirementTest(unittest.TestCase):
                 self.assertEqual(attempt["security_rejection"], expected)
 
     def test_uncorrelated_eligible_object_still_creates_event_on_backup_check(self) -> None:
-        # Today an eligible but uncorrelated object keeps the event so that
-        # tracking can promote it (tracking_motion_promotions).
+        # Motion that explains no object does not erase an eligible one.
         uncorrelated_person = _garage_zoned({
             "label": "person", "confidence": 0.9,
             "box": {"x1": 60, "y1": 5, "x2": 80, "y2": 40},

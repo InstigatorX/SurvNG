@@ -9,6 +9,7 @@ from survng.app.events import EventStore
 from survng.app.motion_pipeline.decision_handler import MotionDecisionHandler
 from survng.app.motion_pipeline.object_detection import RecordedDetectionResult, _RecordedDetectionSample, _scene_sample_records
 from survng.app.motion_pipeline.scene_evidence import scene_observation
+from tests.scene_activity_helpers import add_recorded_looks
 
 
 def detection(x=20, **extra):
@@ -194,11 +195,10 @@ def test_restart_after_admission_recovers_without_inference_or_duplicate_event(t
     with store._connect() as conn:
         conn.execute('update scene_candidate_jobs set lease_expires_at_epoch=0')
     restarted=EventStore(tmp_path)
-    service,decision,tracking,_,_= _service(MotionDecisionOutcome(None,'',False),refinement_store=restarted)
+    service,decision= _service(MotionDecisionOutcome(None,'',False),refinement_store=restarted)
     service.scene_analysis_enabled=lambda:True
     assert service._run_scene_candidate()
     decision.refine.assert_not_called()
-    tracking.start.assert_called_once()
     assert restarted.scene_candidate_admission(job['id'],1)['id']==outcome.event_id
     assert restarted.scene_observation_review(job['id'])['status']=='established'
     with restarted._connect() as conn:
@@ -221,7 +221,7 @@ def test_coalesced_generation_admits_later_evidence_without_identity_collision(t
        'detection_intent_id':'scene-confirmation:'+job['id']+':1'}
     outcome=processor(store,confirmation_result(),tmp_path).refine('scene/confirmation','',datetime.fromtimestamp(1000,timezone.utc),q,existing_event_id=None)
     assert store.finish_scene_candidate(job['id'],lease_owner='first',lease_token=job['lease_token'],decision_id=outcome.scene_activity_decision_id)
-    service,_,_,_,_= _service(MotionDecisionOutcome(None,'',False),refinement_store=store)
+    service,_= _service(MotionDecisionOutcome(None,'',False),refinement_store=store)
     service.scene_analysis_enabled=lambda:True
     service.decision_processor=processor(store,confirmation_result(),tmp_path)
     assert service._run_scene_candidate()
@@ -246,8 +246,7 @@ def test_reanalysis_of_same_frame_retains_new_detector_geometry(tmp_path, legacy
         originals=next(item['samples'] for item in first.objects if item.get('status')=='scene_observations')
         for sample, original in zip(samples, originals):
             sample['id']=original['id']
-    tracking={'scene_observations':observations,'scene_samples':samples,'state':'complete'}
-    store.update_object_tracking(event['id'],tracking)
+    add_recorded_looks(store,event['id'],observations,samples)
     with store._connect() as conn:
         boxes=[json.loads(r[0])['box']['x1'] for r in conn.execute("select payload_json from acquired_observations where camera_id='gate'")]
         counts=tuple(conn.execute(f'select count(*) from {table}').fetchone()[0]
@@ -255,7 +254,7 @@ def test_reanalysis_of_same_frame_retains_new_detector_geometry(tmp_path, legacy
         assert conn.execute("select count(distinct object_id) from scene_observations where track_key=?",
                             (f"{event['id']}:physical-person",)).fetchone()[0]==1
     assert {20,21,40,41,60,61} <= set(boxes)
-    store.update_object_tracking(event['id'],tracking)
+    add_recorded_looks(store,event['id'],observations,samples)
     with store._connect() as conn:
         assert counts==tuple(conn.execute(f'select count(*) from {table}').fetchone()[0]
                              for table in ('acquired_samples','acquired_observations','scene_observations'))
@@ -316,7 +315,7 @@ def test_failed_reanalysis_preserves_original_successful_observations(tmp_path):
                           objects_json=json.dumps(first.objects))
     failed=_scene_sample_records([_RecordedDetectionSample(0,None,[],'main.mp4',requested_offset=0)],
                                  [],1000,'gate',(0,))
-    store.update_object_tracking(event['id'],{'scene_observations':[],'scene_samples':failed,'state':'complete'})
+    add_recorded_looks(store,event['id'],[],failed)
     with store._connect() as conn:
         assert conn.execute('select count(*) from acquired_observations where camera_id=?',('gate',)).fetchone()[0]==3
         assert conn.execute('select status from acquired_samples where id=?',(failed[0]['id'],)).fetchone()[0]=='failed'
@@ -542,31 +541,21 @@ def _notice_detection(consensus, *, x=20):
 
 
 @pytest.mark.parametrize("measured", [False, True])
-def test_generic_tracking_extends_for_measured_activity_but_not_repeated_presence(tmp_path, measured):
-    from tests.test_scene_tracking_jobs import _measured_tracking_payload, _tracking_frames
-
+def test_later_looks_extend_for_measured_activity_but_not_repeated_presence(tmp_path, measured):
     store = EventStore(tmp_path)
     at = datetime.fromtimestamp(1000, timezone.utc)
     qualification = {"trigger_source": "camera", "features": {}, "camera_notice_admission": dict(GENERIC_NOTICE)}
     event = processor(store, _notice_detection(True), tmp_path).handle(
         "tns1:RuleEngine/CellMotionDetector/Motion", '<tt:SimpleItem Name="IsMotion" Value="true"/>', at, qualification)
-    store.enqueue_scene_tracking(event.event_id, 1000, 1046)
-    job = store.claim_scene_tracking("gate", "worker")
-    if measured:
-        tracking = _measured_tracking_payload(job, "worker", analyzed_through=1044)
-    else:
-        tracking = _tracking_frames(1, **_notice_detection(True).objects[0])
-        tracking["scene_samples"][0]["captured_epoch"] = 1044
-        tracking["scene_observations"][0]["captured_at_epoch"] = 1044
-        tracking["scene_analysis_job"] = {"episode_id": job["episode_id"], "lease_owner": "worker"}
-        tracking["analyzed_through"] = datetime.fromtimestamp(1044, timezone.utc).isoformat()
-    store.update_object_tracking(event.event_id, tracking)
+    positions = [(1043, 20), (1044, 60)] if measured else [(1044, 20)]
+    observations = [{**_notice_detection(True, x=x).objects[0], "captured_at_epoch": seen_at,
+                     "frame_source": "recorded_main"} for seen_at, x in positions]
+    frames = [_RecordedDetectionSample(item["captured_at_epoch"], picture(item["box"]["x1"]), [item], "main.mp4",
+                                       exact_timestamp=True) for item in observations]
+    add_recorded_looks(store, event.event_id, observations, _scene_sample_records(frames, observations, 0, "gate"))
     with store._connect() as conn:
-        saved = conn.execute(
-            "select j.cursor_epoch,j.end_epoch,p.last_activity_epoch from scene_analysis_jobs j "
-            "join scene_episodes p on p.id=j.episode_id where j.episode_id=?", (job["episode_id"],),
-        ).fetchone()
-        assert tuple(saved) == ((1044, 1089, 1044) if measured else (1044, 1046, 1000.5))
+        activity = conn.execute("select max(last_activity_epoch) from scene_episodes").fetchone()[0]
+        assert activity == (1044 if measured else 1000.5)
         assert conn.execute("select 1 from acquired_observations where captured_epoch=1044").fetchone()
 
 

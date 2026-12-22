@@ -130,7 +130,7 @@ try {
   await preview.waitFor({ state: "hidden" });
   missingRecordingCameras.clear();
   page.off("request", recordPreviewRequests);
-  assert.ok(!previewRequests.some((path) => path.endsWith("/analysis") || path.includes("/speech/segments")), "Live preview opens without requesting analysis or transcripts");
+  assert.ok(!previewRequests.some((path) => path.includes("/speech/segments")), "Live preview opens without requesting transcripts");
   await page.setViewportSize({ width: 1600, height: 1000 });
   await page.goto(`http://127.0.0.1:${server.address().port}/survng/incidents/incident-scene-1`);
   const detail = page.locator(".incident-story-page");

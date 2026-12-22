@@ -2,7 +2,6 @@ import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "re
 import { PriorityBadge } from "../incidents/PriorityBadge.jsx";
 import { IncidentSpeechBadge, IncidentSpeechPanel } from "../incidents/IncidentSpeech.jsx";
 import { IncidentScenePanel } from "../incidents/IncidentScenePanel.jsx";
-import { IncidentAnalysisStatus } from "../incidents/IncidentAnalysisStatus.jsx";
 import { useIncidentPlayback } from "../incidents/useIncidentPlayback.js";
 import { incidentEpisodeMediaUrl } from "../incidentScene.mjs";
 import { epochOf, formatSpan, isUncertainObject } from "../incidentStory.mjs";
@@ -22,7 +21,6 @@ import {
   Dog,
   Gauge,
   Search,
-  ListTree,
   Play,
   Radar,
   ScanFace,
@@ -31,9 +29,8 @@ import {
   UserRound,
   X,
 } from "lucide-react";
-import { recordedIncidentWindow, trackingCoverageAt, containedFrameTransform, incidentTrackFramesAt, incidentReplayTracking, incidentTrackingSource, playbackEpochAt, snapshotTrackOverview, storedObjectTracks, trackFrameAt, trackPathD } from "../objectTrackReplay.mjs";
 import { liveActivityEventId, liveActivityIncidentHref } from "../liveWorkspace.mjs";
-import { adjacentIncident, eventCoverEpoch, incidentArrowNavigationAllowed, incidentDetectionFrameSize, incidentImageRenderRect, incidentObjectFocusAspect, incidentObjectFocusCropRect, incidentObjectFocusMaxScale, incidentObjectFocusStyle, incidentObjectIconName, incidentProgressiveImageWidth, incidentTrackingFrameSize, incidentZoomLayout, incidentTriggerLabel, normalizeIncidentThumbnailObjectFocus, normalizeIncidentThumbnailObjectFocusZoom } from "../incidentNavigation.mjs";
+import { adjacentIncident, incidentArrowNavigationAllowed, incidentDetectionFrameSize, incidentImageRenderRect, incidentObjectFocusAspect, incidentObjectFocusCropRect, incidentObjectFocusMaxScale, incidentObjectFocusStyle, incidentObjectIconName, incidentProgressiveImageWidth, incidentZoomLayout, incidentTriggerLabel, normalizeIncidentThumbnailObjectFocus, normalizeIncidentThumbnailObjectFocusZoom } from "../incidentNavigation.mjs";
 import { appUrl, fetch } from "./api.js";
 import { formatDateTime, formatHudDateTime, formatTimeOnly } from "./format.js";
 import { useStoredState, useModalFocus } from "./hooks.js";
@@ -62,8 +59,6 @@ export function incidentClipWindow(event, before, after) {
     if (event.scene_clip_window.episode_id) return { before: 0, after: event.scene_clip_window.end - event.scene_clip_window.start };
     return { before: Math.max(0, anchor - event.scene_clip_window.start), after: Math.max(0, event.scene_clip_window.end - anchor) };
   }
-  const recorded = recordedIncidentWindow(event, before, after);
-  if (recorded && Number.isFinite(anchor)) return { before: Math.max(0, anchor - recorded.start), after: Math.max(0, recorded.end - anchor) };
   const children = event?.events || [];
   const childEpochs = children.map(eventEpoch).filter(Number.isFinite);
   const explicitStart = Number(event?.start_epoch);
@@ -158,7 +153,6 @@ export function objectBoxes(event) {
     .map(({ object, objectIndex, box }) => ({
       objectIndex,
       uncertain: object.certainty === "uncertain" || object.certainty === "possible",
-      trackId: Number.isInteger(Number(object.track_id)) ? Number(object.track_id) : null,
       label: object.label,
       confidence: object.confidence,
       depthMeters: Number(object?.depth_stats?.median_m),
@@ -195,12 +189,9 @@ export function ZoneLayer({ zones, frameWidth, frameHeight, image = { x: 0, y: 0
   </svg>;
 }
 
-export function SnapshotImage({ event, alt, iconSize = 24, className = "", layerStyle = null, zoom = null, allowObjectFocus = true, objectFocusMode = null, objectFocusZoom = 1, objectFocusAspect = { width: 16, height: 9 }, objectFocusControls = true, showAnnotations = true, showTracking = false, thumbnail = false, thumbnailWidth = null, progressive = false, fullResolution = false, highQualityZoom = false, zones = null, zonesVisible = false, selectedObjectIndex = null, onSelectObject = null, onRequestFullResolution, onImageSize, children }) {
+export function SnapshotImage({ event, alt, iconSize = 24, className = "", layerStyle = null, zoom = null, allowObjectFocus = true, objectFocusMode = null, objectFocusZoom = 1, objectFocusAspect = { width: 16, height: 9 }, objectFocusControls = true, showAnnotations = true, thumbnail = false, thumbnailWidth = null, progressive = false, fullResolution = false, highQualityZoom = false, zones = null, zonesVisible = false, selectedObjectIndex = null, onSelectObject = null, onRequestFullResolution, onImageSize, children }) {
   const boxes = objectBoxes(event);
-  const tracks = showTracking ? snapshotTrackOverview(event, eventCoverEpoch(event)) : [];
-  const boxCoordinateSize = incidentDetectionFrameSize(event);
-  const trackCoordinateSize = incidentTrackingFrameSize(event);
-  const coordinateSize = showTracking ? trackCoordinateSize : boxCoordinateSize;
+  const coordinateSize = incidentDetectionFrameSize(event);
   const progressiveImageKey = `${event?.representative_event_id || event?.id || "none"}:${event?.snapshot_path || "none"}:${event?.snapshot_url || "stored"}`;
   const focusMode = normalizeIncidentThumbnailObjectFocus(
     objectFocusMode ?? (allowObjectFocus ? "button" : "off"),
@@ -267,8 +258,8 @@ export function SnapshotImage({ event, alt, iconSize = 24, className = "", layer
     || (useServerObjectCrop && loadedImageKey === focusImageKey);
   const focusCrop = useMemo(() => {
     if (!useServerObjectCrop) return null;
-    const sourceWidth = boxCoordinateSize?.width || imageSize?.width;
-    const sourceHeight = boxCoordinateSize?.height || imageSize?.height;
+    const sourceWidth = coordinateSize?.width || imageSize?.width;
+    const sourceHeight = coordinateSize?.height || imageSize?.height;
     return incidentObjectFocusCropRect(
       sourceWidth,
       sourceHeight,
@@ -277,7 +268,7 @@ export function SnapshotImage({ event, alt, iconSize = 24, className = "", layer
       focusAspect?.width,
       focusAspect?.height,
     );
-  }, [boxCoordinateSize?.height, boxCoordinateSize?.width, boxes, focusAspect?.height, focusAspect?.width, focusZoom, imageSize?.height, imageSize?.width, useServerObjectCrop]);
+  }, [coordinateSize?.height, coordinateSize?.width, boxes, focusAspect?.height, focusAspect?.width, focusZoom, imageSize?.height, imageSize?.width, useServerObjectCrop]);
 
   useLayoutEffect(() => {
     setObjectFocused(preferFocused && boxes.length > 0);
@@ -342,8 +333,8 @@ export function SnapshotImage({ event, alt, iconSize = 24, className = "", layer
           .join(" "),
       })).filter((box) => box.width > 0 && box.height > 0);
     }
-    const sourceWidth = boxCoordinateSize?.width || imageSize?.width;
-    const sourceHeight = boxCoordinateSize?.height || imageSize?.height;
+    const sourceWidth = coordinateSize?.width || imageSize?.width;
+    const sourceHeight = coordinateSize?.height || imageSize?.height;
     if (!sourceWidth || !sourceHeight) return [];
     const scaleX = renderedImage.width / sourceWidth;
     const scaleY = renderedImage.height / sourceHeight;
@@ -355,24 +346,7 @@ export function SnapshotImage({ event, alt, iconSize = 24, className = "", layer
       height: (box.y2 - box.y1) * scaleY,
       maskPoints: box.maskPolygon.map(([x, y]) => `${renderedImage.x + x * scaleX},${renderedImage.y + y * scaleY}`).join(" "),
     })).filter((box) => box.width > 0 && box.height > 0);
-  }, [boxes, boxCoordinateSize?.height, boxCoordinateSize?.width, focusCrop, frameSize, imageSize, renderedImage, useServerObjectCrop]);
-
-  const renderedTracks = useMemo(() => {
-    if (!renderedImage || !frameSize) return [];
-    const sourceWidth = trackCoordinateSize?.width || imageSize?.width;
-    const sourceHeight = trackCoordinateSize?.height || imageSize?.height;
-    if (!sourceWidth || !sourceHeight) return [];
-    const scaleX = renderedImage.width / sourceWidth;
-    const scaleY = renderedImage.height / sourceHeight;
-    return tracks.map((track) => ({
-      ...track,
-      left: track.snapshotBox ? renderedImage.x + track.snapshotBox[0] * scaleX : null,
-      top: track.snapshotBox ? renderedImage.y + track.snapshotBox[1] * scaleY : null,
-      width: track.snapshotBox ? (track.snapshotBox[2] - track.snapshotBox[0]) * scaleX : null,
-      height: track.snapshotBox ? (track.snapshotBox[3] - track.snapshotBox[1]) * scaleY : null,
-      paths: track.paths.map((path) => path.map(([x, y]) => [renderedImage.x + x * scaleX, renderedImage.y + y * scaleY])),
-    }));
-  }, [frameSize, imageSize, renderedImage, trackCoordinateSize?.height, trackCoordinateSize?.width, tracks]);
+  }, [boxes, coordinateSize?.height, coordinateSize?.width, focusCrop, frameSize, imageSize, renderedImage, useServerObjectCrop]);
 
   const focusMaxScale = useMemo(
     () => incidentObjectFocusMaxScale(imageSize?.width, renderedImage?.width, devicePixelRatio),
@@ -436,7 +410,7 @@ export function SnapshotImage({ event, alt, iconSize = 24, className = "", layer
             </div>
           ) : <RetryingImage key={thumbnail && useServerObjectCrop ? focusImageKey : progressiveImageKey} className={thumbnail ? "snapshot-thumbnail-image" : "snapshot-original-image"} src={thumbnail ? thumbnailSrc : eventSnapshotUrl(event)} alt={alt} loading={thumbnail ? "lazy" : undefined} decoding="async" onLoad={(loadEvent) => onImageLoad(loadEvent, thumbnail && useServerObjectCrop ? focusImageKey : progressiveImageKey)} />
         ) : <div className="empty-thumb"><Camera size={iconSize} /></div>}
-        {imageReady && showAnnotations && (!showTracking || !renderedTracks.length) && renderedBoxes.length ? (
+        {imageReady && showAnnotations && renderedBoxes.length ? (
           <div className={`object-box-layer${onSelectObject ? " interactive" : ""}`} aria-hidden={onSelectObject ? undefined : "true"}>
             <svg className="object-mask-layer" viewBox={`0 0 ${frameSize.width} ${frameSize.height}`} preserveAspectRatio="none">
               {renderedBoxes.filter((box) => box.maskPoints).map((box, index) => (
@@ -459,7 +433,6 @@ export function SnapshotImage({ event, alt, iconSize = 24, className = "", layer
                       clickEvent.stopPropagation();
                       onSelectObject({
                         objectIndex: box.objectIndex,
-                        trackId: box.trackId,
                         label: box.label,
                       });
                     }}
@@ -481,32 +454,6 @@ export function SnapshotImage({ event, alt, iconSize = 24, className = "", layer
                 </span>
               );
             })}
-          </div>
-        ) : null}
-        {imageReady && showTracking && renderedTracks.length ? (
-          <div className="object-track-layer" aria-hidden="true">
-            <small className="object-track-overview-note">Full incident paths · boxes at snapshot time</small>
-            <svg viewBox={`0 0 ${frameSize.width} ${frameSize.height}`} preserveAspectRatio="none" aria-hidden="true">
-              {renderedTracks.map((track) => (
-                <g className={`object-track-color-${Math.abs(track.trackId) % 6}`} key={`trail-${track.trackId}`}>
-                  {track.paths.map((path, index) => (
-                    <React.Fragment key={index}>
-                      {path.length > 1 ? <path className="object-track-trail" d={trackPathD(path)} vectorEffect="non-scaling-stroke" /> : null}
-                      {path.length ? <circle className="object-track-end" cx={path.at(-1)[0]} cy={path.at(-1)[1]} r="3" vectorEffect="non-scaling-stroke" /> : null}
-                    </React.Fragment>
-                  ))}
-                </g>
-              ))}
-            </svg>
-            {renderedTracks.filter((track) => track.snapshotBox).map((track) => (
-              <span
-                className={`object-track-box object-track-color-${Math.abs(track.trackId) % 6}`}
-                key={`track-${track.trackId}`}
-                style={{ left: `${track.left}px`, top: `${track.top}px`, width: `${track.width}px`, height: `${track.height}px` }}
-              >
-                <strong>#{track.display_id ?? track.trackId} {track.label}</strong>
-              </span>
-            ))}
           </div>
         ) : null}
         {imageReady && zonesVisible && renderedImage && renderingFrameSize && zoneShapes.length ? (
@@ -533,128 +480,6 @@ export function SnapshotImage({ event, alt, iconSize = 24, className = "", layer
   );
 }
 
-export function StoredTrackVideoOverlay({ videoRef, tracks, coordinateSize, windowStartEpoch, mediaStartTime, mediaKey, sampleFps, lostTimeoutSeconds, tracking = null }) {
-  const layerRef = useRef(null);
-  const [playbackEpoch, setPlaybackEpoch] = useState(null);
-  const [layerSize, setLayerSize] = useState(null);
-
-  useEffect(() => {
-    const layer = layerRef.current;
-    if (!layer) return undefined;
-    function updateLayerSize() {
-      const rect = layer.getBoundingClientRect();
-      if (rect.width > 0 && rect.height > 0) setLayerSize({ width: rect.width, height: rect.height });
-    }
-    updateLayerSize();
-    const observer = new ResizeObserver(updateLayerSize);
-    observer.observe(layer);
-    return () => observer.disconnect();
-  }, []);
-
-  useEffect(() => {
-    const video = videoRef.current;
-    if (!video || !Number.isFinite(windowStartEpoch) || !Number.isFinite(mediaStartTime)) return undefined;
-    let timer = null;
-    let stopped = false;
-
-    function update() {
-      const epoch = playbackEpochAt(windowStartEpoch, video.currentTime, mediaStartTime);
-      if (epoch !== null) setPlaybackEpoch(epoch);
-    }
-
-    function schedule() {
-      if (stopped) return;
-      update();
-      if (!video.paused && !video.ended) timer = window.setTimeout(schedule, 100);
-    }
-
-    function onPlaying() {
-      if (timer !== null) window.clearTimeout(timer);
-      schedule();
-    }
-
-    function onSeeked() {
-      update();
-    }
-
-    video.addEventListener("playing", onPlaying);
-    video.addEventListener("seeked", onSeeked);
-    video.addEventListener("timeupdate", update);
-    if (!video.paused) onPlaying();
-    return () => {
-      stopped = true;
-      if (timer !== null) window.clearTimeout(timer);
-      video.removeEventListener("playing", onPlaying);
-      video.removeEventListener("seeked", onSeeked);
-      video.removeEventListener("timeupdate", update);
-    };
-  }, [videoRef, windowStartEpoch, mediaStartTime, mediaKey]);
-
-  const visibleTracks = useMemo(() => {
-    if (!Number.isFinite(playbackEpoch)) return [];
-    const holdSeconds = Math.max(0.5, Number(lostTimeoutSeconds) || 3);
-    return incidentTrackFramesAt(tracks, playbackEpoch, { holdSeconds, sampleFps, observationsOnly: true })
-      .map((track) => trackingCoverageAt(tracking, playbackEpoch) ? { ...track, box: null } : track);
-  }, [lostTimeoutSeconds, playbackEpoch, sampleFps, tracks, tracking]);
-
-  const secondsUntilTracking = useMemo(() => {
-    if (!Number.isFinite(playbackEpoch) || visibleTracks.some((track) => track.box)) return null;
-    const nextEpoch = tracks
-      .flatMap((track) => track.boxHistory.length ? [track.boxHistory[0][0]] : [])
-      .filter((epoch) => epoch > playbackEpoch)
-      .sort((left, right) => left - right)[0];
-    return Number.isFinite(nextEpoch) ? Math.max(1, Math.ceil(nextEpoch - playbackEpoch)) : null;
-  }, [playbackEpoch, tracks, visibleTracks]);
-
-  const coordinateTransform = useMemo(
-    () => containedFrameTransform(layerSize, coordinateSize),
-    [coordinateSize?.height, coordinateSize?.width, layerSize],
-  );
-  const renderedTracks = useMemo(() => {
-    if (!coordinateTransform) return [];
-    const { x, y, scale } = coordinateTransform;
-    return visibleTracks.map((track) => ({
-      ...track,
-      renderedBox: track.box ? [
-        x + track.box[0] * scale,
-        y + track.box[1] * scale,
-        x + track.box[2] * scale,
-        y + track.box[3] * scale,
-      ] : null,
-      renderedPaths: track.paths.map((path) => path.map(([pathX, pathY]) => [x + pathX * scale, y + pathY * scale])),
-    }));
-  }, [coordinateTransform, visibleTracks]);
-
-  const coverageNotice = trackingCoverageAt(tracking, playbackEpoch);
-  if (!coordinateSize?.width || !coordinateSize?.height) return null;
-  return (
-    <div ref={layerRef} className="object-track-video-layer" aria-hidden="true">
-      {layerSize ? <svg viewBox={`0 0 ${layerSize.width} ${layerSize.height}`} preserveAspectRatio="none" aria-hidden="true">
-        {renderedTracks.map((track) => (
-          <g className={`object-track-color-${Math.abs(track.trackId) % 6} ${track.recovery ? "reid-recovered" : ""} ${track.estimated ? "track-estimated" : ""}`} key={`video-path-${track.trackId}`}>
-            {track.renderedPaths.map((path, index) => path.length > 1
-              ? <path key={index} className="object-track-trail" d={trackPathD(path)} vectorEffect="non-scaling-stroke" />
-              : path.length ? <circle key={index} className="object-track-end" cx={path[0][0]} cy={path[0][1]} r="3" /> : null)}
-            {track.renderedBox ? <rect className="object-track-video-box" x={track.renderedBox[0]} y={track.renderedBox[1]} width={track.renderedBox[2] - track.renderedBox[0]} height={track.renderedBox[3] - track.renderedBox[1]} vectorEffect="non-scaling-stroke" /> : null}
-          </g>
-        ))}
-      </svg> : null}
-      {renderedTracks.filter((track) => track.renderedBox).map((track) => (
-        <span
-          className={`object-track-video-label object-track-color-${Math.abs(track.trackId) % 6} ${track.recovery ? "reid-recovered" : ""} ${track.estimated ? "track-estimated" : ""}`}
-          key={`video-label-${track.trackId}`}
-          style={{ left: `${track.renderedBox[0]}px`, top: `${track.renderedBox[1]}px` }}
-        >
-          #{track.display_id ?? track.trackId} {track.label}{track.estimated ? " · estimated" : ""}{track.recovery ? ` · ReID ${Math.round(track.recovery.similarity * 100)}%` : ""}
-        </span>
-      ))}
-      {coverageNotice ? <span className="object-track-video-waiting">{coverageNotice}</span>
-        : secondsUntilTracking ? <span className="object-track-video-waiting">First tracked object in {secondsUntilTracking}s</span> : null}
-    </div>
-  );
-}
-
-
 function liveActivityLabel(incident) {
   if (incident.ai_title) return incident.ai_title;
   const labels = incidentLabels(incident).filter((label) => label !== "face");
@@ -678,7 +503,7 @@ export function IncidentListItem({ incident, cameraName, timeZone, selected, thu
     <article className={`live-activity-item${livePreview ? " live-preview-row" : ""}${hud ? " with-hud" : ""}${hud && reviewed ? " is-reviewed" : ""}${selected ? " selected" : ""}`} aria-current={selected ? "true" : undefined}>
       <button type="button" className="live-activity-select" onClick={() => onSelect(incident)} aria-label={livePreview
         ? `Preview ${liveActivityLabel(incident)} in ${cameraName} at ${fullTime}` : `Open ${cameraName} activity at ${fullTime}${hudBadgesLabel ? `, ${hudBadgesLabel}` : ""}`}>
-        <span className="live-activity-thumb"><SnapshotImage event={incident} alt="" className="live-activity-snapshot" thumbnail thumbnailWidth={thumbnailWidth} objectFocusMode={thumbnailObjectFocus} objectFocusZoom={thumbnailObjectFocusZoom} objectFocusControls={false} showAnnotations={thumbnailAnnotations} showTracking={false} />
+        <span className="live-activity-thumb"><SnapshotImage event={incident} alt="" className="live-activity-snapshot" thumbnail thumbnailWidth={thumbnailWidth} objectFocusMode={thumbnailObjectFocus} objectFocusZoom={thumbnailObjectFocusZoom} objectFocusControls={false} showAnnotations={thumbnailAnnotations} />
         </span>
         {hud ? <span className="sr-only">{activityLabel}</span> : <span className="live-activity-copy">
           {livePreview ? <strong className="live-preview-row-label">{liveActivityLabel(incident)}</strong>
@@ -728,12 +553,12 @@ export function DebugDetectionOverlay({
   depth = false,
   depthLayer = "both",
   onStats,
-  // (tracks, frame): the tracks after each detector answer, in pixels of
+  // (boxes, frame): the drawn boxes after each detector answer, in pixels of
   // `frame`, for a caller that acts on what is in the picture.
-  onTracks,
+  onDetections,
 }) {
-  const onTracksRef = useRef(onTracks);
-  onTracksRef.current = onTracks;
+  const onDetectionsRef = useRef(onDetections);
+  onDetectionsRef.current = onDetections;
   const canvasRef = useRef(null);
   const captureRef = useRef(document.createElement("canvas"));
   const tracksRef = useRef([]);
@@ -840,8 +665,7 @@ export function DebugDetectionOverlay({
         const boxWidth = (box.x2 - box.x1) * scale;
         const boxHeight = (box.y2 - box.y1) * scale;
         const distanceText = depth && track.depthMeters ? ` · ${formatDepthMeters(track.depthMeters)}` : "";
-        const isFace = typeof track.label === "string" && track.label.toLowerCase() === "face";
-        const label = `${isFace ? "" : `#${track.id} `}${track.label} ${Math.round(track.confidence * 100)}%${distanceText}`;
+        const label = `${track.label} ${Math.round(track.confidence * 100)}%${distanceText}`;
         const labelWidth = context.measureText(label).width + 10;
         const strokeColor = depth && track.depthMeters
           ? depthOverlayColor(track.depthMeters, minM, maxM)
@@ -932,7 +756,7 @@ export function DebugDetectionOverlay({
         const frameWidth = payload.width || width;
         const frameHeight = payload.height || height;
         frameRef.current = { width: frameWidth, height: frameHeight, heatmapRange: payload.heatmap_range_m };
-        onTracksRef.current?.(tracks, frameRef.current);
+        onDetectionsRef.current?.(tracks, frameRef.current);
         if (depth && payload.heatmap_png_b64 && ["both", "heatmap"].includes(depthLayer)) {
           queueHeatmap(payload.heatmap_png_b64, tracks, frameWidth, frameHeight, payload.heatmap_range_m);
         } else {
@@ -943,7 +767,6 @@ export function DebugDetectionOverlay({
           detectMs: payload.detect_ms,
           depthMs: payload.depth_ms,
           objects: tracks.length,
-          tracks: tracks.map((track) => track.id),
           depthError: payload.depth_error || "",
           heatmapRange: payload.heatmap_range_m || null,
         });
@@ -984,7 +807,6 @@ export function EventOverlay({ event: sourceEvent, events, timeZone, canCorrectI
   const [videoActive, setVideoActive] = useState(false);
   const [detectionDebug, setDetectionDebug] = useState(false);
   const [detectionDebugStats, setDetectionDebugStats] = useState(null);
-  const [trackingVisible, setTrackingVisible] = useState(false);
   const [analysisToolsOpen, setAnalysisToolsOpen] = useState(false);
   const [previewToolsOpen, setPreviewToolsOpen] = useState(false);
   const [previewAnnotations, setPreviewAnnotations] = useState(false);
@@ -992,7 +814,7 @@ export function EventOverlay({ event: sourceEvent, events, timeZone, canCorrectI
   const previewFootage = useRef({ played: false, missed: false });
   const previewPlayRef = useRef(null);
   const [zoom, setZoom] = useState({ scale: 1, x: 0, y: 0 });
-  const [mediaSize, setMediaSize] = useState(() => incidentTrackingFrameSize(event));
+  const [mediaSize, setMediaSize] = useState(() => incidentDetectionFrameSize(event));
   const [fullSnapshotRequested, setFullSnapshotRequested] = useState(false);
   const zoomRef = useRef(zoom);
   const [manualConfidence, setManualConfidence] = useStoredState("survng.manualDetectionConfidence.v1", "0.35");
@@ -1002,42 +824,16 @@ export function EventOverlay({ event: sourceEvent, events, timeZone, canCorrectI
   useEffect(() => {
     if (scenePlayback.selection) {
       setManualDetection(null);
-      if (!livePreview) setTrackingVisible(false);
       setPlaybackBounds(null);
       setVideoActive(true);
     }
   }, [scenePlayback.selection]);
-  const trackingSource = incidentTrackingSource(event);
-  const incidentTrackingEvent = trackingSource && trackingSource !== event ? trackingSource : null;
-  const viewerEvent = scenePlayback.clip || (event.episodes?.length ? scenePlayback.episodes[0]?.clip : null) || (incidentTrackingEvent ? {
-    ...incidentTrackingEvent,
-    start_epoch: event.start_epoch,
-    last_epoch: event.last_epoch,
-    start_at: event.start_at,
-    end_at: event.end_at,
-    event_count: event.event_count,
-    events: event.events || [],
-  } : event);
+  const viewerEvent = scenePlayback.clip || (event.episodes?.length ? scenePlayback.episodes[0]?.clip : null) || event;
   const displayedEvent = manualDetection ? { ...viewerEvent, objects: manualDetection.objects || [] } : viewerEvent;
-  // Episode clips and representative events carry only the final tracking
-  // fragment. The parent scene retains observations from the earlier runs.
-  const replayTracking = incidentReplayTracking(displayedEvent, event);
-  const trackingEvent = replayTracking?.object_tracking ? {
-    ...displayedEvent,
-    object_tracking: replayTracking.object_tracking,
-  } : displayedEvent;
-  const storedTracks = storedObjectTracks(trackingEvent);
-  const reidDiagnostics = trackingEvent.object_tracking?.reid_diagnostics || {};
-  const reidAttemptReasons = reidDiagnostics.inference_attempts_by_reason || {};
-  const replayTrackCount = storedTracks.filter((track) => track.boxHistory.length).length;
   const manualConfidenceNumber = Number(manualConfidence);
   const safeManualConfidence = Number.isFinite(manualConfidenceNumber) ? Math.max(0.01, Math.min(0.99, manualConfidenceNumber)) : 0.35;
   const manualEventId = Number(viewerEvent.representative_event_id || viewerEvent.id);
   const downloadName = `survng-${String(viewerEvent.camera_id || "camera")}-${String(viewerEvent.created_at || viewerEvent.id || "event").replace(/[^0-9A-Za-z_-]+/g, "-")}.mp4`;
-
-  useEffect(() => {
-    setTrackingVisible(false);
-  }, [event.id]);
 
   const sceneBounds = incidentRecordingBounds(scenePlayback.clip || viewerEvent);
   const activeBounds = livePreview && loading ? null : playbackBounds
@@ -1048,7 +844,7 @@ export function EventOverlay({ event: sourceEvent, events, timeZone, canCorrectI
     event.episodes?.length ? scenePlayback.episodes.some((episode) => episode.clip) : Boolean(sceneBounds)
   );
   const previewHasNext = livePreview && scenePlayback.episodes.slice(scenePlayback.index + 1).some((episode) => episode.clip);
-  const poster = livePreview && !manualDetection && !trackingVisible ? event : trackingEvent;
+  const poster = livePreview && !manualDetection ? event : displayedEvent;
   const previewCameraId = recordingActive ? viewerEvent.camera_id : poster.camera_id;
   const previewCamera = cameraNameById?.get(previewCameraId) || previewCameraId;
   const previewTime = event.start_at || event.created_at;
@@ -1260,11 +1056,10 @@ export function EventOverlay({ event: sourceEvent, events, timeZone, canCorrectI
 
   useLayoutEffect(() => {
     resetZoom();
-    setMediaSize(incidentTrackingFrameSize(trackingEvent));
+    setMediaSize(incidentDetectionFrameSize(displayedEvent));
     setFullSnapshotRequested(false);
     setDetectionDebug(false);
     setDetectionDebugStats(null);
-    setTrackingVisible(false);
     setAnalysisToolsOpen(false);
     setPreviewToolsOpen(false);
     setPreviewAnnotations(false);
@@ -1334,20 +1129,6 @@ export function EventOverlay({ event: sourceEvent, events, timeZone, canCorrectI
     >
       <summary>{livePreview ? "Diagnostics" : "Analysis tools & diagnostics"}</summary>
       <div className="event-analysis-details-body">
-        {storedTracks.length ? (
-          <div className="event-track-summary">
-            <span className="muted">Stored tracking</span>
-            <strong>{storedTracks.length} track{storedTracks.length === 1 ? "" : "s"} · {String(trackingEvent.object_tracking?.implementation || "tracker").replaceAll("_", " ")} · {Number(trackingEvent.object_tracking?.sample_fps || 0) || "?"} FPS</strong>
-            <small>{replayTrackCount ? `${replayTrackCount} track${replayTrackCount === 1 ? "" : "s"} can replay over video. Dashed, faded boxes are estimated positions during the configured lost-object grace period. Snapshot boxes mark each track's last stored position.` : "Paths show sampled object centers over time. The box marks each track's last stored position."}</small>
-            {Number(reidDiagnostics.inference_attempts || 0) || Number(reidDiagnostics.reid_avoided_geometry_matches || 0) ? (
-              <div className="tracking-diagnostics">
-                <span>Appearance checks <strong>{Number(reidDiagnostics.inference_attempts || 0)}</strong></span>
-                <span>Checks avoided <strong>{Number(reidDiagnostics.reid_avoided_geometry_matches || 0)}</strong></span>
-                {Object.entries(reidAttemptReasons).map(([reason, count]) => <span key={reason}>{String(reason).replaceAll("_", " ")} <strong>{count}</strong></span>)}
-              </div>
-            ) : null}
-          </div>
-        ) : null}
         <div className="manual-detect-panel" onClick={(event) => event.stopPropagation()}>
           <div className="manual-detect-head">
             <div>
@@ -1383,32 +1164,15 @@ export function EventOverlay({ event: sourceEvent, events, timeZone, canCorrectI
     </details>
   );
   const mediaTools = <>
-    {(!livePreview || storedTracks.length > 0) ? <button
-      type="button"
-      className={`tile-control-button tracking-trail-toggle ${trackingVisible ? "active" : ""}`}
-      onClick={() => {
-        if (livePreview && !trackingVisible) setDetectionDebug(false);
-        setTrackingVisible((visible) => !visible);
-      }}
-      disabled={!storedTracks.length}
-      title={storedTracks.length ? `${trackingVisible ? "Hide" : "Show"} stored object tracking${replayTrackCount ? " on the snapshot and video" : " on the event snapshot"}` : "No stored tracks for this event"}
-      aria-label={storedTracks.length ? `${trackingVisible ? "Hide" : "Show"} stored object tracks` : "Stored object tracks unavailable"}
-      aria-pressed={trackingVisible}
-    >
-      <ListTree size={16} /> Tracks
-    </button> : null}
     {(!livePreview || previewCanPlay) ? <button
       type="button"
       className={`tile-control-button debug-detection-toggle ${detectionDebug ? "active" : ""}`}
       onClick={() => {
         if (!(livePreview ? recordingActive : videoActive)) playEventClip();
-        setDetectionDebug((enabled) => {
-          if (!enabled) setTrackingVisible(false);
-          return !enabled;
-        });
+        setDetectionDebug((enabled) => !enabled);
       }}
       disabled={!sceneBounds}
-      title="Toggle real-time OpenVINO detection and tracking"
+      title="Toggle real-time object detection"
       aria-label={livePreview ? "AI overlay" : undefined}
       aria-pressed={detectionDebug}
     >
@@ -1518,15 +1282,14 @@ export function EventOverlay({ event: sourceEvent, events, timeZone, canCorrectI
             highQualityZoom={zoom.scale > 1}
             onRequestFullResolution={() => setFullSnapshotRequested(true)}
             showAnnotations={!livePreview || previewAnnotations || Boolean(manualDetection)}
-            showTracking={trackingVisible && !manualDetection}
             onImageSize={setMediaSize}
           />
-          {/* Boxes and tracks are drawn on the round picture; flattening would hide them. */}
+          {/* Boxes are drawn on the round picture; flattening would hide them. */}
           <FisheyeView
             camera={cameraSettings(poster?.camera_id || event.camera_id)}
             interactive
             sources="img"
-            disabled={recordingActive || trackingVisible || !livePreview || previewAnnotations || Boolean(manualDetection)}
+            disabled={recordingActive || !livePreview || previewAnnotations || Boolean(manualDetection)}
           />
           {recordingActive ? (
             <IncidentRecordingPlayer
@@ -1536,15 +1299,7 @@ export function EventOverlay({ event: sourceEvent, events, timeZone, canCorrectI
               endEpoch={activeBounds.endEpoch}
               timeZone={timeZone}
               autoPlay
-              analysisMode={detectionDebug ? "ai" : trackingVisible ? "tracks" : "clean"}
-              trackingEvent={{
-                ...trackingEvent,
-                object_tracking: trackingEvent.object_tracking ? {
-                  ...trackingEvent.object_tracking,
-                  frame_width: Number(trackingEvent.object_tracking.frame_width) || mediaSize?.width,
-                  frame_height: Number(trackingEvent.object_tracking.frame_height) || mediaSize?.height,
-                } : trackingEvent.object_tracking,
-              }}
+              analysisMode={detectionDebug ? "ai" : "clean"}
               confidence={safeManualConfidence}
               onAnalysisStats={setDetectionDebugStats}
               onUnavailable={livePreview ? previewRecordingUnavailable : undefined}
@@ -1562,7 +1317,6 @@ export function EventOverlay({ event: sourceEvent, events, timeZone, canCorrectI
           ) : null}
         </div>
         {!livePreview ? <div className="event-detail-body">
-          <IncidentAnalysisStatus key={event.incident_id || event.id} incidentId={event.incident_id} onDetail={(detail) => setCorrectedScene((current) => current?.id === detail.id && Number(current.revision) > Number(detail.revision) ? current : detail)} />
           <IncidentScenePanel key={event.incident_id || event.id} incident={event} timeZone={timeZone} canCorrectIncident={canCorrectIncident} onChanged={(detail) => { setCorrectedScene(detail); onRefresh?.(); }} onSelectEpisode={scenePlayback.select} onPlayScene={scenePlayback.playAll} activeEpisodeId={scenePlayback.episode?.episode_id} onNextEpisode={scenePlayback.hasNext ? scenePlayback.nextEpisode : null} onStopPlayback={scenePlayback.stop} />
           <IncidentSpeechPanel incident={event} timeZone={timeZone} />
           {diagnostics}

@@ -40,14 +40,13 @@ available within the bounded window. It waits for recording availability and ret
 five-minute processing deadline. Overlapping work coalesces into windows of at
 most 40 seconds, with at most eight frames per pass. These are processing limits;
 they do not define when physical activity ended. Configured playback pre/post-roll
-and subsequent recorded analysis remain separate.
+remains separate.
 
 The activity evaluator requires localized image change against a sufficiently
 stable surrounding image, or an independently admitted camera/motion notice.
 Label churn, repeated boxes, confidence and alert zones are not physical activity
 evidence. Measurements retain their source sample and observation references and
-policy version. Tracking accumulates slow image change against a bounded baseline;
-associating observations alone never advances the activity clock. This is sampled
+policy version. Associating observations alone never advances the activity clock. This is sampled
 evidence, not a guarantee of detecting every action or eliminating every false positive.
 
 Zones decide which of that physical evidence can establish or prolong an incident.
@@ -100,19 +99,17 @@ exception to the rule that a later rejection never replaces a supported decision
 it never applies to a decision that was not provisional, and a published incident
 is never retracted. The same shaky look again does not reopen a withdrawn decision.
 
-Live detection stores the snapshot on the event. Tracking supplies the camera's
-current snapshot only when the event does not already have one, and does not
-keep that snapshot inside the tracking blob. A later ignore-only measurement
+Live detection stores the snapshot on the event. A later ignore-only measurement
 does not replace a supported decision or advance last activity. The stored
 decision keeps the physical assessment and the zone interpretation
 (`establishment_zones_v1` when a snapshot was applied).
 
 The candidate acquisition floor is independent of alert confidence and defaults
 to 0.25. Every usable acquired observation is retained before temporal consensus,
-zone interpretation, or cover selection. Recorded temporal samples and tracking
-frames carry camera/frame time, dimensions, confidence, geometry, source media,
-and a session-scoped association key. Object certainty uses
-`detector.tracking.confirmation_confidence_threshold` (default 0.45), independently
+zone interpretation, or cover selection. Recorded temporal samples
+carry camera/frame time, dimensions, confidence, geometry, source media, and an
+association key scoped to their analysis. Object certainty uses
+`detector.scene_confirmation_confidence_threshold` (default 0.45), independently
 of alert confidence. Candidates outside alert zones and
 stationary candidates are retained. Uncertain candidates remain uncertain.
 
@@ -148,12 +145,8 @@ The event database owns:
   evidence, independent of current event covers.
 - `scene_alert_decisions`: notification significance, separate from membership.
 - `scene_corrections` and `scene_aliases`: operator history and preserved links.
-- `scene_analysis_jobs`: leased, resumable recorded-analysis windows and cursors.
-  When a camera's detection turns off, nothing new is admitted, but queued
-  refinement and recorded analysis for footage captured before that time keep
-  running for up to ten minutes; windows do not extend past the off time.
-  Anything still unfinished is then closed out, with the episode's coverage
-  saying why.
+- `scene_analysis_jobs`: always empty. The recorded object tracking that used it
+  was removed; released schema history still creates the table.
 - `scene_notification_outbox`: one pending marker per incident with an
   unpublished change.
 - `event_best_cover_jobs`: optional whole-episode cover search
@@ -163,7 +156,7 @@ The event database owns:
   bounded result summary (search source, coverage, detector calls). It is
   presentation only and never schedules security work.
 
-Object association uses supported track continuity or unambiguous nearby geometry.
+Object association uses unambiguous nearby geometry.
 Ambiguous associations remain separate possible objects. Operator corrections
 can label objects, associate/separate observations, and merge/split incidents.
 Corrections require the expected revision and execute atomically. Splitting an
@@ -175,21 +168,19 @@ concurrent visibility or corrected identity are marked as uncertain continuity;
 summaries count sightings rather than asserting a number of unique people.
 
 The initial camera inactivity grace is 45 seconds. Repeated stationary discovery
-does not reset it. Measured activity extends a recorded-analysis job; processing
-budget limits produce resumable chunks rather than new incidents. Capacity or
-recording failures retain cursors and report incomplete analysis. Readable
-footage after a known discontinuity is analyzed with a new track context. Missing
-historical intervals are recorded as gaps; the processing cursor is separate
-from the last frame actually analyzed, including after restart. Jobs resume on
-the existing refinement worker’s maintenance pass when tracking capacity becomes
-available, including when the live camera is offline but recordings remain.
+does not reset it. An episode whose activity was sampled by the detector is
+reported as `sampled`; one with a known gap in its footage stays `incomplete`.
+
+When a camera's detection turns off, nothing new is admitted, but queued
+refinement for footage captured before that time keeps running for up to ten
+minutes. Anything still unfinished is then closed out.
 
 Confirmed identity evidence can connect temporally compatible moving subjects
 across cameras, using configured camera transition windows or a 45-second
 fallback. Both sides require recorded physical activity associated with the
 person, and the camera being admitted must have zone-eligible activity.
 Detector-box movement alone cannot connect them. An ignore-only camera does not
-become a bridge. Appearance-only matches remain possible relationships. Operator split
+become a bridge. Operator split
 boundaries prevent automatic reconnection.
 
 ## Presentation and consumers
@@ -298,14 +289,14 @@ the previous review remains available while an updated review is generated.
 The built-in title supplies the heading until the incident has a saved AI title.
 
 Search, assistant investigation, recording views and notifications resolve the
-same canonical scene. Semantic and appearance indexes can reference retained
+same canonical scene. The semantic index can reference retained
 observations independently of current covers. Image/model unavailability remains
 explicit; metadata membership does not claim a vector exists for every object.
 
 ### Whole-episode cover
 
 With `detector.best_cover_pass_enabled`, a closed episode's cover can be
-improved without tracking. The pass samples the window uniformly at a low rate
+improved. The pass samples the window uniformly at a low rate
 on cheap frames, then runs the detector on at most
 `detector.best_cover_max_frames` of them. It saves only the verified winner,
 read from the main recording at full detail.
@@ -319,10 +310,7 @@ size and position are not retained after the fact:
   after ten minutes and records only in the `camera_rescue` and `adaptive`
   trigger modes.
 
-Tracking owns the cover first. The pass waits while recorded tracking is
-queued or running, and skips an episode whose cover tracking promoted.
-Tracking replaces a cover the pass promoted only with a materially better
-view. Promotions are revision- and lease-checked and commit with `notify`
+Promotions are revision- and lease-checked and commit with `notify`
 off: the browser and indexes update, MQTT does not. Missing main footage is
 reported as incomplete; a substream-only camera is reported as `skipped`. See
 VIDEO_PIPELINE.md, "Whole-episode best cover".

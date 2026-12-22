@@ -131,11 +131,6 @@ function history(points, minutes) {
       inference_ms: 17 + wave * 2 + (index === Math.floor(points / 2) ? 40 : 0),
       analysis_coverage_percent: 92 + wave * 4,
       camera_availability_percent: 100,
-      attempts: Math.max(0, Math.round(3 + wave * 3)),
-      // A short burst where tracking had to wait, and once skipped.
-      waited: index % 40 >= 30 && index % 40 < 34 ? 2 : 0,
-      skipped: index % 40 === 32 ? 1 : 0,
-      wait_seconds_max: index % 40 >= 30 && index % 40 < 34 ? 3.4 : 0,
       rss_bytes: (2000 + index * (minutes / 60) * 4) * 1024 ** 2,
       worker_rss_bytes: 600 * 1024 ** 2,
     };
@@ -157,7 +152,6 @@ function telemetry() {
       activity: { last_24h: { events: 20 + index * 7 } },
     })),
     runtime_history: { short, long },
-    tracking_capacity_history: { short, long },
     process_memory_history: { short, long },
     semantic_search: { enabled: true, state: "ready", queue_depth: 0 },
     activity: {
@@ -257,7 +251,7 @@ server = await createServer({
       if (path === "/api/auth/session") return json(res, { enabled: false, user: null });
       if (scenario === "unavailable" && ["/api/cameras", "/api/system/status"].includes(path)) return json(res, { detail: "Preview status unavailable" }, 503);
       if (path === "/api/cameras") return json(res, cameras());
-      if (path === "/api/config") return json(res, { cameras: ids.map((id, index) => ({ id, name: names[index], record: true, record_sub: true, live_view: { main: { fit: "cover", focal_x: 70, focal_y: 40, zoom: 1.25 }, live: { fit: "cover", focal_x: 30, focal_y: 60, zoom: 1.5 } } })), retention: { minimum_free_percent: 15, emergency_free_percent: 5 }, detector: { tracking: { camera_transition_routes: ids.slice(1).map((id) => ({ from_camera: ids[0], to_camera: id, bidirectional: true })) } } });
+      if (path === "/api/config") return json(res, { cameras: ids.map((id, index) => ({ id, name: names[index], record: true, record_sub: true, live_view: { main: { fit: "cover", focal_x: 70, focal_y: 40, zoom: 1.25 }, live: { fit: "cover", focal_x: 30, focal_y: 60, zoom: 1.5 } } })), retention: { minimum_free_percent: 15, emergency_free_percent: 5 }, detector: { camera_transition_routes: ids.slice(1).map((id) => ({ from_camera: ids[0], to_camera: id, bidirectional: true })) } });
       if (path === "/api/system/status") return json(res, system());
       if (path === "/api/incidents/activity") return json(res, activityRows(Math.min(62, Number(url.searchParams.get("days")) || 14)));
       if (path === "/api/telemetry") return json(res, telemetry());

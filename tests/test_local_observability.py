@@ -41,13 +41,12 @@ def _manager(secret: str = "must-not-leak") -> SimpleNamespace:
             "onvif_connected": True,
             "last_error": secret,
             "stream_url": f"rtsp://admin:{secret}@camera/live",
-            "object_tracking": {
-                "active": True,
-                "running": True,
-                "capacity_requests": 7,
-                "capacity_waits": 2,
-                "capacity_timeouts": 1,
-                "capacity_wait_seconds_last": 0.5,
+            "incidents": {
+                "object_activity_attribution": {
+                    "mode": "enforce",
+                    "scene_context_memory_entries": 3,
+                    "enforced_suppressions": 2,
+                },
                 "private_key": secret,
             },
         }]),
@@ -92,30 +91,12 @@ def _manager(secret: str = "must-not-leak") -> SimpleNamespace:
                 "path": f"/storage/{secret}",
             },
         })),
-        inference=SimpleNamespace(tracking_limiter=SimpleNamespace(status=Mock(
-            return_value={
-                "active": 1,
-                "baseline": 3,
-                "burst_limit": 5,
-                "burst_enabled": True,
-                "burst_admissions": 4,
-                "burst_denials": 1,
-            }
-        ))),
     )
 
 
 def test_runtime_status_is_effective_and_strictly_allowlisted() -> None:
     secret = "secret-token-password"
     config = AppConfig(
-        detector={
-            "tracking": {
-                "analysis_mode": "on_demand",
-                "max_active_cameras": 3,
-                "burst_max_active_cameras": 5,
-                "capacity_wait_seconds": 8,
-            }
-        },
         cameras=[{
             "id": "gate",
             "name": "Gate",
@@ -131,15 +112,10 @@ def test_runtime_status_is_effective_and_strictly_allowlisted() -> None:
         stopping=False,
     )
 
-    assert payload["tracking"]["settings"]["max_active_cameras"] == 3
-    assert payload["tracking"]["settings"]["analysis_mode"] == "on_demand"
-    assert payload["tracking"]["settings"]["burst_max_active_cameras"] == 5
-    assert payload["tracking"]["settings"]["capacity_wait_seconds"] == 8
-    assert payload["tracking"]["capacity"]["active"] == 1
-    assert payload["tracking"]["activity_since_restart"] == {
-        "requests": 7,
-        "waits": 2,
-        "timeouts": 1,
+    assert payload["cameras"][0]["scene_context"] == {
+        "entries": 3,
+        "mode": "enforce",
+        "enforced_suppressions": 2,
     }
     assert payload["detector"]["ready"] is True
     assert payload["detector"]["recorded_decode"] == {
@@ -163,7 +139,7 @@ def test_runtime_status_is_effective_and_strictly_allowlisted() -> None:
     assert "private_key" not in encoded
 
 
-def test_device_gate_and_reid_execution_devices_are_allowlisted() -> None:
+def test_device_gate_is_allowlisted() -> None:
     secret = "secret-token-password"
     manager = _manager(secret)
     status = manager.detector_status.return_value
@@ -177,7 +153,7 @@ def test_device_gate_and_reid_execution_devices_are_allowlisted() -> None:
         },
         "private": secret,
         "classes": {
-            "tracking": {
+            "enrichment": {
                 "admitted": 40,
                 "completed": 40,
                 "shed": 6,
@@ -191,18 +167,6 @@ def test_device_gate_and_reid_execution_devices_are_allowlisted() -> None:
         "enrichment_sources": {
             "scene_confirmation": {"admitted": 30, "rejected": 2, "error": secret},
             f"rtsp://{secret}": {"admitted": 1, "rejected": 0},
-        },
-    }
-    status["reid"] = {
-        "enabled": True,
-        "model_path": f"/models/{secret}",
-        "person": {
-            "enabled": True,
-            "ready": True,
-            "device": "AUTO",
-            "execution_devices": ["GPU.0", f"rtsp://{secret}"],
-            "error": secret,
-            "model_path": f"/models/{secret}",
         },
     }
 
@@ -221,7 +185,7 @@ def test_device_gate_and_reid_execution_devices_are_allowlisted() -> None:
         "cancelled": 4, "fenced": 5, "priority_deferred": 6,
     }
     assert detector["device_gate"]["classes"] == {
-        "tracking": {
+        "enrichment": {
             "admitted": 40,
             "completed": 40,
             "shed": 6,
@@ -234,34 +198,7 @@ def test_device_gate_and_reid_execution_devices_are_allowlisted() -> None:
         "scene_confirmation": {"admitted": 30, "rejected": 2},
     }
     assert secret not in str(detector["device_gate"])
-    assert detector["reid"] == {
-        "enabled": True,
-        "person": {
-            "enabled": True,
-            "ready": True,
-            "device": "AUTO",
-            "execution_devices": ["GPU.0"],
-        },
-    }
     assert secret not in json.dumps(detector)
-
-
-def test_reid_execution_devices_follow_auto_handoff() -> None:
-    from survng.app.config import DetectorConfig
-    from survng.app.person_reidentification import OpenVinoPersonReidentifier
-
-    engine = OpenVinoPersonReidentifier(DetectorConfig(enabled=False))
-    assert engine.status()["execution_devices"] == []
-    reported = iter((["(CPU)"], ["GPU.0"]))
-    engine._compiled = SimpleNamespace(get_property=lambda _name: next(reported))
-    assert engine.status()["execution_devices"] == ["(CPU)"]
-    assert engine.status()["execution_devices"] == ["GPU.0"]
-
-    def unsupported(_name):
-        raise RuntimeError("property not supported")
-
-    engine._compiled = SimpleNamespace(get_property=unsupported)
-    assert engine.status()["execution_devices"] == []
 
 
 def test_runtime_status_log_tail_is_bounded_allowlisted_and_redacted() -> None:
@@ -347,7 +284,7 @@ def test_refinement_worker_timing_is_numeric_and_allowlisted() -> None:
     manager = _manager()
     raw = manager.statuses.return_value[0]
     raw["motion_qualification"] = {"mode": "camera_rescue"}
-    raw["object_tracking"].update({
+    raw["incidents"].update({
         "refinements_resumed": 3,
         "worker_stage_ms": {
             "refine": {"samples": 4, "p95_ms": 812.5, "last_error": "secret-payload"},
@@ -392,7 +329,7 @@ def test_owner_only_socket_serves_status_and_is_removed(tmp_path: Path) -> None:
     async def exercise() -> None:
         socket_path = tmp_path / "runtime" / "observability.sock"
         server = LocalObservabilityServer(
-            lambda: {"schema_version": 1, "tracking": {"capacity": {"active": 2}}},
+            lambda: {"schema_version": 1, "detector": {"ready": True}},
             socket_path,
         )
         await server.start()
@@ -400,7 +337,7 @@ def test_owner_only_socket_serves_status_and_is_removed(tmp_path: Path) -> None:
             assert stat.S_IMODE(socket_path.parent.stat().st_mode) == 0o700
             assert stat.S_IMODE(socket_path.stat().st_mode) == 0o600
             payload = await asyncio.to_thread(request_runtime_status, socket_path)
-            assert payload["tracking"]["capacity"]["active"] == 2
+            assert payload["detector"]["ready"] is True
             assert payload["event_loop"]["tasks"] >= 2
             assert payload["event_loop"]["probe_lag_ms"] >= 0
         finally:
@@ -572,17 +509,16 @@ def test_resource_processes_map_live_worker_roles(monkeypatch) -> None:
     monkeypatch.setattr("survng.app.local_observability.os.getpid", lambda: 10)
     raw = {"workers": {
         "object": {"worker_pids": [11, 12, None]},
-        "reid": {"worker_pid": 13},
-        "face": {"worker_pid": None},
-        "depth": {"worker_pid": "rtsp://secret"},
+        "face": {"worker_pid": "rtsp://secret"},
+        "depth": {"worker_pid": 13},
     }}
 
     assert _resource_processes(raw, 14) == [
         ("main", 10), ("object", 11), ("object", 12),
-        ("reid", 13), ("semantic_search", 14),
+        ("depth", 13), ("semantic_search", 14),
     ]
     # A stopped semantic worker, or a PID already listed, is not repeated.
-    assert _resource_processes(raw, 13)[-1] == ("reid", 13)
+    assert _resource_processes(raw, 13)[-1] == ("depth", 13)
 
 
 def _fake_proc(tmp_path: Path, pid: int, fds: dict[str, tuple[str, str]]) -> Path:

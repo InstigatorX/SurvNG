@@ -1532,8 +1532,8 @@ class RecordedMotionObjectDetector:
                         # Detection is already proven. If its cover image clips,
                         # obscures, or barely shows the active/new subject, spend
                         # one existing +4 second stage looking for a better frame.
-                        # This is bounded and does not wait through the full
-                        # tracking lifecycle or add a second inference pipeline.
+                        # This is bounded and does not wait for the whole
+                        # incident or add a second inference pipeline.
                         representative_needs_refinement = bool(
                             stage_index == 0
                             and _representative_needs_refinement(objects)
@@ -1970,7 +1970,7 @@ class RecordedMotionObjectDetector:
                 detected["detection_frame_width"] = int(frame_width)
                 detected["detection_frame_height"] = int(frame_height)
                 detected["scene_confirmation_threshold"] = float(
-                    self.detector.config.tracking.confirmation_confidence_threshold
+                    self.detector.config.scene_confirmation_confidence_threshold
                 )
                 if str(detected.get("label") or "").strip().lower() == "face":
                     box = _box(detected)

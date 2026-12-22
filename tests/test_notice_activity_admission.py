@@ -283,7 +283,7 @@ def test_confirmed_zone_alert_is_queued_without_tracking(tmp_path):
     assert "zone_alerts" not in published[1]
 
 
-def test_automatic_refinement_adds_zone_alert_but_tracking_and_historical_detection_do_not(tmp_path):
+def test_automatic_refinement_adds_zone_alert_but_later_observations_and_historical_detection_do_not(tmp_path):
     store = EventStore(tmp_path, zone_alert_rules=lambda camera_id: {"Driveway": True, "Road": True})
     at = datetime.fromtimestamp(1001, timezone.utc)
     detected = zone_alert_detection(1001, "Driveway", eligible=False)
@@ -292,7 +292,7 @@ def test_automatic_refinement_adds_zone_alert_but_tracking_and_historical_detect
     assert "zone_alerts" not in entry["payload"]
 
     reviewed = zone_alert_detection(1002, "Road", frame_source="recorded_main")
-    store.update_object_tracking(event["id"], {"scene_observations": [reviewed]})
+    store.record_scene_observations(event["id"], [reviewed])
     assert "zone_alerts" not in store.scene_pending_notifications()[0]["payload"]
 
     refined = zone_alert_detection(1003, "Driveway", frame_source="recorded_main")

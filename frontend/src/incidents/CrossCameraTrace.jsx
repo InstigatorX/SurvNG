@@ -68,7 +68,7 @@ export function CrossCameraTracePanel({
           })}
         </div> : <small>No related incidents were found in this time window.</small>}
         <p className="incident-cross-camera-trace-summary">{trace.summary}</p>
-        {trace.limitations?.[3] ? <p className="incident-cross-camera-trace-limitations">{trace.limitations[3]}</p> : null}
+        {trace.limitations?.[2] ? <p className="incident-cross-camera-trace-limitations">{trace.limitations[2]}</p> : null}
       </> : null}
     </section>
   );

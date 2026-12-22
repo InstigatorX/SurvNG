@@ -127,12 +127,17 @@ def _incident_display_summary(objects):
 
 
 
-# Moving a duplicate subject onto the retained one. Both filter on an object
-# id; without idx_appearance_scene_object (appearance_index) and
-# scene_track_alias_object they scanned whole tables, and the embeddings scan
-# held the main write lock for 3-4 s per subject join in production.
+# Sources whose image is the frame the detector analyzed. No build writes
+# "tracking" any more; sightings the removed object tracker stored keep it, as
+# they keep historical_track_confirmed, track_observations and a
+# "track_summary" confidence, which still decide how sure an old incident is.
+ANALYZED_FRAME_SOURCES = frozenset({"recorded_main", "live_discovery", "live_fast_path", "tracking"})
+
+# Moving a duplicate subject onto the retained one. Without
+# scene_track_alias_object this scanned the whole table under the main write
+# lock.
 JOIN_SUBJECT_ALIASES_SQL = "update scene_track_aliases set object_id=? where object_id=?"
-JOIN_SUBJECT_EMBEDDINGS_SQL = "update appearance_embeddings set scene_object_id=? where scene_object_id=?"
+
 
 def filter_values(value):
     """The values of a multi-value filter: comma separated, any of them matches.
@@ -203,7 +208,6 @@ def _card_cover_objects(raw):
             "detection_frame_width",
             "detection_frame_height",
             "incident_eligible",
-            "track_id",
             "snapshot_visible",
         ):
             if key in item:
@@ -448,13 +452,6 @@ class EventStoreSceneMixin:
                     source text not null, payload_json text not null
                 );
                 create index if not exists scene_decision_observation on scene_observation_decisions(observation_id);
-                -- Decisions first recorded by analysis the viewer requested after
-                -- the fact (a demand scene-analysis job). They update the incident
-                -- and its page but never make it notify. A later live commit that
-                -- re-projects the same evidence does not clear the mark.
-                create table if not exists scene_retrospective_decisions (
-                    decision_id text primary key references scene_observation_decisions(id) on delete cascade
-                );
                 create table if not exists scene_alert_entries (
                     event_id integer not null references events(id) on delete cascade,
                     object_id text not null, outcome text not null, explicit integer not null,
@@ -540,12 +537,16 @@ class EventStoreSceneMixin:
                     primary key(incident_id,revision)
                 );
                 -- Retired tables no build reads: an incident-revision log, the tracking
-                -- comparison results and the prior generation's migration markers.
+                -- comparison results, the prior generation's migration markers, and
+                -- the storage of removed object tracking and re-identification.
                 drop table if exists scene_discovery_baselines;
                 drop table if exists scene_changes;
                 drop table if exists tracking_comparisons;
                 drop table if exists scene_migrations;
                 drop table if exists scene_acquisition_migrations;
+                drop table if exists scene_retrospective_decisions;
+                drop table if exists appearance_backfill_jobs;
+                drop table if exists appearance_embeddings;
                 create table if not exists scene_identities (
                     event_id integer primary key references events(id) on delete cascade, payload_json text not null
                 );
@@ -569,7 +570,6 @@ class EventStoreSceneMixin:
                 "create index if not exists scene_long_episode_camera "
                 f"on scene_episodes(camera_id,start_epoch) where {LONG_CONTEXT_EPISODE}",
             )
-            self._init_scene_tracking_schema(conn)
             self._init_scene_admission_schema(conn)
             columns = {r[1] for r in conn.execute("pragma table_info(scene_observations)")}
             if "source_observation_id" not in columns:
@@ -709,25 +709,12 @@ class EventStoreSceneMixin:
             "where a.object_id=?",(duplicate,retained)).fetchall()
         if any(_overlap(json.loads(pair["left_payload"]),json.loads(pair["right_payload"]))<0.5
                for pair in simultaneous):
-            # A tracker switching between simultaneous people must not turn
+            # A match that switches between simultaneous people must not turn
             # one shared frame into an association of their entire histories.
             return False
         conn.execute("update scene_observations set object_id=? where object_id=?",(retained,duplicate))
         conn.execute(JOIN_SUBJECT_ALIASES_SQL,(retained,duplicate))
-        columns={r[1] for r in conn.execute("pragma table_info(appearance_embeddings)")}
-        if "scene_object_id" in columns:
-            conn.execute(JOIN_SUBJECT_EMBEDDINGS_SQL,(retained,duplicate))
         return True
-
-    @staticmethod
-    def _scene_remap_appearance(conn, object_ids):
-        columns={r[1] for r in conn.execute("pragma table_info(appearance_embeddings)")}
-        if not {"scene_object_id","observation_id"}<=columns:
-            return
-        for object_id in set(object_ids):
-            conn.execute("update appearance_embeddings set scene_object_id=(select o.object_id from scene_observations o "
-                         "where o.id=appearance_embeddings.observation_id) where scene_object_id=? "
-                         "and exists(select 1 from scene_observations o where o.id=appearance_embeddings.observation_id)",(object_id,))
 
     @staticmethod
     def _scene_rebuild_corrected_aliases(conn, object_ids):
@@ -772,13 +759,8 @@ class EventStoreSceneMixin:
             else:
                 seen[row["source_id"]]=object_id
 
-    def _scene_record_decision(self, conn, observation_id, item, *, legacy=False, retrospective=False):
-        """Append policy interpretation without rewriting acquired evidence.
-
-        ``retrospective``: the decision comes from analysis requested after the
-        fact; only a decision this call inserts is marked, so one live work
-        already recorded keeps notifying.
-        """
+    def _scene_record_decision(self, conn, observation_id, item, *, legacy=False):
+        """Append policy interpretation without rewriting acquired evidence."""
         explicit = "alert_eligible" in item
         if not explicit and not (legacy and "incident_eligible" in item):
             return False
@@ -789,11 +771,8 @@ class EventStoreSceneMixin:
         payload = _json(decision)
         source = "explicit" if explicit else "legacy"
         decision_id = hashlib.sha256(_json([observation_id, source, decision]).encode()).hexdigest()
-        inserted = bool(conn.execute("insert or ignore into scene_observation_decisions values(?,?,?,?)",
-                                     (decision_id, observation_id, source, payload)).rowcount)
-        if inserted and retrospective:
-            conn.execute("insert or ignore into scene_retrospective_decisions values(?)", (decision_id,))
-        return inserted
+        return bool(conn.execute("insert or ignore into scene_observation_decisions values(?,?,?,?)",
+                                 (decision_id, observation_id, source, payload)).rowcount)
 
     @staticmethod
     def _scene_candidates(row, objects=None):
@@ -810,8 +789,6 @@ class EventStoreSceneMixin:
                 presentation.append((index, dict(item)))
             if item.get("status") == "scene_observations":
                 candidates.extend((None, dict(o)) for o in item.get("observations", []) if isinstance(o,dict) and o.get("label"))
-            if item.get("status") == "object_tracking" and isinstance(item.get("object_tracking"),dict):
-                candidates.extend((None, dict(o)) for o in item["object_tracking"].get("scene_observations",[]) if isinstance(o,dict) and o.get("label"))
         if not candidates:
             candidates=presentation
         else:
@@ -854,49 +831,13 @@ class EventStoreSceneMixin:
         """
         if conn.execute("insert or ignore into scene_alert_state values(?)", (event_id,)).rowcount:
             self._scene_rebuild_alert_entries(conn, event_id)
-        rows = conn.execute("select e.event_id,e.last_observation,e.object_id,e.outcome,e.explicit,e.payload_json "
+        rows = conn.execute("select e.last_observation,e.object_id,e.payload_json "
                             "from scene_alert_entries e "
                             "join scene_observation_decisions d on d.id=e.first_decision where e.event_id=? "
                             "order by e.first_epoch,e.first_index,e.first_observation,d.rowid", (event_id,)).fetchall()
         alerts = [{**json.loads(o["payload_json"]), "object_id":o["object_id"], "observation_id":o["last_observation"]}
                   for o in rows]
-        # An outcome only analysis requested after the fact reached is marked:
-        # the page shows it, notifications ignore it. Events without such
-        # decisions keep their payload byte for byte.
-        superseded = []
-        if (conn.execute("select 1 from scene_retrospective_decisions limit 1").fetchone()
-                and conn.execute("select 1 from scene_retrospective_decisions r join scene_observation_decisions d on d.id=r.decision_id "
-                                 "join scene_observations o on o.id=d.observation_id where o.event_id=? limit 1", (event_id,)).fetchone()):
-            for alert, entry in zip(alerts, rows):
-                live = conn.execute(
-                    "select 1 from scene_observation_decisions d join scene_observations o on o.id=d.observation_id "
-                    "where o.event_id=? and o.object_id=? and (d.source='explicit')=? "
-                    "and json_remove(d.payload_json,'$.label')=? "
-                    "and not exists(select 1 from scene_retrospective_decisions r where r.decision_id=d.id) limit 1",
-                    (entry["event_id"], entry["object_id"], int(entry["explicit"]), entry["outcome"]),
-                ).fetchone()
-                if live is None:
-                    alert["retrospective"] = True
-            # Explicit decisions supersede legacy ones for a subject. When only
-            # retrospective analysis supplied the explicit ones, the live legacy
-            # outcomes still decide notifications (the page does not show them).
-            superseded = [{**json.loads(o["payload_json"]), "object_id": o["object_id"], "observation_id": o["observation_id"]}
-                          for o in conn.execute(
-                "select o.object_id,d.payload_json,o.id observation_id,max(o.captured_epoch) "
-                "from scene_observation_decisions d join scene_observations o on o.id=d.observation_id "
-                "where o.event_id=? and d.source!='explicit' "
-                "and not exists(select 1 from scene_retrospective_decisions r where r.decision_id=d.id) "
-                "and exists(select 1 from scene_observation_decisions x join scene_observations xo on xo.id=x.observation_id "
-                "where xo.event_id=o.event_id and xo.object_id=o.object_id and x.source='explicit') "
-                "and not exists(select 1 from scene_observation_decisions x join scene_observations xo on xo.id=x.observation_id "
-                "where xo.event_id=o.event_id and xo.object_id=o.object_id and x.source='explicit' "
-                "and not exists(select 1 from scene_retrospective_decisions r where r.decision_id=x.id)) "
-                "group by o.object_id,json_remove(d.payload_json,'$.label') order by o.object_id,max(o.captured_epoch)",
-                (event_id,))]
-        alert_payload = {"event_id":event_id,"objects":alerts,"eligible":any(o["eligible"] for o in alerts)}
-        if superseded:
-            alert_payload["live_superseded_objects"] = superseded
-        alert_payload = _json(alert_payload)
+        alert_payload = _json({"event_id":event_id,"objects":alerts,"eligible":any(o["eligible"] for o in alerts)})
         old_alert = conn.execute("select payload_json from scene_alert_decisions where event_id=?",(event_id,)).fetchone()
         conn.execute("insert into scene_alert_decisions values(?,?) on conflict(event_id) do update set payload_json=excluded.payload_json",
                      (event_id,alert_payload))
@@ -947,7 +888,7 @@ class EventStoreSceneMixin:
         )
 
     @timed_scene_phase("scene_project_ms", "scene_project_sql_ms")
-    def _scene_project(self, conn, row, *, historical=False, notify=True, activity=True, force_revision=False, activity_epoch=None, target_episode_id=None, context_only=False, defer_alerts=False, objects=None, evidence_notify=True, retrospective=False):
+    def _scene_project(self, conn, row, *, historical=False, notify=True, activity=True, force_revision=False, activity_epoch=None, target_episode_id=None, context_only=False, defer_alerts=False, objects=None, evidence_notify=True):
         row = dict(row)
         at = _epoch(row["created_at"])
         event_id, camera_id = int(row["id"]), str(row["camera_id"])
@@ -976,7 +917,7 @@ class EventStoreSceneMixin:
                     conn.execute("insert into scene_incidents(id,start_epoch,end_epoch,historical,state) values(?,?,?,?,?)",
                                  (incident_id, at, at, int(historical), "complete" if historical else "active"))
                 coverage = {"state": "historical" if historical else "incomplete", "analyzed_through": None,
-                            "gaps": [], "reason": "legacy evidence only" if historical else "analysis pending"}
+                            "gaps": [], "reason": "legacy evidence only" if historical else "no detector evidence recorded"}
                 conn.execute("insert into scene_episodes(id,incident_id,camera_id,start_epoch,end_epoch,last_activity_epoch,coverage_json) "
                              "values(?,?,?,?,?,?,?)", (episode_id,incident_id,camera_id,at,at,at,_json(coverage)))
                 self._note_scene_camera(conn, camera_id)
@@ -1003,7 +944,7 @@ class EventStoreSceneMixin:
                 captured = at + float(item.get("offset_seconds",item.get("temporal_sample_offset_seconds",0)) or 0)
             earliest = min(earliest, captured)
             latest = max(latest, captured)
-            track = item.get("scene_track_key", item.get("track_id"))
+            track = item.get("scene_track_key")
             track_key = f"{event_id}:{track}" if track is not None else ""
             box = item.get("box")
             if isinstance(box,dict):
@@ -1024,8 +965,7 @@ class EventStoreSceneMixin:
                 if getattr(conn, "recording_verdicts", None) and self._recordings.retry(conn, "scene_id", observation_id):
                     changed = True
                 self._record_observation_zones(conn, observation_id, episode_id, item)
-                changed = self._scene_record_decision(conn, observation_id, item, legacy=index is not None,
-                                                      retrospective=retrospective) or changed
+                changed = self._scene_record_decision(conn, observation_id, item, legacy=index is not None) or changed
                 if track_key:
                     prior_track=conn.execute("select object_id from scene_track_aliases where episode_id=? and track_key=?",(episode_id,track_key)).fetchone()
                     if prior_track and prior_track[0]!=existing["object_id"]:
@@ -1067,7 +1007,6 @@ class EventStoreSceneMixin:
                                       (episode_id,captured-window-0.01,captured+window+0.01,captured,window)).fetchall()
                 matches = [o for o in nearby if json.loads(o["payload_json"]).get("label")==item["label"]
                            and abs(o["captured_epoch"]-captured)>0.01
-                           and o["captured_epoch"]>float(item.get("association_after_epoch",float("-inf")))
                            and _overlap(item,json.loads(o["payload_json"])) >= 0.65]
                 # Ambiguous association remains separate evidence.
                 if len({o["object_id"] for o in matches}) == 1:
@@ -1103,8 +1042,7 @@ class EventStoreSceneMixin:
                 self._recordings.record_issue(conn, "scene_id", observation_id, recording, reason)
             self._note_scene_zones(conn, item)
             self._record_observation_zones(conn, observation_id, episode_id, item)
-            self._scene_record_decision(conn, observation_id, item, legacy=index is not None,
-                                        retrospective=retrospective)
+            self._scene_record_decision(conn, observation_id, item, legacy=index is not None)
             changed = True
         for index, cover in presentation:
             supporting_id = cover_observations.get(index)
@@ -1118,8 +1056,7 @@ class EventStoreSceneMixin:
                 if len(matches)==1:
                     supporting_id=matches[0]["id"]
             if supporting_id is not None:
-                changed = self._scene_record_decision(conn, supporting_id, cover, legacy=True,
-                                                      retrospective=retrospective) or changed
+                changed = self._scene_record_decision(conn, supporting_id, cover, legacy=True) or changed
         # Historical observations may predate the decision table. Only explicit
         # policy annotations qualify; raw confidence/zone metadata is not policy.
         # Later observations record their own decision when inserted above.
@@ -1130,31 +1067,11 @@ class EventStoreSceneMixin:
         # once after its context projection, which recomputes them anyway.
         if not (defer_alerts and changed):
             changed = self._scene_refresh_alerts(conn, event_id) or changed
-        tracking = next((o.get("object_tracking") for o in objects if o.get("status")=="object_tracking"),None)
         coverage = json.loads(episode["coverage_json"])
-        if isinstance(tracking,dict):
-            coverage = {"state":"sampled" if tracking.get("state") in {"complete","completed"} else "incomplete",
-                        "analyzed_through":tracking.get("analyzed_through"), "gaps":list(tracking.get("coverage_gaps",[])),
-                        "reason":str(tracking.get("state") or "analysis pending")}
-            if isinstance(tracking.get("scene_analysis_job"),dict):
-                job=conn.execute("select state,last_error,coverage_gaps_json from scene_analysis_jobs where episode_id=?",(episode_id,)).fetchone()
-                if job:
-                    for gap in json.loads(job["coverage_gaps_json"]):
-                        if gap not in coverage["gaps"]:
-                            coverage["gaps"].append(gap)
-                if coverage["gaps"]:
-                    coverage["gaps"].sort(key=lambda gap:gap.get("start_epoch",0) if isinstance(gap,dict) else 0)
-                    coverage["state"]="incomplete"
-                if job and job["state"]!="complete":
-                    coverage["state"]="incomplete"
-                    coverage["reason"]=job["last_error"] or "recorded analysis queued"
-        elif candidates and not historical and not context_only:
-            # Recorded analysis that is queued or running keeps its reason: a
-            # later detection does not mean the episode was only ever sampled.
-            waiting=conn.execute("select 1 from scene_analysis_jobs where episode_id=? and state!='complete'",(episode_id,)).fetchone()
-            coverage.update(analyzed_through=_iso(latest))
-            if not waiting:
-                coverage["reason"]="sampled detector frames; continuous coverage not established"
+        if candidates and not historical and not context_only:
+            # Gaps stored by an earlier version keep an old episode incomplete.
+            coverage.update(state="incomplete" if coverage["gaps"] else "sampled", analyzed_through=_iso(latest),
+                            reason="sampled detector frames; continuous coverage not established")
         coverage_changed = _json(coverage) != episode["coverage_json"]
         conn.execute("update scene_episodes set start_epoch=min(start_epoch,?),end_epoch=max(end_epoch,?), "
                      "last_activity_epoch=max(last_activity_epoch,?),coverage_json=? where id=?",
@@ -1344,7 +1261,7 @@ class EventStoreSceneMixin:
             if not item.get("image"):
                 item["image"] = {"width":item.get("detection_frame_width"), "height":item.get("detection_frame_height"),
                                  "source":item.get("frame_source", "legacy"), "captured_at":item["captured_at"],
-                                 "analyzed_frame":item.get("frame_source") in {"recorded_main","live_discovery","live_fast_path","tracking"}}
+                                 "analyzed_frame":item.get("frame_source") in ANALYZED_FRAME_SOURCES}
             subject = grouped.setdefault(row["object_id"],{"id":row["object_id"],"observations":[],"label":row["label_override"] or item["label"],
                                                          "first_seen_at":item["captured_at"],"confidence":0.0,"certainty":"possible",
                                                          "association_corrected":bool(row["association_locked"]),"continuity_uncertain":False})
@@ -1375,7 +1292,7 @@ class EventStoreSceneMixin:
                 if subject["id"] in classified:
                     subject["classifications"] = classified[subject["id"]]
         object_classes = sorted({c["value"] for s in scene_objects for c in s.get("classifications", ())})
-        # Distinct supported tracks need not mean distinct physical people.
+        # Distinct supported subjects need not mean distinct physical people.
         # Nonconcurrent sightings with unresolved identity remain accessible,
         # without turning them into a confident count of unique subjects.
         observed_frames = {s["id"]:{(o["camera_id"],round(_epoch(o["captured_at"]),2)) for o in s["observations"]} for s in scene_objects}
@@ -1466,7 +1383,6 @@ class EventStoreSceneMixin:
                     snapshot_observation_id=cover["id"], snapshot_captured_at=_iso(cover["captured_epoch"]),
                     snapshot_url=f"/api/incidents/observations/{cover['id']}/snapshot",
                     objects=selected["objects"],
-                    object_tracking=None,
                 )
             main_images = [(row,item) for row,item in available if item.get("frame_source") == "recorded_main"]
             if main_images:
@@ -1487,10 +1403,6 @@ class EventStoreSceneMixin:
         for decision in payload.get("alert_decisions", []):
             decision["objects"] = [item for item in decision.get("objects", [])
                                    if item.get("observation_id") in visible_ids]
-            if "live_superseded_objects" in decision:
-                decision["live_superseded_objects"] = [
-                    item for item in decision["live_superseded_objects"]
-                    if item.get("observation_id") in visible_ids]
         if include_gallery:
             payload["evidence_images"] = self._scene_gallery_payload(conn, incident_id)
         return payload
@@ -2494,7 +2406,6 @@ class EventStoreSceneMixin:
                         conn.executemany("update scene_observations set object_id=? where id=?",[(cloned,o["id"]) for o in moved])
                         for moved_episode in {o["episode_id"] for o in moved}:
                             conn.execute("update scene_track_aliases set object_id=? where episode_id=? and object_id=?",(cloned,moved_episode,subject[0]))
-                        self._scene_remap_appearance(conn,[subject[0]])
                         original_episode=conn.execute("select episode_id from scene_observations where object_id=? limit 1",(subject[0],)).fetchone()[0]
                         conn.execute("update scene_objects set episode_id=?,association_locked=1 where id=?",(original_episode,subject[0]))
                     else:
@@ -2522,7 +2433,6 @@ class EventStoreSceneMixin:
                     for source in ids[1:]:
                         conn.execute("update scene_observations set object_id=? where object_id=?",(ids[0],source))
                         conn.execute("update scene_track_aliases set object_id=? where object_id=?",(ids[0],source))
-                    self._scene_remap_appearance(conn,ids)
                     conn.execute("update scene_objects set association_locked=1 where id=?",(ids[0],))
                 else:
                     ids=list(dict.fromkeys(correction.get("observation_ids",[])))
@@ -2543,7 +2453,6 @@ class EventStoreSceneMixin:
                         conn.execute("update scene_objects set association_locked=1 where id=?",(row["object_id"],))
                         conn.execute("update scene_observations set object_id=? where id=?",(new_object,observation_id))
                     self._scene_rebuild_corrected_aliases(conn,affected_objects)
-                    self._scene_remap_appearance(conn,affected_objects)
             else:
                 raise ValueError("unknown correction operation")
             self._scene_recalculate(conn,incident_id)

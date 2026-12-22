@@ -123,7 +123,6 @@ curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8088/api/cameras
 | GET, POST | `/api/incident-priority-rules` | List rules and configured camera zones, or create a rule (admin) |
 | PUT, DELETE | `/api/incident-priority-rules/{rule_id}` | Replace or delete a rule (admin) |
 | POST | `/api/incident-priority-rules/preview` | Preview a draft rule against recent incidents (admin) |
-| GET, POST | `/api/incidents/{incident_id}/analysis` | Analysis state; `POST ?start=true` starts analysis of a view that never had any (read) |
 | POST | `/api/incidents/{incident_id}/corrections` | Per-object correction with `expected_revision` (admin) |
 | GET | `/api/incidents/{incident_id}/title` | AI-worded title, when enabled |
 | GET | `/api/incidents/{incident_id}/title/saved` | Read the latest saved title and its evidence revision without calling the provider |
@@ -136,7 +135,7 @@ curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8088/api/cameras
 | GET | `/api/events`, `/api/events/{event_id}` | Raw events |
 | GET | `/api/events/{event_id}/snapshot.jpg`, `/thumbnail.jpg` | Evidence image; thumbnail (`object_focus`, `zoom`, `aspect_w`, `aspect_h`) |
 | GET | `/api/events/{event_id}/clip.mp4`, `/stream.m3u8` | Clip, and HLS around the event |
-| GET | `/api/events/{event_id}/related-incidents`, `/appearance-matches` | Nearby incidents; visual appearance matches |
+| GET | `/api/events/{event_id}/related-incidents` | Nearby incidents and expected camera routes (`sequence_seconds`, `limit`) |
 | POST | `/api/events/{event_id}/detect` | Re-run detection on the event (admin) |
 | GET | `/api/observations`, `/api/observations/{record_id}`, `/api/observations/{sample_id}/snapshot` | Observations reached from Incidents |
 
@@ -202,8 +201,6 @@ curl -s -X POST http://127.0.0.1:8088/api/exports -H 'Content-Type: application/
 | POST | `/api/semantic-search` | Search by description (`query`, `limit`). Optional comma-separated incident `priority` (e.g. `normal,high`) applies before the result limit (read) |
 | POST | `/api/semantic-search/visual` | Search by an event's object crop (`event_id`, `object_index`) (read) |
 | POST | `/api/semantic-search/visual-frame` | Search by a normalized crop of a recorded frame (`camera_id`, `epoch`, `source`, `x`, `y`, `width`, `height`) (read) |
-| GET | `/api/appearance-index/status` | Appearance index status |
-| POST | `/api/appearance-index/backfill` | Backfill appearance signatures (admin) |
 
 See [Smart Search model packages](semantic-search.md).
 
@@ -351,14 +348,14 @@ MQTT `events/object_class` carries `{"type": "object_class_update", "action":
 
 Recommendations apply only while **Allow confirmed changes** (`audit_ai.allow_apply_recommendations`) is on; SurvNG recomputes the values and rejects stale or edited proposals. The AI provider settings are `audit_ai.*`: `enabled`, `assistant_enabled`, `provider` (`openai`, `gemini`, `openai_compatible`), `api_key`, `base_url`, `model`, `assistant_reasoning_model`, `timeout_seconds` (default 45), `incident_titles_enabled` and `incident_reviews_enabled`. At most two assistant requests run at once.
 
-## Detection and tracking
+## Detection
 
 | Method | Path | Purpose |
 | --- | --- | --- |
 | GET | `/api/detector/status`, `/api/detector/models` | Detector status; available models |
 | POST | `/api/detector/frame` | Detect on a frame (admin) |
 | GET, POST, DELETE | `/api/detector/model-evaluation` | Model evaluation job (admin to start or cancel) |
-| GET | `/api/object-tracking/catalog`, `/api/motion/pipeline/catalog` | Tracking and motion pipeline catalogs |
+| GET | `/api/motion/pipeline/catalog` | Motion pipeline catalog |
 | GET | `/api/training/samples` | Incident samples for external labelling; see [Training samples API](training-api.md) |
 | GET | `/api/training/motion-audits/{audit_id}/main.jpg` | Main-stream frame for a motion audit |
 

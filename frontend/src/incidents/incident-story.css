@@ -177,16 +177,8 @@
 }
 .story-context p { margin: 0; color: var(--muted); font-size: var(--text-sm); line-height: 1.5; }
 .story-chips { display: flex; flex-wrap: wrap; gap: 6px; }
-.story-chips:focus { outline: none; }
 .story-chip { padding: 4px 8px; border-radius: 4px; font-size: var(--text-xs); background: var(--control-muted); color: var(--muted); }
-.story-chip.info { background: color-mix(in srgb, var(--story-info) 16%, var(--panel-solid)); color: var(--story-info-ink); }
 .story-chip.warn { background: color-mix(in srgb, var(--story-vehicle) 16%, var(--panel-solid)); color: var(--story-warn-ink); }
-.story-chip.action { display: inline-flex; align-items: center; gap: 8px; border: 1px solid color-mix(in srgb, currentColor 35%, transparent); cursor: pointer; font: inherit; font-size: var(--text-xs); min-height: 28px; }
-.story-chip.action:hover:not(:disabled), .story-chip.action:focus-visible { border-color: currentColor; }
-.story-chip.action:disabled { cursor: progress; opacity: .7; }
-.story-chip-action { font-weight: 700; text-decoration: underline; text-underline-offset: 2px; }
-.story-context .incident-analysis-status { margin: 0; padding: 0; border: 0; font-size: var(--text-xs); color: var(--muted); }
-.story-context .incident-analysis-status strong { font-weight: 600; }
 .story-path { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
 .story-step { display: flex; gap: 12px; align-items: center; }
 .story-step-number { flex: 0 0 28px; height: 28px; border-radius: 14px; background: var(--control-muted); color: var(--text); font-size: var(--text-xs); font-weight: 700; display: flex; align-items: center; justify-content: center; }

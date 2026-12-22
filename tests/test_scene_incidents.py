@@ -419,7 +419,6 @@ class SceneIncidentTest(unittest.TestCase):
         self.assertNotIn("image", incident["objects"][0])
         self.assertIsNot(incident["objects"][0]["box"],
                          incident["scene_objects"][0]["observations"][0]["box"])
-        self.assertIsNone(incident["object_tracking"])
         with self.store._connect() as conn:
             stored_path = conn.execute("select snapshot_path from events where id=?", (event["id"],)).fetchone()[0]
         self.assertEqual(stored_path, "snapshots/empty.webp")

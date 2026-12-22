@@ -34,18 +34,16 @@ def make_pipeline(tmp_path, *, objects=None):
         }], recording_path="main.mp4", frame_source="recorded_main",
         frame_captured_at_epoch=1002., frame_timestamp_exact=True, timings_ms={},
     ))
-    publish, tracking = Mock(), Mock()
+    publish = Mock()
     handler = MotionDecisionHandler(
         camera_id="gate", events=store, detection_provider=provider,
         snapshot_writer=lambda *_: "main.webp", object_serializer=json.dumps,
         refinement_cover_promoter=store.promote_refinement_cover, event_callback=publish,
     )
     service = MotionIncidentService(
-        camera_id="gate", decision_processor=handler, tracking_enabled=lambda: False,
-        has_trackable_objects=lambda _: False, start_tracking=tracking,
-        prewarm_tracking=Mock(), image_reader=Mock(), refinement_store=store,
+        camera_id="gate", decision_processor=handler, refinement_store=store,
     )
-    return store, event, service, provider, publish, tracking
+    return store, event, service, provider, publish
 
 
 def due(store):
@@ -53,8 +51,8 @@ def due(store):
         conn.execute("update event_cover_requirements set available_at_epoch=0")
 
 
-def test_cover_recovery_survives_restart_without_security_job_or_tracking(tmp_path):
-    store, event, service, provider, publish, tracking = make_pipeline(tmp_path)
+def test_cover_recovery_survives_restart_without_security_job(tmp_path):
+    store, event, service, provider, publish = make_pipeline(tmp_path)
     service.refinement_store = EventStore(tmp_path)
     due(store)
     assert service._run_cover_requirement()
@@ -63,14 +61,13 @@ def test_cover_recovery_survives_restart_without_security_job_or_tracking(tmp_pa
     assert updated["snapshot_path"] == "main.webp"
     assert updated["evidence_revision"] == 2
     assert len(store.recent()) == 1
-    tracking.assert_not_called()
     assert all(call.args[0] != "object" for call in publish.call_args_list)
     assert provider.call_args.args[1]["evidence_sampling"]["minimum_last_offset_seconds"] == 4
     assert store.evidence_attempts(event["id"])
 
 
 def test_cover_recovery_exhausts_with_reason_and_preserves_original(tmp_path):
-    store, event, service, provider, publish, tracking = make_pipeline(tmp_path, objects=[])
+    store, event, service, provider, publish = make_pipeline(tmp_path, objects=[])
     for _ in range(3):
         due(store)
         assert service._run_cover_requirement()
@@ -80,13 +77,12 @@ def test_cover_recovery_exhausts_with_reason_and_preserves_original(tmp_path):
     assert requirement["attempts"] == 3
     assert store.get(event["id"])["snapshot_path"] == "live.webp"
     assert not service._run_cover_requirement()
-    tracking.assert_not_called()
     assert len(store.evidence_attempts(event["id"])) == 3
 
 
 def test_delayed_refinement_cannot_overwrite_concurrent_cover(tmp_path):
     from survng.app.event_store.store import EventSnapshotChangedError
-    store, event, service, provider, publish, tracking = make_pipeline(tmp_path)
+    store, event, service, provider, publish = make_pipeline(tmp_path)
     original_result = provider.return_value
 
     def race(*args):
@@ -142,9 +138,8 @@ def test_security_admission_preempts_recovery_without_spending_attempt(tmp_path)
     import threading
     from survng.app.evidence_work import check_evidence_cancellation
     from survng.app.motion_incidents import _RefinementJob
-    from survng.app.motion_pipeline.decision_handler import MotionDecisionOutcome
 
-    store, event, service, provider, publish, _ = make_pipeline(tmp_path)
+    store, event, service, provider, publish = make_pipeline(tmp_path)
     due(store)
     deadline = store.cover_requirement(event['id'])['deadline_epoch']
     entered = threading.Event()
@@ -167,7 +162,7 @@ def test_security_admission_preempts_recovery_without_spending_attempt(tmp_path)
     worker.start()
     assert entered.wait(2)
     probe = _RefinementJob('motion', '', datetime.now(timezone.utc), {}, None,
-                           True, True, None, None, MotionDecisionOutcome(None, '', False))
+                           True, True, None, None)
     service._queue_refinement(probe)
     worker.join(2)
     assert not worker.is_alive() and not errors
@@ -208,10 +203,9 @@ def test_due_durable_security_work_preempts_without_an_in_memory_wakeup(tmp_path
 
 def test_completed_job_duplicate_does_not_preempt_cover_recovery(tmp_path):
     from survng.app.motion_incidents import _RefinementJob
-    from survng.app.motion_pipeline.decision_handler import MotionDecisionOutcome
     store, event, service, provider, *_ = make_pipeline(tmp_path)
     job = _RefinementJob('motion', '', datetime.now(timezone.utc), {}, event['id'],
-                         True, True, None, None, MotionDecisionOutcome(None, '', False))
+                         True, True, None, None)
     assert service._queue_refinement(job) == 'queued'
     claimed = store.claim_detection_job('gate', lease_owner='security')
     assert store.complete_detection_job(claimed['id'], event['id'], lease_owner='security')
@@ -229,7 +223,7 @@ def test_completed_job_duplicate_does_not_preempt_cover_recovery(tmp_path):
 
 
 def test_transient_cover_write_failure_retries_without_readmitting_incident(tmp_path):
-    store, event, service, provider, publish, tracking = make_pipeline(tmp_path)
+    store, event, service, provider, publish = make_pipeline(tmp_path)
     promoter = service.decision_processor.refinement_cover_promoter
     service.decision_processor.refinement_cover_promoter = Mock(side_effect=OSError("storage busy"))
     due(store)
@@ -244,7 +238,6 @@ def test_transient_cover_write_failure_retries_without_readmitting_incident(tmp_
     assert store.cover_requirement(event["id"])["state"] == "satisfied"
     assert len(store.recent()) == 1
     assert all(call.args[0] == "incident_update" for call in publish.call_args_list)
-    tracking.assert_not_called()
 
 
 def test_cover_recovery_does_not_extend_security_inference_freshness(tmp_path):

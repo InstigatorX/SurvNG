@@ -42,7 +42,7 @@ def test_title_route_loads_complementary_retained_frames_outside_provider_lock(t
                                                 else {"snapshot_path": "late.jpg"})),
     )
     trace = {"anchor_event_id": 2, "anchor_camera_id": "door", "matches": [
-        {"event_id": 42, "camera_id": "gate", "match_strength": "appearance_similarity", "appearance_similarity": .81,
+        {"event_id": 42, "camera_id": "gate", "match_strength": "possible_identity",
          "confidence": .81, "reasons": ["private face name"], "start_at": "private absolute time"},
     ]}
     monkeypatch.setattr(IncidentQueryService, "cross_camera_trace", lambda *args, **kwargs: trace)
@@ -51,7 +51,7 @@ def test_title_route_loads_complementary_retained_frames_outside_provider_lock(t
         assert not lock._is_owned()
         frames = load_images()
         candidate = {"camera": "Gate", "second": -3, "approximate_time": True, "relation": "cross_camera_candidate",
-                     "match_strength": "appearance_similarity", "similarity": .81,
+                     "match_strength": "possible_identity",
                      "match_scope": "related_incident", "frame_role": "representative_event_cover"}
         assert load_images.cross_camera_available
         assert load_images.cross_camera_context == [candidate]
@@ -146,7 +146,7 @@ def test_cross_camera_context_excludes_weak_same_camera_and_incident_members(tmp
     rows = {j: {"camera_id": "drive" if j == 2 else f"camera-{j}", "created_at": 100 + j,
                 "snapshot_path": f"{j}.jpg"} for j in range(1, 10)}
     trace = {"anchor_camera_id": "drive", "matches": [
-        {"event_id": j, "match_strength": "context_candidate" if j == 3 else "appearance_similarity", "confidence": 1/j}
+        {"event_id": j, "match_strength": "context_candidate" if j == 3 else "possible_identity", "confidence": 1/j}
         for j in rows
     ]}
     incident = {"event_ids": [1], "start_epoch": 100, "evidence_images": [

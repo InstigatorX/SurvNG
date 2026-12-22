@@ -105,7 +105,7 @@ def _new_priority_sightings(conn, episode_id, decision):
         "select 1 from scene_priority_observations where episode_id=? limit 1", (episode_id,),
     ).fetchone()
     if not initialized:
-        # A pre-upgrade episode may receive a tracking update containing its original
+        # A pre-upgrade episode may receive an update containing its original
         # observations. Mark that earlier activity as seen without applying today's rules.
         previous = conn.execute(
             "select d.evidence_json from scene_activity_admissions a "

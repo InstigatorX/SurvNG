@@ -39,7 +39,7 @@ To keep one camera's video for a different time, open **Admin → Cameras**, cho
 ## What cleanup never removes
 
 - The newest five minutes of every recording.
-- The one recording each incident links as its own. Other footage in which tracking saw objects expires like any recording.
+- The one recording each incident links as its own.
 - Incident clips, the People page's face pictures and SurvNG's databases.
 - Exports. They expire on their own schedule unless you protect them; see [Exports](exports.md).
 

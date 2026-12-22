@@ -538,14 +538,6 @@ def required_api_scope(method: str, path: str) -> ApiScope:
         return "read"
     if normalized_method == "POST" and path in _READ_ONLY_POST_PATHS:
         return "read"
-    # A deliberate viewer capability, NOT a read-only query: this endpoint
-    # admits only server-selected incident windows, with durable deduplication,
-    # expiring requests and a global one-job optional-work cap.
-    # ``start=true`` only gives a view that never had a job its first one,
-    # once; it cannot repeat or restart work that has run.
-    if (normalized_method == "POST"
-            and re.fullmatch(r"/api/incidents/[^/]+/analysis", path)):
-        return "read"
     # Reviewers can analyze only server-selected evidence. In-flight and cached
     # revisions are deduplicated and provider generation is globally bounded.
     if normalized_method == "POST" and re.fullmatch(r"/api/incidents/[^/]+/ai-review", path):

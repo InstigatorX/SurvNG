@@ -8,7 +8,7 @@ while ``to_payload`` provides the explicit serialization boundary.
 from __future__ import annotations
 
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Mapping
 
 
@@ -107,27 +107,3 @@ class ObjectDetected:
         if self.source:
             payload["source"] = self.source
         return payload
-
-
-@dataclass(frozen=True, slots=True)
-class TrackingCompleted:
-    event_id: int
-    camera_id: str
-    state: str
-    details: Mapping[str, Any] = field(default_factory=dict)
-
-    def __post_init__(self) -> None:
-        if int(self.event_id) <= 0:
-            raise ValueError("event_id must be positive")
-        object.__setattr__(self, "event_id", int(self.event_id))
-        object.__setattr__(self, "camera_id", _required_text(self.camera_id, "camera_id"))
-        object.__setattr__(self, "state", _required_text(self.state, "state"))
-        object.__setattr__(self, "details", deepcopy(dict(self.details)))
-
-    def to_payload(self) -> dict[str, Any]:
-        return {
-            **deepcopy(dict(self.details)),
-            "event_id": self.event_id,
-            "camera_id": self.camera_id,
-            "state": self.state,
-        }

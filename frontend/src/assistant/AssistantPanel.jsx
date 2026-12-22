@@ -54,15 +54,6 @@ export const assistantDetectorAssessments = {
   uncertain: "Not enough visual evidence",
 };
 
-export const assistantTrackingAssessments = {
-  consistent: "Followed the object normally",
-  late: "Started following it late",
-  lost: "Stopped following it too early",
-  duplicate: "Likely counted one object more than once",
-  unavailable: "No useful follow-up tracking was available",
-  uncertain: "Not enough evidence to judge tracking",
-};
-
 export const assistantSettingLabels = {
   analysis_preset: "Motion analysis style",
   sensitivity: "Motion sensitivity",
@@ -675,8 +666,8 @@ export function AssistantPanel({ pageContext, timeZone, showLauncherTip = true, 
                 {item.image_url ? <a className="assistant-evidence-image" href={appUrl(assistantEvidenceHref(item))} aria-label={`Open ${item.title || "incident"}`} title="Open incident"><img src={appUrl(item.image_url)} alt={item.title || "Incident evidence"} loading="lazy" /></a> : null}
                 {assistantEvidenceHref(item) ? <a href={appUrl(assistantEvidenceHref(item))}><span title={item.id}>Open in SurvNG</span><strong>{item.title}</strong><small>{item.summary}</small></a> : <div className="assistant-evidence-summary"><span>Evidence</span><strong>{item.title}</strong><small>{item.summary}</small></div>}
                 {item.details?.timeline ? <div className="assistant-timeline">
-                  {item.details.timeline.matches?.length ? item.details.timeline.matches.map((match) => <a className="assistant-timeline-link" href={appUrl(assistantIncidentHref(match.event_id))} key={match.event_id} title="Open incident"><span>{formatDateTime(match.start_at, timeZone)}</span><strong>{match.camera_id}</strong><small>{({ confirmed_identity: "Confirmed face", automatic_identity: "Automatic face match", possible_identity: "Possible face", appearance_similarity: `Visually similar ${match.appearance_similarity != null ? `${Math.round(Number(match.appearance_similarity) * 100)}%` : "appearance"}`, context_candidate: "Nearby matching class" })[match.match_strength] || "Possible connection"}</small></a>) : <small>No related incidents were found in this time window.</small>}
-                  <p>{item.details.timeline.limitations?.[3]}</p>
+                  {item.details.timeline.matches?.length ? item.details.timeline.matches.map((match) => <a className="assistant-timeline-link" href={appUrl(assistantIncidentHref(match.event_id))} key={match.event_id} title="Open incident"><span>{formatDateTime(match.start_at, timeZone)}</span><strong>{match.camera_id}</strong><small>{({ confirmed_identity: "Confirmed face", automatic_identity: "Automatic face match", possible_identity: "Possible face", context_candidate: "Nearby matching class" })[match.match_strength] || "Possible connection"}</small></a>) : <small>No related incidents were found in this time window.</small>}
+                  <p>{item.details.timeline.limitations?.[2]}</p>
                 </div> : null}
                 {item.details?.media_export ? <div className={`assistant-media-export ${item.details.media_export.status}`}>
                   <div><strong>{item.details.media_export.phase || item.details.media_export.status}</strong><span>{Math.round(Number(item.details.media_export.progress) || 0)}%</span></div>
@@ -691,7 +682,6 @@ export function AssistantPanel({ pageContext, timeZone, showLauncherTip = true, 
                   {item.details.advice.visible_subjects?.length ? <small>Visible in this image: {item.details.advice.visible_subjects.join(", ")}</small> : null}
                   <dl>
                     <div><dt>Object recognition</dt><dd>{assistantDetectorAssessments[item.details.advice.detector_assessment] || assistantDetectorAssessments.uncertain}</dd></div>
-                    <div><dt>Follow-up tracking</dt><dd>{assistantTrackingAssessments[item.details.advice.tracking_assessment] || assistantTrackingAssessments.uncertain}</dd></div>
                   </dl>
                   {item.details.proposals?.length ? <div className="assistant-proposals">
                     {item.details.proposals.map((proposal) => <div key={`${proposal.scope}-${proposal.setting}`}>

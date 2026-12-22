@@ -1,5 +1,5 @@
 import React from "react";
-import { Activity, ArrowRight, CircleAlert, CircleCheck, CircleDot, CircleHelp, Cpu, Gauge } from "lucide-react";
+import { ArrowRight, CircleAlert, CircleCheck, CircleDot, CircleHelp, Cpu, Gauge } from "lucide-react";
 import { useMotionEffectiveness } from "./useMotionEffectiveness.mjs";
 import {
   OCCUPANCY_TONES,
@@ -25,7 +25,6 @@ const TONE_ICONS = {
 const PILLAR_ICONS = {
   admission: CircleDot,
   engine: Cpu,
-  tracking: Activity,
   capacity: Gauge,
   waste: CircleAlert,
 };
@@ -128,7 +127,6 @@ export function DetectionOccupancyCard({
 
   const byCamera = effectiveness?.by_camera || {};
   const slotCount = Number(config?.motion_qualification?.max_concurrent_analysis ?? 2);
-  const trackingEnabled = config?.detector?.tracking?.enabled !== false;
   const detectorHealth = resolveDetectorHealth({ config, telemetry });
   const { configured: configuredWorkerCount, running: runningWorkerCount } = detectorHealth;
   const workerCount = runningWorkerCount || configuredWorkerCount;
@@ -147,7 +145,6 @@ export function DetectionOccupancyCard({
       ? cameraEffectiveness(byCamera, selected.id, cameraMode(config, selectedConfigCamera))
       : siteEffectiveness(byCamera, configCameras),
     slotCount,
-    trackingEnabled,
     workerCount,
     configuredWorkerCount,
     runningWorkerCount,
@@ -172,7 +169,6 @@ export function DetectionOccupancyCard({
       coverage: coverageFromCameraMotion(camera),
       effectiveness: cameraEffectiveness(byCamera, camera.id, cameraMode(config, configCamera)),
       slotCount,
-      trackingEnabled,
       workerCount,
       configuredWorkerCount,
       runningWorkerCount,

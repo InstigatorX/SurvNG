@@ -89,7 +89,7 @@ def _ffmpeg_sampled_video_frames(
         ffmpeg_path,
     )
     if source_width <= 0 or source_height <= 0:
-        raise RuntimeError("comparison video dimensions are unavailable")
+        raise RuntimeError("recorded video dimensions are unavailable")
     output_width = max(2, min(source_width, max(64, int(maximum_width))))
     output_height = max(2, int(round(source_height * output_width / source_width)))
     output_width -= output_width % 2
@@ -322,14 +322,14 @@ def _run_sampled_decoder(
             if not payload:
                 break
             if len(payload) != frame_bytes:
-                raise RuntimeError("comparison decoder returned a partial frame")
+                raise RuntimeError("recorded video decoder returned a partial frame")
             frame = np.frombuffer(payload, dtype=np.uint8).reshape((output_height, output_width, 3)).copy()
             try:
                 timestamp = timestamps.queue.get(timeout=5.0)
             except queue.Empty as exc:
-                raise RuntimeError("comparison decoder frame timestamp timed out") from exc
+                raise RuntimeError("recorded video decoder frame timestamp timed out") from exc
             if timestamp is None:
-                raise RuntimeError("comparison decoder frame timestamp is unavailable")
+                raise RuntimeError("recorded video decoder frame timestamp is unavailable")
             pts, pts_seconds, exact = timestamp
             captured_at = start_epoch + pts_seconds - offset
             yield DecodedVideoFrame(
@@ -354,14 +354,11 @@ def _run_sampled_decoder(
                 timestamps.inexact,
             )
         warn_decoder_errors(
-            "tracking", path, plan.backend, result.stderr,
+            "best-cover", path, plan.backend, result.stderr,
             interleaved_lines=timestamps.torn,
         )
         if not result.ok:
-            raise RuntimeError(f"comparison video decoder failed ({result.describe()})")
-        if b"Error during demuxing" in result.stderr:
-            # FFmpeg exits with 0 when a read fails partway through the file.
-            raise RuntimeError("comparison video decoder could not read the whole file")
+            raise RuntimeError(f"recorded video decoder failed ({result.describe()})")
     finally:
         decoder.close()
 
@@ -404,7 +401,7 @@ def _ffprobe_video_metadata(
                 return width, height, time_base_num, max(1, time_base_den), start
     except (json.JSONDecodeError, OSError, TypeError, ValueError, subprocess.TimeoutExpired):
         pass
-    raise RuntimeError("comparison video dimensions are unavailable")
+    raise RuntimeError("recorded video dimensions are unavailable")
 
 
 def video_frame_at_reference(
@@ -436,9 +433,9 @@ def video_frame_at_reference(
         transport="raw",
     )
     result = run_decoder(command, backend=plan.backend, timeout=10.0)
-    warn_decoder_errors("tracking-exact-frame", reference.source_path, plan.backend, result.stderr)
+    warn_decoder_errors("best-cover-exact-frame", reference.source_path, plan.backend, result.stderr)
     if not result.ok:
-        warn_decoder_failure("tracking-exact-frame", reference.source_path, result)
+        warn_decoder_failure("best-cover-exact-frame", reference.source_path, result)
         return None
     expected_bytes = output_width * output_height * 3
     if len(result.output or b"") != expected_bytes:

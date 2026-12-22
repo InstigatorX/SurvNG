@@ -155,33 +155,6 @@ class RecordedVideoFramesTest(unittest.TestCase):
         self.assertIn("scale_vaapi=w=8:h=4:format=nv12", hardware[hardware.index("-vf") + 1])
         self.assertNotIn("-hwaccel", software)
 
-    def test_read_error_partway_through_a_file_is_a_failed_decode(self) -> None:
-        # FFmpeg reports this read error on stderr and still exits with 0.
-        for stderr, failed in (
-            (b"[in#0/mov,mp4 @ 0x1] Error during demuxing: Input/output error\n", True),
-            (b"[h264 @ 0x1] error while decoding MB 1 1\n", False),
-        ):
-            process = SimpleNamespace(
-                stdout=BytesIO(b""), stderr=BytesIO(stderr), wait=Mock(return_value=0),
-                poll=Mock(return_value=0), terminate=Mock(), kill=Mock(),
-            )
-            probe = b'{"streams":[{"width":8,"height":4,"time_base":"1/90000"}]}'
-            with (
-                self.subTest(stderr=stderr),
-                patch("survng.app.recorded_video_frames.subprocess.run",
-                      return_value=SimpleNamespace(returncode=0, stdout=probe)),
-                patch("survng.app.recorded_decoder.subprocess.Popen", return_value=process),
-            ):
-                samples = sampled_video_frames(
-                    Path("segment.mp4"), start_epoch=50.0, sample_fps=2.0, duration_seconds=1.0,
-                    ffmpeg_path="ffmpeg", maximum_width=4,
-                )
-                if failed:
-                    with self.assertRaisesRegex(RuntimeError, "could not read the whole file"):
-                        list(samples)
-                else:
-                    self.assertEqual(list(samples), [])
-
     def test_ffmpeg_sampler_seeks_to_a_keyframe_on_the_source_timeline(self) -> None:
         def sampled_command(probe_stdout):
             process = SimpleNamespace(

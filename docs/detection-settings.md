@@ -5,7 +5,7 @@ This page lists the settings under **Admin → Detection** and the zone rules th
 | Detection tab | Reference |
 | --- | --- |
 | **Object Detection** | This page; model loading in [Automatic detector model settings](detector-model-settings.md) |
-| **Tracking & ReID** | [Object tracking](tracking.md) |
+| **Camera Routes** | [Camera routes](#camera-routes) below |
 | **Depth Estimation** | [Depth estimation](#depth-estimation) below |
 | **Smart Search** | [Smart Search](semantic-search.md), including [Fast search days](semantic-search.md#search-speed-and-memory) |
 | **Motion Validation** | [Motion triggers and validation](adaptive-motion.md) |
@@ -19,7 +19,7 @@ This page lists the settings under **Admin → Detection** and the zone rules th
 | **Detector enabled** | `enabled` | `false` | Run object detection |
 | **Backend** | `backend` | `openvino` | `openvino` (OpenVINO / ONNX) or `coreml` (Mac) |
 | **OpenVINO Device** | `device` | `CPU` | OpenVINO device for the object model |
-| **Parallel detectors** | `object_worker_count` | `2` | Independent object-detector workers (1–4; 1 only while tracking is off). Tracking keeps at least 2 so a live incident check is not queued behind tracking work. |
+| **Parallel detectors** | `object_worker_count` | `2` | Independent object-detector workers (1–4) |
 | **Recorded decode processes** | `recorded_decode_max_processes` | `2` | Decoders for recorded-frame refinement |
 | **Incident confidence** | `confidence_threshold` | `0.45` | Confidence a single detection must reach |
 | **Candidate confidence** | `event_candidate_confidence_threshold` | `0.25` | Weaker detections kept only as temporal evidence; they need at least three consistent frames |
@@ -28,6 +28,9 @@ This page lists the settings under **Admin → Detection** and the zone rules th
 | **Refinement retry budget** | `event_refinement_retry_seconds` | `24` | Seconds spent waiting for finalized recordings |
 | **Incident eligibility** | `require_incident_zone` | `true` | Site default; see [Zone rules](#zone-rules) |
 | **Per-object confirmation and confidence** | `event_class_confirmation_frames`, `event_class_confidence_thresholds` | empty | Per-label overrides of the two values above |
+| **Pick the best cover after activity ends** | `best_cover_pass_enabled` | `false` | After the activity window closes, sample it at a low rate and replace the cover only with a clearly better main-recording view. No new alert is sent. |
+| **Best cover frames** | `best_cover_max_frames` | `12` | Most frames checked per incident window |
+| | `scene_confirmation_confidence_threshold` | `0.45` | Confidence a stored observation needs to count as a confirmed object rather than an uncertain one |
 
 Changes to confidence, confirmation, refinement and the site's incident eligibility apply without restarting cameras or detectors. Model, backend, device and worker changes rebuild the detector workers. A camera's own **Incident eligibility** is part of the camera definition, so changing it reloads the cameras. See [Configuration application](configuration-application.md).
 
@@ -52,7 +55,7 @@ Eligibility for each detected object:
 - An object in an **Ignore** zone whose classes match is never eligible.
 - With **Zones** (`require_incident_zone: true`) and at least one **Incident** zone on the camera, only objects inside a matching Incident zone are eligible, at the zone's confidence if set.
 - With **Zones + Full Frame** (`false`), objects anywhere are eligible at the label's confidence, and an Incident zone can also admit objects at its own lower confidence.
-- An Incident zone that lists classes decides what counts inside it in both modes: a car in a person-only zone is not eligible there. This holds wherever eligibility is used, so in **Zones + Full Frame** mode such a car no longer alerts, triggers HomeKit, starts tracking or counts for temporal rescue, and a box with unknown alignment is not admitted blind.
+- An Incident zone that lists classes decides what counts inside it in both modes: a car in a person-only zone is not eligible there. This holds wherever eligibility is used, so in **Zones + Full Frame** mode such a car no longer alerts, triggers HomeKit or counts for temporal rescue, and a box with unknown alignment is not admitted blind.
 - A camera's **Incident eligibility** (`cameras[].require_incident_zone`) overrides the site value; `null` inherits.
 
 Zone changes are saved through `PUT /api/config/cameras/{id}/zones` and apply without restarting the camera.
@@ -99,7 +102,7 @@ While the effective **Parked and fixed objects** value is `off`, the other three
 
 **Stationary object policy** controls EMA's rejection of confined shimmer and slow persistent motion before detection (Strong can also reject unusually slow or distant travel), and sets how long a subject must be known before it is scene context.
 
-**Parked and fixed objects** runs after recorded object detection and again on confirmation and tracking frames. It separates an object that moved, appeared or entered a zone from one repeatedly seen at the same place across incidents.
+**Parked and fixed objects** runs after recorded object detection and again on confirmation frames. It separates an object that moved, appeared or entered a zone from one repeatedly seen at the same place across incidents.
 
 - A subject becomes scene context only after it has been seen still at the same place in earlier incidents and has been known there for 3 minutes (Strong), 5 minutes (Standard) or 10 minutes (Light), measured at each event's own time. Until then it is admitted like any new subject, so a newly parked vehicle raises on every trigger for that long.
 - The memory is durable per camera and survives restarts. A subject not seen for two hours is forgotten.
@@ -114,6 +117,12 @@ While the effective **Parked and fixed objects** value is `off`, the other three
 Stored evidence records `scene_context_memory_known_seconds`, `scene_context_min_known_seconds` and `scene_context_occlusion_match`.
 
 Fixed zones remain independent: a zone with **Objects** set to **Ignore** affects only its matching classes, while **Motion** set to **Ignore** removes all visual motion in the polygon, because EMA has no class information.
+
+## Camera routes
+
+**Camera Routes** (`camera_transition_routes`) describe physically plausible movement between cameras: `from_camera`, `to_camera`, `min_seconds` (0) and `max_seconds` (30), `bidirectional`, `enabled` and `name`. Direction follows event time. Routes strengthen the ordering of related-incident and investigation candidates but never establish identity by themselves. A confirmed object on a route also opens a short visual-backup window on the next camera; see [Motion triggers and validation](adaptive-motion.md#camera-ema-backup).
+
+**Nearby-camera window** (`related_sequence_window_seconds`, default `30`) is how many seconds either side of an incident are searched for activity on other cameras.
 
 ## Depth estimation
 

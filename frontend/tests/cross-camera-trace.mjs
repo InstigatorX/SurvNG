@@ -18,8 +18,8 @@ assert.equal(
   "Confirmed face",
 );
 assert.equal(
-  crossCameraMatchLabel({ match_strength: "appearance_similarity", appearance_similarity: 0.91 }),
-  "Visually similar 91%",
+  crossCameraMatchLabel({ match_strength: "context_candidate" }),
+  "Nearby matching class",
 );
 assert.equal(
   crossCameraMatchCameraLabel({ camera_id: "gate" }, new Map([["gate", "Front Gate"]])),

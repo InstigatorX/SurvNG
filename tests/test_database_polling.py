@@ -74,29 +74,6 @@ def test_idle_claims_never_open_writer_connections(tmp_path):
             assert store.claim_detection_job("gate", lease_owner="worker") is None
             assert store.claim_scene_candidate("gate", lease_owner="worker") is None
             assert store.claim_cover_requirement("gate", lease_owner="worker") is None
-            assert store.claim_scene_tracking("gate", "worker") is None
-
-
-def test_reused_scene_probe_observes_arrivals_retry_time_and_expired_leases(tmp_path):
-    store = EventStore(tmp_path)
-    event = store.add_event(
-        camera_id="gate", kind="motion",
-        created_at=datetime.fromtimestamp(1000, timezone.utc).isoformat(),
-        objects_json='[{"label":"person","confidence":0.9,"box":{"x1":10,"y1":10,"x2":30,"y2":70},"detection_frame_width":100,"detection_frame_height":100}]',
-    )
-    with database_polling_session(), patch("survng.app.event_store.scene_tracking.time.time", return_value=2000):
-        assert store.claim_scene_tracking("gate", "worker") is None
-        queued = store.enqueue_scene_tracking(event["id"], 1000, 1010)
-        assert queued is not None
-        with store._connect() as conn:
-            conn.execute("update scene_analysis_jobs set retry_at=2001")
-        assert store.claim_scene_tracking("gate", "worker") is None
-        with patch("survng.app.event_store.scene_tracking.time.time", return_value=2002):
-            claimed = store.claim_scene_tracking("gate", "worker")
-            assert claimed["episode_id"] == queued["episode_id"]
-            assert store.claim_scene_tracking("gate", "competitor") is None
-        with patch("survng.app.event_store.scene_tracking.time.time", return_value=2100):
-            assert store.claim_scene_tracking("gate", "recovery")["lease_owner"] == "recovery"
 
 
 def test_reused_detection_probe_observes_enqueue(tmp_path):
@@ -157,70 +134,3 @@ def test_camera_work_deadline_covers_candidate_and_cover_predicates(tmp_path):
             (now - 1, event["id"]),
         )
     assert store.next_camera_work_delay_seconds("cover") == 0.0
-
-
-def test_scene_deadline_respects_camera_and_global_demand_leases(tmp_path):
-    store = EventStore(tmp_path)
-    now = time.time()
-
-    def scene(camera, epoch):
-        event = store.add_event(
-            camera_id=camera, kind="motion",
-            created_at=datetime.fromtimestamp(epoch, timezone.utc).isoformat(),
-            objects_json="[]",
-        )
-        return store.enqueue_scene_tracking(event["id"], epoch, epoch + 1)
-
-    first = scene("gate", now)
-    second = scene("gate", now + 1000)
-    other = scene("other", now + 2000)
-    with store._connect() as conn:
-        conn.execute(
-            "update scene_analysis_jobs set state='running',lease_expires=? "
-            "where episode_id=?",
-            (now + 2, first["episode_id"]),
-        )
-        conn.execute(
-            "update scene_analysis_jobs set retry_at=0 where episode_id=?",
-            (second["episode_id"],),
-        )
-    delay = store.next_scene_analysis_delay_seconds("gate")
-    assert delay is not None and 1.5 <= delay <= 2.0
-
-    with store._connect() as conn:
-        conn.execute(
-            "update scene_analysis_jobs set state='complete' where episode_id=?",
-            (first["episode_id"],),
-        )
-        conn.execute(
-            "update scene_analysis_jobs set admission='demand',requested_until=?,"
-            "request_end_epoch=end_epoch where episode_id=?",
-            (now + 30, second["episode_id"]),
-        )
-        conn.execute(
-            "update scene_analysis_jobs set state='running',admission='demand',"
-            "requested_until=?,request_end_epoch=end_epoch,lease_expires=? "
-            "where episode_id=?",
-            (now + 30, now + 1.5, other["episode_id"]),
-        )
-    delay = store.next_scene_analysis_delay_seconds("gate")
-    assert delay is not None and 1.0 <= delay <= 1.5
-
-
-def test_future_scene_retry_has_its_own_deadline(tmp_path):
-    store = EventStore(tmp_path)
-    now = time.time()
-    event = store.add_event(
-        camera_id="gate", kind="motion",
-        created_at=datetime.fromtimestamp(now, timezone.utc).isoformat(),
-        objects_json="[]",
-    )
-    job = store.enqueue_scene_tracking(event["id"], now, now + 1)
-    with store._connect() as conn:
-        conn.execute(
-            "update scene_analysis_jobs set retry_at=? where episode_id=?",
-            (now + 0.5, job["episode_id"]),
-        )
-    assert store.next_camera_work_delay_seconds("gate") is None
-    delay = store.next_scene_analysis_delay_seconds("gate")
-    assert delay is not None and 0.0 < delay <= 0.5

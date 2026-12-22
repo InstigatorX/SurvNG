@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 from fastapi import HTTPException
 
-from survng.app.appearance_routes import AppearanceRouteDependencies, create_appearance_router
+from survng.app.event_image_routes import EventImageRouteDependencies, create_event_image_router
 from survng.app.image_cache import LocalImageCache
 from survng.app.incident_payload import canonical_incident_payload
 from survng.app.incident_presenter import (
@@ -55,7 +55,7 @@ def _routes(tmp_path):
         storage_dir=tmp_path, events=SimpleNamespace(get=lambda _: dict(event)),
         image_cache=LocalImageCache(tmp_path / "cache"),
     )
-    routes = create_appearance_router(AppearanceRouteDependencies(
+    routes = create_event_image_router(EventImageRouteDependencies(
         get_manager=lambda: manager, manager_lock=threading.RLock(),
     )).handlers
     return routes, event
@@ -155,7 +155,7 @@ def _camera_like(width, height):
 
 
 def test_plain_thumbnails_decode_large_jpegs_at_reduced_size(tmp_path):
-    from survng.app import appearance_routes as routes_module
+    from survng.app import event_image_routes as routes_module
     path = tmp_path / "frame.jpg"
     assert cv2.imwrite(str(path), _camera_like(3840, 2160), [cv2.IMWRITE_JPEG_QUALITY, 90])
     assert routes_module._jpeg_dimensions(path) == (3840, 2160)
@@ -180,7 +180,7 @@ def test_plain_thumbnails_decode_large_jpegs_at_reduced_size(tmp_path):
 
 
 def test_small_and_non_jpeg_snapshots_decode_normally(tmp_path):
-    from survng.app import appearance_routes as routes_module
+    from survng.app import event_image_routes as routes_module
     small = tmp_path / "small.jpg"
     assert cv2.imwrite(str(small), _camera_like(640, 360))
     assert routes_module._read_frame_for_width(small, 320).shape[:2] == (360, 640)

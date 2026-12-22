@@ -46,7 +46,7 @@ You can also start from a picture instead of words:
 - On an incident's page, choose **Find similar** on an object.
 - In [Timeline](timeline.md#find-similar), pause, choose **Find similar** and drag a box around the subject.
 
-When you start from a person or vehicle on an incident's page, results marked **Appearance** are probably the same person or vehicle, seen at around the same time. Results marked **Visual** only look alike.
+Results look alike; they are not proof of the same person or vehicle.
 
 ## Tips
 

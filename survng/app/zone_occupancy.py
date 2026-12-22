@@ -1,14 +1,12 @@
 """Live zone occupancy for the native Home Assistant sensor.
 
-A confirmed track supplies the fast updates. A completed scene look supplies a
-parked vehicle, including one that is stationary scene context. A failed look
-does not change occupancy. Ending a tracking session does not clear a zone
-that this merged view still shows.
+A completed scene look replaces the camera's occupied zones, including those of
+a parked vehicle that is stationary scene context. A failed look does not
+change occupancy.
 """
 
 from __future__ import annotations
 
-import threading
 from typing import Any
 
 from .config import CameraConfig, DetectionZone
@@ -77,13 +75,6 @@ def zone_entries(
     return {name: frozenset(labels) for name, labels in occupied.items()}
 
 
-def _signature(entries: dict[str, frozenset[str]]) -> tuple[tuple[str, tuple[str, ...]], ...]:
-    return tuple(sorted(
-        (zone, tuple(sorted(labels)))
-        for zone, labels in entries.items()
-    ))
-
-
 # A discovery frame is often still "pending": the scene was sampled, and an
 # incident has not been decided. "unsupported" means the look finished and
 # found no activity, so it must not replace occupancy. "incomplete" never saw
@@ -98,119 +89,20 @@ def scene_look_publishes(verdict: str | None, *, detection_completed: bool) -> b
     return str(verdict or "") in OCCUPANCY_LOOK_VERDICTS
 
 
-class _CameraOccupancy:
-    def __init__(self) -> None:
-        self.session_open = False
-        self.look: dict[str, frozenset[str]] | None = None
-        self.track_current: dict[str, frozenset[str]] = {}
-        self.lifetime: dict[str, frozenset[str]] = {}
-        self.sticky: dict[str, frozenset[str]] = {}
-        self.departed: set[str] = set()
-        self.published: tuple[tuple[str, tuple[str, ...]], ...] | None = None
-
-
-class ZoneOccupancyBook:
-    """Merge track and scene-look occupancy for one process."""
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._cameras: dict[str, _CameraOccupancy] = {}
-
-    def observe(
-        self,
-        camera: CameraConfig,
-        payload: dict[str, Any],
-        *,
-        fail_safe_seconds: float,
-    ) -> dict[str, Any] | None:
-        camera_id = str(payload.get("camera_id") or "")
-        if not camera_id:
-            return None
-        source = str(payload.get("source") or "")
-        with self._lock:
-            state = self._cameras.setdefault(camera_id, _CameraOccupancy())
-            if source == "scene":
-                self._apply_look(state, camera, payload)
-                force = True
-            elif source == "track":
-                self._apply_tracks(state, camera, payload)
-                force = False
-            else:
-                return None
-            occupied = self._compose(state)
-            signature = _signature(occupied)
-            if not force and signature == state.published:
-                return None
-            state.published = signature
-        return {
-            "camera_id": camera_id,
-            "timestamp": payload.get("timestamp"),
-            "fail_safe_seconds": fail_safe_seconds,
-            "zones": [
-                {"zone": zone, "classes": list(labels)}
-                for zone, labels in signature
-            ],
-        }
-
-    def _apply_tracks(
-        self,
-        state: _CameraOccupancy,
-        camera: CameraConfig,
-        payload: dict[str, Any],
-    ) -> None:
-        tracks = [item for item in payload.get("tracks") or [] if isinstance(item, dict)]
-        current = zone_entries(camera.zones, [
-            {"label": item.get("label"), "zones": item.get("current_zones") or []}
-            for item in tracks
-        ])
-        lifetime = zone_entries(camera.zones, [
-            {"label": item.get("label"), "zones": item.get("zones") or []}
-            for item in tracks
-        ])
-        moved = set(lifetime) - set(current)
-        state.lifetime = lifetime
-        state.departed = (state.departed | moved) - set(current)
-        disappeared = set(state.track_current) - set(current) - state.departed
-        for zone in disappeared:
-            state.sticky.setdefault(zone, state.track_current[zone])
-        for zone in list(state.sticky):
-            if zone in state.departed or zone in current:
-                state.sticky.pop(zone, None)
-        state.track_current = current
-        state.session_open = bool(payload.get("active"))
-
-    def _apply_look(
-        self,
-        state: _CameraOccupancy,
-        camera: CameraConfig,
-        payload: dict[str, Any],
-    ) -> None:
-        seen = zone_entries(camera.zones, list(payload.get("objects") or []))
-        state.look = seen
-        if state.session_open:
-            # This session's live departure still wins. A departure remembered
-            # from an earlier session does not hide a vehicle this look sees.
-            state.departed = set(state.lifetime) - set(state.track_current)
-            state.sticky = {
-                zone: labels
-                for zone, labels in state.sticky.items()
-                if zone in seen or zone in state.track_current
-            }
-            return
-        # A completed look replaces the held track. The vehicle is still
-        # occupied only when this frame still sees it.
-        state.track_current = {}
-        state.sticky = {}
-        state.departed = set()
-        state.lifetime = {}
-
-    def _compose(self, state: _CameraOccupancy) -> dict[str, frozenset[str]]:
-        occupied: dict[str, frozenset[str]] = {}
-        if state.look:
-            occupied.update(state.look)
-        occupied.update(state.sticky)
-        occupied.update(state.track_current)
-        for zone in state.departed:
-            if zone not in state.track_current:
-                occupied.pop(zone, None)
-        return occupied
+def zone_occupancy_snapshot(
+    camera: CameraConfig,
+    payload: dict[str, Any],
+    *,
+    fail_safe_seconds: float,
+) -> dict[str, Any]:
+    """The occupied zones one completed scene look shows."""
+    occupied = zone_entries(camera.zones, list(payload.get("objects") or []))
+    return {
+        "camera_id": camera.id,
+        "timestamp": payload.get("timestamp"),
+        "fail_safe_seconds": fail_safe_seconds,
+        "zones": [
+            {"zone": zone, "classes": sorted(labels)}
+            for zone, labels in sorted(occupied.items())
+        ],
+    }

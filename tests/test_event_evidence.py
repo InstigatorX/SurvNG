@@ -285,15 +285,6 @@ def test_requirement_state_is_exposed_without_private_payload(tmp_path):
     assert store.pending_evidence_updates()[-1]["kind"] == "cover_requirement_updated"
 
 
-def test_tracking_progress_does_not_churn_visual_revision(tmp_path):
-    store = EventStore(tmp_path)
-    event = add(store)
-    for observation_count in range(20):
-        store.update_object_tracking(event["id"], {"state": "active", "observations": observation_count})
-    assert store.get(event["id"])["evidence_revision"] == 1
-    assert [row["kind"] for row in store.pending_evidence_updates()] == ["evidence_updated", "cover_required"]
-
-
 def test_accepted_refinement_cannot_downgrade_an_already_improved_cover(tmp_path):
     store = EventStore(tmp_path)
     event = add(store)

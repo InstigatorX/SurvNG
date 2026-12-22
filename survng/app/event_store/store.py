@@ -29,10 +29,8 @@ from ..recording_ownership import recording_locks
 from ..retention_metrics import RetentionSample, RetentionTiming
 from .recording_links import RecordingLinks
 from ..volume_identity import VolumeGate, VolumeIdentityStore, identity_db_path
-from ..object_motion import tracking_motion_promotions
 from ..schema_bootstrap import schema_bootstrap
-from ..schema_migrations import MEDIA_FAILURE_TABLE, migrate_schema
-from ..stationary_policy import policy_person_suppression
+from ..schema_migrations import MEDIA_FAILURE_TABLE, RETIRED_SCENE_ANALYSIS_TABLE, migrate_schema
 from ..perf_samples import SlowSiteTable, TimedLock
 from .best_cover import EventStoreBestCoverMixin
 from .calibration import EventStoreCalibrationMixin
@@ -47,7 +45,6 @@ from .scene_admission import EventStoreSceneAdmissionMixin
 from .scene_review import EventStoreSceneReviewMixin
 from .object_classes import EventStoreObjectClassMixin
 from .priority_rules import EventStorePriorityRuleMixin
-from .scene_tracking import EventStoreSceneTrackingMixin
 from .scene_context import EventStoreSceneContextMixin
 from .incident_reviews import EventStoreIncidentReviewMixin
 
@@ -261,8 +258,8 @@ def _merge_snapshot_pages(
 
 # Normal references can be probed by exact absolute or storage-relative path.
 # Keep a sparse index of legacy spellings that require lexical normalization.
-# Only an incident's own segment outlives its age limit. Tracking stores a
-# sighting for every object in view, so protecting those segments too kept
+# Only an incident's own segment outlives its age limit. Sightings are
+# stored for every object in view, so protecting their segments too kept
 # nearly all footage forever. They expire like any other recording.
 _RECORDING_TABLES = ("events",)
 _RECORDING_PROBE_PAGE = 500
@@ -286,43 +283,6 @@ _RECORDING_PAGE_MATCHES = (
     + ",".join(f"({i},?)" for i in range(_RECORDING_PROBE_PAGE))
     + f") SELECT json_group_array(i) FROM probe WHERE {_RECORDING_MATCH}"
 )
-
-
-# What a run that never got a tracking slot can report about an event.
-_CAPACITY_SKIP_FIELDS = (
-    "state", "capacity_wait_seconds", "capacity_wait_limit_seconds", "coverage_incomplete",
-    "coverage_interruption", "scene_analysis_job", "establishment_zone_policy",
-)
-
-
-# What the next run needs to continue the saved tracks.
-_RESUMED_FIELDS = ("tracks", "scene_track_resume", "analyzed_from", "coverage_gaps")
-
-
-def _keep_saved_tracks(objects: list[Any], tracking: dict[str, Any]) -> dict[str, Any]:
-    """A capacity skip or a failed run must not replace earlier results."""
-    state = tracking.get("state")
-    if state not in {"skipped_capacity", "failed"}:
-        return tracking
-    saved = next((
-        item["object_tracking"] for item in objects
-        if isinstance(item, dict) and item.get("status") == "object_tracking"
-        and isinstance(item.get("object_tracking"), dict)
-    ), {})
-    if not saved.get("tracks") and not saved.get("scene_track_resume"):
-        return tracking
-    if state == "failed":
-        # Tracks the failed run still reports are newer than the saved ones.
-        return {**tracking, **{
-            key: saved[key] for key in _RESUMED_FIELDS if key in saved and not tracking.get(key)
-        }}
-    return {
-        # The previous batch of sightings already has its own rows, and how the
-        # earlier run ended does not describe this one.
-        **{key: value for key, value in saved.items()
-           if key not in {"scene_observations", "scene_samples", "completion_reason", "error"}},
-        **{key: tracking[key] for key in _CAPACITY_SKIP_FIELDS if key in tracking},
-    }
 
 
 def _matching_recordings(conn: sqlite3.Connection, page: list[str]) -> Iterator[str]:
@@ -400,24 +360,9 @@ def _countable_label_slot_sql(index: int) -> str:
     )
 
 
-def _tracking_slot_sql(index: int) -> str:
-    """Item ``index``'s object_tracking JSON when it is a tracking status."""
-    item = f"$[{index}]"
-    return (
-        f"case when json_type(objects_json, '{item}.status') = 'text'"
-        f" and json_extract(objects_json, '{item}.status') = 'object_tracking'"
-        f" and json_type(objects_json, '{item}.object_tracking') = 'object'"
-        f" then objects_json -> '{item}.object_tracking' end"
-    )
-
-
 # One JSON array per event: each counted item's label, null for the others.
 _COUNTABLE_LABELS_SQL = "json_array({})".format(
     ", ".join(_countable_label_slot_sql(index) for index in range(_TELEMETRY_JSON_SLOTS))
-)
-# coalesce() stops at the first matching item, as the Python rule does.
-_FIRST_TRACKING_SQL = "coalesce({})".format(
-    ", ".join(_tracking_slot_sql(index) for index in range(_TELEMETRY_JSON_SLOTS))
 )
 
 
@@ -435,74 +380,11 @@ def _countable_object_labels(objects: Any) -> list[str]:
     ]
 
 
-def _first_object_tracking(objects: Any) -> Any:
-    if not isinstance(objects, list):
-        return None
-    return next((
-        item.get("object_tracking")
-        for item in objects
-        if isinstance(item, dict)
-        and item.get("status") == "object_tracking"
-        and isinstance(item.get("object_tracking"), dict)
-    ), None)
-
-
 def _utc_now(now: datetime | None) -> datetime:
     current = now or datetime.now(timezone.utc)
     if current.tzinfo is None:
         current = current.replace(tzinfo=timezone.utc)
     return current.astimezone(timezone.utc)
-
-
-@dataclass(frozen=True, slots=True)
-class TrackingCapacitySample:
-    """One event's tracking attempt, as tracking_capacity_activity counts it."""
-
-    created_at: str
-    camera_id: str
-    epoch: float
-    wait_seconds: float
-    skipped: bool
-
-
-def tracking_capacity_series(
-    samples: Iterable[TrackingCapacitySample],
-    *,
-    hours: int,
-    bucket_minutes: int,
-    now: datetime | None = None,
-) -> list[dict[str, Any]]:
-    """Bucket samples already limited to the window's events into a series."""
-    current = _utc_now(now)
-    bounded_hours = max(1, min(int(hours), 24 * 31))
-    bucket_seconds = max(60, min(int(bucket_minutes), 60) * 60)
-    start = current - timedelta(hours=bounded_hours)
-    buckets: dict[int, list[float]] = {}
-    for sample in samples:
-        bucket_epoch = int(sample.epoch // bucket_seconds) * bucket_seconds
-        # attempts, waited, skipped, wait total, wait max
-        bucket = buckets.setdefault(bucket_epoch, [0, 0, 0, 0.0, 0.0])
-        bucket[0] += 1
-        bucket[1] += int(sample.wait_seconds >= 0.01)
-        bucket[2] += int(sample.skipped)
-        bucket[3] += sample.wait_seconds
-        bucket[4] = max(bucket[4], sample.wait_seconds)
-    first_bucket = int(start.timestamp() // bucket_seconds) * bucket_seconds
-    last_bucket = int(current.timestamp() // bucket_seconds) * bucket_seconds
-    result: list[dict[str, Any]] = []
-    for bucket_epoch in range(first_bucket, last_bucket + 1, bucket_seconds):
-        attempts, waited, skipped, wait_total, wait_max = buckets.get(
-            bucket_epoch, [0, 0, 0, 0.0, 0.0]
-        )
-        result.append({
-            "sampled_at": datetime.fromtimestamp(bucket_epoch, timezone.utc).isoformat(),
-            "attempts": int(attempts),
-            "waited": int(waited),
-            "skipped": int(skipped),
-            "wait_seconds_average": round(float(wait_total) / max(1, int(waited)), 3),
-            "wait_seconds_max": round(float(wait_max), 3),
-        })
-    return result
 
 
 class EventStore(
@@ -511,7 +393,6 @@ class EventStore(
     EventStoreSceneAdmissionMixin,
     EventStoreSceneAcquisitionMixin,
     EventStoreSceneMixin,
-    EventStoreSceneTrackingMixin,
     EventStoreEvidenceMixin,
     EventStoreBestCoverMixin,
     EventStoreJobsMixin,
@@ -598,11 +479,10 @@ class EventStore(
         self._init_scene_db()
         self._init_incident_review_db()
         self._init_object_class_db()
-        with self._connect() as conn:
-            self._init_scene_tracking_schema(conn)
         self._init_best_cover_db()
         with self._connect() as conn:
             conn.execute(MEDIA_FAILURE_TABLE)
+            conn.execute(RETIRED_SCENE_ANALYSIS_TABLE)
             migrate_schema(conn, "main")
             for table in _RECORDING_TABLES:
                 index = f"{table}_recording_aliases"
@@ -1228,81 +1108,6 @@ class EventStore(
         }
 
 
-
-
-    def tracking_capacity_activity(
-        self,
-        *,
-        hours: int,
-        bucket_minutes: int,
-        camera_id: str = "",
-        now: datetime | None = None,
-    ) -> list[dict[str, Any]]:
-        current = _utc_now(now)
-        start = current - timedelta(hours=max(1, min(int(hours), 24 * 31)))
-        samples = self.tracking_capacity_samples(
-            since=start.isoformat(), camera_id=camera_id
-        )
-        return tracking_capacity_series(
-            samples, hours=hours, bucket_minutes=bucket_minutes, now=current
-        )
-
-    def tracking_capacity_samples(
-        self, *, since: str, camera_id: str = ""
-    ) -> list[TrackingCapacitySample]:
-        """Tracking attempts of events whose created_at text is ``>= since``."""
-        # Few events carry tracking; matching the key's text in SQLite skips
-        # building and parsing a week of other events' JSON (about 30 KB each).
-        # Every row the loop below keeps contains it.
-        # SQLite returns only the first tracking status, not the document.
-        camera_filter = " and camera_id = ?" if camera_id else ""
-        query = f"""
-            select camera_id, created_at, slotted,
-                   case when slotted then {_FIRST_TRACKING_SQL} end as tracking_json,
-                   case when slotted then null else objects_json end as raw_objects
-            from (
-                select id, camera_id, created_at, objects_json,
-                       {_TELEMETRY_SLOTTED_SQL} as slotted
-                from events
-                where created_at >= ?
-                and instr(objects_json, '"object_tracking"') > 0{camera_filter}
-            )
-            order by created_at, id
-        """
-        parameters: list[Any] = [since]
-        if camera_id:
-            parameters.append(camera_id)
-        with self._connect() as conn:
-            rows = conn.execute(query, parameters).fetchall()
-        samples: list[TrackingCapacitySample] = []
-        for row in rows:
-            try:
-                created = datetime.fromisoformat(str(row["created_at"]).replace("Z", "+00:00"))
-                if row["slotted"]:
-                    tracking_json = row["tracking_json"]
-                    tracking = json.loads(tracking_json) if tracking_json else None
-                else:
-                    tracking = _first_object_tracking(
-                        json.loads(str(row["raw_objects"] or "[]"))
-                    )
-            except (TypeError, ValueError, json.JSONDecodeError):
-                continue
-            if created.tzinfo is None:
-                created = created.replace(tzinfo=timezone.utc)
-            created = created.astimezone(timezone.utc)
-            if not tracking:
-                continue
-            samples.append(TrackingCapacitySample(
-                created_at=str(row["created_at"]),
-                camera_id=str(row["camera_id"]),
-                epoch=created.timestamp(),
-                wait_seconds=max(
-                    0.0, float(tracking.get("capacity_wait_seconds") or 0.0)
-                ),
-                skipped=tracking.get("state") == "skipped_capacity",
-            ))
-        return samples
-
     def recent(self, limit: int = 100) -> list[dict[str, Any]]:
         bounded_limit = max(1, min(int(limit), 10000))
         with self._connect() as conn:
@@ -1620,7 +1425,7 @@ class EventStore(
                 item
                 for item in existing
                 if isinstance(item, dict)
-                and item.get("status") in {"motion_qualification", "object_tracking"}
+                and item.get("status") == "motion_qualification"
             ] if isinstance(existing, list) else []
             objects_json = json.dumps([*detected_objects, *preserved], separators=(",", ":"))
             updated_count = conn.execute(
@@ -1641,7 +1446,7 @@ class EventStore(
         objects_json: str,
         expected_revision: int | None = None,
     ) -> dict[str, Any] | None:
-        """Atomically replace delayed evidence without losing tracking state."""
+        """Atomically replace delayed evidence without losing stored state."""
         try:
             replacement = json.loads(objects_json or "[]")
         except (TypeError, ValueError):
@@ -1695,12 +1500,9 @@ class EventStore(
             preserved = [
                 item
                 for item in existing
-                if isinstance(item, dict) and (
-                    item.get("status") == "object_tracking"
-                    # The kept picture keeps the detections drawn on it.
-                    or (kept_cover and item.get("label") and item.get("snapshot_visible") is not False)
-                )
-            ] if isinstance(existing, list) else []
+                # The kept picture keeps the detections drawn on it.
+                if isinstance(item, dict) and item.get("label") and item.get("snapshot_visible") is not False
+            ] if kept_cover and isinstance(existing, list) else []
             merged_json = json.dumps([*replacement, *preserved], separators=(",", ":"))
             reason = self._recordings.reason(conn, portable_recording)
             self._recordings.record_issue(conn, "event_id", event_id, portable_recording, reason)
@@ -1727,122 +1529,6 @@ class EventStore(
         if kept_cover:
             self._delete_snapshot_if_unreferenced(portable_snapshot)
             return {**dict(updated), "cover_kept": True} if updated is not None else None
-        if replaced_snapshot and replaced_snapshot != portable_snapshot:
-            self._delete_snapshot_if_unreferenced(replaced_snapshot)
-        return dict(updated) if updated is not None else None
-
-    def promote_tracking_cover(
-        self,
-        event_id: int,
-        *,
-        snapshot_path: str,
-        captured_at: float,
-        frame_width: int,
-        frame_height: int,
-        tracked_objects: list[dict[str, Any]],
-        cover_metrics: dict[str, Any],
-        expected_revision: int | None = None,
-        scene_analysis_job: dict[str, Any] | None = None,
-    ) -> dict[str, Any] | None:
-        """Replace only presentation evidence with a better tracked frame.
-
-        Detection/admission facts remain intact. Boxes are refreshed for the
-        promoted frame, and objects not visible there are explicitly excluded
-        from image annotations and crop-based indexing.
-        """
-        portable_snapshot = portable_media_path(self.storage_dir, snapshot_path)
-        if not portable_snapshot or frame_width <= 0 or frame_height <= 0:
-            return None
-        snapshot_size_bytes = self._snapshot_file_size(portable_snapshot)
-        candidates = {
-            str(item.get("track_id")): item
-            for item in tracked_objects
-            if isinstance(item, dict)
-            and item.get("track_id") is not None
-            and isinstance(item.get("box"), dict)
-            and item.get("snapshot_visible") is not False
-        }
-        if not candidates:
-            self._delete_snapshot_if_unreferenced(portable_snapshot)
-            return None
-        replaced_snapshot = ""
-        matched = 0
-        updated = None
-        with self._lock, self._connect() as conn:
-            conn.execute("begin immediate")
-            valid_lease = scene_analysis_job is None or self._scene_tracking_lease_valid(
-                conn, event_id, {"scene_analysis_job": scene_analysis_job}
-            )
-            demand = self.is_demand_scene_tracking(scene_analysis_job, conn=conn)
-            if self._snapshot_deletion_claimed(conn, portable_snapshot):
-                return None
-            row = conn.execute(
-                "select * from events where id = ?",
-                (event_id,),
-            ).fetchone()
-            if row is not None and valid_lease:
-                self._check_evidence_revision(row, expected_revision)
-                try:
-                    objects = json.loads(str(row["objects_json"] or "[]"))
-                except (TypeError, ValueError):
-                    objects = []
-                if not isinstance(objects, list):
-                    objects = []
-                if frame_width * frame_height < self._cover_frame_area(objects):
-                    objects = []
-                elif self._best_cover_blocks_tracking_cover(objects, frame_width, frame_height, cover_metrics):
-                    # The whole-episode pass already chose this cover; tracking
-                    # replaces it only under the same materially-better rule.
-                    objects = []
-                for item in objects:
-                    if not isinstance(item, dict) or not item.get("label"):
-                        continue
-                    candidate = candidates.get(str(item.get("track_id")))
-                    if candidate is None:
-                        item["snapshot_visible"] = False
-                        item.pop("mask_polygon", None)
-                        continue
-                    item.pop("mask_polygon", None)
-                    if candidate.get("mask_polygon") is not None:
-                        item["mask_polygon"] = candidate["mask_polygon"]
-                    item["box"] = dict(candidate["box"])
-                    item["detection_frame_width"] = int(frame_width)
-                    item["detection_frame_height"] = int(frame_height)
-                    item["snapshot_visible"] = True
-                    item["snapshot_source"] = "object_tracking"
-                    item["snapshot_captured_at"] = datetime.fromtimestamp(
-                        captured_at,
-                        timezone.utc,
-                    ).isoformat()
-                    item["snapshot_detection_confidence"] = float(
-                        candidate.get("confidence") or 0.0
-                    )
-                    if item.get("snapshot_primary_subject") is True:
-                        for key, value in cover_metrics.items():
-                            if key.startswith("snapshot_"):
-                                item[key] = value
-                    matched += 1
-                if matched > 0:
-                    replaced_snapshot = str(row["snapshot_path"] or "")
-                    conn.execute(
-                        """
-                        update events
-                        set snapshot_path = ?, snapshot_size_bytes = ?, objects_json = ?
-                        where id = ?
-                        """,
-                        (
-                            portable_snapshot,
-                            snapshot_size_bytes,
-                            json.dumps(objects, separators=(",", ":")),
-                            event_id,
-                        ),
-                    )
-                    updated = self._finish_evidence_commit(conn, event_id, row, reason="tracking_cover",
-                        cover_satisfied=bool(cover_metrics.get("recorded_cover_requirement_satisfied")),
-                        notify=not demand, activity=not demand, retrospective=demand)
-        if updated is None:
-            self._delete_snapshot_if_unreferenced(portable_snapshot)
-            return None
         if replaced_snapshot and replaced_snapshot != portable_snapshot:
             self._delete_snapshot_if_unreferenced(replaced_snapshot)
         return dict(updated) if updated is not None else None
@@ -1875,7 +1561,7 @@ class EventStore(
         one temporally confirmed same-label subject, close in time, with
         materially more subject pixels. This is compatibility evidence, not
         identity proof. Ambiguous same-label scenes remain on the original
-        cover and can later be promoted by tracked identity.
+        cover.
         """
         def decline(reason: str):
             if diagnostics is not None:
@@ -2778,115 +2464,6 @@ class EventStore(
             return
         finally:
             self._release_snapshot_claims([(portable, claimed_at)])
-
-    def update_object_tracking(
-        self,
-        event_id: int,
-        tracking: dict[str, Any],
-        tracked_objects: list[dict[str, Any]] | None = None,
-    ) -> dict[str, Any] | None:
-        """Atomically replace tracking metadata without losing concurrent event data.
-
-        A run that failed or found no free slot keeps the tracks already saved.
-        """
-        with self._recording_write("", [tracking, tracked_objects]) as conn:
-            conn.execute("begin immediate")
-            row = conn.execute(
-                "select * from events where id = ?",
-                (event_id,),
-            ).fetchone()
-            if row is None:
-                return None
-            if not self._scene_tracking_lease_valid(conn, event_id, tracking):
-                return dict(row)
-            try:
-                objects = json.loads(str(row["objects_json"] or "[]"))
-            except (TypeError, ValueError):
-                objects = []
-            if not isinstance(objects, list):
-                objects = []
-            had_tracking = any(
-                isinstance(item, dict) and item.get("status") == "object_tracking"
-                for item in objects
-            )
-            tracking = _keep_saved_tracks(objects, tracking)
-            objects = [
-                item
-                for item in objects
-                if not (isinstance(item, dict) and item.get("status") == "object_tracking")
-            ]
-            snapshot_assignments = tracking.get("snapshot_track_assignments")
-            assignment_objects = (snapshot_assignments if isinstance(snapshot_assignments, list)
-                                  else tracked_objects if not had_tracking else None)
-            if assignment_objects:
-                assignments = {
-                    (
-                        str(item.get("label") or ""),
-                        json.dumps(item.get("box"), sort_keys=True, separators=(",", ":")),
-                    ): item
-                    for item in assignment_objects
-                    if item.get("track_id") is not None
-                }
-                for item in objects:
-                    if not isinstance(item, dict) or not item.get("label"):
-                        continue
-                    assigned = assignments.get((
-                        str(item.get("label") or ""),
-                        json.dumps(item.get("box"), sort_keys=True, separators=(",", ":")),
-                    ))
-                    if assigned is not None:
-                        item["track_id"] = assigned["track_id"]
-                        item["track_state"] = assigned.get("track_state")
-                        item["track_observations"] = assigned.get("track_observations")
-            # Whole-session movement can restore a subject that refinement
-            # demoted on about a second of samples. Commit that with the
-            # tracking metadata so eligibility and evidence stay consistent.
-            zone_policy = tracking.get("establishment_zone_policy") if isinstance(tracking, dict) else None
-            # The event's own snapshot decides whether a still person may be
-            # promoted; one recorded before the setting keeps suppressing.
-            recorded_policy = next(
-                (
-                    item["motion_qualification"]["establishment_zone_policy"]
-                    for item in objects
-                    if isinstance(item, dict)
-                    and item.get("status") == "motion_qualification"
-                    and isinstance(item.get("motion_qualification"), dict)
-                    and isinstance(item["motion_qualification"].get("establishment_zone_policy"), dict)
-                ),
-                zone_policy,
-            )
-            for index, fields in tracking_motion_promotions(
-                objects, tracking, person_suppression=policy_person_suppression(recorded_policy),
-            ).items():
-                objects[index].update(fields)
-            if isinstance(zone_policy, dict):
-                tracking = {key: value for key, value in tracking.items() if key != "establishment_zone_policy"}
-                stamped = False
-                for item in objects:
-                    if not isinstance(item, dict) or item.get("status") != "motion_qualification":
-                        continue
-                    stamped = True
-                    qualification = item.get("motion_qualification")
-                    if not isinstance(qualification, dict):
-                        qualification = {}
-                        item["motion_qualification"] = qualification
-                    # A snapshot taken when the event was established stays with
-                    # that episode. Tracking fills one in only when it is absent.
-                    if not isinstance(qualification.get("establishment_zone_policy"), dict):
-                        qualification["establishment_zone_policy"] = zone_policy
-                if not stamped:
-                    objects.append({
-                        "status": "motion_qualification",
-                        "motion_qualification": {"establishment_zone_policy": zone_policy},
-                    })
-            objects.append({"status": "object_tracking", "object_tracking": tracking})
-            objects_json = json.dumps(objects, separators=(",", ":"))
-            conn.execute(
-                "update events set objects_json = ? where id = ?",
-                (objects_json, event_id),
-            )
-            updated = self._finish_evidence_commit(conn, event_id, row, reason="tracking_updated")
-        return dict(updated) if updated is not None else None
 
     def for_camera_range(
         self,

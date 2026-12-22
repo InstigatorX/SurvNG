@@ -323,46 +323,6 @@ export function estimatedBox(object, cameraId, epoch) {
   return { id: `estimate-${object.id}-${cameraId}`, camera_id: cameraId, box: near.item.box, ...frame(near), estimated: true };
 }
 
-// Camera views whose analysis has not finished. A missing object there does
-// not mean it was absent, so the first screen says which views are affected.
-// "Pending" is only said where recorded analysis is expected: not for a view
-// that was only ever sampled, and for motion with no objects only while a
-// recorded analysis job is queued or deferred (not one that ended or failed).
-export function coverageChips(incident, cameraName) {
-  const chips = [];
-  // Seen objects count even in a motion incident: their analysis is expected.
-  const hasObjects = Boolean(incident?.kind === "object" || incident?.scene_objects?.length || incident?.labels?.length || incident?.has_objects);
-  for (const episode of incident?.episodes || []) {
-    const state = episode.coverage?.state;
-    if (!state || ["sampled", "historical"].includes(state)) continue;
-    const gaps = episode.coverage?.gaps?.length;
-    const reason = String(episode.coverage?.reason || "");
-    const waiting = reason === "recorded analysis queued" || reason === "recorded analysis deferred until viewed";
-    const notComing = reason.startsWith("sampled detector frames") || (!hasObjects && !waiting);
-    if (!gaps && notComing) continue;
-    chips.push({ tone: "warn", text: `${cameraName(episode.camera_id)} analysis ${gaps ? "incomplete" : "pending"}` });
-  }
-  return chips.filter((chip, index) => chips.findIndex((other) => other.text === chip.text) === index);
-}
-
-// The same chips from the analysis status itself, which knows what each view
-// is doing. A chip with ``start`` can be pressed to begin that work. Views of
-// one camera in the same state share a chip, startable if any of them is.
-export function analysisChips(state, cameraName) {
-  const chips = new Map();
-  const add = (tone, text, start = false) => chips.set(text, { tone, text, start: start || Boolean(chips.get(text)?.start) });
-  for (const episode of state?.episodes || []) {
-    const name = cameraName(episode.camera_id);
-    const start = Boolean(episode.can_start);
-    if (episode.status === "running") add("info", `${name} analysis running`);
-    else if (episode.status === "queued") add("info", `${name} analysis queued`);
-    else if (episode.status === "deferred") add("warn", `${name} analysis pending`, start);
-    else if (episode.status === "partial") add("warn", `${name} analysis incomplete`);
-    else if (episode.status === "unavailable" && start) add("warn", `${name} not analyzed`, true);
-  }
-  return [...chips.values()];
-}
-
 export function findObservation(objects, observationId) {
   for (const object of objects) {
     const observation = (object.observations || []).find((item) => String(item.id) === String(observationId));

@@ -16,7 +16,6 @@ import numpy as np
 
 from survng.app.config import MediaStorageConfig, MediaStorageLocationConfig
 from survng.app.events import EventStore
-from survng.app.incident_presenter import _event_row
 from survng.app.main_database import forget_startup_recovery
 from survng.app.media_storage import MediaStorageRegistry
 
@@ -235,7 +234,6 @@ class EventStoreTest(unittest.TestCase):
                     "and name in ('detection_jobs', 'motion_trigger_jobs')"
                 ).fetchone()[0]
             self.assertEqual(legacy, 0)
-
 
     def test_nonfinite_durable_job_payload_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -1280,8 +1278,6 @@ class EventStoreTest(unittest.TestCase):
             reads = [
                 store.protected_recording_paths,
                 store.telemetry_activity,
-                lambda: store.tracking_capacity_activity(hours=168, bucket_minutes=15),
-                lambda: store.tracking_capacity_samples(since="2023-01-01T00:00:00+00:00"),
                 lambda: store._snapshot_retention_candidates("2023-01-01T00:00:00+00:00", 100),
             ]
             for read in reads:
@@ -2144,45 +2140,6 @@ class EventStoreTest(unittest.TestCase):
             self.assertEqual(store.telemetry_activity(hours=0, now=now)["hours"], 1)
             self.assertEqual(store.telemetry_activity(hours=999, now=now)["hours"], 168)
 
-    def test_tracking_capacity_history_includes_waits_and_legacy_skips(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            store = EventStore(Path(tmpdir))
-            now = datetime.fromisoformat("2026-08-02T12:30:00+00:00")
-            store.add_event(
-                "gate",
-                "motion",
-                created_at="2026-08-02T12:01:00+00:00",
-                objects_json=json.dumps([{
-                    "status": "object_tracking",
-                    "object_tracking": {
-                        "state": "complete",
-                        "capacity_wait_seconds": 2.5,
-                    },
-                }]),
-            )
-            store.add_event(
-                "gate",
-                "motion",
-                created_at="2026-08-02T12:02:00+00:00",
-                objects_json=json.dumps([{
-                    "status": "object_tracking",
-                    "object_tracking": {"state": "skipped_capacity"},
-                }]),
-            )
-
-            history = store.tracking_capacity_activity(
-                hours=1,
-                bucket_minutes=15,
-                camera_id="gate",
-                now=now,
-            )
-            active = [point for point in history if point["attempts"]]
-
-            self.assertEqual(len(active), 1)
-            self.assertEqual(active[0]["attempts"], 2)
-            self.assertEqual(active[0]["waited"], 1)
-            self.assertEqual(active[0]["skipped"], 1)
-            self.assertEqual(active[0]["wait_seconds_average"], 2.5)
 
     @staticmethod
     def _insert_raw_events(store: EventStore, rows: list[tuple[str, str, str]]) -> None:
@@ -2294,54 +2251,6 @@ class EventStoreTest(unittest.TestCase):
             self.assertEqual(summary["last_hour"], {
                 "events": 3, "object_incidents": 1, "objects": 1, "labels": {"car": 1},
             })
-
-    def test_tracking_capacity_history_keeps_first_tracking_status_rules(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            store = EventStore(Path(tmpdir))
-            now = datetime.fromisoformat("2026-08-02T12:30:00+00:00")
-            self._insert_raw_events(store, [
-                # Only the first tracking status counts, even when it is empty.
-                ("gate", json.dumps([
-                    {"status": "object_tracking", "object_tracking": {}},
-                    {"status": "object_tracking", "object_tracking": {"capacity_wait_seconds": 9}},
-                ]), "2026-08-02T12:01:00+00:00"),
-                ("gate", json.dumps([
-                    {"status": "other", "object_tracking": {"capacity_wait_seconds": 9}},
-                    {"status": "object_tracking", "object_tracking": "not a dict"},
-                    {"status": "object_tracking", "object_tracking": {
-                        "state": "skipped_capacity", "capacity_wait_seconds": "1.5",
-                    }},
-                ]), "2026-08-02T12:02:00+00:00"),
-                ("gate", '[{"status": "object_tracking", "object_tracking": '
-                 '{"capacity_wait_seconds": 0.5}, "score": NaN}]', "2026-08-02T12:03:00Z"),
-                ("gate", '{"object_tracking" broken', "2026-08-02T12:04:00+00:00"),
-                ("gate", json.dumps([{"label": "car"}] * 35 + [
-                    {"status": "object_tracking", "object_tracking": {"state": "complete"}},
-                ]), "2026-08-02T12:05:00+00:00"),
-                ("gate", json.dumps([
-                    {"status": "object_tracking", "object_tracking": {"capacity_wait_seconds": 4}},
-                ]), "not a time"),
-                ("yard", json.dumps([
-                    {"status": "object_tracking", "object_tracking": {"capacity_wait_seconds": 3}},
-                ]), "2026-08-02T12:06:00+00:00"),
-            ])
-
-            def active(camera_id: str) -> list[dict]:
-                history = store.tracking_capacity_activity(
-                    hours=1, bucket_minutes=60, camera_id=camera_id, now=now,
-                )
-                return [point for point in history if point["attempts"]]
-
-            self.assertEqual(active("gate"), [{
-                "sampled_at": "2026-08-02T12:00:00+00:00",
-                "attempts": 3, "waited": 2, "skipped": 1,
-                "wait_seconds_average": 1.0, "wait_seconds_max": 1.5,
-            }])
-            self.assertEqual(active(""), [{
-                "sampled_at": "2026-08-02T12:00:00+00:00",
-                "attempts": 4, "waited": 3, "skipped": 1,
-                "wait_seconds_average": 1.667, "wait_seconds_max": 3.0,
-            }])
 
     def test_motion_history_avoids_payload_reads_and_survives_restart(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -2939,7 +2848,6 @@ class EventStoreTest(unittest.TestCase):
             self.assertEqual(store.db_path, Path(database) / "survng.sqlite3")
             self.assertEqual(persisted_snapshot, "snapshots/gate/event.jpg")
 
-
     def test_recent_and_camera_range_queries_reject_unbounded_negative_limits(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             store = EventStore(Path(tmpdir))
@@ -3295,7 +3203,7 @@ class EventStoreTest(unittest.TestCase):
             self.assertEqual(objects[0]["label"], "car")
             self.assertEqual(objects[0]["detection_source"], "manual_openvino")
 
-    def test_replace_detected_objects_preserves_concurrent_tracking_metadata(self) -> None:
+    def test_replace_detected_objects_preserves_motion_metadata_and_drops_old_tracking(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             store = EventStore(Path(tmpdir))
             event = store.add_event(
@@ -3319,7 +3227,7 @@ class EventStoreTest(unittest.TestCase):
         self.assertEqual(objects[0]["label"], "person")
         self.assertEqual(
             [item["status"] for item in objects[1:]],
-            ["motion_qualification", "object_tracking"],
+            ["motion_qualification"],
         )
 
     def test_motion_audits_filter_and_backfill_rejected_events(self) -> None:
@@ -3657,107 +3565,6 @@ class EventStoreTest(unittest.TestCase):
             self.assertEqual(rows[0]["id"], retry["id"])
             self.assertEqual(rows[0]["decision_id"], "decision-gate-1800")
             self.assertEqual(rows[0]["snapshot_path"], "snapshot-now-available.jpg")
-
-    def _motion_demoted_event(self, store: EventStore) -> dict:
-        return store.add_event(
-            camera_id="foyer",
-            kind="motion",
-            created_at=datetime.now(timezone.utc).isoformat(),
-            snapshot_path="snapshots/foyer/frame.webp",
-            objects_json=json.dumps([
-                {
-                    "label": "person",
-                    "confidence": 0.86,
-                    "box": {"x1": 780.0, "y1": 782.0, "x2": 930.0, "y2": 1014.0},
-                    "detection_frame_width": 2560,
-                    "detection_frame_height": 1920,
-                    "incident_eligible": False,
-                    "incident_ineligible_reasons": ["object_not_motion_correlated"],
-                    "confidence_eligible": True,
-                    "spatial_zone_eligible": True,
-                    "temporal_eligible": True,
-                    "temporal_consensus": True,
-                    "activity_role": "indeterminate",
-                },
-            ]),
-        )
-
-    @staticmethod
-    def _tracking_payload(centers: list[tuple[float, float]]) -> dict:
-        return {
-            "state": "complete",
-            "frame_width": 2560,
-            "frame_height": 1920,
-            "tracks": [{
-                "track_id": 2,
-                "label": "person",
-                "state": "confirmed",
-                "observations": len(centers),
-                "box_history": [[10.0, 784.0, 780.0, 928.0, 1016.0]],
-                "trajectory": [
-                    [10.0 + index * 0.4, x, y]
-                    for index, (x, y) in enumerate(centers)
-                ],
-            }],
-        }
-
-    def test_tracking_movement_restores_a_demoted_object_and_advances_revision(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            store = EventStore(Path(tmpdir))
-            event = self._motion_demoted_event(store)
-            before = store.get(event["id"])
-            self.assertTrue(_event_row(dict(before))["has_objects"])
-
-            updated = store.update_object_tracking(
-                event["id"],
-                self._tracking_payload(
-                    [(855.0 + index * 5.12, 898.0) for index in range(38)]
-                ),
-            )
-
-            self.assertIsNotNone(updated)
-            promoted = _event_row(dict(updated))
-            self.assertTrue(promoted["has_objects"])
-            self.assertEqual(promoted["labels"], ["person"])
-            objects = json.loads(str(updated["objects_json"]))
-            restored = objects[0]
-            self.assertIs(restored["incident_eligible"], True)
-            self.assertEqual(restored["incident_ineligible_reasons"], [])
-            self.assertEqual(restored["motion_correlation"], "tracking_path")
-            self.assertEqual(restored["track_id"], 2)
-            self.assertEqual(
-                restored["tracking_motion_promotion"]["observations"], 38
-            )
-            # Eligibility is presentation evidence, so clients must observe a
-            # new revision rather than silently gaining an incident label.
-            self.assertGreater(
-                int(updated["evidence_revision"]),
-                int(before["evidence_revision"]),
-            )
-
-    def test_stationary_tracking_leaves_a_demoted_object_untouched(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            store = EventStore(Path(tmpdir))
-            event = self._motion_demoted_event(store)
-            before = store.get(event["id"])
-
-            updated = store.update_object_tracking(
-                event["id"],
-                self._tracking_payload([
-                    (855.0 + (10.24 if index % 2 else -10.24), 898.0)
-                    for index in range(38)
-                ]),
-            )
-
-            objects = json.loads(str(updated["objects_json"]))
-            self.assertIs(objects[0]["incident_eligible"], False)
-            self.assertNotIn("tracking_motion_promotion", objects[0])
-            self.assertEqual(
-                int(updated["evidence_revision"]),
-                int(before["evidence_revision"]),
-            )
-            # Stationary evidence remains in the scene without changing alert policy.
-            self.assertTrue(_event_row(dict(updated))["has_objects"])
 
 
 if __name__ == "__main__":

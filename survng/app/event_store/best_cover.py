@@ -29,7 +29,7 @@ BEST_COVER_MAX_AGE_SECONDS = 3600.0
 BEST_COVER_JOB_DEADLINE_SECONDS = 1800.0
 BEST_COVER_MAX_ATTEMPTS = 3
 # A fully framed cover is replaced only by a materially larger, still sharp
-# view. Same rule as tracking's cover upgrade (object_track/session.py).
+# view.
 BEST_COVER_MIN_EDGE_CLEARANCE = 0.01
 
 
@@ -79,7 +79,7 @@ def best_cover_target(objects: list[dict[str, Any]]) -> dict[str, Any] | None:
     """The single admitted subject the cover depicts, or None when ambiguous.
 
     Label compatibility is not identity proof, so an event with more than one
-    candidate subject keeps its cover for tracking to decide.
+    candidate subject keeps its cover.
     """
     labelled = [item for item in objects if isinstance(item, dict) and item.get("label")
                 and not item.get("status") and not item.get("auxiliary_detection")
@@ -137,13 +137,10 @@ class EventStoreBestCoverMixin:
                     on event_best_cover_jobs(camera_id, state, available_at_epoch);
             """)
 
-    # Tracking that can still run, or a pending cover requirement, owns the
-    # cover first; the pass waits rather than racing either writer. Demand
-    # work whose viewer left is not waiting to run and does not block.
+    # A pending cover requirement owns the cover first; the pass waits rather
+    # than racing that writer.
     _BEST_COVER_BLOCKED_SQL = (
-        "exists(select 1 from scene_analysis_jobs j where j.episode_id=b.episode_id "
-        "and (j.state='running' or (j.state='queued' and (j.admission='automatic' or j.requested_until>:now)))) "
-        "or exists(select 1 from event_cover_requirements r where r.event_id=b.event_id and r.state='pending')"
+        "exists(select 1 from event_cover_requirements r where r.event_id=b.event_id and r.state='pending')"
     )
     _BEST_COVER_DISCOVERY_SQL = (
         "select p.id as episode_id, min(m.event_id) as event_id from scene_episodes p "
@@ -168,7 +165,7 @@ class EventStoreBestCoverMixin:
         params = {"camera": camera_id, "now": now, "closed_before": now - settle_seconds,
                   "oldest": now - max_age_seconds, "attempts": int(maximum_attempts)}
         # Expired budgets are settled even while blocked, so a job waiting on
-        # tracking cannot stay pending past its deadline.
+        # its required cover cannot stay pending past its deadline.
         due_sql = (
             "select 1 from event_best_cover_jobs b where b.camera_id=:camera and b.state='pending' "
             "and (b.lease_expires_at_epoch is null or b.lease_expires_at_epoch<=:now) "
@@ -292,9 +289,9 @@ class EventStoreBestCoverMixin:
         """Replace presentation evidence only; admission facts stay as recorded.
 
         The transaction re-checks everything the pass decided on: its lease,
-        the evidence revision it read, that tracking has not taken the cover,
-        that the same single subject is still the target, and that the new
-        view is still materially better than what is stored now.
+        the evidence revision it read, that the same single subject is still
+        the target, and that the new view is still materially better than what
+        is stored now.
         """
 
         portable_snapshot = portable_media_path(self.storage_dir, snapshot_path)
@@ -355,8 +352,6 @@ class EventStoreBestCoverMixin:
             objects = []
         if not isinstance(objects, list):
             return "invalid_event_objects", None, ""
-        if any(isinstance(item, dict) and item.get("snapshot_source") == "object_tracking" for item in objects):
-            return "tracking_cover_present", None, ""
         if frame_width * frame_height < self._cover_frame_area(objects):
             return "lower_resolution_than_cover", None, ""
         target = best_cover_target(objects)
@@ -402,20 +397,3 @@ class EventStoreBestCoverMixin:
         updated = self._finish_evidence_commit(conn, event_id, row, reason="best_cover",
                                                notify=False, activity=False)
         return ("", updated, str(row["snapshot_path"] or "")) if updated is not None else ("event_unavailable", None, "")
-
-    def _best_cover_blocks_tracking_cover(self, objects: list[dict[str, Any]], frame_width: int,
-                                          frame_height: int, cover_metrics: dict[str, Any]) -> bool:
-        """Tracking may replace a best-cover image only with a materially better view."""
-        target = next((item for item in objects if isinstance(item, dict)
-                       and item.get("snapshot_source") == "best_cover"), None)
-        if target is None:
-            return False
-        baseline = best_cover_baseline(target)
-        area = _float(cover_metrics.get("snapshot_subject_area_ratio"))
-        return not best_cover_replaces(
-            baseline_fully_framed=bool(baseline["fully_framed"]), baseline_area=float(baseline["area"]),
-            baseline_pixels=float(baseline["pixels"]), baseline_quality=float(baseline["quality"]),
-            candidate_area=area, candidate_pixels=area * frame_width * frame_height,
-            candidate_clearance=_float(cover_metrics.get("snapshot_edge_clearance_ratio")),
-            candidate_quality=_float(cover_metrics.get("snapshot_quality_score")),
-        )
