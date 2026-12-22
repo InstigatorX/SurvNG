@@ -604,6 +604,70 @@ def test_overlap_after_episode_rollover(tmp_path, monkeypatch):
     assert store.scene_incident_version(newer)["id"] == older
 
 
+def test_long_activity_links_each_sample_to_one_decision_and_its_start(tmp_path):
+    store = EventStore(tmp_path)
+    event, _ = commit(store, "gate", 1000, [[("car", box(x, 80))] for x in (20, 50)], restricting())
+    # Each save overlaps the last one, as tracking checkpoints do. The first
+    # shows the activity starting before the event's own two samples.
+    for step in range(25):
+        frames = [[("car", box(20 + (step * 2 + i) * 15 % 90, 80))] for i in range(3)]
+        samples = recorded_frames("gate", 999 + step * 2, frames)
+        store.update_object_tracking(event["id"], {
+            "scene_observations": [o for sample in samples for o in sample["observations"]],
+            "scene_samples": samples, "state": "active", "frame_width": 160, "frame_height": 100,
+            "establishment_zone_policy": restricting(),
+        })
+    with store._connect() as conn:
+        links = [row[0] for row in conn.execute(
+            "select count(*) from scene_decision_samples group by decision_id")]
+        newest = conn.execute(
+            "select d.* from scene_activity_decisions d join scene_event_establishment e on e.decision_id=d.id"
+        ).fetchone()
+        captured = [row[0] for row in conn.execute(
+            "select s.captured_epoch from scene_decision_samples d join acquired_samples s on s.id=d.sample_id "
+            "where d.decision_id=? order by s.captured_epoch", (newest["id"],))]
+        unlinked = conn.execute("select count(*) from acquired_samples s where not exists("
+                                "select 1 from acquired_sample_events e where e.sample_id=s.id)").fetchone()[0]
+    assert len(links) > 20
+    # Three samples of this save, two of the event and the one at the start.
+    assert max(links) <= 6
+    assert json.loads(newest["evidence_json"])["start_epoch"] == captured[0] == 999
+    assert captured[-1] == 1049
+    assert not unlinked
+
+
+@pytest.mark.parametrize("failed_id", ["sample-0", "sample-~"])
+def test_activity_start_is_carried_by_completed_captures(tmp_path, failed_id):
+    store = EventStore(tmp_path)
+    # The first save shows the activity starting before the event's own samples.
+    event, _ = commit(store, "gate", 1000, [[("car", box(x, 80))] for x in (20, 50)], restricting())
+    opening = recorded_frames("gate", 999, [[("car", box(x, 80))] for x in (80, 20, 50)])
+    # Discovery also saw that moment. Another recorded read of it failed, and
+    # the failed read's ID can sort on either side.
+    second = {**opening[0], "id": "sample-second", "observations": [], "metadata": {"source": "live_discovery"}}
+    failed = {**second, "id": failed_id, "status": "failed",
+              "metadata": {"source": "recorded_main", "reason": "recorded_frame_unavailable"}}
+    later = recorded_frames("gate", 1001, [[("car", box(x, 80))] for x in (50, 80, 20)])
+    starts = []
+    for samples in ([*opening, second, failed], later):
+        store.update_object_tracking(event["id"], {
+            "scene_observations": [o for sample in samples for o in sample["observations"]],
+            "scene_samples": samples, "state": "active", "frame_width": 160, "frame_height": 100,
+            "establishment_zone_policy": restricting(),
+        })
+        with store._connect() as conn:
+            decision = conn.execute(
+                "select d.* from scene_activity_decisions d join scene_event_establishment e on e.decision_id=d.id "
+                "where e.event_id=?", (event["id"],)).fetchone()
+            assert json.loads(decision["evidence_json"])["start_epoch"] == 999
+            starts.append({(row["id"], row["status"]) for row in conn.execute(
+                "select s.id,s.status from scene_decision_samples l join acquired_samples s on s.id=l.sample_id "
+                "where l.decision_id=? and s.captured_epoch=999", (decision["id"],))})
+    complete = {(sample_id, status) for sample_id, status in starts[0] if status == "complete"}
+    assert len(complete) == 2
+    assert starts == [complete | {(failed_id, "failed")}, complete]
+
+
 def test_late_overlap_does_not_reopen_expired_incident(tmp_path):
     store = EventStore(tmp_path)
     frames = [[("car", box(x, 80))] for x in (20, 50)]

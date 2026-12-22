@@ -170,6 +170,136 @@ def test_capacity_saturation_retains_job_for_later_claim(tmp_path):
     assert store.claim_scene_tracking("gate", "finished") is None
 
 
+def test_capacity_skip_keeps_the_tracks_already_saved(tmp_path):
+    store = EventStore(tmp_path)
+    event = create_event(store, 1000)
+    store.enqueue_scene_tracking(event["id"], 1000, 1002)
+    first = make_session(store)
+
+    def update(event_id, payload, objects):
+        result = store.update_object_tracking(event_id, payload, objects)
+        if payload["frames_processed"] >= 3:
+            first._deadline = time.monotonic() - 1
+        return result
+
+    first.update_event = update
+    run_job(first, store.claim_scene_tracking("gate", "first"), "first")
+    saved = _saved_tracking(store, event["id"])
+    resume = store.scene_track_resume(event["id"])
+    assert len(saved["tracks"][0]["box_history"]) == 3
+
+    limiter = threading.BoundedSemaphore(1)
+    assert limiter.acquire(blocking=False)
+    run_job(make_session(store, limiter=limiter), store.claim_scene_tracking("gate", "busy"), "busy", resume=resume)
+    skipped = _saved_tracking(store, event["id"])
+    assert skipped["state"] == "skipped_capacity"
+    assert skipped["coverage_interruption"] == "tracking_capacity"
+    for key in ("tracks", "scene_track_resume", "analyzed_from", "analyzed_through", "updated_at"):
+        assert skipped[key] == saved[key]
+    assert store.scene_track_resume(event["id"]) == resume
+    with store._connect() as conn:
+        job = conn.execute("select * from scene_analysis_jobs").fetchone()
+        assert (job["state"], job["last_error"], job["cursor_epoch"]) == ("queued", "tracking_capacity", 1001)
+        conn.execute("update scene_analysis_jobs set retry_at=0")
+
+    limiter.release()
+    last = store.claim_scene_tracking("gate", "last")
+    run_job(make_session(store, limiter=limiter), last, "last", resume=store.scene_track_resume(event["id"]))
+    final = _saved_tracking(store, event["id"])
+    assert final["state"] == "complete"
+    history = [sample[0] for track in final["tracks"] for sample in track["box_history"]]
+    assert history == [1000, 1000.5, 1001, 1001.5, 1002]
+    keys, _states = _track_keys(store)
+    assert len(set(keys)) == 1
+
+
+@pytest.mark.parametrize("broken", ["tracker", "detector"])
+def test_failed_run_keeps_the_tracks_already_saved(tmp_path, broken):
+    store = EventStore(tmp_path)
+    event = create_event(store, 1000)
+    store.enqueue_scene_tracking(event["id"], 1000, 1002)
+    first = make_session(store)
+
+    def update(event_id, payload, objects):
+        result = store.update_object_tracking(event_id, payload, objects)
+        if payload["frames_processed"] >= 3:
+            first._deadline = time.monotonic() - 1
+        return result
+
+    first.update_event = update
+    run_job(first, store.claim_scene_tracking("gate", "first"), "first")
+    saved = _saved_tracking(store, event["id"])
+
+    second = make_session(store)
+    if broken == "tracker":
+        second.tracker_registry = Mock(create=Mock(side_effect=RuntimeError("no tracker")))
+    else:
+        second.detector.detect = Mock(side_effect=RuntimeError("no detector"))
+    run_job(second, store.claim_scene_tracking("gate", "second"), "second",
+            resume=store.scene_track_resume(event["id"]))
+    failed = _saved_tracking(store, event["id"])
+    assert failed["state"] == "failed"
+    assert broken in failed["error"]
+    for tracks in (failed["tracks"], saved["tracks"]):
+        assert [[sample[0] for sample in track["box_history"]] for track in tracks] == [[1000, 1000.5, 1001]]
+    with store._connect() as conn:
+        job = conn.execute("select * from scene_analysis_jobs").fetchone()
+        assert (job["state"], job["cursor_epoch"]) == ("queued", 1001)
+        conn.execute("update scene_analysis_jobs set retry_at=0")
+
+    run_job(make_session(store), store.claim_scene_tracking("gate", "last"), "last",
+            resume=store.scene_track_resume(event["id"]))
+    final = _saved_tracking(store, event["id"])
+    assert final["state"] == "complete"
+    history = [sample[0] for track in final["tracks"] for sample in track["box_history"]]
+    assert history == [1000, 1000.5, 1001, 1001.5, 1002]
+    keys, _states = _track_keys(store)
+    assert len(set(keys)) == 1
+
+
+def test_failed_run_keeps_tracks_it_had_not_saved_yet(tmp_path):
+    store = EventStore(tmp_path)
+    event = create_event(store, 1000)
+    resume = {"tracks": [{"track_id": 1}]}
+    store.update_object_tracking(event["id"], {
+        "state": "active", "tracks": [{"track_id": 1, "box_history": [[1000]]}], "scene_track_resume": resume,
+    })
+    # A failed on-demand analysis is not run again, so this is its only record.
+    newer = [{"track_id": 1, "box_history": [[1000], [1000.5]]}]
+    store.update_object_tracking(event["id"], {"state": "failed", "tracks": newer})
+    failed = _saved_tracking(store, event["id"])
+    assert (failed["state"], failed["tracks"], failed["scene_track_resume"]) == ("failed", newer, resume)
+
+
+def test_capacity_skip_does_not_undo_an_extended_window(tmp_path):
+    store = EventStore(tmp_path)
+    event = create_event(store, 1000)
+    store.enqueue_scene_tracking(event["id"], 1001, 1002)
+    run_job(make_session(store), store.claim_scene_tracking("gate", "first"), "first")
+    saved = _saved_tracking(store, event["id"])
+    assert saved["completion_reason"]
+
+    # An earlier trigger widens the window, so analysis starts over.
+    store.enqueue_scene_tracking(event["id"], 1000, 1002)
+    limiter = threading.BoundedSemaphore(1)
+    assert limiter.acquire(blocking=False)
+    run_job(make_session(store, limiter=limiter), store.claim_scene_tracking("gate", "busy"), "busy")
+    skipped = _saved_tracking(store, event["id"])
+    assert skipped["tracks"] == saved["tracks"]
+    assert "completion_reason" not in skipped
+    with store._connect() as conn:
+        assert conn.execute("select cursor_epoch from scene_analysis_jobs").fetchone()[0] is None
+        conn.execute("update scene_analysis_jobs set retry_at=0")
+
+    limiter.release()
+    run_job(make_session(store, limiter=limiter), store.claim_scene_tracking("gate", "last"), "last",
+            resume=store.scene_track_resume(event["id"]))
+    with store._connect() as conn:
+        assert conn.execute("select state from scene_analysis_jobs").fetchone()[0] == "complete"
+        times = {row[0] for row in conn.execute("select captured_epoch from scene_observations")}
+    assert times >= {1000, 1000.5, 1001, 1001.5, 1002}
+
+
 def test_slow_physical_movement_accumulates_across_tracking_samples(tmp_path):
     store=EventStore(tmp_path)
     event=create_event(store,1000)
@@ -838,7 +968,10 @@ def test_checkpoint_ignores_empty_saves_and_restores_feedback_after_errors():
 
 def test_crowded_batches_adapt_to_their_own_writer_time(tmp_path, monkeypatch):
     from survng.app import main_database
+    from survng.app.object_track import session as tracking
 
+    # The rest after a costly save must not depend on this machine's disk.
+    monkeypatch.setattr(tracking, "TRACKING_PERSIST_COST_MULTIPLIER", 0)
     store = EventStore(tmp_path)
     event = create_event(store, 1000)
     store.enqueue_scene_tracking(event["id"], 1000, 1050)
@@ -883,7 +1016,12 @@ def test_crowded_batches_adapt_to_their_own_writer_time(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("per_frame", [0, 1, 2])
-def test_recorded_checkpoints_bound_samples_and_sightings_without_splitting_frames(tmp_path, per_frame):
+def test_recorded_checkpoints_bound_samples_and_sightings_without_splitting_frames(
+        tmp_path, monkeypatch, per_frame):
+    from survng.app.object_track import session as tracking
+
+    # The rest after a costly save must not depend on this machine's disk.
+    monkeypatch.setattr(tracking, "TRACKING_PERSIST_COST_MULTIPLIER", 0)
     store = EventStore(tmp_path)
     event = create_event(store, 1000)
     store.enqueue_scene_tracking(event["id"], 1000, 1050)
@@ -921,6 +1059,66 @@ def test_recorded_checkpoints_bound_samples_and_sightings_without_splitting_fram
             assert checkpoint["scene_cursor_epoch"] >= new[-1]
         seen.extend(new)
     assert seen == [at for at, _ in pictures]
+
+
+@pytest.mark.parametrize("save_seconds, per_frame, seconds_per_frame, frames, largest", [
+    (0.3, 0, 0.1, 301, 40),  # The batch grows until the disk has rested.
+    (0.3, 2, 0.01, 201, 42),  # A crowded view reaches the limit first.
+    (0.05, 2, 0.01, 61, 32),  # A healthy disk keeps its small batches.
+])
+def test_costly_full_batches_leave_the_disk_time_to_rest(
+        tmp_path, monkeypatch, save_seconds, per_frame, seconds_per_frame, frames, largest):
+    from survng.app.object_track import session as tracking
+
+    clock = Mock(wraps=time)
+    elapsed = 0.0
+    clock.monotonic.side_effect = lambda: elapsed
+    monkeypatch.setattr(tracking, "time", clock)
+    store = EventStore(tmp_path)
+    event = create_event(store, 1000)
+    end = 1000 + (frames - 1) / 2
+    store.enqueue_scene_tracking(event["id"], 1000, end)
+    job = store.claim_scene_tracking("gate", "worker", end_limit=end)
+    frame = np.zeros((100, 100, 3), dtype=np.uint8)
+    pictures = [(1000 + index / 2, frame) for index in range(frames)]
+    session = make_session(store)
+    session.config = session.config.model_copy(update={
+        "persist_interval_seconds": 60, "max_catchup_frames_per_tick": 120,
+    })
+    session.catchup_frame_provider = lambda start, end, *_args, **_kwargs: [
+        item for item in pictures if start <= item[0] <= end]
+    observations = [person(), {**person(), "box": {"x1": 65, "y1": 10, "x2": 90, "y2": 70}}][:per_frame]
+
+    def detect(*_args, **_kwargs):
+        nonlocal elapsed
+        elapsed += seconds_per_frame
+        return observations
+
+    session.detector.detect = detect
+    saves = []
+
+    def save(event_id, payload, objects):
+        nonlocal elapsed
+        started = elapsed
+        elapsed += save_seconds
+        saves.append((started, elapsed, len(payload["scene_samples"]) + len(payload["scene_observations"]),
+                      [sample["captured_epoch"] for sample in payload["scene_samples"]], payload["state"]))
+        return store.update_object_tracking(event_id, payload, objects)
+
+    session.update_event = save
+    run_job(session, job, "worker")
+    assert saves[-1][-1] == "complete"
+    assert sorted({at for save in saves for at in save[3]}) == [at for at, _ in pictures]
+    sizes = [size for _started, _ended, size, _epochs, state in saves if state == "active"]
+    assert max(sizes) <= largest
+    # Only the first saves, which announce the job and new tracks, never wait.
+    routine = [(started - before[1], size) for before, (started, _ended, size, _epochs, state)
+               in zip(saves[1:], saves[2:]) if state == "active" and size >= 10]
+    assert len(routine) >= 4
+    if save_seconds >= 0.125:
+        assert all(rest >= 10 * save_seconds - 1e-6 or size >= 40 for rest, size in routine)
+    else:
+        assert max(rest for rest, _size in routine) < 10 * save_seconds
 
 
 @pytest.mark.parametrize("interval, seconds_per_frame, expected", [(0, 0, 11), (60, 0, 0), (60, 3, 2)])

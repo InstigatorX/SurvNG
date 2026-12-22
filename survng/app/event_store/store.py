@@ -344,12 +344,15 @@ def _merge_snapshot_pages(
 
 # Normal references can be probed by exact absolute or storage-relative path.
 # Keep a sparse index of legacy spellings that require lexical normalization.
-_RECORDING_TABLES = ("events", "scene_observations", "acquired_observations")
+# Only an incident's own segment outlives its age limit. Tracking stores a
+# sighting for every object in view, so protecting those segments too kept
+# nearly all footage forever. They expire like any other recording.
+_RECORDING_TABLES = ("events",)
 _RECORDING_PATH_PAGE = 1024
 
 
 def _recording_paths_sql(*, after: bool) -> str:
-    # Each branch uses its partial covering index, including at page boundaries.
+    # Uses the partial covering index, including at page boundaries.
     suffix = " AND recording_path > :edge" if after else ""
     return " UNION ".join(
         f"SELECT recording_path FROM {table} WHERE recording_path != ''{suffix}"
@@ -378,6 +381,43 @@ _RECORDING_PAGE_MATCHES = (
     + ",".join(f"({i},?)" for i in range(_RECORDING_PROBE_PAGE))
     + f") SELECT json_group_array(i) FROM probe WHERE {_RECORDING_MATCH}"
 )
+
+
+# What a run that never got a tracking slot can report about an event.
+_CAPACITY_SKIP_FIELDS = (
+    "state", "capacity_wait_seconds", "capacity_wait_limit_seconds", "coverage_incomplete",
+    "coverage_interruption", "scene_analysis_job",
+)
+
+
+# What the next run needs to continue the saved tracks.
+_RESUMED_FIELDS = ("tracks", "scene_track_resume", "analyzed_from", "coverage_gaps")
+
+
+def _keep_saved_tracks(objects: list[Any], tracking: dict[str, Any]) -> dict[str, Any]:
+    """A capacity skip or a failed run must not replace earlier results."""
+    state = tracking.get("state")
+    if state not in {"skipped_capacity", "failed"}:
+        return tracking
+    saved = next((
+        item["object_tracking"] for item in objects
+        if isinstance(item, dict) and item.get("status") == "object_tracking"
+        and isinstance(item.get("object_tracking"), dict)
+    ), {})
+    if not saved.get("tracks") and not saved.get("scene_track_resume"):
+        return tracking
+    if state == "failed":
+        # Tracks the failed run still reports are newer than the saved ones.
+        return {**tracking, **{
+            key: saved[key] for key in _RESUMED_FIELDS if key in saved and not tracking.get(key)
+        }}
+    return {
+        # The previous batch of sightings already has its own rows, and how the
+        # earlier run ended does not describe this one.
+        **{key: value for key, value in saved.items()
+           if key not in {"scene_observations", "scene_samples", "completion_reason", "error"}},
+        **{key: tracking[key] for key in _CAPACITY_SKIP_FIELDS if key in tracking},
+    }
 
 
 def _matching_recordings(conn: sqlite3.Connection, page: list[str]) -> Iterator[str]:
@@ -615,6 +655,9 @@ class EventStore(
         self._recordings = RecordingLinks(
             storage_dir, media_storage, recording_locks(storage_dir, self.db_path.parent, media_storage)
         )
+        # Set to the recorder's lookup, which knows what cleanup has deleted.
+        self.deleted_recordings: Callable[[set[str]], set[str]] | None = None
+        self._deleted_recordings_check_after = 0.0
         # Long holds are attributed to the acquiring call site (diagnostic):
         # every camera's event writes queue behind this lock.
         self._lock = TimedLock(
@@ -680,6 +723,9 @@ class EventStore(
                     f"CREATE INDEX IF NOT EXISTS {index} ON {table}(recording_path) "
                     f"WHERE {_RECORDING_ALIAS}",
                 )
+            # Only the protection probe read these.
+            for table in ("scene_observations", "acquired_observations"):
+                conn.execute(f"DROP INDEX IF EXISTS {table}_recording_aliases")
         self._recover_snapshot_deletion_claims()
 
     def lock_wait_status(self) -> dict[str, dict[str, int | float | None]]:
@@ -723,7 +769,7 @@ class EventStore(
                 yield conn
 
     def protected_recording_paths(self) -> set[str]:
-        """Return continuous segments still referenced by incident history."""
+        """Return the continuous segments that incidents link as their own."""
         # A long reader pins the WAL. The next tracking writer then inherits
         # the entire checkpoint. Transfer compact pages with one SQLite call
         # per page and normalize paths only after releasing the snapshot.
@@ -860,6 +906,48 @@ class EventStore(
                 suffix = lexical[len(configured_root):].lstrip(os.sep)
                 protected.add(os.path.normpath(os.path.join(resolved_root, suffix)))
         return protected
+
+    def mark_deleted_recordings(self, incidents: Iterable[dict[str, Any] | None]) -> None:
+        """Correct ``recording_available`` for footage that no longer exists.
+
+        A sighting keeps its link after cleanup deletes the recording. Call this
+        with no connection open: it also reads the recording index. It never
+        raises: a caller may already have committed what it is about to report.
+        """
+        if self.deleted_recordings is None or time.monotonic() < self._deleted_recordings_check_after:
+            return
+        sightings: dict[str, list[dict[str, Any]]] = {}
+        try:
+            for incident in incidents:
+                # A published incident repeats its objects.
+                for name in ("scene_objects", "covered_live_subjects", "objects"):
+                    for subject in (incident or {}).get(name) or ():
+                        for sighting in subject.get("observations") or ():
+                            if sighting.get("recording_available"):
+                                sightings.setdefault(sighting["id"], []).append(sighting)
+            gone = self._sightings_without_footage(list(sightings)) if sightings else ()
+        except Exception:
+            # Incidents and alerts do not wait for a store that just failed.
+            self._deleted_recordings_check_after = time.monotonic() + 60.0
+            LOGGER.exception("Could not check which recordings were deleted; showing saved links for a minute")
+            return
+        for observation_id in gone:
+            for sighting in sightings[observation_id]:
+                sighting["recording_available"] = False
+
+    def _sightings_without_footage(self, observation_ids: list[str]) -> list[str]:
+        with self._connect() as conn:
+            links = conn.execute(
+                "select id,recording_path from scene_observations where id in (select value from json_each(?))",
+                (json.dumps(observation_ids),),
+            ).fetchall()
+        # The index has new paths after storage moved. An old link outside the
+        # current recording folders says nothing about the file.
+        links = [row for row in links if self._recordings.within_storage(str(row[1]))]
+        root, real = os.path.normpath(self._recordings.storage), str(self._recordings.real)
+        keys = {path: self._recording_keys([path], root, real) for path in {str(row[1]) for row in links}}
+        deleted = self.deleted_recordings(set().union(*keys.values()))
+        return [str(row[0]) for row in links if keys[str(row[1])] <= deleted]
 
     @staticmethod
     def _metadata_value(conn: sqlite3.Connection, key: str) -> str:
@@ -2909,7 +2997,10 @@ class EventStore(
         tracking: dict[str, Any],
         tracked_objects: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any] | None:
-        """Atomically replace tracking metadata without losing concurrent event data."""
+        """Atomically replace tracking metadata without losing concurrent event data.
+
+        A run that failed or found no free slot keeps the tracks already saved.
+        """
         # The session owns this payload. Encode the growing replay history
         # before reserving media or taking either writer lock. Event objects
         # and their policy still have to be merged from the current row.
@@ -2932,6 +3023,7 @@ class EventStore(
                 isinstance(item, dict) and item.get("status") == "object_tracking"
                 for item in objects
             )
+            kept_tracking = _keep_saved_tracks(objects, saved_tracking)
             objects = [
                 item
                 for item in objects
@@ -3000,7 +3092,9 @@ class EventStore(
                         "motion_qualification": {"establishment_zone_policy": zone_policy},
                     })
             encoded = [json.dumps(item, separators=(",", ":")) for item in objects]
-            encoded.append(tracking_json)
+            encoded.append(tracking_json if kept_tracking is saved_tracking else json.dumps(
+                {"status": "object_tracking", "object_tracking": kept_tracking}, separators=(",", ":"),
+            ))
             return "[" + ",".join(encoded) + "]"
 
         prepared = None

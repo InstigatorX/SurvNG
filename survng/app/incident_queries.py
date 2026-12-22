@@ -1154,6 +1154,15 @@ def create_incident_query_router(
             return _with_speech(active, service.with_faces(active, [incident]))[0]
         return with_manager(resolve)
 
+    def with_optional_faces(active, incident):
+        # The change is already saved, so a failed face lookup must not report
+        # it as failed: the retry would conflict with it.
+        try:
+            return service.with_faces(active, [incident])[0]
+        except Exception:
+            LOGGER.exception("could not read the faces of a corrected incident")
+            return incident
+
     @router.post("/api/incidents/{incident_id}/corrections")
     def correct_incident(incident_id: str, correction: dict[str, Any] = Body(...)):
         revision = correction.get("expected_revision")
@@ -1174,7 +1183,7 @@ def create_incident_query_router(
                 "updated": True,
                 "reason": "operator_correction",
             })
-            return service.with_faces(active, [result])[0]
+            return with_optional_faces(active, result)
         return with_manager(correct)
 
     def _object_class_tag(incident_id: str, object_id: str, classifier: str, class_key: str | None,
@@ -1190,14 +1199,24 @@ def create_incident_query_router(
         def tag(active):
             new_revision = tag_object_class(active, incident_id, object_id, classifier, class_key or None,
                                             revision, clear=clear)
-            incident = active.events.scene_incident(incident_id)
+            incident = None
+            try:
+                incident = active.events.scene_incident(incident_id)
+            except Exception as exc:
+                LOGGER.exception("could not read an incident after its object was tagged")
+                # Like a conflict, this asks the page to reload the incident.
+                raise HTTPException(
+                    status_code=409, detail="the class was saved, but the incident could not be read; reload it",
+                ) from exc
+            finally:
+                # The tag is already saved, so open pages must follow it.
+                active.state_events.publish("incident", {
+                    "incident_id": incident["id"] if incident else incident_id, "revision": new_revision,
+                    "updated": True, "reason": "operator_correction",
+                })
             if incident is None:
                 raise HTTPException(status_code=404, detail="incident was not found")
-            active.state_events.publish("incident", {
-                "incident_id": incident["id"], "revision": new_revision,
-                "updated": True, "reason": "operator_correction",
-            })
-            return service.with_faces(active, [incident])[0]
+            return with_optional_faces(active, incident)
         return with_manager(tag)
 
     @router.post("/api/incidents/{incident_id}/objects/{object_id}/class")

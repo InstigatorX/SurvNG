@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+- **Footage seen by tracking now expires like any other recording.** Every
+  segment in which tracking saw an object used to be kept forever. With a
+  parked car in view that was nearly all footage, so storage never shrank.
+  Cleanup now keeps only the one recording each incident links as its own. An
+  incident without such a link keeps none.
+  **If automatic cleanup is on, the first runs after this update delete the
+  footage kept this way that is past its age or space limit.** Incidents keep
+  their sightings, tracks and images. To keep more, raise the retention days
+  before updating. In the incident API and MQTT, a sighting whose footage was
+  deleted now has `recording_available: false`.
+- **Tracking keeps what it already found.** An incident lost the tracks saved
+  so far when it waited for a free tracking slot or a tracking run failed, and
+  one object could then be listed twice. A recording file that could not be
+  read once, or not to its end, was recorded as missing footage and never
+  analyzed. It is now read again up to twice. A live stream that reconnected
+  split tracks even though the main recording had no break.
+- **Open pages follow every saved correction and class tag.** When reading the
+  incident back failed, the change was reported as not saved, open pages did
+  not update and saving again was refused.
+- **Long incidents take less database space.** Each new activity decision
+  linked every earlier sample of its incident, so links grew fourfold whenever
+  an incident doubled in length. It now links its own samples and the first
+  one. Links that are already saved stay in the database.
+- **Tracking gives a slow disk time to rest.** After a save that took 125 ms or
+  longer, full batches now wait before saving again, as timed saves already
+  did. One job could otherwise hold the database writer most of the time.
 - **Tracking settings grouped by what they decide.** Under **Detection →
   Tracking & ReID**, the **Tracking** card now starts with **Enable tracking**
   and **When to track**, then quality and cost, then keeping one ID per object

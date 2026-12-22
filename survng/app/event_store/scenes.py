@@ -3630,7 +3630,9 @@ class EventStoreSceneMixin:
                 if not row:
                     return None
                 incident_id=row[0]
-            return self._scene_payload(conn,incident_id)
+            payload=self._scene_payload(conn,incident_id)
+        self.mark_deleted_recordings([payload])
+        return payload
 
     def scene_incident_version(self, incident_id):
         """Resolve the current scene revision without expanding its evidence."""
@@ -3994,7 +3996,9 @@ class EventStoreSceneMixin:
                 return [{"id":row[0],"start_epoch":row[1],"events":[dict(r) for r in conn.execute(
                     "select e.id,e.camera_id,e.created_at from events e join scene_event_membership m on m.event_id=e.id "
                     "join scene_episodes p on p.id=m.episode_id where p.incident_id=?",(row[0],))]} for row in ids]
-            return [self._scene_payload(conn,row[0]) for row in ids]
+            incidents=[self._scene_payload(conn,row[0]) for row in ids]
+        self.mark_deleted_recordings(incidents)
+        return incidents
 
     def list_scene_incident_notifications(self,limit=200):
         """Recent incidents in the notification form that lifecycle events carry."""
@@ -4038,7 +4042,9 @@ class EventStoreSceneMixin:
                             break
                 if key is not None:
                     self._cache_scene_notification(key, payload)
-        return list(by_id.values())
+        incidents = list(by_id.values())
+        self.mark_deleted_recordings(incidents)
+        return incidents
 
     def _card_cover_choice(self, members, present, choose):
         """Which event represents an incident on its card, and each event's capture time.
@@ -4512,6 +4518,7 @@ class EventStoreSceneMixin:
                 conn.rollback()
         for incident_id, revision in orphaned:
             self.acknowledge_scene_notification(incident_id, revision)
+        self.mark_deleted_recordings(entry["payload"] for entry in entries)
         return entries
 
     def acknowledge_scene_notification(self, incident_id, revision, *, zone_alert_ids=()):
@@ -4664,7 +4671,9 @@ class EventStoreSceneMixin:
             # decisions, not those stored before the correction moved sightings.
             self._scene_refresh_incident_alerts(conn,incident_id)
             self._scene_changed(conn,incident_id)
-            return self._scene_payload(conn,incident_id)
+            payload=self._scene_payload(conn,incident_id)
+        self.mark_deleted_recordings([payload])
+        return payload
 
     @staticmethod
     def _scene_recalculate(conn,incident_id):

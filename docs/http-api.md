@@ -304,6 +304,17 @@ with a picture (the page shows it as the class's picture; `other_example` for
 "Not any of these"), or null, and `logo`, when its logo last changed, or null.
 An SVG logo is served with a sandboxing Content-Security-Policy.
 
+In incidents, each sighting in `scene_objects[].observations` carries
+`recording_available`. It turns false once the recording behind the sighting has
+been deleted. The sighting itself stays. Recent footage missing from the
+recording index is not counted as deleted, and neither is footage older than the
+index when the index was rebuilt. If it was rebuilt before this field worked this
+way, run **Full Scan** and **Repair Full Findings** in Storage Maintenance once.
+The field also stays true for links from before the storage was moved, and for up
+to a minute after a failed check.
+An MQTT incident message has the value from when it was sent. Deleting footage
+does not send one.
+
 In incidents, each named object in `scene_objects` carries `classifications`:
 a list of `{classifier, classifier_name, class, label, noun, status, value}`,
 where `status` is `confirmed` (tagged) or `automatic`. The incident carries

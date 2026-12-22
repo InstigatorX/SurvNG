@@ -87,6 +87,11 @@ TRACKING_PERSIST_MAX_INTERVAL_SECONDS = 15.0
 RECORDED_CHECKPOINT_SAMPLES = 24
 RECORDED_CHECKPOINT_SIGHTINGS = 12
 RECORDED_CHECKPOINT_ITEMS = 30
+# Leave half of the 250 ms target for contention and WAL checkpoints.
+COSTLY_SAVE_MS = 125
+# A batch can grow this large while a slow disk rests between saves. Larger
+# batches rest longer, but each save then holds up the other cameras for longer.
+RECORDED_CHECKPOINT_MAXIMUM_ITEMS = 40
 # Small open-segment handoff gaps are expected; escalate only when large
 # or repeated, or when catch-up itself fails (exception path below).
 COVERAGE_GAP_WARNING_SECONDS = 10.0
@@ -169,12 +174,11 @@ class _RecordedCheckpoint:
         finally:
             tracking_writer_ms.reset(token)
 
-        # Leave half of the 250 ms target for contention and WAL checkpoints.
         # Cut by a quarter on a costly save. Recover only after several cheap
         # full saves so one fast commit doesn't undo the previous reduction.
         if not held:
             return
-        if held >= 125:
+        if held >= COSTLY_SAVE_MS:
             self.sighting_limit = max(6, self.sighting_limit * 3 // 4)
             self.cheap_batches = 0
         elif sightings >= self.sighting_limit:
@@ -1555,9 +1559,17 @@ class ObjectTrackingSession:
                     # metadata, and a crowded frame must stay with its cursor.
                     samples = len(self._pending_scene_samples)
                     sightings = len(self._pending_scene_observations)
-                    persist_due = (persist_due or samples >= RECORDED_CHECKPOINT_SAMPLES
-                                   or sightings >= checkpoint.sighting_limit
-                                   or samples + sightings >= RECORDED_CHECKPOINT_ITEMS)
+                    full = (samples >= RECORDED_CHECKPOINT_SAMPLES
+                            or sightings >= checkpoint.sighting_limit
+                            or samples + sightings >= RECORDED_CHECKPOINT_ITEMS)
+                    # After a costly save, rest here too, so that one job does
+                    # not hold a slow disk. The batch grows meanwhile, up to a
+                    # limit. Cheap saves keep their small batches.
+                    rest = self._persist_interval_floor
+                    rested = (rest < COSTLY_SAVE_MS / 1000 * TRACKING_PERSIST_COST_MULTIPLIER
+                              or now_monotonic - last_persisted_at >= rest)
+                    persist_due = (persist_due or (full and rested)
+                                   or samples + sightings >= RECORDED_CHECKPOINT_MAXIMUM_ITEMS)
                 else:
                     persist_due = persist_due or len(self._pending_scene_observations) >= 512
                 self._set_status(
