@@ -611,6 +611,63 @@ def test_expired_tracked_footage_is_deleted_and_its_incident_stays_readable(tmp_
     assert set(available(published[0])) == set(available({"scene_objects": published[0]["objects"]})) == {False}
 
 
+@pytest.mark.parametrize("broken", ["event database", "recording index"])
+def test_failed_footage_check_does_not_fail_a_saved_correction(tmp_path: Path, monkeypatch, caplog, broken) -> None:
+    import json
+    import sqlite3
+    import threading
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from survng.app.incident_queries import (
+        IncidentQueryDependencies, IncidentQueryService, create_incident_query_router,
+    )
+
+    store = EventStore(tmp_path)
+    clip = tmp_path / "recordings/clip.mp4"
+    clip.parent.mkdir(exist_ok=True)
+    clip.write_bytes(b"synthetic")
+    event = store.add_event("gate", "motion", recording_path=str(clip), objects_json=json.dumps([
+        {"label": "car", "confidence": 0.9, "box": {"x1": 1, "y1": 1, "x2": 20, "y2": 25}},
+    ]))
+    incident = store.scene_incident(event_id=event["id"])
+    manager = SimpleNamespace(events=store, state_events=Mock(), face_identity_observations=lambda _ids: [])
+    routes = create_incident_query_router(
+        IncidentQueryDependencies(lambda: manager, threading.RLock()), IncidentQueryService(),
+    ).router.routes
+    correct = next(route.endpoint for route in routes if route.path == "/api/incidents/{incident_id}/corrections")
+    failed = []
+
+    def fail(*_args):
+        failed.append(True)
+        raise sqlite3.OperationalError("disk I/O error")
+
+    if broken == "event database":
+        # The correction commits on the first connection. The check opens the next.
+        connections = iter([store._connect, fail])
+        connect = store._connect
+        monkeypatch.setattr(store, "_connect", lambda: next(connections, connect)())
+        store.deleted_recordings = lambda paths: paths
+    else:
+        store.deleted_recordings = fail
+    result = correct(incident["id"], {
+        "expected_revision": incident["revision"], "operation": "label",
+        "object_id": incident["scene_objects"][0]["id"], "label": "truck",
+    })
+
+    assert failed
+    assert result["revision"] == incident["revision"] + 1
+    [subject] = result["scene_objects"]
+    assert subject["label"] == "truck"
+    assert [sighting["recording_available"] for sighting in subject["observations"]] == [True]
+    manager.state_events.publish.assert_called_once_with("incident", {
+        "incident_id": incident["id"], "revision": result["revision"], "updated": True, "reason": "operator_correction",
+    })
+    # Repeated failures log one error.
+    store.deleted_recordings = fail
+    assert store.scene_incident(incident["id"])["scene_objects"][0]["label"] == "truck"
+    assert len([record for record in caplog.records if record.levelname == "ERROR"]) == 1
+
+
 def test_only_footage_known_to_be_deleted_counts_as_deleted(tmp_path: Path, monkeypatch, caplog) -> None:
     import sqlite3
     import time
