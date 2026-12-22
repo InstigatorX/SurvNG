@@ -38,11 +38,16 @@
 - **Incident footage now expires like any other recording.** Every segment in
   which object tracking saw something used to be kept forever. With a
   parked car in view that was nearly all footage, so storage never shrank.
-  Cleanup now keeps only the one recording each incident links as its own.
+  Cleanup now keeps only the one recording each incident links as its own. An
+  incident without such a link keeps none.
   **If automatic cleanup is on, the first runs after this update delete the
   footage kept this way that is past its age or space limit.** Incidents keep
   their sightings and images. To keep more, raise the retention days
-  before updating.
+  before updating. In the incident API and MQTT, a sighting whose footage was
+  deleted now has `recording_available: false`.
+- **Open pages follow every saved correction and class tag.** When reading the
+  incident back failed, the change was reported as not saved, open pages did
+  not update and saving again was refused.
 - **Admin → Health shows object activity again.** Activity attribution,
   context prevented and object admission always read zero, because the server
   did not send the counters.

@@ -30,7 +30,7 @@ from ..retention_metrics import RetentionSample, RetentionTiming
 from .recording_links import RecordingLinks
 from ..volume_identity import VolumeGate, VolumeIdentityStore, identity_db_path
 from ..schema_bootstrap import schema_bootstrap
-from ..schema_migrations import MEDIA_FAILURE_TABLE, RETIRED_SCENE_ANALYSIS_TABLE, migrate_schema
+from ..schema_migrations import MEDIA_FAILURE_TABLE, migrate_schema
 from ..perf_samples import SlowSiteTable, TimedLock
 from .best_cover import EventStoreBestCoverMixin
 from .calibration import EventStoreCalibrationMixin
@@ -440,6 +440,9 @@ class EventStore(
         self._recordings = RecordingLinks(
             storage_dir, media_storage, recording_locks(storage_dir, self.db_path.parent, media_storage)
         )
+        # Set to the recorder's lookup, which knows what cleanup has deleted.
+        self.deleted_recordings: Callable[[set[str]], set[str]] | None = None
+        self._deleted_recordings_check_after = 0.0
         # Long holds are attributed to the acquiring call site (diagnostic):
         # every camera's event writes queue behind this lock.
         self._lock = TimedLock(
@@ -479,9 +482,7 @@ class EventStore(
         self._init_best_cover_db()
         with self._connect() as conn:
             conn.execute(MEDIA_FAILURE_TABLE)
-            conn.execute(RETIRED_SCENE_ANALYSIS_TABLE)
             migrate_schema(conn, "main")
-            self._retire_scene_analysis(conn)
             for table in _RECORDING_TABLES:
                 index = f"{table}_recording_aliases"
                 create_index_logged(
@@ -493,35 +494,6 @@ class EventStore(
             for table in ("scene_observations", "acquired_observations"):
                 conn.execute(f"DROP INDEX IF EXISTS {table}_recording_aliases")
         self._recover_snapshot_deletion_claims()
-
-    def _retire_scene_analysis(self, conn: sqlite3.Connection) -> None:
-        # An episode can outlive its job's triggering event. Check all episodes
-        # once, and repeat only if an older build has queued work again.
-        marker = "scene_analysis_retired"
-        if self._metadata_value(conn, marker) and not conn.execute(
-            "select 1 from scene_analysis_jobs limit 1"
-        ).fetchone():
-            return
-        # A damaged coverage record must not prevent other incidents from opening.
-        pending = """
-            case when json_valid(coverage_json) then json_extract(coverage_json, '$.reason') end in (
-                'recorded analysis queued', 'recorded analysis deferred until viewed',
-                'analysis pending', 'active'
-            )
-        """
-        # Change each affected incident's revision once without sending alerts.
-        # Preserve incomplete coverage, analyzed timestamps and reported gaps.
-        conn.execute(f"""
-            update scene_incidents set revision=revision+1
-            where id in (select incident_id from scene_episodes where {pending})
-        """)
-        conn.execute(f"""
-            update scene_episodes
-            set coverage_json=json_set(coverage_json, '$.reason', 'recorded analysis discontinued')
-            where {pending}
-        """)
-        conn.execute("delete from scene_analysis_jobs")
-        self._set_metadata_value(conn, marker, "1")
 
     def lock_wait_status(self) -> dict[str, dict[str, int | float | None]]:
         """Contended waits on the in-process serialization locks."""
@@ -665,6 +637,47 @@ class EventStore(
                 suffix = lexical[len(configured_root):].lstrip(os.sep)
                 protected.add(os.path.normpath(os.path.join(resolved_root, suffix)))
         return protected
+
+    def mark_deleted_recordings(self, incidents: Iterable[dict[str, Any] | None]) -> None:
+        """Correct ``recording_available`` for footage that no longer exists.
+
+        A sighting keeps its link after cleanup deletes the recording. Call this
+        with no connection open: it also reads the recording index. It never
+        raises: a caller may already have committed what it is about to report.
+        """
+        if self.deleted_recordings is None or time.monotonic() < self._deleted_recordings_check_after:
+            return
+        sightings: dict[str, list[dict[str, Any]]] = {}
+        try:
+            for incident in incidents:
+                for name in ("scene_objects", "objects"):  # A published incident repeats its objects.
+                    for subject in (incident or {}).get(name) or ():
+                        for sighting in subject.get("observations") or ():
+                            if sighting.get("recording_available"):
+                                sightings.setdefault(sighting["id"], []).append(sighting)
+            gone = self._sightings_without_footage(list(sightings)) if sightings else ()
+        except Exception:
+            # Incidents and alerts do not wait for a store that just failed.
+            self._deleted_recordings_check_after = time.monotonic() + 60.0
+            LOGGER.exception("Could not check which recordings were deleted; showing saved links for a minute")
+            return
+        for observation_id in gone:
+            for sighting in sightings[observation_id]:
+                sighting["recording_available"] = False
+
+    def _sightings_without_footage(self, observation_ids: list[str]) -> list[str]:
+        with self._connect() as conn:
+            links = conn.execute(
+                "select id,recording_path from scene_observations where id in (select value from json_each(?))",
+                (json.dumps(observation_ids),),
+            ).fetchall()
+        # The index has new paths after storage moved. An old link outside the
+        # current recording folders says nothing about the file.
+        links = [row for row in links if self._recordings.within_storage(str(row[1]))]
+        root, real = os.path.normpath(self._recordings.storage), str(self._recordings.real)
+        keys = {path: self._recording_keys([path], root, real) for path in {str(row[1]) for row in links}}
+        deleted = self.deleted_recordings(set().union(*keys.values()))
+        return [str(row[0]) for row in links if keys[str(row[1])] <= deleted]
 
     @staticmethod
     def _metadata_value(conn: sqlite3.Connection, key: str) -> str:

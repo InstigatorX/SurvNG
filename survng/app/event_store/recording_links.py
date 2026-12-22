@@ -77,6 +77,9 @@ class RecordingLinks:
             return path
         return None
 
+    def within_storage(self, value: str) -> bool:
+        return self._key(value) is not None
+
     @contextmanager
     def reserve(self, gate: VolumeGate, offered: str, objects: Any) -> Iterator[dict[str, str]]:
         refs = {self.portable(raw) for raw in (offered, *_recording_values(objects)) if raw}

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from survng.app.events import EventStore
 from tests.scene_activity_helpers import add_recorded_looks
 
@@ -511,15 +513,27 @@ def test_retention_rechecks_real_incident_committed_during_volume_probe(tmp_path
         assert index.execute("select count(*) from recordings where path=?", (str(clip),)).fetchone()[0] == 1
 
 
-def test_expired_tracked_footage_is_deleted_and_its_incident_stays_readable(tmp_path: Path) -> None:
+@pytest.mark.parametrize("linked_root", [False, True])
+def test_expired_tracked_footage_is_deleted_and_its_incident_stays_readable(tmp_path: Path, linked_root) -> None:
     from datetime import datetime, timezone
+    from survng.app.config import primary_media_storage
+    from survng.app.incident_lifecycle import IncidentLifecycle
+    from survng.app.media_storage import MediaStorageRegistry
     from survng.app.recorder import Recorder
 
-    store = EventStore(tmp_path)
+    if linked_root:
+        real = tmp_path / "disk"
+        real.mkdir()
+        tmp_path = tmp_path / "storage"
+        tmp_path.symlink_to(real, target_is_directory=True)
+    media = MediaStorageRegistry(tmp_path, primary_media_storage(str(tmp_path)))
+    store = EventStore(tmp_path, media_storage=media)
     recorder = Recorder(
-        "ffmpeg", tmp_path, protected_recording_paths=store.protected_recording_paths,
+        "ffmpeg", tmp_path, media_storage=media, protected_recording_paths=store.protected_recording_paths,
         protected_recording_subset=store.protected_recording_subset,
     )
+    store.deleted_recordings = recorder.deleted_recordings
+    tmp_path = tmp_path.resolve()  # The index names files under the real root.
     clips = []
     for second in range(0, 50, 10):
         clip = tmp_path / "recordings/gate/main/2026-01-05/00" / (
@@ -547,6 +561,16 @@ def test_expired_tracked_footage_is_deleted_and_its_incident_stays_readable(tmp_
         assert conn.execute("select count(distinct recording_path) from scene_observations").fetchone()[0] == 5
     before = store.scene_incident(event_id=event["id"])
 
+    def available(incident):
+        return [o["recording_available"] for s in incident["scene_objects"] for o in s["observations"]]
+
+    # This index already existed when the footage was recorded.
+    with recorder._index_connection() as index:
+        index.execute("delete from recording_index_metadata where key='created_epoch'")
+    assert available(before) == [True] * 5
+    # Fill the notification cache while everything is still there.
+    assert [set(available(item)) for item in store.list_scene_incident_notifications()] == [{True}]
+
     def clean(age_days):
         return recorder.retention._apply_plan(
             {"per_camera": [{"camera_id": "gate", "source": "main", "retention_days": 7}]},
@@ -559,7 +583,199 @@ def test_expired_tracked_footage_is_deleted_and_its_incident_stays_readable(tmp_
     assert [clip.exists() for clip in clips] == [True, False, False, False, False]
     assert store.get(event["id"])["recording_path"]
     after = store.scene_incident(event_id=event["id"])
+    assert available(after) == [True, False, False, False, False]
+    assert [available(item) for item in store.list_scene_incidents()] == [available(after)]
+    assert available(before) == [True] * 5
+    for incident in (before, after):
+        for subject in incident["scene_objects"]:
+            for sighting in subject["observations"]:
+                del sighting["recording_available"]
     assert after["scene_objects"] == before["scene_objects"]
+
+    # Notifications show one sighting per object, from the cache.
+    clips[0].unlink()
+    with recorder._index_connection() as index:
+        index.execute("delete from recordings where path=?", (str(clips[0]),))
+    assert [set(available(item)) for item in store.list_scene_incident_notifications()] == [{False}]
+    corrected = store.correct_scene_incident(after["id"], after["revision"], {
+        "operation": "label", "object_id": after["scene_objects"][0]["id"], "label": "truck",
+    })
+    assert available(corrected) == [False] * 5
+    # The correction is published after the footage is gone.
+    assert [set(available(entry["payload"])) for entry in store.scene_pending_notifications()] == [{False}]
+    published = []
+    lifecycle = IncidentLifecycle(store, published.append)
+    try:
+        assert lifecycle.run_once() == 1
+    finally:
+        lifecycle.close()
+    assert set(available(published[0])) == set(available({"scene_objects": published[0]["objects"]})) == {False}
+
+
+@pytest.mark.parametrize("broken", ["event database", "recording index"])
+def test_failed_footage_check_does_not_fail_a_saved_correction(tmp_path: Path, monkeypatch, caplog, broken) -> None:
+    import json
+    import sqlite3
+    import threading
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from survng.app.incident_queries import (
+        IncidentQueryDependencies, IncidentQueryService, create_incident_query_router,
+    )
+
+    store = EventStore(tmp_path)
+    clip = tmp_path / "recordings/clip.mp4"
+    clip.parent.mkdir(exist_ok=True)
+    clip.write_bytes(b"synthetic")
+    event = store.add_event("gate", "motion", recording_path=str(clip), objects_json=json.dumps([
+        {"label": "car", "confidence": 0.9, "box": {"x1": 1, "y1": 1, "x2": 20, "y2": 25}},
+    ]))
+    incident = store.scene_incident(event_id=event["id"])
+    manager = SimpleNamespace(events=store, state_events=Mock(), face_identity_observations=lambda _ids: [])
+    routes = create_incident_query_router(
+        IncidentQueryDependencies(lambda: manager, threading.RLock()), IncidentQueryService(),
+    ).router.routes
+    correct = next(route.endpoint for route in routes if route.path == "/api/incidents/{incident_id}/corrections")
+    failed = []
+
+    def fail(*_args):
+        failed.append(True)
+        raise sqlite3.OperationalError("disk I/O error")
+
+    if broken == "event database":
+        # The correction commits on the first connection. The check opens the next.
+        connections = iter([store._connect, fail])
+        connect = store._connect
+        monkeypatch.setattr(store, "_connect", lambda: next(connections, connect)())
+        store.deleted_recordings = lambda paths: paths
+    else:
+        store.deleted_recordings = fail
+    result = correct(incident["id"], {
+        "expected_revision": incident["revision"], "operation": "label",
+        "object_id": incident["scene_objects"][0]["id"], "label": "truck",
+    })
+
+    assert failed
+    assert result["revision"] == incident["revision"] + 1
+    [subject] = result["scene_objects"]
+    assert subject["label"] == "truck"
+    assert [sighting["recording_available"] for sighting in subject["observations"]] == [True]
+    manager.state_events.publish.assert_called_once_with("incident", {
+        "incident_id": incident["id"], "revision": result["revision"], "updated": True, "reason": "operator_correction",
+    })
+    # Repeated failures log one error.
+    store.deleted_recordings = fail
+    assert store.scene_incident(incident["id"])["scene_objects"][0]["label"] == "truck"
+    assert len([record for record in caplog.records if record.levelname == "ERROR"]) == 1
+
+
+def test_only_footage_known_to_be_deleted_counts_as_deleted(tmp_path: Path) -> None:
+    import time
+    from datetime import datetime, timezone
+    from survng.app.recorder import Recorder
+
+    recorder = Recorder("ffmpeg", tmp_path, segment_seconds=60)
+
+    def clip(age_seconds):
+        started = datetime.fromtimestamp(time.time() - age_seconds, timezone.utc)
+        return str(tmp_path / f"recordings/gate/main/{started:%Y-%m-%d/%H/%Y%m%d-%H%M%S%z}.mp4")
+
+    # One may still be open or waiting to be indexed, one has an unknown age.
+    old, recent, imported = clip(3600), clip(330), str(tmp_path / "recordings/imported.mp4")
+    # The index is new, so it may not have found the old one yet.
+    assert recorder.deleted_recordings({old, recent, imported}) == set()
+    with recorder._index_connection() as index:
+        index.execute("update recording_index_metadata set value='0' where key='created_epoch'")
+    assert recorder.deleted_recordings({old, recent, imported}) == {old}
+
+
+def test_footage_stays_available_after_its_storage_moved(tmp_path: Path) -> None:
+    import json
+    from survng.app.config import primary_media_storage
+    from survng.app.media_storage import MediaStorageRegistry
+    from survng.app.recorder import Recorder
+
+    data, disk = tmp_path / "data", tmp_path / "disk"
+    data.mkdir()
+
+    def open_stores():
+        media = MediaStorageRegistry(data, primary_media_storage(str(disk)))
+        return EventStore(data, media_storage=media), Recorder("ffmpeg", data, media_storage=media)
+
+    clip = disk / "recordings/gate/main/2026-01-05/00/20260105-000000.mp4"
+    clip.parent.mkdir(parents=True)
+    clip.write_bytes(b"synthetic")
+    store, recorder = open_stores()
+    with recorder._index_connection() as index:
+        index.execute("delete from recording_index_metadata where key='created_epoch'")
+        index.execute("insert into recordings(path,camera_id,source,name,size_bytes,modified_at,start_epoch,"
+                      "duration_seconds,end_epoch) values (?,'gate','main','x',9,1,1,10,11)", (str(clip),))
+    event = store.add_event("gate", "motion", recording_path=str(clip), objects_json=json.dumps([
+        {"label": "car", "confidence": 0.9, "box": {"x1": 1, "y1": 1, "x2": 20, "y2": 25}},
+    ]))
+
+    disk = disk.rename(tmp_path / "moved")
+    store, recorder = open_stores()
+    recorder._rebase_recording_index_paths()
+    store.deleted_recordings = recorder.deleted_recordings
+    [subject] = store.scene_incident(event_id=event["id"])["scene_objects"]
+    assert [sighting["recording_available"] for sighting in subject["observations"]] == [True]
+
+
+def test_locked_recording_index_does_not_hold_up_incident_messages(tmp_path: Path) -> None:
+    import json
+    import time
+    from survng.app.incident_lifecycle import IncidentLifecycle
+    from survng.app.recorder import Recorder
+
+    store = EventStore(tmp_path)
+    recorder = Recorder("ffmpeg", tmp_path)
+    clip = tmp_path / "recordings/clip.mp4"
+    clip.parent.mkdir(exist_ok=True)
+    clip.write_bytes(b"synthetic")
+    for camera in ("gate", "door", "yard"):
+        store.add_event(camera, "motion", recording_path=str(clip), objects_json=json.dumps([
+            {"label": "car", "confidence": 0.9, "box": {"x1": 1, "y1": 1, "x2": 20, "y2": 25}},
+        ]))
+    checks = []
+
+    def check(paths):
+        checks.append(paths)
+        return recorder.deleted_recordings(paths)
+
+    store.deleted_recordings = check
+    published = []
+    lifecycle = IncidentLifecycle(store, published.append)
+    with recorder._index_connection() as index:
+        index.execute("pragma locking_mode=exclusive")
+        index.execute("begin exclusive")
+        started = time.monotonic()
+        try:
+            assert lifecycle.run_once() == 3
+            assert store.scene_incident(published[0]["incident_id"])
+        finally:
+            lifecycle.close()
+        # One short wait for the lock, then no check until it had time to clear.
+        assert time.monotonic() - started < 5
+        assert len(checks) == 1
+
+
+def test_interrupted_first_start_still_dates_the_recording_index(tmp_path: Path, monkeypatch) -> None:
+    import time
+    from survng.app.recorder import Recorder
+    from survng.app.recording_process import index
+
+    def interrupted(*_args):
+        raise RuntimeError("stopped")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(index, "create_index_logged", interrupted)
+        with pytest.raises(RuntimeError, match="stopped"):
+            Recorder("ffmpeg", tmp_path)
+    recorder = Recorder("ffmpeg", tmp_path)
+    with recorder._index_connection() as connection:
+        [created] = connection.execute("select value from recording_index_metadata where key='created_epoch'").fetchone()
+    assert abs(time.time() - float(created)) < 60
 
 
 def test_duplicate_intent_retries_only_its_own_recording_and_reports_persisted_link(tmp_path: Path) -> None:

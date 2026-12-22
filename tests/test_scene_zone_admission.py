@@ -625,6 +625,34 @@ def test_long_activity_links_each_sample_to_one_decision_and_its_start(tmp_path)
     assert not unlinked
 
 
+@pytest.mark.parametrize("failed_id", ["sample-0", "sample-~"])
+def test_activity_start_is_carried_by_completed_captures(tmp_path, failed_id):
+    store = EventStore(tmp_path)
+    # The first look shows the activity starting before the event's own samples.
+    event, _ = commit(store, "gate", 1000, [[("car", box(x, 80))] for x in (20, 50)], restricting())
+    opening = recorded_frames("gate", 999, [[("car", box(x, 80))] for x in (80, 20, 50)])
+    # Discovery also saw that moment. Another recorded read of it failed, and
+    # the failed read's ID can sort on either side.
+    second = {**opening[0], "id": "sample-second", "observations": [], "metadata": {"source": "live_discovery"}}
+    failed = {**second, "id": failed_id, "status": "failed",
+              "metadata": {"source": "recorded_main", "reason": "recorded_frame_unavailable"}}
+    later = recorded_frames("gate", 1001, [[("car", box(x, 80))] for x in (50, 80, 20)])
+    starts = []
+    for samples in ([*opening, second, failed], later):
+        later_looks(store, event, samples, restricting())
+        with store._connect() as conn:
+            decision = conn.execute(
+                "select d.* from scene_activity_decisions d join scene_event_establishment e on e.decision_id=d.id "
+                "where e.event_id=?", (event["id"],)).fetchone()
+            assert json.loads(decision["evidence_json"])["start_epoch"] == 999
+            starts.append({(row["id"], row["status"]) for row in conn.execute(
+                "select s.id,s.status from scene_decision_samples l join acquired_samples s on s.id=l.sample_id "
+                "where l.decision_id=? and s.captured_epoch=999", (decision["id"],))})
+    complete = {(sample_id, status) for sample_id, status in starts[0] if status == "complete"}
+    assert len(complete) == 2
+    assert starts == [complete | {(failed_id, "failed")}, complete]
+
+
 def test_late_overlap_does_not_reopen_expired_incident(tmp_path):
     store = EventStore(tmp_path)
     frames = [[("car", box(x, 80))] for x in (20, 50)]

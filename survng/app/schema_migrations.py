@@ -17,7 +17,8 @@ from datetime import datetime, timezone
 from . import speech_fts
 from .face_capture import crop_schema
 from .schema_contracts import (
-    SchemaMigrationError, equivalent_sql, missing_indexes, validate_decision_links, validate_tables,
+    MAIN_ANALYSIS_RETIRED_VERSION, SchemaMigrationError, equivalent_sql, missing_indexes,
+    validate_decision_links, validate_tables,
 )
 
 
@@ -84,10 +85,9 @@ create table if not exists semantic_media_failures (
     primary key(event_id,model_fingerprint,preprocessing_fingerprint)
 )
 """
-# No build queues recorded scene analysis any more. Main v3, already released,
-# indexes this table and every later check requires it, so new installs still
-# create it, with every column earlier v3 builds need to open the database.
-RETIRED_SCENE_ANALYSIS_TABLE = """
+# Only used when crossing main v3. Its released migration indexes the queue,
+# so even a fresh database needs the historical shape until main v7.
+_LEGACY_SCENE_ANALYSIS_TABLE = """
 create table if not exists scene_analysis_jobs (
     episode_id text primary key references scene_episodes(id) on delete cascade,
     event_id integer not null references events(id) on delete cascade,
@@ -161,6 +161,15 @@ SEMANTIC_BLOCK_TABLE = "create table if not exists semantic_cache_blocks(block i
 
 _SPEECH_FTS = Migration("rebuild and verify transcript search", sql=speech_fts.REPAIR)
 
+# Episodes can outlive the job's triggering event. Preserve gaps, timestamps
+# and malformed coverage, and revise each affected incident only once.
+_PENDING_ANALYSIS = """
+    case when json_valid(coverage_json) then json_extract(coverage_json, '$.reason') end in (
+        'recorded analysis queued', 'recorded analysis deferred until viewed',
+        'analysis pending', 'active'
+    )
+"""
+
 MIGRATIONS: dict[str, tuple[Migration, ...]] = {
     "main": (
         _baseline(
@@ -195,6 +204,19 @@ MIGRATIONS: dict[str, tuple[Migration, ...]] = {
         _RECORDING_ISSUES,
         Migration("track semantic cache block revisions", sql=(
             SEMANTIC_BLOCK_TABLE,
+        )),
+        Migration("retire recorded scene analysis", sql=(
+            "update scene_incidents set revision=revision+1 "
+            f"where id in (select incident_id from scene_episodes where {_PENDING_ANALYSIS})",
+            "update scene_episodes set coverage_json=json_set(coverage_json, '$.reason', "
+            f"'recorded analysis discontinued') where {_PENDING_ANALYSIS}",
+            # These two cache invalidation triggers belong to the retained
+            # acquired_sample_episodes table. The queue owns its other triggers.
+            "drop trigger if exists main.scene_tracking_unlink",
+            "drop trigger if exists main.scene_tracking_relink",
+            "drop table if exists main.scene_tracking_context",
+            "drop table main.scene_analysis_jobs",
+            "delete from survng_metadata where key='scene_analysis_retired'",
         )),
     ),
     "jobs": (_baseline(
@@ -403,6 +425,8 @@ def _validate_applied_schema(conn: sqlite3.Connection, database: str, version: i
             required.setdefault(table, set()).update(fields.split())
         for table, column, _ in step.additions:
             required.setdefault(table, set()).add(column)
+    if database == "main" and version >= MAIN_ANALYSIS_RETIRED_VERSION:
+        required.pop("scene_analysis_jobs", None)
     missing: set[tuple[str, str]] = set()
     for table, columns in required.items():
         if not _has_table(conn, table):
@@ -495,11 +519,14 @@ def preflight_owner_schema(conn: sqlite3.Connection, database: str) -> None:
                 preflight_schema(conn, database)
             except _IncompleteRestore:
                 _OWNER_REPAIRS[database].apply(conn, database)
-                if database == "main" and conn.execute("pragma user_version").fetchone()[0] >= 3:
+                version = conn.execute("pragma user_version").fetchone()[0]
+                if database == "main" and version >= 3:
                     # Only missing indexes can reach this point. Never replace
                     # an existing object or alter the original receipts.
-                    for ddl in MIGRATIONS["main"][2].sql:
-                        conn.execute(ddl)
+                    decisions, reclaims = MIGRATIONS["main"][2].sql
+                    conn.execute(decisions)
+                    if version < MAIN_ANALYSIS_RETIRED_VERSION:
+                        conn.execute(reclaims)
                 preflight_schema(conn, database)
             conn.commit()
         except BaseException:
@@ -650,6 +677,8 @@ def migrate_schema(conn: sqlite3.Connection, database: str) -> None:
                 )
             step = steps[version]
             started = time.monotonic()
+            if database == "main" and version == 2:
+                conn.execute(_LEGACY_SCENE_ANALYSIS_TABLE)
             step.apply(conn, database)
             if step is _SPEECH_FTS:
                 speech_fts.install_update_trigger(conn)
