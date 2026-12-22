@@ -69,7 +69,7 @@ STAGES = (
     "trigger", "doorbell", "look", "crop_pass", "ring_missing", "frame_missing",
     "engine", "health", "gap", "report", "store_lock_wait", "store_write", "loop_error",
     "trigger_lost", "trigger_queue_full", "weak_ignored", "weak_open_refused",
-    "sweep", "sweep_window", "still_ignored", "clear_person", "same_camera_rejoin",
+    "sweep", "sweep_window", "still_ignored", "clear_person", "same_camera_rejoin", "crop_unbacked",
 )
 
 
@@ -110,7 +110,8 @@ class _Job:
         self.started = time.monotonic()
 
 
-def zoned_detections(objects, settings, width, height, policy, trusted, ox, oy, full_w, full_h) -> list[Detection]:
+def zoned_detections(objects, settings, width, height, policy, trusted, ox, oy, full_w, full_h,
+                     found_by: str = "full") -> list[Detection]:
     """Detector boxes as shadow detections: kinds only, normalised, with the zone rule table's outcome.
 
     Shared by the live runtime and the recording replay, so both apply the same zones.
@@ -144,7 +145,7 @@ def zoned_detections(objects, settings, width, height, policy, trusted, ox, oy, 
                 names = outcome.get("zones") or []
                 zone = str(names[0])[:64] if names else None
         result.append(Detection(label=label, confidence=float(item.get("confidence") or 0.0), box=normal,
-                                zone=zone, reporting=reporting, zone_checked=checked))
+                                zone=zone, reporting=reporting, zone_checked=checked, found_by=found_by))
     return result
 
 
@@ -211,6 +212,7 @@ class ShadowRuntime:
         self._still_ignored_counted = 0
         self._clear_person_counted = 0
         self._rejoin_counted = 0
+        self._crop_unbacked_counted = 0
         self._weak_refused_counted = 0
         self._counts = {"open_stretches": 0, "open_incidents": 0, "open_gaps": 0, "cameras": 0}
 
@@ -628,7 +630,8 @@ class ShadowRuntime:
                 crop_objects, crop_status = self._detect(np.ascontiguousarray(image[y1:y2, x1:x2]), job.deadline)
                 crop = True
                 if crop_status == LOOK_OK:
-                    extra = self._zoned(crop_objects, x2 - x1, y2 - y1, policy, trusted, x1, y1, width, height)
+                    extra = self._zoned(crop_objects, x2 - x1, y2 - y1, policy, trusted, x1, y1, width, height,
+                                        found_by="crop")
                     extra = [d for d in extra if self.settings.kind_of(d.label)]
                     crop_hit = bool(extra)
                     detections.extend(extra)
@@ -699,8 +702,9 @@ class ShadowRuntime:
         alignment = getattr(worker, "_effective_spatial_alignment", None)
         return bool(alignment.get("reliable")) if isinstance(alignment, dict) else False
 
-    def _zoned(self, objects, width, height, policy, trusted, ox, oy, full_w, full_h) -> list[Detection]:
-        return zoned_detections(objects, self.settings, width, height, policy, trusted, ox, oy, full_w, full_h)
+    def _zoned(self, objects, width, height, policy, trusted, ox, oy, full_w, full_h, found_by: str = "full") -> list[Detection]:
+        return zoned_detections(objects, self.settings, width, height, policy, trusted, ox, oy, full_w, full_h,
+                                found_by)
 
     def _motion(self, worker: Any, t: float, policy: dict[str, Any] | None) -> tuple[bool, tuple[float, float, float, float] | None]:
         analysis = getattr(worker, "motion_analysis", None)
@@ -815,6 +819,11 @@ class ShadowRuntime:
         if rejoins > self._rejoin_counted:
             self.ledger.add("same_camera_rejoin", count=rejoins - self._rejoin_counted)
             self._rejoin_counted = rejoins
+        # Crop-pass detections no normal pass backed up (ignored by every rule).
+        unbacked = self.engine.counters["crop_unbacked"]
+        if unbacked > self._crop_unbacked_counted:
+            self.ledger.add("crop_unbacked", count=unbacked - self._crop_unbacked_counted)
+            self._crop_unbacked_counted = unbacked
         # Weak openings refused at a place that never had a strong detection.
         refused = self.engine.counters["weak_open_refused"]
         if refused > self._weak_refused_counted:

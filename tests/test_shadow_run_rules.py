@@ -1342,3 +1342,88 @@ def test_another_cameras_rejoin_anchor_never_pulls_a_camera_in():
     feed.look("side", T0 + 70.5, person())
     feed.look("side", T0 + 71, person(box=shifted(PERSON, STEP)))
     assert feed.engine.stretch_open("side").incident_id != feed.stretches(closed=True)[0]["incident_id"]
+
+
+# ------------------------------------- a crop-pass sighting needs backing up
+def _look(feed, camera, t, *dets, crop=False):
+    """A look whose detections say which pass found them: (label, conf, box, zone, found_by)."""
+    detections = tuple(Detection(label=label, confidence=conf, box=box, zone=zone, reporting=True, found_by=found_by)
+                       for label, conf, box, zone, found_by in dets)
+    return feed.engine.look(Look(camera=camera, t=t, seq=next(feed.seq), stream=feed.stream,
+                                 detections=detections, crop=crop or any(d.found_by == "crop" for d in detections)))
+
+
+@pytest.mark.parametrize("hopping", [False, True])
+def test_a_person_only_the_zoomed_pass_sees_opens_nothing(hopping):
+    # Gate, 21-22 Dec: clock digits, leaves, a post's shadow seen only by the crop pass.
+    feed = Feed()
+    t = T0
+    for i in range(120):  # two minutes of looks
+        box = shifted(PERSON, (i % 4) * 0.12) if hopping else PERSON
+        _look(feed, "gate", t, ("person", 0.86, box, "Drive", "crop"))
+        t += 1
+    assert feed.stretches() == [] and feed.sounds() == []
+    assert feed.engine.camera("gate").spots.spots == []  # no spot made or refreshed
+    assert "person" not in feed.engine.camera("gate").anchors  # no movement anchor
+    assert feed.engine.counters["crop_unbacked"] == 120
+    looks = feed.records("look")
+    assert looks[0]["detections"][0]["ignored"] == "crop_unbacked"  # still stored, marked
+    assert looks[0]["detections"][0]["found_by"] == "crop"
+
+
+def test_crop_sightings_within_ten_seconds_of_a_normal_one_count():
+    feed = Feed()
+    _open_person(feed)  # normal pass, strong, at T0 and T0 + 0.5
+    t = T0 + 0.5
+    for i in range(1, 6):  # crop-only, walking, up to 10 s after the last normal sighting
+        _look(feed, "door", t + 2 * i, ("person", 0.8, walk(PERSON, t + 2 * i), "Front door", "crop"))
+    stretch = feed.engine.stretch_open("door")
+    assert stretch is not None and stretch.last_presence_t == t + 10  # held open by backed crop sightings
+    assert feed.engine.counters["crop_unbacked"] == 0
+    # From 11 s after the last normal sighting they no longer hold it.
+    for i in range(6, 30):
+        _look(feed, "door", t + 2 * i, ("person", 0.8, walk(PERSON, t + 2 * i), "Front door", "crop"))
+    closed = feed.stretches(closed=True)
+    assert closed and closed[0]["end_reason"] == "quiet"
+    assert closed[0]["closed_t"] - (t + 10) == pytest.approx(30, abs=2.1)
+    assert feed.engine.counters["crop_unbacked"] > 0
+
+
+def test_a_weak_normal_sighting_does_not_back_up_a_crop_one():
+    feed = Feed()
+    for i in range(6):
+        t = T0 + i
+        _look(feed, "door", t, ("person", 0.40, shifted(PERSON, 0.12 * (i % 3)), "Front door", "full"),
+              ("person", 0.9, shifted(PERSON, 0.3 + 0.12 * (i % 3)), "Front door", "crop"))
+    assert feed.engine.counters["crop_unbacked"] == 6
+    assert all(r["detections"][1].get("ignored") == "crop_unbacked" for r in feed.records("look"))
+
+
+def test_a_car_followed_by_a_crop_only_person_is_a_vehicle_incident_with_one_sound():
+    feed = Feed()
+    _look(feed, "gate", T0, ("car", 0.95, CAR, "Drive", "full"))
+    _look(feed, "gate", T0 + 0.5, ("car", 0.95, shifted(CAR, STEP), "Drive", "full"))
+    for i in range(1, 30):  # the car gone; a crop-only "person" in the trees
+        _look(feed, "gate", T0 + 0.5 + i, ("person", 0.9, shifted(PERSON, 0.12 * (i % 3)), "Drive", "crop"))
+    stretches = feed.stretches()
+    assert len(stretches) == 1 and set(stretches[0]["kinds"]) == {"vehicle"}
+    assert len(feed.sounds()) == 1
+
+
+def test_with_the_crop_backup_off_crop_sightings_count_as_before():
+    feed = Feed(ShadowEngine(ShadowSettings(crop_backup_s=0)))
+    for i in range(4):
+        _look(feed, "gate", T0 + i, ("person", 0.86, shifted(PERSON, 0.12 * i), "Drive", "crop"))
+    assert feed.engine.stretch_open("gate") is not None and feed.engine.counters["crop_unbacked"] == 0
+
+
+def test_an_old_stored_look_without_the_pass_replays_as_crop_pass():
+    old = {"type": "look", "camera": "gate", "t": T0, "seq": 1, "crop": True,
+           "detections": [{"label": "person", "confidence": 0.9, "box": list(PERSON), "zone": "Drive"},
+                          {"label": "car", "confidence": 0.9, "box": list(CAR), "zone": "Drive"}]}
+    assert {d.found_by for d in Look.from_record(old).detections} == {"crop"}
+    assert {d.found_by for d in Look.from_record({**old, "crop": False}).detections} == {"full"}
+    new = {**old, "detections": [{**old["detections"][0], "found_by": "full"}, {**old["detections"][1], "found_by": "crop"}]}
+    assert [d.found_by for d in Look.from_record(new).detections] == ["full", "crop"]
+    engine = replay([{**old, "seq": i + 1, "t": T0 + i} for i in range(6)])
+    assert engine.counters["crop_unbacked"] == 12 and not [r for r in engine.records if r["type"] == "stretch"]
