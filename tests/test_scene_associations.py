@@ -847,6 +847,31 @@ def test_a_live_only_subject_the_main_recording_covers_is_left_out_of_the_list(t
     assert [o["frame_source"] for o in covered["observations"]] == ["live_fast_path"]
 
 
+def test_deleted_footage_is_unavailable_in_every_part_of_an_incident(tmp_path):
+    store = EventStore(tmp_path)
+    clip = tmp_path / "recordings/gate/clip.mp4"
+    clip.parent.mkdir(parents=True)
+    clip.write_bytes(b"synthetic")
+    recorded = {"recording_path": str(clip)}
+    event = add(store, [{**car(11.2, "recorded:A", 22.4), **recorded}, {**car(11.7, "recorded:A", 23.4), **recorded}])
+    store.record_scene_observations(event["id"], [{**car(14.45, "live:L", 40, source="live_fast_path"), **recorded}])
+    finish_tracking(store, event, [{**item, **recorded} for item in car_track(
+        event, [11.0 + 0.5 * step for step in range(12)], lambda t: 2 * t)])
+
+    def flags(value):
+        if isinstance(value, dict):
+            yield from ([value["recording_available"]] if "recording_available" in value else ())
+            value = value.values()
+        if not isinstance(value, (str, bytes)) and hasattr(value, "__iter__"):
+            for item in value:
+                yield from flags(item)
+
+    before = store.scene_incident(event_id=event["id"])
+    assert before["covered_live_subjects"] and set(flags(before)) == {True}
+    store.deleted_recordings = lambda paths: paths
+    assert set(flags(store.scene_incident(event_id=event["id"]))) == {False}
+
+
 def test_a_live_only_subject_the_main_recording_does_not_cover_stays_listed(tmp_path):
     store = EventStore(tmp_path)
     # The alert saw a person the main recording's passes never found.
