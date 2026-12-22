@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { BellRing, CircleAlert, FlaskConical, Play, RefreshCw, Smartphone } from "lucide-react";
 import { appUrl, recordingsHref } from "../shared/api.js";
 import { useVisiblePolling } from "../visibilityPolling.mjs";
@@ -22,7 +22,6 @@ import {
   lookTick,
   seenDecidedText,
   notificationPreview,
-  overlayBoxes,
   ruleText,
   span,
   statusText,
@@ -32,6 +31,9 @@ import {
   triggerText,
 } from "../shadowRunView.mjs";
 import { pictureUrl, shadowCall, todayCards } from "./shadowRunApi.js";
+import { objectBoxes } from "../shared/evidence.jsx";
+import { BoxedPicture, ShowBoxesContext, ShowBoxesSwitch, useShowBoxes } from "./BoxedPicture.jsx";
+import { boxShapes, coverRequestWidth, todayBoxShapes } from "./boxes.mjs";
 import { todayCardPicture, todayCardTitle } from "./todayCards.mjs";
 import "./shadowRun.css";
 
@@ -51,16 +53,10 @@ function Picture({ picture, timeZone, large = false }) {
   if (!picture) return <div className="shadow-run-picture empty">No picture</div>;
   return (
     <figure className={`shadow-run-picture${large ? " large" : ""}`}>
-      <div className="shadow-run-picture-frame">
-        {picture.available !== false
-          ? <img src={pictureUrl(picture.id)} alt={`${SLOT_TEXT[picture.slot] || picture.slot} picture`} loading="lazy" />
-          : <div className="shadow-run-picture-missing">file not kept</div>}
-        {overlayBoxes(picture).map((box, index) => (
-          <span key={index} className={`shadow-run-box ${box.tone}`} style={{ left: `${box.left}%`, top: `${box.top}%`, width: `${box.width}%`, height: `${box.height}%` }}>
-            <em>{box.label}</em>
-          </span>
-        ))}
-      </div>
+      {picture.available !== false
+        ? <BoxedPicture src={pictureUrl(picture.id)} alt={`${SLOT_TEXT[picture.slot] || picture.slot} picture`} loading="lazy"
+          shapes={boxShapes(picture.detections)} />
+        : <div className="shadow-run-picture-missing" style={{ aspectRatio: picture.width && picture.height ? `${picture.width} / ${picture.height}` : "4 / 3" }}>file not kept</div>}
       <figcaption>
         <strong>{SLOT_TEXT[picture.slot] || picture.slot}</strong>
         <span>{clockText(picture.t, timeZone)}{picture.reason && picture.slot === "middle" ? ` · ${picture.reason}` : ""}</span>
@@ -94,7 +90,7 @@ function LiveStrip({ live, error, timeZone }) {
         <div className="shadow-run-phone-banner"><Smartphone size={14} /> Preview only. Nothing is sent.</div>
         {preview ? (
           <div className="shadow-run-phone-card">
-            {preview.pictureId ? <img src={pictureUrl(preview.pictureId)} alt="Confirming frame" /> : <div className="shadow-run-phone-noimage">no picture yet</div>}
+            {preview.pictureId ? <BoxedPicture src={pictureUrl(preview.pictureId)} alt="Confirming frame" /> : <div className="shadow-run-phone-noimage">no picture yet</div>}
             <strong>{preview.title}</strong>
           </div>
         ) : <p className="muted">When a shadow incident opens, the notification the design would send appears here.</p>}
@@ -189,13 +185,33 @@ function DayLanes({ day, pairs, zoomHour, timeZone, onSelectIncident }) {
   );
 }
 
+function TodayCover({ card, cardsState }) {
+  // Asked for at the width it is shown at times the pixel ratio, in fixed steps.
+  const ref = useRef(null);
+  const [width, setWidth] = useState(0);
+  useLayoutEffect(() => {
+    const node = ref.current;
+    if (!node) return undefined;
+    const measure = () => setWidth(node.getBoundingClientRect().width);
+    measure();
+    const observer = typeof ResizeObserver === "function" ? new ResizeObserver(measure) : null;
+    observer?.observe(node);
+    return () => observer?.disconnect();
+  }, []);
+  const picture = width ? todayCardPicture(card, coverRequestWidth(width, window.devicePixelRatio || 1)) : "";
+  return (
+    <div ref={ref} className="shadow-run-today-cover">
+      {picture ? <BoxedPicture src={picture} alt="" loading="lazy" shapes={todayBoxShapes(objectBoxes(card), card?.objects || [])} />
+        : <div className="shadow-run-noimage">{cardsState === "loading" || (card && !width) ? "loading…" : cardsState === "error" ? "picture not loaded" : "no picture"}</div>}
+    </div>
+  );
+}
+
 function TodayCard({ id, side, card, timeZone, cameraNames = {}, cardsState = "ready" }) {
-  const picture = todayCardPicture(card);
   return (
     <article className="shadow-run-card today">
       <header><span className="shadow-run-side">Today</span><a href={appUrl(`/incidents/${encodeURIComponent(id)}`)}>Open in Incidents</a></header>
-      {picture ? <img src={picture} alt="" loading="lazy" />
-        : <div className="shadow-run-noimage">{cardsState === "loading" ? "loading…" : cardsState === "error" ? "picture not loaded" : "no picture"}</div>}
+      <TodayCover card={card} cardsState={cardsState} />
       <strong>{todayCardTitle(card)}</strong>
       <span>{(side.cameras || []).map((camera) => cameraNames[camera] || camera).join(", ")} · {clockText(side.start, timeZone)} · {durationText(side.end - side.start)}</span>
     </article>
@@ -207,7 +223,8 @@ function ShadowCard({ side, timeZone }) {
   return (
     <article className="shadow-run-card shadow">
       <header><span className="shadow-run-side">Shadow</span>{statusText(card) ? <span className="shadow-run-status">{statusText(card)}</span> : null}</header>
-      {card?.cover_picture_id ? <img src={pictureUrl(card.cover_picture_id)} alt="" loading="lazy" /> : <div className="shadow-run-noimage">no picture</div>}
+      {card?.cover_picture_id ? <BoxedPicture src={pictureUrl(card.cover_picture_id)} alt="" loading="lazy"
+        shapes={boxShapes(card.cover?.detections)} /> : <div className="shadow-run-noimage">no picture</div>}
       <strong>{factLine(card, timeZone)}</strong>
       {card?.follow_ons ? <span className="muted">{card.follow_ons} follow-on part{card.follow_ons === 1 ? "" : "s"}</span> : null}
     </article>
@@ -416,6 +433,7 @@ function PairExplained({ pair, cards, cardsState, timeZone, focusStretch, camera
 }
 
 export function ShadowRunPage({ timeZone }) {
+  const [showBoxes, setShowBoxes] = useShowBoxes();
   const [day, setDay] = useState(() => {
     const linked = new URLSearchParams(window.location.search).get("day") || "";
     return /^\d{4}-\d{2}-\d{2}$/.test(linked) ? linked : todayIso(timeZone);
@@ -514,6 +532,7 @@ export function ShadowRunPage({ timeZone }) {
 
   const dayBody = state.day;
   return (
+    <ShowBoxesContext.Provider value={showBoxes}>
     <main className="shadow-run-page">
       {header}
       <LiveStrip live={live} error={liveError} timeZone={timeZone} />
@@ -524,6 +543,7 @@ export function ShadowRunPage({ timeZone }) {
           {Array.from({ length: 24 }, (_, hour) => <option key={hour} value={hour}>{String(hour).padStart(2, "0")}:00 – {String(hour + 1).padStart(2, "0")}:00</option>)}
         </select></label>
         <button type="button" className="nav-button" onClick={() => load()}><RefreshCw size={14} /> Refresh</button>
+        <ShowBoxesSwitch show={showBoxes} onChange={setShowBoxes} />
       </div>
       {state.error && !dayBody ? <Notice tone="bad">{state.error}</Notice> : null}
       {state.staleError && dayBody ? <Notice tone="warn">Showing the last data loaded; the latest refresh failed: {state.staleError}</Notice> : null}
@@ -548,5 +568,6 @@ export function ShadowRunPage({ timeZone }) {
         </>
       )}
     </main>
+    </ShowBoxesContext.Provider>
   );
 }

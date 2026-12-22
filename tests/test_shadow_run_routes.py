@@ -150,6 +150,10 @@ def test_day_side_by_side(seeded):
     delivery = next(i for i in body["incidents"] if len(i["parts"]) == 2)
     assert [p["camera_name"] for p in delivery["parts"]] == ["Driveway", "Front door"]
     assert delivery["cover_picture_id"] is not None
+    # The cover's stored size and detections come with it, for the page's box overlay.
+    cover = delivery["cover"]
+    assert cover["id"] == delivery["cover_picture_id"] and cover["width"] > 0 and cover["height"] > 0
+    assert cover["detections"] and {"kind", "confidence", "box", "in_zone", "at_spot"} <= set(cover["detections"][0])
     assert len(body["sounds"]) == 5
     assert body["parked"] and body["parked"][0]["camera"] == "driveway" and body["parked"][0]["end"] is None
     assert body["gaps"] == [{"camera": "garage", "start": pytest.approx(body["gaps"][0]["start"]),

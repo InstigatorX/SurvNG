@@ -2,10 +2,13 @@
 // search API. Pictures use the same shared helper as the Incidents page.
 import { eventThumbnailUrl } from "../shared/mediaUrls.js";
 
-/** The cover the Incidents page shows for this incident ("" when none). */
-export function todayCardPicture(card, width = 480) {
+// The quality the Incidents page uses for its large covers.
+export const TODAY_COVER_QUALITY = 85;
+
+/** The cover the Incidents page shows for this incident ("" when none), at ``width`` px. */
+export function todayCardPicture(card, width = 640, quality = TODAY_COVER_QUALITY) {
   if (!card) return "";
-  return eventThumbnailUrl(card, width) || "";
+  return eventThumbnailUrl(card, width, quality) || "";
 }
 
 /** The AI title when there is one, else what was detected, else "Incident". */

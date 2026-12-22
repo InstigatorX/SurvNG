@@ -9,7 +9,8 @@ const { eventThumbnailUrl } = await import("../src/shared/mediaUrls.js");
 // to the representative event's snapshot (the owner's live run had none).
 const noSnapshotUrl = { id: "incident-gate-1049", representative_event_id: 4211, evidence_revision: 3 };
 const picture = todayCardPicture(noSnapshotUrl);
-assert.equal(picture, eventThumbnailUrl(noSnapshotUrl, 480));
+assert.equal(picture, eventThumbnailUrl(noSnapshotUrl, 640, 85));  // the Incidents page's large-cover quality
+assert.equal(todayCardPicture(noSnapshotUrl, 1280), eventThumbnailUrl(noSnapshotUrl, 1280, 85));
 assert.equal(new URL(picture, "http://localhost").pathname, "/survng/api/events/4211/thumbnail.jpg");
 const withSnapshot = { id: "incident-x", snapshot_url: "/api/incidents/observations/9/snapshot", snapshot_observation_id: 9, image_version: "v1" };
 assert.ok(todayCardPicture(withSnapshot).startsWith("/survng/api/incidents/observations/9/snapshot?"));

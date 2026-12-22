@@ -56,11 +56,11 @@
   margin-bottom: 6px;
 }
 .shadow-run-phone-card { display: grid; gap: 6px; }
-.shadow-run-phone-card img { width: 100%; border-radius: 10px; aspect-ratio: 16 / 9; object-fit: cover; }
+/* Pictures at their own aspect ratio, whole frame (the cameras are 4:3): see .boxed-picture. */
 .shadow-run-phone-noimage, .shadow-run-noimage {
   display: grid;
   place-items: center;
-  aspect-ratio: 16 / 9;
+  aspect-ratio: 4 / 3;
   border-radius: 10px;
   background: var(--panel-soft, var(--panel));
   color: var(--muted);
@@ -159,7 +159,7 @@
 .shadow-run-pair.selected { border-color: var(--accent); }
 .shadow-run-pair-head { all: unset; cursor: pointer; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .shadow-run-pair-head:focus-visible { outline: 2px solid var(--accent); }
-.shadow-run-pair-sides { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.shadow-run-pair-sides { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; }
 .shadow-run-pair-sides > div { display: grid; gap: 8px; align-content: start; }
 .shadow-run-card {
   border: 1px solid var(--line);
@@ -170,7 +170,7 @@
   background: var(--panel-soft, var(--panel));
 }
 .shadow-run-card header { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 0.8rem; }
-.shadow-run-card img { width: 100%; max-height: 180px; object-fit: cover; border-radius: 8px; }
+.shadow-run-today-cover { width: 100%; }
 .shadow-run-side { font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; font-size: 0.7rem; }
 .shadow-run-card.today .shadow-run-side { color: var(--sr-today); }
 .shadow-run-card.shadow .shadow-run-side { color: var(--sr-shadow); }
@@ -191,28 +191,8 @@
 .shadow-run-pictures { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 10px; }
 .shadow-run-picture { margin: 0; display: grid; gap: 4px; }
 .shadow-run-picture.empty { color: var(--muted); }
-.shadow-run-picture-frame { position: relative; border-radius: 8px; overflow: hidden; background: #111; aspect-ratio: 16 / 9; }
-.shadow-run-picture-frame img { width: 100%; height: 100%; object-fit: contain; display: block; }
-.shadow-run-picture-missing { color: #ccc; display: grid; place-items: center; height: 100%; font-size: 0.8rem; }
+.shadow-run-picture-missing { color: #ccc; background: #111; border-radius: 8px; display: grid; place-items: center; font-size: 0.8rem; }
 .shadow-run-picture figcaption { display: grid; font-size: 0.78rem; }
-.shadow-run-box { position: absolute; border: 2px solid var(--sr-both); border-radius: 2px; box-sizing: border-box; }
-.shadow-run-box.person { border-color: #3fa7ff; }
-.shadow-run-box.vehicle { border-color: #ffb020; }
-.shadow-run-box.animal { border-color: #4cd07d; }
-.shadow-run-box.spot { border-color: #b0b0b0; border-style: dashed; }
-.shadow-run-box.outside { border-color: #888; border-style: dotted; }
-.shadow-run-box em {
-  position: absolute;
-  left: -2px;
-  top: -18px;
-  font-size: 0.625rem;
-  font-style: normal;
-  white-space: nowrap;
-  background: rgba(0, 0, 0, 0.7);
-  color: #fff;
-  padding: 1px 4px;
-  border-radius: 3px;
-}
 .shadow-run-lookstrip { display: flex; flex-wrap: wrap; gap: 2px; }
 .shadow-run-tick { width: 8px; height: 22px; border-radius: 2px; background: var(--line); }
 .shadow-run-tick.present { background: var(--sr-both); }
@@ -233,3 +213,15 @@
 .shadow-run-missed { border-top: 1px solid var(--border, rgba(127, 127, 127, 0.3)); padding-top: 8px; margin-top: 8px; }
 .shadow-run-missed-item { display: inline-block; margin-right: 10px; }
 .shadow-run-missed-looks { margin: 6px 0; padding-left: 18px; font-size: 0.85em; max-height: 220px; overflow-y: auto; }
+
+/* Pictures with the detector's boxes (shared with the review page). The
+   picture keeps its own aspect ratio; the overlay covers exactly it. */
+.boxed-picture { position: relative; display: block; width: 100%; line-height: 0; }
+.boxed-picture > img { display: block; width: 100%; height: auto; border-radius: 8px; }
+.boxed-picture-overlay { position: absolute; inset: 0; pointer-events: none; }
+.boxed-picture-overlay svg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
+.boxed-picture-overlay .box-label {
+  position: absolute; transform: translateY(-100%); line-height: 1.2; white-space: nowrap;
+  font-size: 0.68rem; color: #fff; background: rgba(0, 0, 0, 0.72); border-left: 3px solid; padding: 1px 4px; border-radius: 2px;
+}
+.boxes-switch { display: inline-flex; gap: 6px; align-items: center; }

@@ -18,7 +18,6 @@ import {
   seenDecidedText,
   missedWindows,
   notificationPreview,
-  overlayBoxes,
   ruleText,
   span,
   statusText,
@@ -127,9 +126,6 @@ assert.equal(preview.pictureId, 7);
 assert.match(preview.note, /Nothing is sent/);
 
 // Overlay boxes.
-assert.deepEqual(overlayBoxes({ detections: [{ kind: "person", confidence: 0.81, box: [0.1, 0.2, 0.3, 0.6], in_zone: true, at_spot: false }] }),
-  [{ left: 10, top: 20, width: 20, height: 40, label: "person 81%", tone: "person" }]);
-assert.equal(overlayBoxes({ detections: [{ kind: "vehicle", confidence: 0.9, box: [0, 0, 1, 1], in_zone: true, at_spot: true }] })[0].tone, "spot");
 
 console.log("shadow run view tests passed");
 
