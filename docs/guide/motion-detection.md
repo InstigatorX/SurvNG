@@ -45,7 +45,7 @@ Anything that moves, arrives or leaves always counts. A newly parked car keeps r
 
 | Feature | Where | Read more |
 | --- | --- | --- |
-| Following objects through an incident | **Detection → Tracking & ReID** | [Object tracking](../tracking.md) |
+| Expected movement between cameras | **Detection → Camera Routes** | [Detection settings](../detection-settings.md#camera-routes) |
 | Estimated distance to objects | **Detection → Depth Estimation** | [Detection settings](../detection-settings.md#depth-estimation) |
 | Searching incidents by description | **Detection → Smart Search** | [Search](search.md) |
 | Faces of people | **Detection → Faces** | [People](people.md) |

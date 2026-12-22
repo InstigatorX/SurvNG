@@ -17,7 +17,6 @@ from survng.app.config import (
     CameraTransitionRoute,
     DetectionZone,
     MqttConfig,
-    ObjectTrackingConfig,
     MotionQualificationConfig,
     load_config,
     normalize_config,
@@ -66,21 +65,21 @@ class AppConfigTest(unittest.TestCase):
                 {"id": "back-left", "name": "Back Left", "stream_url": "rtsp://example.invalid/a"},
                 {"id": "gate", "name": "Gate", "stream_url": "rtsp://example.invalid/b"},
             ],
-            "detector": {"tracking": {"camera_transition_routes": [{
+            "detector": {"camera_transition_routes": [{
                 "from_camera": "back-left",
                 "to_camera": "gate",
                 "min_seconds": 2,
                 "max_seconds": 12,
-            }]}},
+            }]},
         })
-        self.assertEqual(config.detector.tracking.camera_transition_routes[0].to_camera, "gate")
+        self.assertEqual(config.detector.camera_transition_routes[0].to_camera, "gate")
         with self.assertRaisesRegex(ValidationError, "unknown camera"):
             AppConfig.model_validate({
                 "cameras": [{"id": "gate", "name": "Gate", "stream_url": "rtsp://example.invalid/a"}],
-                "detector": {"tracking": {"camera_transition_routes": [{
+                "detector": {"camera_transition_routes": [{
                     "from_camera": "missing",
                     "to_camera": "gate",
-                }]}},
+                }]},
             })
         with self.assertRaisesRegex(ValidationError, "maximum time"):
             CameraTransitionRoute(
@@ -95,44 +94,6 @@ class AppConfigTest(unittest.TestCase):
 
         self.assertEqual(config.image_storage.format, "webp")
         self.assertEqual(config.image_storage.quality, 95)
-
-    def test_object_tracking_excludes_faces_by_default_and_normalizes_overrides(self) -> None:
-        defaults = ObjectTrackingConfig()
-        self.assertFalse(defaults.tracks_label("face"))
-        self.assertTrue(defaults.tracks_label("person"))
-
-        tracking = ObjectTrackingConfig(excluded_labels=[" Face ", "FACE", "bird", ""])
-        self.assertEqual(tracking.excluded_labels, ["face", "bird"])
-        self.assertFalse(tracking.tracks_label("BIRD"))
-
-    def test_person_reid_uses_conservative_similarity_default(self) -> None:
-        self.assertEqual(ObjectTrackingConfig().reid_match_threshold, 0.70)
-
-    def test_person_reid_requires_a_model_when_enabled(self) -> None:
-        with self.assertRaisesRegex(ValidationError, "reid_model_path"):
-            ObjectTrackingConfig(reid_enabled=True)
-
-        tracking = ObjectTrackingConfig(
-            reid_enabled=True,
-            reid_model_path="person-reid.xml",
-        )
-        self.assertEqual(tracking.reid_max_embeddings_per_frame, 8)
-        self.assertEqual(tracking.reid_refresh_interval_frames, 8)
-
-    def test_vehicle_reid_requires_model_and_normalizes_labels(self) -> None:
-        with self.assertRaisesRegex(ValidationError, "vehicle_reid_model_path"):
-            ObjectTrackingConfig(vehicle_reid_enabled=True)
-
-        tracking = ObjectTrackingConfig(
-            vehicle_reid_enabled=True,
-            vehicle_reid_model_path="vehicle-reid.xml",
-            vehicle_reid_labels=["Car", " truck ", "car", ""],
-        )
-
-        self.assertTrue(tracking.appearance_reid_enabled)
-        self.assertEqual(tracking.vehicle_reid_labels, ["car", "truck"])
-        self.assertTrue(tracking.reid_enabled_for_label("CAR"))
-        self.assertFalse(tracking.reid_enabled_for_label("person"))
 
     def test_base_path_defaults_to_survng(self) -> None:
         self.assertEqual(AppConfig().base_path, "/survng")

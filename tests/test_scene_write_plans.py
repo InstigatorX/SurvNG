@@ -1,8 +1,7 @@
 """Scene writes that run under the main write lock must use indexes.
 
 Production timings attributed a 19 s write-lock hold to the acquisition
-snapshot refresh (it walked every observation without a snapshot) and 3-4 s
-holds to subject joins (full scans of appearance_embeddings).
+snapshot refresh (it walked every observation without a snapshot).
 """
 
 from __future__ import annotations
@@ -12,14 +11,10 @@ from pathlib import Path
 
 import pytest
 
-from survng.app.appearance_index import AppearanceIndex
 from survng.app.event_store import EventStore
 from survng.app.event_store.incident_priority import _supporting_subjects
 from survng.app.event_store.scene_acquisition import REFRESH_SAMPLE_OBSERVATION_SNAPSHOTS_SQL
-from survng.app.event_store.scenes import (
-    JOIN_SUBJECT_ALIASES_SQL,
-    JOIN_SUBJECT_EMBEDDINGS_SQL,
-)
+from survng.app.event_store.scenes import JOIN_SUBJECT_ALIASES_SQL
 
 
 def _plan(db_path: Path, sql: str) -> list[str]:
@@ -67,7 +62,6 @@ def test_priority_lookup_work_depends_on_requested_ids(tmp_path: Path, analyzed:
 
 def test_scene_write_statements_search_indexes(tmp_path: Path) -> None:
     store = EventStore(tmp_path)
-    AppearanceIndex(store.db_path)
 
     refresh = _plan(store.db_path, REFRESH_SAMPLE_OBSERVATION_SNAPSHOTS_SQL)
     assert not any("acquired_observation_snapshot" in step for step in refresh), refresh
@@ -76,13 +70,9 @@ def test_scene_write_statements_search_indexes(tmp_path: Path) -> None:
         for step in refresh
     ), refresh
 
-    for sql, index in (
-        (JOIN_SUBJECT_EMBEDDINGS_SQL, "idx_appearance_scene_object"),
-        (JOIN_SUBJECT_ALIASES_SQL, "scene_track_alias_object"),
-    ):
-        steps = _plan(store.db_path, sql)
-        assert not any(step.startswith("SCAN ") for step in steps), steps
-        assert any(index in step for step in steps), steps
+    steps = _plan(store.db_path, JOIN_SUBJECT_ALIASES_SQL)
+    assert not any(step.startswith("SCAN ") for step in steps), steps
+    assert any("scene_track_alias_object" in step for step in steps), steps
 
 
 def test_acquisition_refresh_still_fills_only_missing_snapshots(tmp_path: Path) -> None:

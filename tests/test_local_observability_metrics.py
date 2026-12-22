@@ -191,7 +191,6 @@ def test_runtime_status_reports_database_metrics_without_sensitive_text(tmp_path
         statuses=Mock(return_value=[]),
         detector_status=Mock(return_value={}),
         recorder=SimpleNamespace(retention_status=Mock(return_value={})),
-        inference=SimpleNamespace(tracking_limiter=SimpleNamespace(status=Mock(return_value={}))),
         database_write_lock=write_lock,
     )
 
@@ -238,7 +237,6 @@ def test_retention_stage_timing_is_optional_and_strictly_numeric(monkeypatch):
         statuses=lambda: [], detector_status=lambda: {}, speech_status=lambda: {},
         recorder=SimpleNamespace(retention=service, retention_status=lambda: {}),
         events=SimpleNamespace(snapshot_rollup_timing=SimpleNamespace(snapshot=broken)),
-        inference=SimpleNamespace(tracking_limiter=SimpleNamespace(status=lambda: {})),
     )
     status = build_runtime_status(AppConfig(), manager, instance_id="one", uptime_seconds=1, stopping=False)
     timings = status["retention_timing"]

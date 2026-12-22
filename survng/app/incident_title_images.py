@@ -30,7 +30,6 @@ class TitleFrame:
     cover: bool = False
     approximate_time: bool = False
     match_strength: str = ""
-    similarity: float | None = None
 
 
 def _candidates(incident: Mapping[str, Any]) -> list[TitleFrame]:
@@ -68,8 +67,8 @@ def title_frame_path(manager, frame: TitleFrame) -> Path | None:
 
 
 def cross_camera_frames(incident, trace, get_event):
-    """Use only linked/appearance matches. Shared class and time alone are too weak."""
-    ranks = {"confirmed_identity": 4, "automatic_identity": 3, "possible_identity": 2, "appearance_similarity": 1}
+    """Use only face-linked matches. Shared class and time alone are too weak."""
+    ranks = {"confirmed_identity": 4, "automatic_identity": 3, "possible_identity": 2}
     owned = {int(event["id"]) for event in incident.get("events") or [] if event.get("id")}
     owned.update(int(key) for key in incident.get("event_ids") or [])
     if trace.get("anchor_event_id"):
@@ -92,11 +91,9 @@ def cross_camera_frames(incident, trace, get_event):
         epoch = _finite_epoch(event.get("snapshot_captured_at")) or _finite_epoch(event.get("created_at"))
         if not camera or camera == anchor_camera or epoch is None:
             continue
-        similarity = match.get("appearance_similarity")
         candidates.append(TitleFrame("event", key, camera, epoch,
                                      approximate_time=not event.get("snapshot_captured_at"),
-                                     match_strength=match["match_strength"],
-                                     similarity=similarity if isinstance(similarity, (float, int)) and 0 <= similarity <= 1 else None))
+                                     match_strength=match["match_strength"]))
         if len(candidates) == MAX_CROSS_CAMERA_CANDIDATES:
             break
     return candidates
@@ -109,11 +106,9 @@ def _metadata(frame, camera_names, start):
         metadata["approximate_time"] = True
     if frame.match_strength:
         # Trace scores link incidents. The representative event's cover can differ
-        # from the observation/event that supplied the matching appearance vector.
+        # from the observation or event whose face matched.
         metadata.update(relation="cross_camera_candidate", match_strength=frame.match_strength,
                         match_scope="related_incident", frame_role="representative_event_cover")
-        if frame.similarity is not None:
-            metadata["similarity"] = frame.similarity
     return metadata
 
 

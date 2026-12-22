@@ -4,7 +4,7 @@ This page lists which saved data and configuration this build accepts. SurvNG re
 
 ## Databases
 
-Only databases that SurvNG v1.2.0 or later has opened are supported. There is no startup check for older databases. At startup SurvNG drops tables and indexes that no current build reads (`scene_changes`, `tracking_comparisons`, `scene_migrations`, `scene_acquisition_migrations`, `scene_discovery_baselines`) and adds any column a current table needs that its CREATE statement does not already have.
+Only databases that SurvNG v1.2.0 or later has opened are supported. There is no startup check for older databases. At startup SurvNG drops tables and indexes that no current build reads (`scene_changes`, `tracking_comparisons`, `scene_migrations`, `scene_acquisition_migrations`, `scene_discovery_baselines`, and the object tracking and appearance tables `scene_retrospective_decisions`, `appearance_backfill_jobs` and `appearance_embeddings`) and adds any column a current table needs that its CREATE statement does not already have.
 
 ## Configuration and secrets
 
@@ -29,7 +29,6 @@ python -m survng.app.config_init --template config.example.json --config config.
 ## Accepted values
 
 - Motion modes: `camera`, `camera_rescue` (default) and `adaptive`; a camera may also use `inherit`.
-- Object tracking: `survng_sparse_identity` (default) and `survng_hybrid`.
 - Face embedding profiles: `openvino_raw` (default), `adaface` and `arcface`.
 - Property zones use polygon `points`. Custom media locations must be listed explicitly in `media_storage.locations`.
 - Recordings use the layout `{camera}/{main|live}/{date}/{hour}` under each recording root. The recording index can be rebased when a mount path changes.
@@ -37,4 +36,6 @@ python -m survng.app.config_init --template config.example.json --config config.
 - Incident notifications use schema version 3.
 - Completed exports are served as MP4.
 
-Retired motion settings, pipeline implementations and tracking aliases, rectangle property overlays, the `legacy_openvino` face profile and the tracking comparison tools are not accepted.
+Retired motion settings and pipeline implementations, rectangle property overlays and the `legacy_openvino` face profile are not accepted.
+
+Object tracking and appearance matching (ReID) were removed. A saved `detector.tracking` section still loads: its camera routes, nearby-camera window and confirmation confidence move to `detector.camera_transition_routes`, `detector.related_sequence_window_seconds` and `detector.scene_confirmation_confidence_threshold`, and the rest is ignored. Track data saved with older incidents stays in the database but is not shown.

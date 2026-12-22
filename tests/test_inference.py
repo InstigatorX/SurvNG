@@ -20,22 +20,15 @@ from survng.app.inference import (
     InferenceWorkload,
     InferenceSupervisor,
     InferenceUnavailable,
-    IsolatedPersonReidentifier,
-    PERSON_REID_REQUEST_TIMEOUT_SECONDS,
     _InferenceWorker,
 )
 
 
 def _single_object_detector(**overrides) -> DetectorConfig:
-    """Disabled detector with one object worker and tracking off.
-
-    Tracking would otherwise raise the OpenVINO worker floor to 2, which
-    resizes the pool during tests that only change device, cache, or NMS.
-    """
+    """Disabled detector with one object worker."""
     values: dict = {
         "enabled": False,
         "object_worker_count": 1,
-        "tracking": {"enabled": False},
     }
     values.update(overrides)
     return DetectorConfig(**values)
@@ -97,7 +90,6 @@ class InferenceSupervisorTest(unittest.TestCase):
             self.assertEqual(comm_path.read_text(encoding="utf-8"), "survng-object\n")
         self.assertEqual(status["workers"]["object"]["role"], "object")
         self.assertFalse(status["workers"]["face"]["enabled"])
-        self.assertFalse(status["workers"]["reid"]["enabled"])
         self.assertFalse(status["enabled"])
 
         result = self.supervisor.detect(np.zeros((24, 32, 3), dtype=np.uint8))
@@ -136,7 +128,6 @@ class InferenceSupervisorTest(unittest.TestCase):
 
         for worker in supervisor._object_workers:
             worker.status = Mock(side_effect=synchronized_status)
-        supervisor._reid.status = Mock(return_value=supervisor._base_reid_status())
 
         status = supervisor.status()
 
@@ -237,7 +228,7 @@ class InferenceSupervisorTest(unittest.TestCase):
 
     def test_unloaded_worker_response_reaches_healthy_peer(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            for method in ("detect_initial", "detect_tracking"):
+            for method in ("detect_initial", "detect_enrichment"):
                 with self.subTest(method=method):
                     supervisor = InferenceSupervisor(DetectorConfig(
                         enabled=True,
@@ -318,7 +309,7 @@ class InferenceSupervisorTest(unittest.TestCase):
         self.assertEqual(supervisor.detect_initial(np.zeros((8, 8, 3), dtype=np.uint8)), [])
         second.request.assert_not_called()
 
-    def test_tracking_uses_only_non_reserved_object_worker(self) -> None:
+    def test_enrichment_uses_only_non_reserved_object_worker(self) -> None:
         supervisor = InferenceSupervisor(
             DetectorConfig(enabled=False, object_worker_count=2)
         )
@@ -329,7 +320,7 @@ class InferenceSupervisorTest(unittest.TestCase):
         reserved.request = Mock(return_value=[{"worker": 1}])
         background.request = Mock(return_value=[{"worker": 2}])
 
-        result = supervisor.detect_tracking(
+        result = supervisor.detect_enrichment(
             np.zeros((24, 32, 3), dtype=np.uint8)
         )
 
@@ -337,7 +328,7 @@ class InferenceSupervisorTest(unittest.TestCase):
         reserved.request.assert_not_called()
         self.assertEqual(
             background.request.call_args.kwargs["workload"],
-            InferenceWorkload.TRACKING,
+            InferenceWorkload.ENRICHMENT,
         )
 
     def _wait_for_optional_queue(self, supervisor, pending, depth: int) -> None:
@@ -372,12 +363,12 @@ class InferenceSupervisorTest(unittest.TestCase):
                 sent.clear()
                 running.clear()
                 release.clear()
-                first = pool.submit(supervisor.detect_tracking, frame)
+                first = pool.submit(supervisor.detect_enrichment, frame)
                 try:
                     self.assertTrue(running.wait(1))
                     second = pool.submit(supervisor.detect_enrichment, frame + 1)
                     self._wait_for_optional_queue(supervisor, second, 1)
-                    third = pool.submit(supervisor.detect_tracking, frame + 2)
+                    third = pool.submit(supervisor.detect_enrichment, frame + 2)
                     self._wait_for_optional_queue(supervisor, third, 2)
                     if incident:
                         initial = pool.submit(supervisor.detect_initial, frame + 3)
@@ -385,7 +376,7 @@ class InferenceSupervisorTest(unittest.TestCase):
                         while not supervisor.workload_status()["initial_waiting"]:
                             self.assertLess(time.monotonic(), deadline)
                             time.sleep(0.001)
-                        self.assertEqual(supervisor.detect_tracking(frame)[0]["status"], "inference_deferred")
+                        self.assertEqual(supervisor.detect_enrichment(frame)[0]["status"], "inference_deferred")
                         self.assertEqual(supervisor.workload_status()["optional_object_queue"]["priority_deferred"], 1)
                     self.assertEqual(supervisor.workload_status()["optional_active"], 1)
                     self.assertEqual(sent, [0])
@@ -425,15 +416,15 @@ class InferenceSupervisorTest(unittest.TestCase):
         for worker in supervisor._object_workers:
             worker.request = Mock(side_effect=hold)
         with ThreadPoolExecutor(max_workers=3) as pool:
-            first = pool.submit(supervisor.detect_tracking, frame)
+            first = pool.submit(supervisor.detect_enrichment, frame)
             try:
                 self.assertTrue(running.wait(1))
                 second = pool.submit(cancellable)
                 self._wait_for_optional_queue(supervisor, second, 1)
-                third = pool.submit(supervisor.detect_tracking, frame)
+                third = pool.submit(supervisor.detect_enrichment, frame)
                 self._wait_for_optional_queue(supervisor, third, 2)
                 with patch("survng.app.inference_runtime.supervisor.MAX_OPTIONAL_OBJECT_WAITERS", 2):
-                    self.assertEqual(supervisor.detect_tracking(frame)[0]["status"], "inference_deferred")
+                    self.assertEqual(supervisor.detect_enrichment(frame)[0]["status"], "inference_deferred")
                 cancelled.set()
                 with self.assertRaises(EvidenceWorkPreempted):
                     second.result(timeout=1)
@@ -461,19 +452,19 @@ class InferenceSupervisorTest(unittest.TestCase):
 
         def detect(_operation, *, workload, **kwargs):
             sent.append(workload)
-            if workload is InferenceWorkload.TRACKING:
+            if workload is InferenceWorkload.ENRICHMENT:
                 running.set()
                 if not release.wait(3):
-                    raise TimeoutError("test did not release tracking")
+                    raise TimeoutError("test did not release enrichment")
             return []
 
         reserved.request = Mock(side_effect=detect)
         background.request = Mock(side_effect=detect)
         with ThreadPoolExecutor(max_workers=2) as pool:
-            first = pool.submit(supervisor.detect_tracking, frame)
+            first = pool.submit(supervisor.detect_enrichment, frame)
             try:
                 self.assertTrue(running.wait(1))
-                second = pool.submit(supervisor.detect_tracking, frame)
+                second = pool.submit(supervisor.detect_enrichment, frame)
                 self.assertEqual(second.result(timeout=1)[0]["status"], "inference_deferred")
                 self.assertEqual(supervisor.workload_status()["optional_object_queue"]["expired"], 1)
                 initial = pool.submit(supervisor.detect_initial, frame)
@@ -481,17 +472,17 @@ class InferenceSupervisorTest(unittest.TestCase):
                     self.assertTrue(supervisor._device_condition.wait_for(
                         lambda: supervisor._initial_waiting == 1, timeout=1,
                     ))
-                self.assertEqual(sent, [InferenceWorkload.TRACKING])
+                self.assertEqual(sent, [InferenceWorkload.ENRICHMENT])
                 self.assertEqual(supervisor.workload_status()["optional_active"], 1)
             finally:
                 release.set()
             self.assertEqual(first.result(timeout=1), [])
             self.assertEqual(initial.result(timeout=1), [])
-        self.assertEqual(sent, [InferenceWorkload.TRACKING, InferenceWorkload.INCIDENT_INITIAL])
-        self.assertEqual(supervisor.workload_status()["classes"]["tracking"]["shed"], 1)
-        self.assertEqual(supervisor.detect_tracking(frame), [])
+        self.assertEqual(sent, [InferenceWorkload.ENRICHMENT, InferenceWorkload.INCIDENT_INITIAL])
+        self.assertEqual(supervisor.workload_status()["classes"]["enrichment"]["shed"], 1)
+        self.assertEqual(supervisor.detect_enrichment(frame), [])
 
-    def test_fenced_tracking_defers_without_waiting_for_pool_reconfiguration(self) -> None:
+    def test_fenced_enrichment_defers_without_waiting_for_pool_reconfiguration(self) -> None:
         frame = np.zeros((8, 8, 3), dtype=np.uint8)
         supervisor = self.supervisor
         with supervisor._device_condition:
@@ -499,14 +490,14 @@ class InferenceSupervisorTest(unittest.TestCase):
         try:
             with ThreadPoolExecutor(max_workers=1) as pool:
                 with supervisor._config_lock:
-                    request = pool.submit(supervisor.detect_tracking, frame)
+                    request = pool.submit(supervisor.detect_enrichment, frame)
                     self.assertEqual(request.result(timeout=1)[0]["status"], "inference_deferred")
         finally:
             with supervisor._device_condition:
                 supervisor._device_accepting = True
         self.assertEqual(supervisor.workload_status()["optional_active"], 0)
 
-    def test_tracking_failover_rechecks_a_previously_busy_peer(self) -> None:
+    def test_enrichment_failover_rechecks_a_previously_busy_peer(self) -> None:
         frame = np.zeros((8, 8, 3), dtype=np.uint8)
         for free_on_failure in (True, False):
             with self.subTest(free_on_failure=free_on_failure):
@@ -524,7 +515,7 @@ class InferenceSupervisorTest(unittest.TestCase):
                     return [{"status": "detector_unavailable"}]
 
                 unloaded.request = Mock(side_effect=unavailable)
-                result = supervisor.detect_tracking(frame)
+                result = supervisor.detect_enrichment(frame)
                 if free_on_failure:
                     self.assertEqual(result, [{"label": "person"}])
                 else:
@@ -552,7 +543,7 @@ class InferenceSupervisorTest(unittest.TestCase):
                 for worker in supervisor._object_workers:
                     worker.request = Mock(side_effect=hold)
                 with ThreadPoolExecutor(max_workers=slots) as pool:
-                    calls = [pool.submit(supervisor.detect_tracking, frame) for _ in range(slots)]
+                    calls = [pool.submit(supervisor.detect_enrichment, frame) for _ in range(slots)]
                     try:
                         barrier.wait(timeout=2)
                         self.assertEqual(
@@ -581,13 +572,13 @@ class InferenceSupervisorTest(unittest.TestCase):
         with self.assertRaises(EvidenceWorkPreempted):
             self.supervisor.detect_enrichment(frame)
         for _ in range(2):
-            self.assertEqual(self.supervisor.detect_tracking(frame)[0]["status"], "detector_unavailable")
-        self.assertEqual(self.supervisor.detect_tracking(frame), [])
+            self.assertEqual(self.supervisor.detect_enrichment(frame)[0]["status"], "detector_unavailable")
+        self.assertEqual(self.supervisor.detect_enrichment(frame), [])
         self.assertEqual(self.supervisor.workload_status()["optional_active"], 0)
 
     def test_security_workload_quiesces_and_sheds_optional_gpu_work(self) -> None:
         self.assertTrue(
-            self.supervisor._enter_device_workload(InferenceWorkload.TRACKING)
+            self.supervisor._enter_device_workload(InferenceWorkload.ENRICHMENT)
         )
         incident_admitted = threading.Event()
 
@@ -607,7 +598,7 @@ class InferenceSupervisorTest(unittest.TestCase):
         self.assertFalse(
             self.supervisor._enter_device_workload(InferenceWorkload.ENRICHMENT)
         )
-        self.supervisor._leave_device_workload(InferenceWorkload.TRACKING)
+        self.supervisor._leave_device_workload(InferenceWorkload.ENRICHMENT)
         self.assertTrue(incident_admitted.wait(1.0))
         self.supervisor._leave_device_workload(InferenceWorkload.INCIDENT_INITIAL)
         thread.join(timeout=1.0)
@@ -698,7 +689,7 @@ class InferenceSupervisorTest(unittest.TestCase):
         )
 
     def test_enrichment_admissions_are_attributed_to_their_job(self) -> None:
-        from survng.app.evidence_work import attributed_inference, cancellable_evidence_work
+        from survng.app.evidence_work import cancellable_evidence_work
         worker = self.supervisor._object_workers[0]
         worker.request = Mock(return_value=[])
         frame = np.zeros((12, 12, 3), dtype=np.uint8)
@@ -707,11 +698,6 @@ class InferenceSupervisorTest(unittest.TestCase):
         with cancellable_evidence_work(lambda: False, source="cover_retry"):
             self.supervisor.detect_refinement(frame)
             self.supervisor.detect_refinement(frame)
-        with attributed_inference("appearance_backfill"):
-            self.assertTrue(self.supervisor._enter_device_workload(
-                InferenceWorkload.ENRICHMENT, source="person_reid",
-            ))
-        self.supervisor._leave_device_workload(InferenceWorkload.ENRICHMENT)
         # Security work and other classes are not attributed.
         self.supervisor.detect_refinement(frame)
 
@@ -720,16 +706,14 @@ class InferenceSupervisorTest(unittest.TestCase):
         ))
         try:
             self.assertFalse(self.supervisor._enter_device_workload(
-                InferenceWorkload.ENRICHMENT, source="vehicle_reid",
+                InferenceWorkload.ENRICHMENT, source="person_detection",
             ))
         finally:
             self.supervisor._leave_device_workload(InferenceWorkload.INCIDENT_REFINEMENT)
 
         self.assertEqual(self.supervisor.workload_status()["enrichment_sources"], {
-            "tracking_cover_verification": {"admitted": 1, "rejected": 0},
+            "person_detection": {"admitted": 1, "rejected": 1},
             "cover_retry": {"admitted": 2, "rejected": 0},
-            "appearance_backfill": {"admitted": 1, "rejected": 0},
-            "vehicle_reid": {"admitted": 0, "rejected": 1},
         })
 
     def test_cover_recovery_yields_to_other_camera_security_work(self) -> None:
@@ -745,7 +729,7 @@ class InferenceSupervisorTest(unittest.TestCase):
 
     def test_offline_lease_is_exclusive_with_optional_device_work(self) -> None:
         self.assertTrue(
-            self.supervisor._enter_device_workload(InferenceWorkload.TRACKING)
+            self.supervisor._enter_device_workload(InferenceWorkload.ENRICHMENT)
         )
         offline_admitted = threading.Event()
 
@@ -760,7 +744,7 @@ class InferenceSupervisorTest(unittest.TestCase):
         thread = threading.Thread(target=admit_offline)
         thread.start()
         self.assertFalse(offline_admitted.wait(0.05))
-        self.supervisor._leave_device_workload(InferenceWorkload.TRACKING)
+        self.supervisor._leave_device_workload(InferenceWorkload.ENRICHMENT)
         self.assertTrue(offline_admitted.wait(1.0))
         self.assertFalse(
             self.supervisor._enter_device_workload(InferenceWorkload.ENRICHMENT)
@@ -873,12 +857,8 @@ class InferenceSupervisorTest(unittest.TestCase):
         self.assertFalse(
             self.supervisor._enter_device_workload(InferenceWorkload.ENRICHMENT)
         )
-        self.assertFalse(
-            self.supervisor._enter_device_workload(InferenceWorkload.TRACKING)
-        )
         status = self.supervisor.workload_status()
         self.assertEqual(status["classes"]["enrichment"]["shed"], 1)
-        self.assertEqual(status["classes"]["tracking"]["shed"], 1)
         self.supervisor._leave_device_workload(InferenceWorkload.INCIDENT_INITIAL)
         self.supervisor._leave_device_workload(InferenceWorkload.INCIDENT_REFINEMENT)
 
@@ -929,7 +909,6 @@ class InferenceSupervisorTest(unittest.TestCase):
         self.assertEqual(self.supervisor.config.face_capture_min_norm, 14.0)
         self.assertIs(self.supervisor._object.config, self.supervisor.config)
         self.assertIs(self.supervisor._face.config, self.supervisor.config)
-        self.assertIs(self.supervisor._reid.config, self.supervisor.config)
 
     def test_failed_runtime_metadata_validation_does_not_mutate_config_references(self) -> None:
         previous = self.supervisor.config
@@ -945,7 +924,6 @@ class InferenceSupervisorTest(unittest.TestCase):
         self.assertIs(self.supervisor.config, previous)
         self.assertIs(self.supervisor._object.config, previous)
         self.assertIs(self.supervisor._face.config, previous)
-        self.assertIs(self.supervisor._reid.config, previous)
 
     def test_failed_role_metadata_validation_leaves_live_worker_unchanged(self) -> None:
         self.assertTrue(self.supervisor.start())
@@ -986,16 +964,13 @@ class InferenceSupervisorTest(unittest.TestCase):
         with (
             patch.object(self.supervisor._object, "reconfigure") as object_reconfigure,
             patch.object(self.supervisor._face, "reconfigure") as face_reconfigure,
-            patch.object(self.supervisor._reid, "reconfigure") as reid_reconfigure,
         ):
             self.supervisor.reconfigure_roles(updated, {"object"})
 
         object_reconfigure.assert_called_once()
         face_reconfigure.assert_not_called()
-        reid_reconfigure.assert_not_called()
         self.assertEqual(self.supervisor.config.device, "GPU")
         self.assertIs(self.supervisor._face.config, self.supervisor.config)
-        self.assertIs(self.supervisor._reid.config, self.supervisor.config)
 
     def test_recovery_requires_every_incompletely_restored_role(self) -> None:
         with patch.object(
@@ -1003,9 +978,9 @@ class InferenceSupervisorTest(unittest.TestCase):
             side_effect=InferenceRollbackIncomplete("rollback incomplete"),
         ):
             with self.assertRaises(InferenceRollbackIncomplete):
-                self.supervisor.reconfigure_roles(self.supervisor.config, {"object", "reid"})
+                self.supervisor.reconfigure_roles(self.supervisor.config, {"object", "depth"})
         with patch.object(self.supervisor, "_reconfigure_roles_unfenced"):
-            for roles, accepting in (({"face"}, False), ({"object"}, False), ({"reid"}, True)):
+            for roles, accepting in (({"face"}, False), ({"object"}, False), ({"depth"}, True)):
                 self.supervisor.reconfigure_roles(self.supervisor.config, roles)
                 self.assertEqual(self.supervisor.workload_status()["accepting"], accepting)
 
@@ -1041,10 +1016,9 @@ class InferenceSupervisorTest(unittest.TestCase):
             self.supervisor.reconfigure_roles(self.supervisor.config, {"face"})
         self.assertTrue(self.supervisor.workload_status()["accepting"])
 
-    def test_depth_crash_fallback_selects_cpu_without_changing_reid(self) -> None:
+    def test_depth_crash_fallback_selects_cpu(self) -> None:
         config = DetectorConfig.model_validate({
             "depth": {"enabled": True, "model_path": "depth.xml", "device": "GPU"},
-            "tracking": {"reid_device": "GPU", "vehicle_reid_device": "GPU"},
         })
         worker = _InferenceWorker(config, "depth", {})
         for _ in range(3):
@@ -1053,8 +1027,6 @@ class InferenceSupervisorTest(unittest.TestCase):
         self.assertTrue(worker.isolation_status()["fallback_active"])
         payload = worker._active_config_payload()
         self.assertEqual(payload["depth"]["device"], "CPU")
-        self.assertEqual(payload["tracking"]["reid_device"], "GPU")
-        self.assertEqual(payload["tracking"]["vehicle_reid_device"], "GPU")
         worker._fallback_until = 0.0
         self.assertEqual(worker._active_config_payload()["depth"]["device"], "GPU")
 
@@ -1129,18 +1101,16 @@ class InferenceSupervisorTest(unittest.TestCase):
                 "reconfigure",
                 side_effect=RuntimeError("face restart failed"),
             ) as face_reconfigure,
-            patch.object(self.supervisor._reid, "reconfigure") as reid_reconfigure,
         ):
             with self.assertRaisesRegex(RuntimeError, "face restart failed"):
                 self.supervisor.reconfigure_roles(
                     updated,
-                    {"object", "face", "reid"},
+                    {"object", "face", "depth"},
                 )
 
         self.assertEqual(object_reconfigure.call_count, 2)
         self.assertEqual(object_reconfigure.call_args_list[-1].args[0], previous)
         face_reconfigure.assert_called_once()
-        reid_reconfigure.assert_not_called()
         self.assertEqual(self.supervisor.config, previous)
 
     def test_failed_worker_stop_keeps_prior_worker_recoverable(self) -> None:
@@ -1186,61 +1156,6 @@ class InferenceSupervisorTest(unittest.TestCase):
         self.assertNotEqual(recovered_status["worker_pid"], first_pid)
         self.assertEqual(recovered_status["restart_count"], 1)
 
-    def test_reid_proxy_only_supports_labels_with_a_ready_model(self) -> None:
-        config = DetectorConfig.model_validate({
-            "tracking": {
-                "reid_enabled": True,
-                "reid_model_path": "person.xml",
-                "vehicle_reid_enabled": True,
-                "vehicle_reid_model_path": "vehicle.xml",
-            },
-        })
-        supervisor = Mock(config=config)
-        supervisor.cached_reid_status.return_value = {
-            "ready": False,
-            "person": {"ready": False},
-            "vehicle": {"ready": True},
-        }
-        proxy = IsolatedPersonReidentifier(supervisor)
-
-        self.assertFalse(proxy.supports_label("person"))
-        self.assertTrue(proxy.supports_label("car"))
-        self.assertFalse(proxy.supports_label("dog"))
-
-    def test_hot_reid_threshold_is_used_for_status_and_model_identity(self) -> None:
-        config = DetectorConfig.model_validate({
-            "tracking": {
-                "reid_enabled": True,
-                "reid_model_path": "person.xml",
-                "reid_match_threshold": 0.83,
-            },
-        })
-        supervisor = InferenceSupervisor(config)
-        self.addCleanup(supervisor.stop)
-        supervisor._reid._status = {
-            "ready": True,
-            "match_threshold": 0.70,
-            "person": {
-                "ready": True,
-                "model_fingerprint": "person-model",
-                "embedding_size": 256,
-                "match_threshold": 0.70,
-            },
-            "vehicle": {"ready": False},
-        }
-        supervisor._reid.start_enabled = False
-        supervisor._reid._process = Mock(is_alive=Mock(return_value=True))
-        self.addCleanup(setattr, supervisor._reid, "_process", None)
-        proxy = IsolatedPersonReidentifier(supervisor)
-
-        status = supervisor.cached_reid_status()
-        identity = proxy.model_identity_for_label("person")
-
-        self.assertEqual(status["match_threshold"], 0.83)
-        self.assertEqual(status["person"]["match_threshold"], 0.83)
-        self.assertIsNotNone(identity)
-        self.assertEqual(identity["match_threshold"], 0.83)
-
     def test_cached_worker_status_does_not_report_stale_readiness_after_exit(self) -> None:
         worker = _InferenceWorker(
             DetectorConfig(enabled=False),
@@ -1259,127 +1174,6 @@ class InferenceSupervisorTest(unittest.TestCase):
         self.assertFalse(status["ready"])
         self.assertFalse(status["person"]["ready"])
         self.assertFalse(status["vehicle"]["ready"])
-
-    def test_person_reid_proxy_reports_disabled_worker_status(self) -> None:
-        self.assertTrue(self.supervisor.start())
-        proxy = IsolatedPersonReidentifier(self.supervisor)
-
-        self.assertFalse(proxy.ready)
-        self.assertFalse(proxy.enabled)
-        self.assertEqual(proxy.status()["device"], "AUTO")
-        self.assertFalse(proxy.status()["isolation"]["enabled"])
-        self.assertEqual(
-            proxy.status()["isolation"]["request_timeout_seconds"],
-            PERSON_REID_REQUEST_TIMEOUT_SECONDS,
-        )
-
-    def test_person_reid_requests_use_short_timeout(self) -> None:
-        self.supervisor.config.tracking.reid_enabled = True
-        with patch.object(
-            self.supervisor._reid,
-            "request",
-            return_value=[1.0, 0.0],
-        ) as request:
-            result = self.supervisor.embed_person(np.zeros((32, 16, 3), dtype=np.uint8))
-
-        self.assertEqual(result.tolist(), [1.0, 0.0])
-        request.assert_called_once()
-        self.assertEqual(request.call_args.kwargs["timeout"], PERSON_REID_REQUEST_TIMEOUT_SECONDS)
-
-    def test_disabled_reid_labels_never_enter_inference_admission(self) -> None:
-        crop = np.zeros((32, 16, 3), dtype=np.uint8)
-        for person, vehicle in ((False, False), (False, True), (True, False)):
-            with self.subTest(person=person, vehicle=vehicle):
-                self.supervisor.config.tracking.reid_enabled = person
-                self.supervisor.config.tracking.vehicle_reid_enabled = vehicle
-                proxy = IsolatedPersonReidentifier(self.supervisor)
-                with (
-                    patch.object(self.supervisor, "_enter_device_workload") as admission,
-                    patch.object(self.supervisor._reid, "request") as request,
-                ):
-                    if not person:
-                        for embed in (self.supervisor.embed_person, proxy.embed):
-                            with self.assertRaisesRegex(InferenceUnavailable, "disabled"):
-                                embed(crop)
-                    labels = ["dog"] + ([] if person else ["person"]) + ([] if vehicle else ["car", "truck", "bus", "motorcycle"])
-                    for label in labels:
-                        for embed in (self.supervisor.embed_reid, proxy.embed_for_label):
-                            with self.assertRaisesRegex(InferenceUnavailable, "disabled"):
-                                embed(label, crop)
-                    admission.assert_not_called()
-                    request.assert_not_called()
-
-    def test_enabling_reid_starts_worker_and_routes_enabled_labels(self) -> None:
-        crop = np.zeros((32, 16, 3), dtype=np.uint8)
-        for person, vehicle in ((True, False), (False, True), (True, True)):
-            with self.subTest(person=person, vehicle=vehicle):
-                config = DetectorConfig.model_validate({"enabled": False, "tracking": {
-                    "reid_enabled": person, "reid_model_path": "person.xml",
-                    "vehicle_reid_enabled": vehicle, "vehicle_reid_model_path": "vehicle.xml",
-                    "vehicle_reid_labels": ["car", "bicycle"],
-                }})
-                with (
-                    patch.object(self.supervisor._reid, "stop"),
-                    patch.object(self.supervisor._reid, "start", return_value=True) as start,
-                ):
-                    self.supervisor.reconfigure_roles(config, {"reid"})
-                    start.assert_called_once()
-                self.assertTrue(self.supervisor._reid.start_enabled)
-                proxy = IsolatedPersonReidentifier(self.supervisor)
-                status = {
-                    "ready": True,
-                    "person": {"ready": person, "model_fingerprint": "person", "embedding_size": 2},
-                    "vehicle": {"ready": vehicle, "model_fingerprint": "vehicle", "embedding_size": 2},
-                }
-                with (
-                    patch.object(self.supervisor, "cached_reid_status", return_value=status),
-                    patch.object(self.supervisor._reid, "request", return_value=[1.0, 0.0]) as request,
-                ):
-                    self.assertTrue(proxy.enabled)
-                    labels = (["person"] if person else []) + (["car", "bicycle"] if vehicle else [])
-                    for label in labels:
-                        self.assertTrue(proxy.supports_label(label))
-                        self.assertIsNotNone(proxy.model_identity_for_label(label))
-                        self.assertEqual(proxy.embed_for_label(label, crop).tolist(), [1.0, 0.0])
-                        self.assertEqual(request.call_args.args, ("embed_reid",))
-                        self.assertEqual(request.call_args.kwargs["label"], label)
-                    if person:
-                        self.assertEqual(proxy.embed(crop).tolist(), [1.0, 0.0])
-                        self.assertEqual(request.call_args.args, ("embed_person",))
-
-    def test_disabled_reid_proxy_ignores_stale_ready_metadata(self) -> None:
-        supervisor = Mock(config=DetectorConfig())
-        supervisor.cached_reid_status.return_value = {
-            "ready": True,
-            "person": {"ready": True, "model_fingerprint": "person"},
-            "vehicle": {"ready": True, "model_fingerprint": "vehicle"},
-        }
-        supervisor.reid_status.return_value = {"ready": True}
-        proxy = IsolatedPersonReidentifier(supervisor)
-        self.assertFalse(proxy.ready)
-        for label in ("person", "car"):
-            self.assertFalse(proxy.supports_label(label))
-            self.assertIsNone(proxy.model_identity_for_label(label))
-        supervisor.cached_reid_status.assert_not_called()
-        supervisor.reid_status.assert_not_called()
-
-    def test_disabling_reid_reconfigures_worker_without_restarting_it(self) -> None:
-        self.supervisor.config.tracking.reid_enabled = True
-        self.supervisor.config.tracking.vehicle_reid_enabled = True
-        self.supervisor._reid.start_enabled = True
-        incoming = self.supervisor.config.model_copy(deep=True)
-        incoming.tracking.reid_enabled = False
-        incoming.tracking.vehicle_reid_enabled = False
-        with (
-            patch.object(self.supervisor._reid, "stop") as stop,
-            patch.object(self.supervisor._reid, "start") as start,
-        ):
-            self.supervisor.reconfigure_roles(incoming, {"reid"})
-            stop.assert_called_once()
-            start.assert_not_called()
-        self.assertFalse(self.supervisor._reid.start_enabled)
-        with self.assertRaisesRegex(InferenceUnavailable, "disabled"):
-            self.supervisor.embed_reid("car", np.zeros((32, 16, 3), dtype=np.uint8))
 
     def test_face_worker_crash_does_not_restart_object_worker(self) -> None:
         supervisor = InferenceSupervisor(
@@ -1433,11 +1227,11 @@ class InferenceSupervisorTest(unittest.TestCase):
 
     def test_supervisor_attempts_every_worker_stop_after_failure(self) -> None:
         supervisor = InferenceSupervisor(DetectorConfig(enabled=False))
-        supervisor._reid.stop = Mock(side_effect=RuntimeError("reid stuck"))
+        supervisor._depth.stop = Mock(side_effect=RuntimeError("depth stuck"))
         supervisor._face.stop = Mock()
         supervisor._object.stop = Mock()
 
-        with self.assertRaisesRegex(RuntimeError, "reid"):
+        with self.assertRaisesRegex(RuntimeError, "depth"):
             supervisor.stop()
 
         supervisor._face.stop.assert_called_once_with()
@@ -1445,7 +1239,7 @@ class InferenceSupervisorTest(unittest.TestCase):
 
     def test_supervisor_preserves_base_exception_after_stopping_every_worker(self) -> None:
         supervisor = InferenceSupervisor(DetectorConfig(enabled=False))
-        supervisor._reid.stop = Mock(side_effect=KeyboardInterrupt())
+        supervisor._depth.stop = Mock(side_effect=KeyboardInterrupt())
         supervisor._face.stop = Mock()
         supervisor._object.stop = Mock()
 
@@ -1670,7 +1464,7 @@ class InferenceSupervisorTest(unittest.TestCase):
         for thread in (holder, active, queued, stopper):
             thread.join(timeout=1.0)
 
-    def test_incident_request_runs_before_queued_tracking_request(self) -> None:
+    def test_incident_request_runs_before_queued_enrichment_request(self) -> None:
         worker = _InferenceWorker(
             DetectorConfig(enabled=False),
             "object",
@@ -1710,8 +1504,8 @@ class InferenceSupervisorTest(unittest.TestCase):
         threads = [
             threading.Thread(
                 target=worker.request,
-                args=("tracking-active",),
-                kwargs={"workload": InferenceWorkload.TRACKING},
+                args=("enrichment-active",),
+                kwargs={"workload": InferenceWorkload.ENRICHMENT},
             )
         ]
         threads[0].start()
@@ -1725,8 +1519,8 @@ class InferenceSupervisorTest(unittest.TestCase):
         threads.extend([
             threading.Thread(
                 target=worker.request,
-                args=("tracking-queued",),
-                kwargs={"workload": InferenceWorkload.TRACKING},
+                args=("enrichment-queued",),
+                kwargs={"workload": InferenceWorkload.ENRICHMENT},
             ),
             threading.Thread(
                 target=worker.request,
@@ -1750,7 +1544,7 @@ class InferenceSupervisorTest(unittest.TestCase):
                 } == {
                     int(InferenceWorkload.INCIDENT_INITIAL),
                     int(InferenceWorkload.INCIDENT_REFINEMENT),
-                    int(InferenceWorkload.TRACKING),
+                    int(InferenceWorkload.ENRICHMENT),
                 },
                 timeout=1.0,
             ))
@@ -1761,7 +1555,7 @@ class InferenceSupervisorTest(unittest.TestCase):
 
         self.assertEqual(
             sent,
-            ["tracking-active", "incident-initial", "refinement", "tracking-queued"],
+            ["enrichment-active", "incident-initial", "refinement", "enrichment-queued"],
         )
         self.assertEqual(worker.pending_requests(), 0)
 

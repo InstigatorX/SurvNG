@@ -26,11 +26,11 @@ DIRECT_FIELDS = (
     "event_refinement_stages",
     "recorded_adaptive_sampling",
     "require_incident_zone",
+    "scene_confirmation_confidence_threshold",
     "object_activity_attribution",
     "scene_discovery_enabled",
     "scene_discovery_interval_seconds",
     "scene_discovery_heartbeat_seconds",
-    "tracking",
     "depth",
 )
 

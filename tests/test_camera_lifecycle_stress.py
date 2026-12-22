@@ -86,14 +86,6 @@ class _CaptureProducer(_ThreadedProducer):
         assert not self.running
 
 
-class _TrackingProducer(_ThreadedProducer):
-    def sync_accepting(self) -> None:
-        return
-
-    def running(self) -> bool:
-        return super().running
-
-
 def _stress_runtime() -> tuple[CameraLifecycleService, SimpleNamespace]:
     camera_state = CameraRuntimeState()
     published: list[tuple[str, dict[str, object]]] = []
@@ -190,16 +182,12 @@ def _stress_runtime() -> tuple[CameraLifecycleService, SimpleNamespace]:
         "onvif",
         callback=Mock(side_effect=lambda: runtime.handle_event("onvif/motion")),
     )
-    tracking = _TrackingProducer("tracking")
-    tracking_frames = Mock()
     lifecycle = CameraLifecycleService(
         camera_id="gate",
         state=camera_state,
         capture=capture,
         onvif=onvif,
-        tracking=tracking,
         motion_runtime=runtime,
-        tracking_frames=tracking_frames,
     )
     return lifecycle, SimpleNamespace(
         state=camera_state,
@@ -209,8 +197,6 @@ def _stress_runtime() -> tuple[CameraLifecycleService, SimpleNamespace]:
         decisions=decisions,
         capture=capture,
         onvif=onvif,
-        tracking=tracking,
-        tracking_frames=tracking_frames,
         published=published,
     )
 
@@ -218,7 +204,6 @@ def _stress_runtime() -> tuple[CameraLifecycleService, SimpleNamespace]:
 def _force_cleanup(lifecycle: CameraLifecycleService, owned: SimpleNamespace) -> None:
     owned.capture.hold_on_stop.set()
     owned.onvif.hold_on_stop.set()
-    owned.tracking.hold_on_stop.set()
     try:
         lifecycle.stop()
     except RuntimeError:
@@ -227,11 +212,9 @@ def _force_cleanup(lifecycle: CameraLifecycleService, owned: SimpleNamespace) ->
         owned.state.stop_event.set()
         owned.capture.request_stop()
         owned.onvif.request_stop()
-        owned.tracking.request_stop()
         owned.runtime.request_stop()
         owned.capture.wait_stopped(1.0)
         owned.onvif.wait_stopped(1.0)
-        owned.tracking.wait_stopped(1.0)
         owned.runtime.wait_stopped(analysis_timeout=1.0, decision_timeout=1.0)
 
 

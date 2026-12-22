@@ -48,7 +48,6 @@ import { ScrubFrameOverlay } from "./ScrubFrameOverlay.jsx";
 import { useFrameStepper } from "./useFrameStepper.js";
 import { FrameStepButtons, FrameStepOverlay, FrameStepTime } from "./FrameStepOverlay.jsx";
 import { useFollowCamera } from "./useFollowCamera.js";
-import { followIncidentsAt } from "../followCamera.mjs";
 import { cameraFisheyeLens } from "../fisheyeView.mjs";
 import { ALL_CAMERAS_LIVE_DELAY_SECONDS, allCamerasCustomIds, allCamerasGridSelection, allCamerasWindowStart, recordingGridBestEpoch } from "../recordingGrid.mjs";
 import { CameraDensityControl, CameraLayoutModeControl } from "../shared/CameraLayoutControls.jsx";
@@ -1305,7 +1304,7 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
     if (!manifestUrl) setVisibleNativePlaylist(null);
   }, [manifestUrl]);
   // Keep AI analysis strictly local to an actively playing Timeline video. The
-  // overlay's key resets its temporary tracks when the recording scope changes.
+  // overlay's key resets its boxes when the recording scope changes.
   const aiOverlayActive = aiOverlayEnabled
     && !isAllCameras
     && heroPlaying
@@ -1408,7 +1407,7 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
       created_at: trailHit.event.created_at,
       incident_epoch: trailHit.event.incident_epoch
         || (trailHit.event.created_at ? new Date(trailHit.event.created_at).getTime() / 1000 : null),
-      labels: trailHit.event.labels || (trailHit.query_mode === "appearance" ? ["Appearance match"] : ["Visual match"]),
+      labels: trailHit.event.labels || ["Visual match"],
       has_objects: true,
       // Truthy so the selected-incident panel can request /api/events/{id}/thumbnail.jpg
       // before the day event list (or nearby rail) has loaded this hit.
@@ -1706,19 +1705,13 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
   const followCameraConfig = cameras.find((camera) => camera.id === activeCameraId);
   const viewZoomAvailable = !isAllCameras && Boolean(activeCameraId) && !Number.isFinite(frameSearchEpoch)
     && !cameraFisheyeLens(followCameraConfig);
-  const followIncidents = useMemo(
-    () => (followEnabled && viewZoomAvailable ? followIncidentsAt(events, activeCameraId, playhead) : []),
-    [activeCameraId, events, followEnabled, playhead, viewZoomAvailable],
-  );
   const followCamera = useFollowCamera({
     stageRef: heroMediaRef,
     videoRef,
     available: viewZoomAvailable,
     following: followEnabled,
     onManual: () => setFollowEnabled(false),
-    cameraId: activeCameraId,
     scope: activeCameraId,
-    incidents: followIncidents,
     // The stepped frame while stepping, the frame under the playhead while
     // scrubbing (drawn over the player), the time asked for while seeking.
     currentEpoch: () => frameStep.epoch() ?? followScrubEpoch()
@@ -1729,11 +1722,10 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
     sharedDetections: aiOverlayEnabled,
   });
   const followStatusText = {
-    tracks: "Following the objects tracked in this footage",
-    detection: "No stored tracks here: following what the detector finds as it plays",
-    waiting: "No stored tracks here: play to follow what the detector finds",
-    unavailable: "No stored tracks here, and the detector could not be used",
-    denied: "No stored tracks here: only an administrator can follow footage without them",
+    detection: "Following what the detector finds as it plays",
+    waiting: "Play to follow what the detector finds",
+    unavailable: "The detector could not be used",
+    denied: "Only an administrator can use Follow",
   }[followCamera.status] || "Zoom in on moving objects and follow them";
   const timelineScrub = useCallback((epoch, options) => {
     if (Number.isFinite(epoch)) frameStep.leave();
@@ -2169,7 +2161,7 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
 
   useEffect(() => {
     setCameras(sharedCameras);
-    setCameraTransitionRoutes(appConfig?.detector?.tracking?.camera_transition_routes || []);
+    setCameraTransitionRoutes(appConfig?.detector?.camera_transition_routes || []);
   }, [appConfig, sharedCameras]);
 
   useEffect(() => {
@@ -2876,7 +2868,6 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
       const nextTrail = writeVisualSearchTrail(window.sessionStorage, {
         eventIds,
         hits: results,
-        queryMode: "visual",
       });
       if (frameSearchRequestRef.current !== controller || request.aborted) return;
       const canvas = frameSearchCropPreviewRef.current;
@@ -2943,7 +2934,6 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
       const nextTrail = writeVisualSearchTrail(window.sessionStorage, {
         eventIds: results.map((result) => Number(result?.event?.id)).filter((eventId) => Number.isInteger(eventId) && eventId > 0),
         hits: results,
-        queryMode: "visual",
       });
       setFrameSearchResults(results);
       setTrailEventIds(nextTrail.eventIds);
@@ -3608,7 +3598,7 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
             videoRef={videoRef}
             active={aiOverlayActive}
             confidence={0.35}
-            onTracks={followCamera.acceptDetections}
+            onDetections={followCamera.acceptDetections}
           />
           {Number.isFinite(frameSearchEpoch) ? (
             <div className="recording-frame-search-overlay">

@@ -1330,7 +1330,7 @@ def create_recording_router(deps: RecordingRouteDependencies) -> RecordingRouteB
             float(DEFAULT_INCIDENT_GAP_SECONDS) * 2,
         )
         update_start = max(start_epoch, min(end_epoch, after_epoch) - overlap_seconds)
-        # Object analysis and tracking can finish after the recording edge moves.
+        # Object analysis can finish after the recording edge moves.
         # Re-read a wider event window so late-persisted incidents still appear in
         # an already-open recording page without widening the recording-index scan.
         event_update_start = max(

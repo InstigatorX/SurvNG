@@ -46,10 +46,7 @@ from .recorded_decoder import decode_recording_still
 from .recording_media import recording_video_lead
 from .security import redact_secret_text
 from .motion_runtime import CameraMotionState, MotionRuntimeService
-from .object_tracking import ObjectTrackingSession, ObjectTrackingSessionFactory
-from .object_tracking_lifecycle import ObjectTrackingLifecycle
 from .object_activity import AttributionMode, ObjectActivityAttributor
-from .tracking_frames import CameraFrameTimeline, TrackingFrameBatch
 from .best_cover import BestCoverPass, RecordedBestCoverFrames
 from .motion_pipeline import (
     MotionDecisionHandlerFactory,
@@ -308,7 +305,6 @@ class CameraWorker:
         motion_pipeline_origins: dict[str, str],
         motion_decision_handler_factory: MotionDecisionHandlerFactory,
         motion_object_detector_factory: RecordedMotionObjectDetectorFactory,
-        object_tracking_session_factory: ObjectTrackingSessionFactory,
         motion_analysis_limiter: FairMotionAnalysisLimiter,
         image_writer: DurableImageWriter,
         onvif_cache_dir: Path | None = None,
@@ -341,8 +337,7 @@ class CameraWorker:
             event_callback=event_callback,
             activity_events=activity_events,
         )
-        # Runtime-state reads are independent from tracking-session operations;
-        # neither lock is held while camera lifecycle I/O is blocking.
+        # Runtime-state reads never wait on camera lifecycle I/O.
         self._stop = self.runtime_state.stop_event
         self._lifecycle_lock = threading.RLock()
         self._frame_lock = threading.Lock()
@@ -360,8 +355,8 @@ class CameraWorker:
             CaptureOpenLimiter()
         )
         self.motion_debug = MotionDebugSnapshotStore()
-        # One attributor per camera, shared by the decision handler, recorded
-        # refinement and tracking sessions. Built before its consumers so each
+        # One attributor per camera, shared by the decision handler and recorded
+        # refinement. Built before its consumers so each
         # receives it at construction.
         self.activity_attributor = self._build_activity_attributor(
             detector_config=motion_object_detector_factory.detector.config,
@@ -385,37 +380,6 @@ class CameraWorker:
             rejected_sample_rate=lambda: self.motion_config.rejected_sample_rate,
             stop_requested=self._stop.is_set,
             media_storage=media_storage,
-        )
-        self.tracking_lifecycle = ObjectTrackingLifecycle(
-            camera=camera,
-            factory=object_tracking_session_factory,
-            frame_provider=self._get_latest_tracking_frame_with_fallback,
-            catchup_frame_provider=self._recorded_tracking_frames,
-            prewarm_frame_provider=lambda: self._get_latest_tracking_frame("main"),
-            history=lambda: self.tracking_frames,
-            accepting=lambda: (
-                self.motion_state.detection_enabled() and not self._stop.is_set()
-            ),
-            lifecycle_lock=self._lifecycle_lock,
-            recorded_available=self.recorded_analysis_available,
-            activity_attributor=self.activity_attributor,
-            cover_frame_provider=lambda captured_at, width, reference: (
-                self.tracking_frames.recorded_frame_at(
-                    captured_at,
-                    width,
-                    reference,
-                )
-            ),
-            snapshot_writer=lambda frame, event_at: self.media.write_snapshot(
-                frame,
-                event_at,
-            ),
-            scene_job_store=(motion_decision_handler_factory.events if callable(getattr(
-                type(motion_decision_handler_factory.events), "enqueue_scene_tracking", None,
-            )) else None),
-            drain_cutoff=lambda: (
-                None if self._stop.is_set() else self.motion_incidents.drain_cutoff()
-            ),
         )
         detector_factory = motion_object_detector_factory
 
@@ -458,22 +422,9 @@ class CameraWorker:
         self.motion_incidents = MotionIncidentService(
             camera_id=camera.id,
             decision_processor=self.motion_decision_handler,
-            tracking_enabled=self.tracking_lifecycle.enabled,
-            scene_analysis_enabled=lambda: (
-                self.tracking_lifecycle.scene_job_store is not None
-                and self.tracking_lifecycle.enabled()
-            ),
-            resume_scene_analysis=self.tracking_lifecycle.resume_pending_scene,
             evidence_ready_at=getattr(
                 self.motion_object_detector, "recorded_evidence_ready_at", None,
             ),
-            scene_analysis_pending=self.tracking_lifecycle.scene_work_pending,
-            recorded_analysis_available=self.recorded_analysis_available,
-            close_out_scene_analysis=self.tracking_lifecycle.abort_scene_work,
-            has_trackable_objects=self.tracking_lifecycle.has_trackable_objects,
-            start_tracking=self.tracking_lifecycle.start_incident,
-            prewarm_tracking=self.tracking_lifecycle.prewarm,
-            image_reader=self.media.read_image,
             refinement_store=motion_decision_handler_factory.events,
             best_cover_pass=self._build_best_cover_pass(
                 motion_decision_handler_factory.events, detector_factory, establishment_zones,
@@ -564,17 +515,8 @@ class CameraWorker:
             source_url=camera.source_url,
             backend=effective_capture_backend,
             frame_observer=self._capture_frame,
-            source_started_observer=self._capture_source_started,
-            source_stopped_observer=self._capture_source_stopped,
             media_sessions=media_sessions,
             owner_generation=media_session_generation,
-        )
-        self.tracking_frames = CameraFrameTimeline(
-            camera=camera,
-            capture=self.capture,
-            recorder=self.motion_object_detector.recorder,
-            stop_event=self._stop,
-            sample_fps=self.tracking_lifecycle.sample_fps,
         )
         self.onvif = OnvifEventListener(
             camera,
@@ -597,9 +539,7 @@ class CameraWorker:
             state=self.runtime_state,
             capture=self.capture,
             onvif=self.onvif,
-            tracking=self.tracking_lifecycle,
             motion_runtime=self.motion_runtime,
-            tracking_frames=self.tracking_frames,
         )
         self.status_reporter = CameraStatusService(
             camera=camera,
@@ -617,7 +557,6 @@ class CameraWorker:
             motion_state=self.motion_state,
             qualification=self.motion_qualification,
             motion_runtime=self.motion_runtime,
-            object_tracking=self.tracking_lifecycle,
             incidents=self.motion_incidents,
             lifecycle=self.lifecycle,
             spatial_alignment=lambda: {
@@ -1099,34 +1038,6 @@ class CameraWorker:
         if bool(enabled) and not previously_enabled:
             self._request_spatial_alignment_calibration(reason="detection_enabled")
 
-    def recorded_analysis_available(self) -> bool:
-        """Saved evidence can be reviewed without enabling live detection."""
-        with self.runtime_state.lock:
-            return (self.runtime_state.phase is CameraLifecyclePhase.RUNNING
-                    and not self._stop.is_set())
-
-    def create_object_tracking_session(
-        self,
-        factory: ObjectTrackingSessionFactory,
-    ) -> ObjectTrackingSession:
-        """Build a replacement tracking session without changing camera I/O."""
-        return self.tracking_lifecycle.create(factory)
-
-    def pause_object_tracking_session(self) -> None:
-        """Quiesce tracking before an inference engine transition."""
-        self.tracking_lifecycle.pause()
-
-    def resume_object_tracking_session(self) -> None:
-        """Restore tracking eligibility after a cancelled transition."""
-        self.tracking_lifecycle.sync_accepting()
-
-    def replace_object_tracking_session(
-        self,
-        replacement: ObjectTrackingSession,
-    ) -> ObjectTrackingSession:
-        """Atomically replace tracking while preserving capture and ONVIF state."""
-        return self.tracking_lifecycle.replace(replacement)
-
     def snapshot(self, source: str = "live") -> bytes | None:
         return self.media.snapshot(source)
 
@@ -1205,12 +1116,6 @@ class CameraWorker:
                     capture_generation=frame.generation,
                     lifecycle_generation=lifecycle_generation,
                 )
-                # Keep timestamped live history for bridging open main segments.
-                self._remember_tracking_frame(
-                    frame.image,
-                    frame.captured_at_epoch,
-                    source="live",
-                )
                 detector_config = self.motion_object_detector.detector.config
                 discovery_interval = detector_config.scene_discovery_interval_seconds
                 discovery_heartbeat = detector_config.scene_discovery_heartbeat_seconds
@@ -1241,30 +1146,18 @@ class CameraWorker:
                     self.motion_incidents.offer_scene_discovery(
                         datetime.fromtimestamp(frame.captured_at_epoch, timezone.utc)
                     )
-            elif frame.source == "main":
-                self._remember_tracking_frame(
-                    frame.image,
-                    frame.captured_at_epoch,
-                    source="main",
-                )
 
-    def _capture_source_started(self, source: str) -> None:
-        if source in {"main", "live"}:
-            self.tracking_frames.clear(source)
-
-    def _capture_source_stopped(self, source: str) -> None:
-        if source in {"main", "live"}:
-            self.tracking_frames.clear(source)
-
-    def _get_latest_frame(self, source: str = "live") -> Any:
-        source = self.camera.normalized_source(source)
+    def _latest_captured_frame(self, source: str = "live") -> CapturedFrame | None:
         if self._stop.is_set():
             return None
-        frame = self.capture.request_frame(source)
+        return self.capture.request_frame(self.camera.normalized_source(source))
+
+    def _get_latest_frame(self, source: str = "live") -> Any:
+        frame = self._latest_captured_frame(source)
         return frame.image if frame is not None else None
 
     def _get_latest_detection_frame(self) -> TimestampedLiveFrame | None:
-        frame = self.tracking_frames.captured("live")
+        frame = self._latest_captured_frame("live")
         if frame is None:
             return None
         with self.runtime_state.lock:
@@ -1328,45 +1221,6 @@ class CameraWorker:
             height=height,
         )
 
-    def _get_latest_tracking_frame(
-        self,
-        source: str = "main",
-    ) -> tuple[np.ndarray, float, float] | None:
-        return self.tracking_frames.latest(source)
-
-    def _get_latest_tracking_frame_with_fallback(
-        self,
-    ) -> tuple[np.ndarray, float, float] | None:
-        return self._get_latest_tracking_frame("main") or self._get_latest_tracking_frame(
-            "live"
-        )
-
-    def _remember_tracking_frame(
-        self,
-        frame: np.ndarray,
-        captured_at: float,
-        *,
-        source: str = "main",
-    ) -> None:
-        self.tracking_frames.remember(frame, captured_at, source=source)
-
-    def _recorded_tracking_frames(
-        self,
-        start_epoch: float,
-        end_epoch: float,
-        sample_fps: float,
-        frame_width: int,
-        *,
-        after_epoch: float | None = None,
-    ) -> TrackingFrameBatch:
-        return self.tracking_frames.read_recorded_frames(
-            start_epoch,
-            end_epoch,
-            sample_fps,
-            frame_width,
-            after_epoch=after_epoch,
-        )
-
     def _build_best_cover_pass(
         self, store: Any, detector_factory: RecordedMotionObjectDetectorFactory,
         zone_policy: Callable[[], dict[str, Any]],
@@ -1380,10 +1234,8 @@ class CameraWorker:
             detector=lambda: detector_factory.detector,
             frames=RecordedBestCoverFrames(
                 camera_id=self.camera.id,
-                recorder=lambda: self.tracking_frames.recorder,
-                main_frame_at=lambda captured_at, width, reference: (
-                    self.tracking_frames.recorded_frame_at(captured_at, width, reference)
-                ),
+                recorder=lambda: self.motion_object_detector.recorder,
+                stopped=self._stop.is_set,
             ),
             snapshot_writer=lambda frame, event_at: self.media.write_snapshot(frame, event_at),
             config=lambda: detector_factory.detector.config,

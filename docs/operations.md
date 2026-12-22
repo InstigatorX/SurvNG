@@ -104,7 +104,7 @@ keep OpenCV from opening the GPU.
 ## Local status: survngctl
 
 `survngctl status` prints a read-only JSON snapshot of the running process:
-effective settings and tracking capacity, cameras, detector, resources,
+cameras, detector, resources,
 storage, databases, and recent log lines. It reads an owner-only Unix socket,
 so it works only on the server, as root or the service user. It leaves out
 passwords, tokens, keys, stream URLs and raw error text, and it cannot change

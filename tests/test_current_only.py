@@ -10,7 +10,7 @@ import pytest
 
 from survng.app.config import (
     AppConfig, CameraMotionQualificationConfig,
-    MotionQualificationConfig, ObjectTrackingConfig, PropertyZoneOverlay,
+    MotionQualificationConfig, PropertyZoneOverlay,
     load_config, save_config,
 )
 from survng.app.config_init import initialize_config
@@ -18,7 +18,6 @@ from survng.app.config_secrets import secrets_key_path, secrets_path
 from survng.app.event_store import EventStore
 from survng.app.incident_utils import portable_media_path
 from survng.app.manager import validate_motion_pipeline_configuration
-from survng.app.object_track.registry import build_builtin_object_tracker_registry
 from survng.app.recorder import Recorder
 
 
@@ -43,25 +42,49 @@ def test_removed_fields_and_rectangle_zones_are_rejected():
         PropertyZoneOverlay(camera_id='gate', zone_name='yard', x=.5, y=.5, width=.2, height=.1)
 
 
-@pytest.mark.parametrize('implementation', ['bytetrack', 'survng_hybrid_candidate', 'ultralytics_tracktrack', 'ultralytics_botsort', 'ultralytics_deepocsort', 'ultralytics_fasttrack'])
-def test_retired_trackers_are_rejected(implementation):
-    with pytest.raises(ValueError):
-        ObjectTrackingConfig(implementation=implementation)
-    with pytest.raises(ValueError):
-        build_builtin_object_tracker_registry().require(implementation)
-
-
-@pytest.mark.parametrize('implementation', ['survng_sparse_identity', 'survng_hybrid'])
-def test_current_trackers_are_available(implementation):
-    config = ObjectTrackingConfig(implementation=implementation)
-    assert build_builtin_object_tracker_registry().create(implementation, config, .7)
-
-
 @pytest.mark.parametrize('implementation', ['legacy_qualifier', 'legacy_motion_scorer', 'score_event_state', 'score_trigger', 'depth_object_evidence'])
 def test_retired_graphs_are_not_rewritten(implementation):
     config = AppConfig.model_validate({'motion_qualification': {'pipeline': {'qualification': [{'stage_id': 'old', 'implementation': implementation}]}}})
     with pytest.raises(ValueError):
         validate_motion_pipeline_configuration(config)
+
+
+def test_removed_tracking_section_loads_and_keeps_the_settings_still_used(tmp_path):
+    saved = {
+        'enabled': True, 'implementation': 'survng_hybrid', 'sample_fps': 2.0, 'max_active_cameras': 4,
+        'reid_enabled': True, 'reid_model_path': '/models/person-reid.xml', 'reid_device': 'GPU',
+        'vehicle_reid_enabled': True, 'vehicle_reid_model_path': '/models/vehicle-reid.xml',
+        'visit_match_threshold': 0.9, 'deferred_reid_rate_per_minute': 6,
+        'confirmation_confidence_threshold': 0.42, 'related_sequence_window_seconds': 77,
+        'camera_transition_routes': [{'from_camera': 'yard', 'to_camera': 'gate', 'min_seconds': 1, 'max_seconds': 9}],
+    }
+    path = tmp_path / 'config.json'
+    save_config(AppConfig.model_validate({
+        'storage_dir': str(tmp_path / 'recordings'),
+        'cameras': [{'id': name, 'name': name, 'stream_url': f'rtsp://{name}.invalid/main'} for name in ('yard', 'gate')],
+    }), path)
+    raw = json.loads(path.read_text())
+    for name in ('scene_confirmation_confidence_threshold', 'related_sequence_window_seconds', 'camera_transition_routes'):
+        del raw['detector'][name]
+    raw['detector']['tracking'] = saved
+    path.write_text(json.dumps(raw))
+    config = load_config(path)
+    detector = config.detector
+    assert detector.scene_confirmation_confidence_threshold == 0.42
+    assert detector.related_sequence_window_seconds == 77
+    assert [(route.from_camera, route.to_camera) for route in detector.camera_transition_routes] == [('yard', 'gate')]
+    save_config(config, path)
+    written = json.loads(path.read_text())['detector']
+    assert 'tracking' not in written
+    assert written['scene_confirmation_confidence_threshold'] == 0.42
+    assert load_config(path).detector == detector
+
+
+def test_current_setting_wins_over_the_removed_tracking_section():
+    config = AppConfig.model_validate({'detector': {
+        'related_sequence_window_seconds': 30, 'tracking': {'related_sequence_window_seconds': 77},
+    }})
+    assert config.detector.related_sequence_window_seconds == 30
 
 
 def test_config_with_retired_face_pipeline_fields_still_loads():

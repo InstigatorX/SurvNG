@@ -315,9 +315,9 @@ def test_an_infrared_witness_persisted_before_the_frame_colour_was_recorded_is_u
 
 
 def test_a_tracked_subject_seen_again_in_a_later_frame_is_a_witness_in_infrared():
-    # Live tracking stamps a new track's first frame with a count of one;
+    # Face capture stamps a new track's first frame with a count of one;
     # the same track key in a later frame of the decision confirms it.
-    track={"scene_track_key":"tracking:1:run:7"}
+    track={"scene_track_key":"face:1:run:7"}
     first={**tracked_once(),**track}
     later={**detection(20),**track,"temporal_track_observations":2,"temporal_consensus":True}
     samples=records([frame(),frame(20),frame(20)],[[],[first],[later]])

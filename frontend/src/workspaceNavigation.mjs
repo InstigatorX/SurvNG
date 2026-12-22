@@ -111,7 +111,6 @@ export function timelineHref({
   date,
   eventId,
   trailEventIds,
-  queryMode,
 } = {}) {
   const params = {};
   if (cameraId) params.camera = cameraId;
@@ -134,6 +133,5 @@ export function timelineHref({
       .slice(0, 24)
       .join(",");
   }
-  if (queryMode === "appearance" || queryMode === "visual") params.query_mode = queryMode;
   return workspaceHref("timeline", params);
 }

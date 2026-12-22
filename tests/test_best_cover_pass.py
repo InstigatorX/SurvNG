@@ -4,8 +4,10 @@ from __future__ import annotations
 import json
 import time
 from datetime import datetime, timezone
+from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import numpy as np
 import pytest
@@ -16,7 +18,7 @@ from survng.app.config import CameraConfig, DetectorConfig
 from survng.app.events import EventStore
 from survng.app.motion_incidents import MotionIncidentService
 from survng.app.scene_zone_admission import establishment_zone_policy
-from survng.app.video_frames import DecodedVideoFrame
+from survng.app.video_frames import DecodedVideoFrame, VideoFrameReference
 
 CAMERA = CameraConfig(id="gate", name="Gate", stream_url="rtsp://camera.invalid/main")
 POLICY = establishment_zone_policy(CAMERA, require_incident_zone=False, confidence_threshold=0.45)
@@ -216,9 +218,7 @@ def test_security_work_preempts_defers_and_resumes_without_losing_job(tmp_path):
     event = add_event(store)
     frames = FakeFrames([SMALL, LARGE, SMALL])
     service = MotionIncidentService(
-        camera_id="gate", decision_processor=Mock(), tracking_enabled=lambda: False,
-        has_trackable_objects=lambda _: False, start_tracking=Mock(), prewarm_tracking=Mock(),
-        image_reader=Mock(), refinement_store=store,
+        camera_id="gate", decision_processor=Mock(), refinement_store=store,
     )
     detector = FakeDetector(frames, on_detect=lambda calls: calls == 1 and service._security_work_pending.set())
     cover_pass, detector, _writes = make_pass(store, frames, detector=detector)
@@ -257,49 +257,6 @@ def test_concurrent_cover_revision_change_is_not_overwritten(tmp_path):
     assert store.get(event["id"])["snapshot_path"] == "operator.webp"
     job = store.best_cover_job(event["id"])
     assert (job["state"], job["reason"]) == ("pending", "cover_changed_concurrently")
-
-
-def test_tracking_cover_is_left_alone_and_cannot_be_downgraded_by_tracking(tmp_path):
-    store = EventStore(tmp_path)
-    tracked = add_event(store, objects=[{
-        "label": "person", "confidence": .9, "incident_eligible": True, "snapshot_primary_subject": True,
-        "snapshot_source": "object_tracking", "detection_frame_width": 1920,
-        "detection_frame_height": 1080, "box": dict(EARLY), "track_id": 1,
-    }])
-    cover_pass, detector, _writes = make_pass(store, FakeFrames([LARGE]))
-    assert cover_pass.run(never)
-    assert store.best_cover_job(tracked["id"])["state"] == "skipped"
-    assert store.best_cover_job(tracked["id"])["reason"] == "tracking_cover_present"
-    assert detector.calls == 0
-
-    # Once the pass owns a cover, a later tracking promotion must be
-    # materially better under the same rule, not just better than tracking's
-    # own first frame.
-    other = EventStore(tmp_path / "second")
-    event = add_event(other)
-    with other._connect() as conn:
-        objects = json.loads(conn.execute("select objects_json from events").fetchone()[0])
-        objects[0]["track_id"] = 7
-        conn.execute("update events set objects_json=?", (json.dumps(objects),))
-    second_pass, _detector, _writes = make_pass(other, FakeFrames([LARGE]))
-    assert second_pass.run(never)
-    owned = other.get(event["id"])
-    area = json.loads(owned["objects_json"])[0]["snapshot_subject_area_ratio"]
-
-    def track_promotion(factor):
-        path = tmp_path / "second" / f"tracked-{factor}.webp"
-        path.write_bytes(b"x")
-        return other.promote_tracking_cover(
-            event["id"], snapshot_path=str(path), captured_at=time.time(), frame_width=1920,
-            frame_height=1080, tracked_objects=[{"track_id": 7, "box": dict(EARLY), "label": "person"}],
-            cover_metrics={"snapshot_subject_area_ratio": area * factor,
-                           "snapshot_edge_clearance_ratio": 0.05, "snapshot_quality_score": 0.9},
-        )
-
-    assert track_promotion(1.1) is None
-    assert other.get(event["id"])["snapshot_path"] == owned["snapshot_path"]
-    assert track_promotion(2.0) is not None
-    assert json.loads(other.get(event["id"])["objects_json"])[0]["snapshot_source"] == "object_tracking"
 
 
 def test_substream_only_camera_is_skipped_explicitly(tmp_path):
@@ -355,28 +312,6 @@ def test_processing_deadline_is_incomplete_and_exhausts(tmp_path, monkeypatch):
     assert writes == [] and store.get(event["id"])["snapshot_path"] == "early.webp"
 
 
-def test_on_demand_runs_while_eager_tracking_owns_the_cover_first(tmp_path):
-    store = EventStore(tmp_path)
-    on_demand = add_event(store)
-    at = datetime.fromisoformat(on_demand["created_at"]).timestamp()
-    # on_demand: tracking is deferred until someone opens the incident.
-    assert store.enqueue_scene_tracking(on_demand["id"], at - 1, at + 45, deferred=True)["state"] == "deferred"
-    cover_pass, _detector, _writes = make_pass(store, FakeFrames([LARGE]))
-    assert cover_pass.run(never)
-    assert store.best_cover_job(on_demand["id"])["reason"] == "promoted"
-
-    eager_store = EventStore(tmp_path / "eager")
-    eager = add_event(eager_store)
-    assert eager_store.enqueue_scene_tracking(eager["id"], at - 1, at + 45)["state"] == "queued"
-    eager_pass, detector, _writes = make_pass(eager_store, FakeFrames([LARGE]))
-    assert not eager_pass.run(never)  # queued/running tracking goes first
-    assert detector.calls == 0
-    with eager_store._connect() as conn:
-        conn.execute("update scene_analysis_jobs set state='complete'")
-    assert eager_pass.run(never)
-    assert eager_store.best_cover_job(eager["id"])["reason"] == "promoted"
-
-
 def test_disabled_or_open_episode_does_no_work(tmp_path):
     store = EventStore(tmp_path)
     add_event(store, age=5.0)  # episode still inside its inactivity grace
@@ -400,7 +335,7 @@ def test_first_cut_cover_search_seeks_file_time_without_moving_the_target(tmp_pa
     ]
     sampled = Mock(return_value=iter([]))
     monkeypatch.setattr(best_cover_module, "sampled_video_frames", sampled)
-    frames = RecordedBestCoverFrames(camera_id="gate", recorder=lambda: recorder, main_frame_at=Mock())
+    frames = RecordedBestCoverFrames(camera_id="gate", recorder=lambda: recorder)
     list(frames.search(102.0, 103.0, interval=1.0, cap=1, coverage=SearchCoverage()))
     assert sampled.call_args.kwargs["start_epoch"] == 102.5
     assert sampled.call_args.kwargs["start_offset_seconds"] == 2.5
@@ -428,7 +363,7 @@ def test_recorded_frames_spread_over_whole_window_prefer_substream_and_count_gap
         return iter(DecodedVideoFrame(start_epoch + i / fps, np.zeros((2, 2, 3), np.uint8)) for i in range(count))
 
     monkeypatch.setattr(best_cover_module, "sampled_video_frames", sampled)
-    frames = RecordedBestCoverFrames(camera_id="gate", recorder=lambda: recorder, main_frame_at=Mock())
+    frames = RecordedBestCoverFrames(camera_id="gate", recorder=lambda: recorder)
     coverage = SearchCoverage()
     # 300 s window, cap 6: frames must reach the end of the window, not the
     # first minute; 250-300 s is unrecorded and 200-250 s fails to decode.
@@ -512,27 +447,22 @@ def test_detector_load_defers_longer_without_charging_an_attempt(tmp_path):
     assert job["available_at_epoch"] >= before + best_cover_module.BEST_COVER_LOAD_DEFER_SECONDS - 1
 
 
-def test_lapsed_demand_does_not_block_and_blocked_jobs_still_expire(tmp_path):
+def test_unfinished_job_still_expires_at_its_deadline(tmp_path):
     store = EventStore(tmp_path)
     event = add_event(store)
-    at = datetime.fromisoformat(event["created_at"]).timestamp()
-    store.enqueue_scene_tracking(event["id"], at - 1, at + 45)
-    with store._connect() as conn:  # a viewer opened it, then left
-        conn.execute("update scene_analysis_jobs set admission='demand',state='queued',requested_until=1")
-    cover_pass, _detector, _writes = make_pass(store, FakeFrames([LARGE]))
-    assert cover_pass.run(never)
-    assert store.best_cover_job(event["id"])["reason"] == "promoted"
-
-    blocked = EventStore(tmp_path / "blocked")
-    waiting = add_event(blocked)
-    blocked.enqueue_scene_tracking(waiting["id"], at - 1, at + 45)  # automatic, queued
-    blocked_pass, _detector, _writes = make_pass(blocked, FakeFrames([LARGE]))
-    assert not blocked_pass.run(never)
-    with blocked._connect() as conn:
+    frames = FakeFrames([LARGE])
+    interrupted = Event()
+    detector = FakeDetector(frames, on_detect=lambda _calls: interrupted.set())
+    cover_pass, detector, _writes = make_pass(store, frames, detector=detector)
+    cover_pass.run(interrupted.is_set)
+    assert store.best_cover_job(event["id"])["state"] == "pending"
+    with store._connect() as conn:
         conn.execute("update event_best_cover_jobs set deadline_epoch=1")
-    assert not blocked_pass.run(never)
-    job = blocked.best_cover_job(waiting["id"])
+    calls = detector.calls
+    assert not cover_pass.run(never)
+    job = store.best_cover_job(event["id"])
     assert (job["state"], job["reason"]) == ("exhausted", "deadline_expired")
+    assert detector.calls == calls
 
 
 def test_database_error_during_promotion_removes_the_new_snapshot(tmp_path, monkeypatch):
@@ -549,3 +479,48 @@ def test_database_error_during_promotion_removes_the_new_snapshot(tmp_path, monk
     job = store.best_cover_job(event["id"])
     assert (job["state"], job["reason"]) == ("pending", "best_cover_failed:OperationalError")
     assert deleted and deleted[-1].endswith(writes[-1])
+
+
+def recorded_main_frames(tmp_path):
+    path = tmp_path / "segment.mp4"
+    path.write_bytes(b"segment")
+    recorder = Mock(ffmpeg_path="/usr/bin/ffmpeg")
+    recorder.recording_rows_between.return_value = [
+        {"path": str(path), "start_epoch": 100.0, "end_epoch": 110.0},
+    ]
+    return RecordedBestCoverFrames(camera_id="gate", recorder=lambda: recorder), path
+
+
+def exact_reference(path: Path) -> VideoFrameReference:
+    return VideoFrameReference(
+        source_path=path, seek_offset_seconds=4.0, pts=3000, pts_seconds=0.25,
+        time_base_num=1, time_base_den=90000, captured_at=104.25,
+    )
+
+
+@pytest.mark.parametrize("native, expected", [((4512, 2512), 4512), (None, 640)])
+def test_main_frame_is_read_at_the_recordings_own_width(tmp_path, native, expected) -> None:
+    frames, _path = recorded_main_frames(tmp_path)
+    picture = np.zeros((2, 2, 3), dtype=np.uint8)
+    with (
+        patch.object(best_cover_module, "mp4_video_dimensions", return_value=native),
+        patch.object(best_cover_module, "sampled_video_frames", return_value=iter([(104.25, picture)])) as decoder,
+    ):
+        assert frames.main_frame(104.25, 640, None) is picture
+    assert decoder.call_args.kwargs["maximum_width"] == expected
+    assert decoder.call_args.kwargs["start_offset_seconds"] == 4.25
+
+
+@pytest.mark.parametrize("readable", [True, False])
+def test_main_frame_never_approximates_an_exact_reference(tmp_path, readable) -> None:
+    frames, path = recorded_main_frames(tmp_path)
+    reference = exact_reference(path)
+    picture = np.zeros((2, 2, 3), dtype=np.uint8)
+    decoded = DecodedVideoFrame(104.25, picture, reference) if readable else None
+    with (
+        patch.object(best_cover_module, "video_frame_at_reference", return_value=decoded) as exact,
+        patch.object(best_cover_module, "sampled_video_frames") as fallback,
+    ):
+        assert frames.main_frame(104.25, 2560, reference) is (picture if readable else None)
+    exact.assert_called_once_with(reference, ffmpeg_path="/usr/bin/ffmpeg", maximum_width=2560)
+    fallback.assert_not_called()

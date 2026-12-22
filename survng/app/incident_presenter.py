@@ -13,7 +13,6 @@ import math
 import re
 from datetime import datetime, timezone
 from pathlib import PurePath
-from typing import Any
 
 from .motion_topics import DOORBELL_TOPIC, SPEECH_TOPIC
 from .scene_sample_refs import expand_scene_samples
@@ -124,16 +123,6 @@ def _event_row(row: dict) -> dict:
         if raw_trigger_source in {"doorbell", DOORBELL_TOPIC}
         else "camera"
     )
-    tracking_entry = next(
-        (
-            item.get("object_tracking")
-            for item in reversed(objects)
-            if item.get("status") == "object_tracking"
-            and isinstance(item.get("object_tracking"), dict)
-        ),
-        None,
-    )
-    event["object_tracking"] = tracking_entry
     event["camera_semantics"] = (
         qualification_entry.get("camera_semantics")
         if isinstance((qualification_entry or {}).get("camera_semantics"), dict)
@@ -152,11 +141,6 @@ def _event_row(row: dict) -> dict:
         if item.get("label")
         and positive_confidence(item)
     ]
-    tracked_objects = (
-        [item for item in tracking_entry.get("tracks", []) if isinstance(item, dict)]
-        if isinstance(tracking_entry, dict)
-        else []
-    )
     event["objects"] = objects
     captured_epoch = (
         snapshot_captured_epoch(event.get("created_at"), objects, stored_snapshot_path)
@@ -170,12 +154,11 @@ def _event_row(row: dict) -> dict:
     event["has_objects"] = bool(detected_objects)
     event["labels"] = sorted({
         str(item["label"])
-        for item in [*detected_objects, *tracked_objects]
-        if item.get("label")
+        for item in detected_objects
     })
     event["zones"] = sorted({
         str(zone_name)
-        for item in [*detected_objects, *tracked_objects]
+        for item in detected_objects
         for zone_name in (
             item.get("zones", [])
             if isinstance(item.get("zones", []), list)
@@ -337,16 +320,12 @@ def _incident_event_payload(event: dict) -> dict:
                 "motion_correlation",
                 "motion_correlation_threshold",
                 "motion_temporal_evidence_available",
-                "track_id",
-                "track_state",
-                "track_observations",
             )
             if key in item
         }
         for item in payload.get("objects", [])
         if isinstance(item, dict) and item.get("label")
     ]
-    payload["object_tracking"] = event.get("object_tracking")
     return payload
 
 
@@ -355,8 +334,6 @@ def _incident_list_payload(incident: dict) -> dict:
     payload = dict(incident)
     payload.pop("priority_candidates", None)
     representative_id = int(payload.get("representative_event_id") or 0)
-    representative_tracking = payload.get("object_tracking")
-    payload.pop("object_tracking", None)
     payload.pop("motion_observations", None)
     payload.pop("faces", None)
 
@@ -375,8 +352,6 @@ def _incident_list_payload(incident: dict) -> dict:
                     "detection_frame_width",
                     "detection_frame_height",
                     "incident_eligible",
-                    "track_id",
-                    "track_state",
                     "snapshot_visible",
                 )
                 if key in item
@@ -387,25 +362,6 @@ def _incident_list_payload(incident: dict) -> dict:
 
     payload["objects"] = compact_objects(payload.get("objects"))
 
-    def compact_tracking_dimensions(tracking: object) -> dict[str, Any] | None:
-        if not isinstance(tracking, dict):
-            return None
-        try:
-            width = int(tracking.get("frame_width") or 0)
-            height = int(tracking.get("frame_height") or 0)
-        except (TypeError, ValueError, OverflowError):
-            return None
-        if width <= 0 or height <= 0:
-            return None
-        return {"frame_width": width, "frame_height": height,
-                **{key: tracking[key] for key in ("window_start_epoch", "window_end_epoch") if key in tracking}}
-
-    tracking_dimensions = compact_tracking_dimensions(representative_tracking)
-    if tracking_dimensions:
-        # The list view needs only the coordinate plane, not tracks or samples.
-        # Supplying it with the first payload prevents annotations from briefly
-        # scaling against the progressively resized thumbnail dimensions.
-        payload["object_tracking"] = tracking_dimensions
     compact_events: list[dict] = []
     for event in payload.get("events", []):
         event_id = int(event.get("id") or 0)
@@ -430,9 +386,6 @@ def _incident_list_payload(incident: dict) -> dict:
         compact_event["objects"] = (
             compact_objects(event.get("objects")) if event_id == representative_id else []
         )
-        event_tracking_dimensions = compact_tracking_dimensions(event.get("object_tracking"))
-        if event_tracking_dimensions:
-            compact_event["object_tracking"] = event_tracking_dimensions
         compact_events.append(compact_event)
     payload["events"] = compact_events
     return payload
@@ -480,14 +433,7 @@ def _incident_row(camera_id: str, events: list[dict]) -> dict:
         ],
         key=event_epoch,
     )
-    tracking_updates = [
-        {"created_at": str(tracking.get("updated_at") or "")}
-        for event in ordered
-        if isinstance((tracking := event.get("object_tracking")), dict)
-        and tracking.get("updated_at")
-        and tracking.get("tracks")
-    ]
-    final_item = max([last, *motion_observations, *tracking_updates], key=event_epoch)
+    final_item = max([last, *motion_observations], key=event_epoch)
     last_epoch = event_epoch(final_item)
     object_count = sum(1 for event in ordered if event.get("has_objects"))
     semantic_reports = [
@@ -528,9 +474,6 @@ def _incident_row(camera_id: str, events: list[dict]) -> dict:
         "zones": zones,
         "events": [_incident_event_payload(event) for event in reversed(ordered)],
         "motion_observations": list(reversed(motion_observations)),
-        # Top-level incident media and objects come from the representative
-        # event, so its tracking metadata must use the same temporal context.
-        "object_tracking": representative.get("object_tracking"),
         "camera_semantics": {"reports": semantic_reports},
     }
     return incident

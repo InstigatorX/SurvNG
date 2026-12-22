@@ -56,16 +56,12 @@ def test_route_occurrences_have_independent_delivery_and_incident_outcomes(
 
     publish = Mock()
     admission = Mock(side_effect=watches.consume_origin)
-    tracking = Mock(return_value=True)
     handler = MotionDecisionHandler(
         "gate", store, provider, lambda *_args: "", json.dumps,
         event_callback=publish, route_admission_callback=admission,
     )
     incidents = MotionIncidentService(
-        camera_id="gate", decision_processor=handler,
-        tracking_enabled=lambda: True, has_trackable_objects=bool,
-        start_tracking=tracking, prewarm_tracking=lambda: None,
-        image_reader=lambda _path: None, refinement_store=store,
+        camera_id="gate", decision_processor=handler, refinement_store=store,
     )
     qualification = Mock()
     qualification.settings.return_value = ("camera_rescue", "balanced", 320)
@@ -139,7 +135,6 @@ def test_route_occurrences_have_independent_delivery_and_incident_outcomes(
         int(identity.rsplit(":", 1)[1]) for identity in successful_ids
     ]
     event_ids = [row["id"] for row in rows]
-    assert [call.args[0] for call in tracking.call_args_list] == event_ids
     for kind in ("incident", "object"):
         assert [
             call.args[1]["event_id"]

@@ -69,11 +69,6 @@ def test_operational_collector_persists_interval_deltas(tmp_path) -> None:
     status["capture_stats"]["live"]["read_failures"] = 6
     status["motion_qualification"]["analysis_runtime"]["frames_sampled"] = 125
     status["motion_qualification"]["event_runtime"]["episode"]["decision_counts"]["request_admitted"] = 4
-    status["object_tracking"] = {
-        "capacity_requests": 4,
-        "capacity_waits": 2,
-        "capacity_timeouts": 1,
-    }
     _, second = collector.collect(
         [status],
         sampled_at=sampled_at,
@@ -87,9 +82,6 @@ def test_operational_collector_persists_interval_deltas(tmp_path) -> None:
     assert second[0].capture_interruptions == 2
     assert second[0].ema_frames_sampled == 25
     assert second[0].object_checks_admitted == 1
-    assert second[0].tracking_requested == 4
-    assert second[0].tracking_delayed == 2
-    assert second[0].tracking_skipped == 1
 
 
 def test_operational_collector_uses_real_detector_runtime_counter_names() -> None:
@@ -179,7 +171,6 @@ class ApplicationRuntimeMonitorTest(unittest.TestCase):
         status = {
             "id": "gate",
             "running": True,
-            "object_tracking": {"active": False, "worker_running": False},
         }
         monitor, inference, events, state_events = runtime_monitor(statuses=[status])
 

@@ -89,7 +89,6 @@ class CameraStatusService:
         motion_state: CameraStatusMotionState,
         qualification: CameraStatusQualification,
         motion_runtime: MotionRuntimeStatusProvider,
-        object_tracking: CameraStatusProvider,
         incidents: CameraStatusProvider,
         lifecycle: CameraLifecycleStatusProvider,
         spatial_alignment: Callable[[], dict[str, Any]] | None = None,
@@ -110,7 +109,6 @@ class CameraStatusService:
         self.motion_state = motion_state
         self.qualification = qualification
         self.motion_runtime = motion_runtime
-        self.object_tracking = object_tracking
         self.incidents = incidents
         self.lifecycle = lifecycle
         self.spatial_alignment = spatial_alignment
@@ -241,10 +239,7 @@ class CameraStatusService:
             "spatial_alignment": alignment,
             "last_motion_at": last_motion_at,
             "detection_enabled": detection_enabled,
-            "object_tracking": {
-                **self.object_tracking.status(),
-                **self.incidents.status(),
-            },
+            "incidents": self.incidents.status(),
             **self._onvif_diagnostics(),
             "motion_qualification": motion,
             "lifecycle": self.lifecycle.runtime_status(),

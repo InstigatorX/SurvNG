@@ -41,7 +41,6 @@ logs/
 *.mlpackage/
 *openvino_model/
 face_model/
-vehicle_reid_model/
 
 # The frontend is rebuilt in its own image stage.
 frontend/node_modules/

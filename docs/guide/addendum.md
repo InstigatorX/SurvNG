@@ -14,9 +14,8 @@ The guide keeps to what you see and do. These pages are for administrators and i
 
 - [Cameras and ONVIF](../cameras-and-onvif.md): camera settings, streams, lenses, ONVIF events and vendor notes
 - [Motion triggers and validation](../adaptive-motion.md): how motion is noticed and checked
-- [Detection settings](../detection-settings.md): object detection, zones, parked and fixed objects, depth
+- [Detection settings](../detection-settings.md): object detection, zones, camera routes, parked and fixed objects, depth
 - [Automatic detector model settings](../detector-model-settings.md): what SurvNG reads from a model file
-- [Object tracking](../tracking.md): following objects across frames
 - [Incident rules](../incident-rules.md): what makes an incident, zones, parked objects, review marks
 - [Incident evidence data path](../incident-evidence-data-path.md): how evidence is stored and shown
 

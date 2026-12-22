@@ -11,8 +11,7 @@ This page covers the operational parts of Admin: Health, Motion Audit, System re
 | Card | What it reports |
 | --- | --- |
 | **What starts an incident** | Whether incidents started from camera notices or visual backup. A high backup share alone does not mean ONVIF has failed; the card also checks that notices still arrive and correlate. |
-| **Detection engine** | Configured and running detector workers, queue pressure and failures, and whether tracking keeps a detector lane |
-| **Tracking** | Sessions that waited or were skipped because detector capacity was busy |
+| **Detection engine** | Configured and running detector workers, queue pressure and failures |
 | **Visual analysis** and **Visual analysis capacity** | Whether **Simultaneous EMA cameras** is delaying EMA analysis |
 | **Visual backup results**, **Extra check on filtered motion**, **Extra detector checks** | What backup and double-check passes found |
 | **What can become an incident** | The effective incident eligibility |
@@ -46,8 +45,6 @@ Kinds of change that can be automatic:
 | Backup alerts from the video | Visual backup grace, confidence, strong samples, cooldown and limit |
 | A second look at close calls | Borderline rescue and margin |
 | Follow the site setting | Return a camera to the site value when that does not change what it does today |
-
-Suggestions for tracking detail stay suggestions, because applying them reloads all cameras.
 
 ## Diagnostics
 

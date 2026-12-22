@@ -39,7 +39,7 @@ weights. They live in four host directories:
 | `/config` | `config.json`, encrypted `secrets.json` and `secrets.key`, `go2rtc.yaml` | Local disk, private, backed up |
 | `/data` | SQLite databases, recording index, image cache and OpenVINO cache | Local disk (SSD preferred) |
 | `/media` | Recordings, snapshots, clips, exports, HLS and playback cache | The recording disk; NFS is fine |
-| `/models` | Detection, depth, face, ReID and Smart Search models (read-only) | Local disk |
+| `/models` | Detection, depth, face and Smart Search models (read-only) | Local disk |
 
 Never put `/config` or `/data` on NFS. Mount NFS on the host and bind the
 mount to `/media`. Camera, MQTT and AI passwords are entered in the app and
@@ -87,7 +87,7 @@ scripts/install-docker-models.sh --device GPU \
 | Option | Effect |
 | --- | --- |
 | `--device CPU` or `GPU` | Device written for detection and Smart Search. Default `CPU` |
-| `--skip-detector`, `--skip-depth`, `--skip-reid`, `--skip-semantic` | Leave out that package (`--skip-face` is still accepted and does nothing) |
+| `--skip-detector`, `--skip-depth`, `--skip-semantic` | Leave out that package (`--skip-face` and `--skip-reid` are still accepted and do nothing) |
 | `--speech` | Also install the speech models; does not turn speech listening on |
 | `--no-enable` | Write paths without turning the features on |
 | `--force` | Download and convert again even if files exist |
@@ -101,8 +101,6 @@ one package fails, the paths of those that installed are still written.
 | --- | --- | --- |
 | `yolo26s_openvino_model/yolo26s.xml` | `/models/yolo26s_openvino_model/yolo26s.xml` | Ultralytics AGPL-3.0 |
 | `yolo26n-depth_openvino_model/yolo26n-depth.xml` | `/models/yolo26n-depth_openvino_model/yolo26n-depth.xml` | Ultralytics AGPL-3.0 |
-| `person_reid_model/person-reidentification-retail-0286.xml` | `/models/person_reid_model/...` | Intel Open Model Zoo, Apache-2.0 |
-| `vehicle_reid_model/vehicle-reid-0001.onnx` | `/models/vehicle_reid_model/...` | MIT |
 | `mobileclip2-b-openvino-fp16/` | `/models/mobileclip2-b-openvino-fp16` | Apple ML Research, non-commercial |
 
 A detector folder name must end in `_openvino_model`. Full licence notes are

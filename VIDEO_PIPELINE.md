@@ -5,8 +5,8 @@ describes the implementation currently in the repository, not an aspirational
 design. Update it whenever ingest, recording, motion qualification, inference,
 incident generation, media storage, or browser playback behavior changes.
 
-Last reviewed: 2026-11-22 (motion qualification, detection sampling and
-tracking sections rewritten from code; other sections not re-verified)
+Last reviewed: 2026-11-22 (motion qualification and detection sampling
+sections rewritten from code; other sections not re-verified)
 
 ## Motion Pipeline Structure
 
@@ -54,8 +54,7 @@ Downstream of qualification:
 
 Process-wide camera admission and teardown are owned by
 `CameraFleetLifecycle`, and `InferenceLifecycle` owns the inference generation
-(object detector supervisor, face queue, ReID adapters, tracking factory and
-limiter, deferred appearance backfill and semantic search) as one transaction.
+(object detector supervisor, face queue and semantic search) as one transaction.
 
 ## Pipeline At A Glance
 
@@ -529,7 +528,7 @@ so the shared ceiling covers it before decoding. Near a segment's tail
 an open read and a later indexed read can pick different files, because an
 indexed row is capped at the segment length; the open read is the more exact.
 `recording_open_segment_lookups` in the job timing counts lookups served
-without the index. Tracking, playback and export still use indexed segments
+without the index. Playback and export still use indexed segments
 only, and a camera that records only its sub stream does not use this path.
 
 For a plain camera, refinement waits for the segment to be indexed (predicted
@@ -623,24 +622,16 @@ maintenance retries the pool. It also checks for missing models after a
 worker respawns, without waiting for busy workers. A reload that leaves no usable model triggers
 rollback to the previous configuration.
 
-With multiple workers, tracking and enrichment leave the first worker
-available for incidents. When the remaining workers are busy, up to 16
-tracking and enrichment callers can wait in arrival order for up to 650 ms.
-Waiting callers hold no device reservation. Incident requests take priority
-over these callers, and new optional calls defer while an incident is waiting
-or active. An expired tracking budget blocks further dispatch but preserves a
-frame already sent to inference. A stopped session discards the result after
-the worker drains its reply. Interactive probes and preemptible evidence jobs skip the wait.
-Each admitted optional request reserves one worker. A failed peer can hand
-the request to another free worker while no incident is waiting.
-The local device gate snapshot reports queue depth, expiry, overflow,
-cancellation, lifecycle interruptions and priority deferrals under
-`optional_object_queue`.
-
-Tracking below the baseline limit skips the burst health check. For a burst,
-the limiter checks worker pressure and available memory outside its lock and
-then rechecks capacity. Each update shares one track summary snapshot and
-retains a small independent grayscale image for activity comparisons.
+With multiple workers, enrichment leaves the first worker available for
+incidents. When the remaining workers are busy, up to 16 enrichment callers
+can wait in arrival order for up to 650 ms. Waiting callers hold no device
+reservation. Incident requests take priority over these callers, and new
+optional calls defer while an incident is waiting or active. Interactive probes
+and preemptible evidence jobs skip the wait. Each admitted optional request
+reserves one worker. A failed peer can hand the request to another free worker
+while no incident is waiting. The local device gate snapshot reports queue
+depth, expiry, overflow, cancellation, lifecycle interruptions and priority
+deferrals under `optional_object_queue`.
 
 Each worker has its own reusable 64 MB shared-memory frame buffer and duplex IPC
 connection. Uvicorn sends only request metadata and compact results, preserving
@@ -665,8 +656,8 @@ On Linux, the children also set their kernel-visible process names to
 
 `RecordedMotionObjectDetector` owns frame sampling, decode admission, and retries.
 Every FFmpeg process that reads frames from a recording (refinement single and
-batch reads, the tracking sampler and exact-frame read, and the stream-alignment
-and face-dataset still) is built and run by `recorded_decoder`: one set of
+batch reads, the best-cover exact-frame read, and the stream-alignment and
+face-dataset still) is built and run by `recorded_decoder`: one set of
 hardware-then-software plans, one command builder that always applies the
 thread limits, one process runner, and one classification of failures
 (`unfinalized_input`, `missing_input`, `unreadable_input`, `hardware_init`,
@@ -696,8 +687,8 @@ Refinement stops as soon as confirmation is met, so its cover reflects the
 first seconds around the trigger. With `detector.best_cover_pass_enabled`
 (off by default) a light background pass looks across the whole camera episode
 once it has closed (its last activity is older than the 45-second inactivity
-grace). It never runs tracking or ReID and never changes admission,
-establishment, activity clocks or alert decisions.
+grace). It never changes admission, establishment, activity clocks or alert
+decisions.
 
 1. **Sample uniformly.** It samples the episode window from start to last
    activity at roughly one frame every `detector.best_cover_sample_interval_seconds`
@@ -722,7 +713,7 @@ establishment, activity clocks or alert decisions.
    the same place. When the main framing differs from the substream's (a
    different aspect ratio), positions do not map, so only a single subject is
    accepted there. The cover is replaced only when the verified view is
-   materially better. That uses tracking's rule: a fully framed cover needs a
+   materially better: a fully framed cover needs a
    subject at least 1.5× larger, edge clearance of at least 1%, and crop
    quality of at least `max(0.12, 0.55 × current)`.
 
@@ -740,20 +731,12 @@ exhausted. None of them picks a frame.
 A camera that records only its substream has no main recording to save from.
 Its job is settled as `skipped` (`main_recording_disabled`).
 
-Tracking owns the cover first. While the episode's recorded tracking is
-queued or running, or the event's cover requirement is pending, the pass
-waits. If tracking promoted a cover, the pass skips the episode.
-
-In `on_demand` mode deferred tracking does not block, so the pass runs
-without the incident being opened. If someone later opens the incident and
-tracking proposes a cover, it replaces the pass's cover only under the same
-materially-better rule.
+While the event's cover requirement is pending, the pass waits.
 
 Promotion checks the job lease and the evidence revision it read. A
-concurrent tracking or operator change is never overwritten; the job retries
-against the new cover. A change is published to the browser and search
-indexes, but not to MQTT or Home Assistant. This matches after-the-fact
-on-demand analysis: a better picture is not a new alert.
+concurrent operator change is never overwritten; the job retries against the
+new cover. A change is published to the browser and search indexes, but not to
+MQTT or Home Assistant: a better picture is not a new alert.
 
 ### Monocular depth enrichment
 
@@ -770,52 +753,7 @@ per-object statistics. Decision-scoped depth-shadow telemetry measures how a
 near-depth rule would affect EMA/object correlation. Shadow results are
 informational and never alter admission.
 
-### Detection-triggered object tracking
-
-When the selected event frame contains an incident-eligible object and
-`detector.tracking.enabled` is true, SurvNG starts a bounded per-camera
-tracking session **after recorded refinement has finished** (or after live
-evidence if refinement cannot run). Tracking is identification and cover
-enrichment; it does not admit the incident. The existing OpenVINO detector
-remains responsible for frame-level boxes, classes, and confidence. A
-separate ByteTrack-style tracking-by-detection stage associates those boxes
-over time and assigns camera-local track IDs.
-
-The initial incident-eligible detections are confirmed immediately, including
-per-camera detections admitted by a threshold lower than the global default.
-During the session, lower-confidence boxes may preserve an existing track but
-cannot create a new track until a normal detector-confidence observation is
-seen. A short lost timeout preserves IDs through missed detections and brief
-occlusion. Tracking ends when all tracks expire or `max_session_seconds` is
-reached. IDs are local to the event and camera; they are not identities and do
-not carry across a service restart or between cameras.
-
-Association first uses predicted overlap, then a conservative center-distance
-and containment fallback for rapidly changing boxes. Optional person and
-vehicle ReID can reconnect a recently lost track using whole-object appearance
-embeddings. ReID runs in its own isolated inference worker and is disabled
-unless the corresponding feature and compatible OpenVINO model are configured.
-Face-recognition embedding models are not interchangeable with person ReID.
-
-Both trackers (Sparse Identity, the default, and Hybrid; see below) compute
-embeddings on demand: once when a track is created, when geometry cannot
-associate a detection, and periodically to refresh a matched track's
-appearance. Ordinary geometry matches between refreshes do not invoke the ReID
-worker. `reid_refresh_interval_frames` controls
-the refresh cadence; `reid_max_embeddings_per_frame` bounds candidate work when
-detector output is unusually crowded or noisy. Per-camera attempts, latency,
-failures, object-label counts, attempt reasons, avoided checks, and successful
-recoveries appear in Telemetry. Each stored recovery also includes its capture
-time, similarity, resumed-track state, and box. Incident replay highlights that
-box in amber so an operator can verify the handoff against the recording.
-
-Two tracker implementations are available through
-`detector.tracking.implementation`: `survng_sparse_identity` (the default) and
-`survng_hybrid`. Sparse Identity extends Hybrid with cascaded association,
-buffered IoU fallback, quality-gated ReID galleries and entity relink; see
-[docs/tracking.md](docs/tracking.md). Both run on the existing NumPy/OpenCV
-stack. The former tracker comparison UI, APIs, replay command and optional
-Ultralytics backends have been removed.
+### Thresholds and coordinates
 
 Model thresholds are applied before zone eligibility. Detection boxes use the
 source image coordinate system and are persisted with labels, confidence,
@@ -856,24 +794,11 @@ from the snapshot file name, which every writer stamps with the capture time.
 It is omitted when neither is available, and clients fall back to
 `created_at`.
 
-Each incident can also retain up to four additional evidence images beside
-its cover. They come from two sources and never change the cover, admission,
-or alerts:
-
-- Recorded detection contributes at most two per incident, chosen from
-  frames it already decoded. The other two slots are reserved for tracking,
-  which runs later, so detection passes on several events cannot fill the
-  gallery first. Tracking may also use slots detection left empty.
-- Object tracking contributes when a session completes. While it follows a
-  subject it nominates the best view per subject every two seconds, then
-  re-reads the chosen moments from the main recording at full detail. Views
-  that repeat the cover or an image already kept are skipped: the same place
-  at a similar size counts as the same picture, however far apart in time.
-  With `tracking.analysis_mode: on_demand` this happens when the incident's
-  recorded analysis is requested, not when the incident is created.
-
-Tracking status reports `evidence_images_saved`, `evidence_images_nominated`,
-and `evidence_images_result` for the session.
+Each incident can also retain up to two additional evidence images beside
+its cover, chosen by recorded detection from frames it already decoded. Views
+that repeat the cover or an image already kept are skipped: the same place at
+a similar size counts as the same picture, however far apart in time. They
+never change the cover, admission, or alerts.
 
 Incident grouping is a presentation/aggregation layer over events from the
 same camera and nearby time range. Object and zone eligibility determine which
@@ -1099,9 +1024,8 @@ Object inference and optional depth enrichment:
 }
 ```
 
-OpenVINO uses one to four object workers and defaults to two. When tracking is
-enabled, SurvNG floors `object_worker_count` at two so incident admission keeps
-a detector lane. Core ML uses one worker.
+OpenVINO uses one to four object workers and defaults to two. Core ML uses one
+worker.
 
 Per-camera override:
 

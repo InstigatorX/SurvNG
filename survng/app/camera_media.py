@@ -143,10 +143,6 @@ class CameraMediaService:
             )
             return ""
 
-    @staticmethod
-    def read_image(path: str) -> Any | None:
-        return cv2.imread(path)
-
     def write_snapshot(self, frame: Any, event_at: datetime | None = None) -> str:
         captured_at = self._utc(event_at or self.utc_now())
         event_stamp = captured_at.strftime("%Y%m%d-%H%M%S-%f")

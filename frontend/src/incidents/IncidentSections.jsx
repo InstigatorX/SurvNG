@@ -2,7 +2,7 @@ import React, { useId, useLayoutEffect, useRef, useState } from "react";
 import { ChevronRight, ImageOff } from "lucide-react";
 import { appUrl } from "../shared/api.js";
 import { CrossCameraTracePanel } from "./CrossCameraTrace.jsx";
-import { RelatedAppearanceIncidents } from "./RelatedIncidents.jsx";
+import { RelatedIncidents } from "./RelatedIncidents.jsx";
 
 function EvidenceImage({ frame, selected, onSelect }) {
   const [attempt, setAttempt] = useState(0);
@@ -76,7 +76,7 @@ export function IncidentSections({ speech, expanded, onExpand, count, sightingsH
     ...(speech ? [{ key: "speech", label: "Speech", content: speech }] : []),
     { key: "sightings", label: `Sightings (${count})`, content: children },
     { key: "cross-camera", label: "Cross camera", content: anchorEventId ? <CrossCameraTracePanel {...matchProps} /> : noEvent },
-    { key: "matches", label: "Matches", content: anchorEventId ? <RelatedAppearanceIncidents {...matchProps} headingHidden /> : noEvent },
+    { key: "matches", label: "Matches", content: anchorEventId ? <RelatedIncidents {...matchProps} headingHidden /> : noEvent },
     { key: "evidence", label: `Evidence images (${evidenceFrames.length})`, content: <EvidenceImages frames={evidenceFrames} selectedSrc={selectedEvidenceSrc} onSelect={onSelectEvidence} /> },
   ];
 

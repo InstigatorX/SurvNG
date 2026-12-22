@@ -91,7 +91,7 @@ function dayEvents(incidents) {
       ...structuredClone(event), incident_id: card.id,
       objects: structuredClone(event.objects || []),
       snapshot_path: "available", recording_path: "available",
-      object_tracking: null, camera_semantics: { reports: [] },
+      camera_semantics: { reports: [] },
     })));
 }
 

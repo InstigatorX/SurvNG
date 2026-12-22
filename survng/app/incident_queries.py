@@ -705,102 +705,6 @@ class IncidentQueryService:
         return {"incident": detail, "notification": manager.incidents.get(incident_id),
                 "camera_name": camera.name if camera else detail.get("camera_id"), "incident_id": detail["id"]}
 
-    @staticmethod
-    def analysis(manager: AppManager, incident_id: str, *, request: bool = False, start: bool = False) -> dict[str, Any]:
-        """Read progress or explicitly admit bounded, optional recorded work.
-
-        This is deliberately separate from detail/search: polling and prefetch
-        must never start inference. A manager lease fences configuration swaps.
-        """
-        try:
-            status = manager.events.incident_analysis_status(incident_id)
-        except LookupError as exc:
-            raise HTTPException(status_code=404, detail="incident was not found") from exc
-        tracking = manager.config.detector.tracking
-        camera_ids = {episode["camera_id"] for episode in status["episodes"]}
-        available_ids = set()
-        for camera_id in camera_ids:
-            worker = manager.workers.get(camera_id)
-            if (tracking.enabled and worker is not None
-                    and worker.tracking_lifecycle.enabled()
-                    and (worker.tracking_lifecycle.accepting()
-                         or worker.tracking_lifecycle.recorded_available())):
-                available_ids.add(camera_id)
-        def offered(current: dict[str, Any]) -> bool:
-            return bool(available_ids) and (
-                tracking.analysis_mode == "on_demand"
-                or any(episode.get("admission") in {"deferred", "demand"}
-                       and episode["camera_id"] in available_ids for episode in current["episodes"])
-            )
-        enabled = offered(status)
-        # A person asking outright may also give a view that never had recorded
-        # analysis its first job. It is made the way a new incident's would be,
-        # deferred, and then admitted below like any waiting view.
-        if request and start and available_ids:
-            try:
-                views = manager.events.incident_unanalyzed_views(incident_id, camera_ids=available_ids)
-                made = False
-                for view in views:
-                    event = manager.events.get(int(view["event_id"]))
-                    bookmark = getattr(manager.workers[view["camera_id"]].tracking_lifecycle, "bookmark_scene_view", None)
-                    if event is None or not callable(bookmark):
-                        continue
-                    made = bool(bookmark(int(event["id"]), datetime.fromisoformat(str(event["created_at"]).replace("Z", "+00:00")),
-                                         view.get("last_activity_epoch"))) or made
-                # Read again: another request may have made a job since the first
-                # read, before this one listed the views or while it bookmarked them.
-                status = manager.events.incident_analysis_status(incident_id)
-                enabled = made or offered(status)
-            except LookupError as exc:
-                # Removed between the reads above and these.
-                raise HTTPException(status_code=404, detail="incident was not found") from exc
-        if request and enabled:
-            try:
-                status = manager.events.request_incident_analysis(incident_id, camera_ids=available_ids)
-            except LookupError as exc:
-                raise HTTPException(status_code=404, detail="incident was not found") from exc
-            # Commit happens before this advisory signal. The existing camera
-            # worker remains the only owner that may claim, decode, or wait for
-            # capacity; the HTTP request merely removes recovery-poll latency.
-            for camera_id in available_ids:
-                worker = manager.workers.get(camera_id)
-                notify = getattr(
-                    getattr(worker, "motion_incidents", None),
-                    "notify_scene_analysis_requested",
-                    None,
-                )
-                if callable(notify):
-                    try:
-                        notify()
-                    except Exception:
-                        # The request is already durable. An advisory wake must
-                        # not turn successful admission into an HTTP failure;
-                        # bounded recovery will still discover it.
-                        LOGGER.exception(
-                            "incident analysis wake failed for camera %s",
-                            camera_id,
-                        )
-        # can_start: asking now would begin work for this view.
-        status = {**status, "episodes": [
-            {**episode, "can_start": episode["camera_id"] in available_ids
-             and (bool(episode.get("startable")) or (enabled and episode["status"] == "deferred"))}
-            for episode in status["episodes"]]}
-        result = {**status, "mode": tracking.analysis_mode, "enabled": enabled}
-        if any(episode["camera_id"] not in available_ids
-               and episode["status"] not in {"complete", "partial"}
-               for episode in status["episodes"]):
-            episodes = [{**episode, "status": "unavailable"}
-                        if episode["camera_id"] not in available_ids and episode["status"] not in {"complete", "partial"}
-                        else episode for episode in status["episodes"]]
-            states = {episode["status"] for episode in episodes}
-            aggregate = next((state for state in ("running", "queued", "deferred", "partial") if state in states),
-                             "partial" if "complete" in states and "unavailable" in states else
-                             "complete" if states == {"complete"} else "unavailable")
-            result.update(episodes=episodes, status=aggregate,
-                          remaining=sum(episode["status"] == "deferred" for episode in episodes),
-                          message="Extra analysis is currently unavailable because tracking is off or a camera worker is unavailable.")
-        return result
-
     def cross_camera_trace(
         self,
         manager: AppManager,
@@ -1092,11 +996,11 @@ def create_incident_query_router(
                 path = event_snapshot_path(active.storage_dir, observation, active.media_storage)
             except (FileNotFoundError, PermissionError):
                 raise HTTPException(status_code=404, detail="supporting image expired")
-            from .appearance_routes import _parse_focus_bbox
+            from .event_image_routes import _parse_focus_bbox
             parsed_focus_bbox = _parse_focus_bbox(focus_bbox)
             if width or parsed_focus_bbox is not None:
                 import cv2
-                from .appearance_routes import (
+                from .event_image_routes import (
                     _bbox_focus_thumbnail_frame,
                     _clamp_object_focus_zoom,
                     _jpeg_thumbnail,
@@ -1389,14 +1293,6 @@ def create_incident_query_router(
             return result
         return with_manager(record)
 
-    @router.get("/api/incidents/{incident_id}/analysis")
-    def incident_analysis(incident_id: str):
-        return with_manager(lambda active: service.analysis(active, incident_id))
-
-    @router.post("/api/incidents/{incident_id}/analysis")
-    def request_incident_analysis(incident_id: str, start: bool = False):
-        return with_manager(lambda active: service.analysis(active, incident_id, request=True, start=start))
-
     return IncidentQueryRouteBundle(
         router=router,
         handlers={
@@ -1409,7 +1305,5 @@ def create_incident_query_router(
             "incident_people": incident_people,
             "incident_for_event": incident_for_event,
             "cross_camera_trace": cross_camera_trace,
-            "incident_analysis": incident_analysis,
-            "request_incident_analysis": request_incident_analysis,
         },
     )

@@ -116,7 +116,6 @@ class OperationalTelemetryCollector:
             event_runtime = motion.get("event_runtime") or {}
             episode = event_runtime.get("episode") or {}
             decisions = episode.get("decision_counts") or {}
-            tracking = status.get("object_tracking") or {}
             counters = {
                 "capture_interruptions": int(live.get("read_failures") or 0)
                 + int(live.get("open_failures") or 0)
@@ -128,9 +127,6 @@ class OperationalTelemetryCollector:
                 "object_checks_admitted": int(decisions.get("request_admitted") or 0),
                 "object_checks_completed": int(decisions.get("request_completed") or 0),
                 "object_check_failures": int(decisions.get("detector_failed") or 0),
-                "tracking_requested": int(tracking.get("capacity_requests") or 0),
-                "tracking_delayed": int(tracking.get("capacity_waits") or 0),
-                "tracking_skipped": int(tracking.get("capacity_timeouts") or 0),
             }
             previous = self._camera_counters.get(camera_id, {})
             deltas = {
@@ -367,7 +363,7 @@ class ApplicationRuntimeMonitor:
                         if now - self._last_diagnostic_error_log >= 60.0:
                             LOGGER.exception("diagnostic telemetry sampling failed")
                             self._last_diagnostic_error_log = now
-                allocator_idle = self.allocator_trim_safe(statuses, detector_runtime)
+                allocator_idle = self.allocator_trim_safe(detector_runtime)
                 self._memory_trimmer.observe_idle(allocator_idle, now=now)
                 if now - telemetry_sample_at >= self._sample_interval_seconds:
                     # A telemetry-store failure must not turn into a one-second
@@ -440,22 +436,14 @@ class ApplicationRuntimeMonitor:
         return self._diagnostics.export_stream(session_id) if self._diagnostics else None
 
     @staticmethod
-    def allocator_trim_safe(
-        statuses: list[dict[str, Any]],
-        detector_runtime: dict[str, Any],
-    ) -> bool:
-        """Allow arena reclamation outside inference and tracking work."""
-        tracking_busy = any(
-            bool((status.get("object_tracking") or {}).get("active"))
-            or bool((status.get("object_tracking") or {}).get("worker_running"))
-            for status in statuses
-        )
+    def allocator_trim_safe(detector_runtime: dict[str, Any]) -> bool:
+        """Allow arena reclamation outside inference work."""
         inference_busy = (
             int(detector_runtime.get("queue_depth") or 0) > 0
             or int(detector_runtime.get("pending_frames") or 0) > 0
             or int(detector_runtime.get("active_inferences") or 0) > 0
         )
-        return not tracking_busy and not inference_busy
+        return not inference_busy
 
     @staticmethod
     def camera_state_fingerprint(status: dict[str, Any]) -> tuple[Any, ...]:

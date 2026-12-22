@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from survng.app.events import EventStore
+from tests.scene_activity_helpers import add_recorded_looks
 
 
 def link(conn, names) -> None:
@@ -430,22 +431,22 @@ def test_aborted_admission_releases_reservation(tmp_path: Path, monkeypatch) -> 
     lease.close()
 
 
-def test_new_tracking_recording_is_linked_but_expires_like_any_other(tmp_path: Path) -> None:
+def test_observed_recording_is_linked_but_expires_like_any_other(tmp_path: Path) -> None:
     store = EventStore(tmp_path)
-    target = tmp_path / "recordings" / "tracked.mp4"
+    target = tmp_path / "recordings" / "observed.mp4"
     target.parent.mkdir()
     target.write_bytes(b"video")
     event = store.add_event("gate", "motion", created_at="2026-01-01T00:00:00+00:00")
-    store.update_object_tracking(event["id"], {"scene_observations": [{
+    add_recorded_looks(store, event["id"], [{
         "label": "person", "confidence": 0.9, "recording_path": str(target),
         "frame_source": "recorded_main", "frame_timestamp_exact": True,
         "captured_at_epoch": 1767225600,
         "box": {"x1": 1, "y1": 1, "x2": 20, "y2": 25},
-    }]})
+    }])
     assert store.protected_recording_subset({str(target)}) == set()
     with store._connect() as conn:
         assert not conn.execute("select 1 from recording_attachment_issues").fetchone()
-        assert conn.execute("select recording_path from acquired_observations").fetchone()[0] == "recordings/tracked.mp4"
+        assert conn.execute("select recording_path from acquired_observations").fetchone()[0] == "recordings/observed.mp4"
 
 
 def test_volume_failure_does_not_clear_an_earlier_verified_link(tmp_path: Path, monkeypatch) -> None:
@@ -536,12 +537,12 @@ def test_expired_tracked_footage_is_deleted_and_its_incident_stays_readable(tmp_
         )
     event = store.add_event("gate", "motion", recording_path=str(clips[0]),
                             created_at=datetime.fromtimestamp(start, timezone.utc).isoformat())
-    # A parked car is seen in every segment while the incident is tracked.
-    store.update_object_tracking(event["id"], {"scene_observations": [{
+    # A parked car is seen in every segment while the incident is open.
+    add_recorded_looks(store, event["id"], [{
         "label": "car", "confidence": 0.9, "recording_path": str(clip), "frame_source": "recorded_main",
         "frame_timestamp_exact": True, "captured_at_epoch": start + 10 * i + 1,
         "box": {"x1": 1, "y1": 1, "x2": 20, "y2": 25},
-    } for i, clip in enumerate(clips)]})
+    } for i, clip in enumerate(clips)])
     with store._connect() as conn:
         assert conn.execute("select count(distinct recording_path) from scene_observations").fetchone()[0] == 5
     before = store.scene_incident(event_id=event["id"])

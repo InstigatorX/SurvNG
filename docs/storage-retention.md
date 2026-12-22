@@ -40,9 +40,9 @@ Incident snapshots are deleted only by age, never for space.
 - Event clips, People-page face pictures, motion-audit images and databases.
 - Files outside the configured recording and snapshot directories.
 
-Footage in which tracking saw objects has no protection of its own. It follows
-the same age and space limits as any other recording. The incident keeps its
-sightings, tracks and images after that footage is deleted.
+Other footage of an incident follows the same age and space limits as any
+recording. The incident keeps its sightings and images after that footage is
+deleted.
 
 Before removing a segment, cleanup reserves it and checks the latest incident
 references and recording index entry again. A reader or writer that already

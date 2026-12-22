@@ -2,10 +2,8 @@
 import json
 from datetime import datetime, timezone
 
-import numpy as np
 import pytest
 
-from survng.app.appearance_index import AppearanceIndex
 from survng.app.events import EventStore
 
 BASE = 1800000000
@@ -28,12 +26,12 @@ def aliases(store):
         return {row["track_key"]: row["object_id"] for row in conn.execute("select * from scene_track_aliases")}
 
 
-@pytest.mark.parametrize("tracking_source", ["recorded_main", "tracking"])
-def test_recorded_and_preroll_tracking_fuse_stably(tmp_path, tracking_source):
+@pytest.mark.parametrize("later_source", ["recorded_main", "recorded_live"])
+def test_recorded_and_preroll_sightings_fuse_stably(tmp_path, later_source):
     store = EventStore(tmp_path)
     event = add(store, [observation(t) for t in (0, 1, 2)])
     original = store.scene_incident(event_id=event["id"])["scene_objects"][0]["id"]
-    batch = [observation(t, "tracking:T", source=tracking_source) for t in (-5, -4, 0, 3)]
+    batch = [observation(t, "refined:T", source=later_source) for t in (-5, -4, 0, 3)]
     store.record_scene_observations(event["id"], batch)
     current = store.scene_incident(event_id=event["id"])
     assert len(current["scene_objects"]) == 1
@@ -53,16 +51,16 @@ def test_simultaneous_second_person_stays_distinct(tmp_path):
     store = EventStore(tmp_path)
     raw = [observation(t, key, x) for t in (0, 1, 2) for key, x in (("recorded:R", 10), ("recorded:S", 70))]
     event = add(store, raw)
-    store.record_scene_observations(event["id"], [observation(t, "tracking:T") for t in (-5, -4, 0, 3)])
+    store.record_scene_observations(event["id"], [observation(t, "refined:T") for t in (-5, -4, 0, 3)])
     assert len(store.scene_incident(event_id=event["id"])["scene_objects"]) == 2
 
 
-def test_contradictory_simultaneous_history_blocks_tracker_switch_fusion(tmp_path):
+def test_contradictory_simultaneous_history_blocks_track_switch_fusion(tmp_path):
     store = EventStore(tmp_path)
     event = add(store, [observation(t) for t in (0, 1, 2)])
-    store.record_scene_observations(event["id"], [observation(-5, "tracking:T", 70), observation(0, "tracking:T", 70)])
+    store.record_scene_observations(event["id"], [observation(-5, "refined:T", 70), observation(0, "refined:T", 70)])
     before = aliases(store)
-    store.record_scene_observations(event["id"], [observation(1, "tracking:T"), observation(3, "tracking:T")])
+    store.record_scene_observations(event["id"], [observation(1, "refined:T"), observation(3, "refined:T")])
     assert len(store.scene_incident(event_id=event["id"])["scene_objects"]) == 2
     assert aliases(store) == before
 
@@ -71,7 +69,7 @@ def test_imprecise_different_provenance_does_not_establish_shared_frame(tmp_path
     store = EventStore(tmp_path)
     event = add(store, [observation(t) for t in (0, 1, 2)])
     store.record_scene_observations(event["id"], [
-        observation(t, "tracking:T", source="tracking", frame_timestamp_exact=False)
+        observation(t, "refined:T", source="recorded_live", frame_timestamp_exact=False)
         for t in (-5, -4, 0, 3)
     ])
     assert len(store.scene_incident(event_id=event["id"])["scene_objects"]) == 2
@@ -83,7 +81,7 @@ def test_label_correction_is_not_erased_by_shared_frame(tmp_path):
     current = store.scene_incident(event_id=event["id"])
     object_id = current["scene_objects"][0]["id"]
     store.correct_scene_incident(current["id"], current["revision"], {"operation": "label", "object_id": object_id, "label": "dog"})
-    store.record_scene_observations(event["id"], [observation(t, "tracking:T") for t in (-5, -4, 0, 3)])
+    store.record_scene_observations(event["id"], [observation(t, "refined:T") for t in (-5, -4, 0, 3)])
     current = store.scene_incident(event_id=event["id"])
     assert len(current["scene_objects"]) == 2
     assert next(item for item in current["scene_objects"] if item["id"] == object_id)["label"] == "dog"
@@ -131,23 +129,6 @@ def test_split_incident_remaps_cross_episode_subject_aliases(tmp_path):
     assert store.scene_incident(event_id=left["id"])["scene_objects"][0]["id"] != right_object
 
 
-def test_fusion_remaps_appearance_subject_reference(tmp_path):
-    store = EventStore(tmp_path)
-    event = add(store, [observation(t) for t in (0, 1, 2)])
-    original = store.scene_incident(event_id=event["id"])["scene_objects"][0]["id"]
-    store.record_scene_observations(event["id"], [observation(-5, "tracking:T")])
-    current = store.scene_incident(event_id=event["id"])
-    duplicate = next(item for item in current["scene_objects"] if item["id"] != original)
-    index = AppearanceIndex(store.db_path)
-    index.append_event(event["id"], "gate", [{"track_id": 100001, "label": "person", "model_kind": "person",
-        "model_fingerprint": "test", "embedding": np.array([1., 0.]), "scene_object_id": duplicate["id"],
-        "observation_id": duplicate["observations"][0]["id"]}])
-    store.record_scene_observations(event["id"], [observation(0, "tracking:T")])
-    current = store.scene_incident(event_id=event["id"])
-    assert len(current["scene_objects"]) == 1
-    assert index.scene_coverage(event["id"])[0] == {current["scene_objects"][0]["id"]}
-
-
 def test_simultaneous_overlapping_people_are_not_temporal_matches(tmp_path):
     store = EventStore(tmp_path)
     event = add(store, [observation(0), observation(0, "recorded:S", x=12)])
@@ -162,8 +143,8 @@ def test_missing_provenance_does_not_bridge_to_acquired_frames(tmp_path, differe
         legacy.pop(key)
     event = store.add_event("gate", "motion", created_at=datetime.fromtimestamp(BASE, timezone.utc).isoformat(),
                             objects_json=json.dumps([legacy]))
-    tracked = observation(.005 if difference == "timestamp" else 0, "tracking:T",
-                          x=10.1 if difference == "geometry" else 10, source="tracking")
+    tracked = observation(.005 if difference == "timestamp" else 0, "refined:T",
+                          x=10.1 if difference == "geometry" else 10, source="recorded_live")
     if difference == "event":
         add(store, [tracked])
     else:

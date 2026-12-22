@@ -5,7 +5,7 @@ initialize, ping, tools/list, and tools/call. It does not keep a session or
 open a server-sent stream. Browser session cookies are rejected. The route
 answers 401 unless API authentication is enabled and the bearer token matches.
 Tool calls are capped, snapshot bytes are bounded before decode, and returned
-text drops embedded paths, URLs, and appearance vectors.
+text drops embedded paths, URLs, and embedding vectors.
 """
 
 from __future__ import annotations
@@ -54,9 +54,7 @@ MCP_PROTOCOL_VERSION = "2025-03-26"
 _MAX_BODY_BYTES = 256 * 1024
 _VECTOR_KEY_PARTS = (
     "embedding",
-    "appearance_vector",
     "feature_vector",
-    "reid_vector",
 )
 _URL_RE = re.compile(r"(?i)\b(?:rtsp|rtsps|rtmp|https?|file)://[^\s\"'\\<>]+")
 _UNIX_PATH_RE = re.compile(r"(?<![\w.~-])/(?:[\w.~+-]+/)+[\w.~+-]*")

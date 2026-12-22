@@ -13,7 +13,7 @@
 | Section | What you do there | Read more |
 | --- | --- | --- |
 | **Cameras** | Add cameras, set their video, motion behavior and zones | [Cameras](cameras.md), [Zones](zones.md) |
-| **Detection** | Object detection, tracking, depth, Smart Search, motion validation, faces and speech | [Motion & detection](motion-detection.md) |
+| **Detection** | Object detection, camera routes, depth, Smart Search, motion validation, faces and speech | [Motion & detection](motion-detection.md) |
 | **Storage & Retention** | Where recordings go and how long they are kept | [Recordings & storage](storage.md) |
 | **Integrations** | API tokens, MQTT, Home Assistant and the AI provider | [Integrations](integrations.md), [AI assistant](assistant.md) |
 | **HomeKit** | Pair cameras with Apple Home | [HomeKit](homekit.md) |

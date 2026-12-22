@@ -92,7 +92,6 @@ def _owner_databases():
     manager = SimpleNamespace(
         statuses=lambda: [], detector_status=dict, speech_status=dict,
         recorder=SimpleNamespace(retention_status=dict),
-        inference=SimpleNamespace(tracking_limiter=SimpleNamespace(status=dict)),
     )
     return build_runtime_status(
         AppConfig(), manager, instance_id="test", uptime_seconds=1, stopping=False,

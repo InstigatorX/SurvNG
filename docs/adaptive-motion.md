@@ -42,7 +42,7 @@ When the camera stays silent:
 - After **Scene learning time** and a quiet baseline, strong motion that passes the score and persistence safeguards (below) requests detection as a visual backup.
 - Accepted motion below that score is not discarded: a slower lane requests one verification pass if it persists longer.
 - Motion rejected as illumination, insects, persistent scene motion or stationary foreground is never eligible.
-- A confirmed object can open a short window on the next camera of a configured camera route (see [Object tracking](tracking.md#camera-routes)); in that window one accepted EMA sample is enough to request analysis. After ONVIF has repeatedly failed to match qualified EMA evidence, the slower lane uses the normal persistence duration.
+- A confirmed object can open a short window on the next camera of a configured camera route (see [Camera routes](detection-settings.md#camera-routes)); in that window one accepted EMA sample is enough to request analysis. After ONVIF has repeatedly failed to match qualified EMA evidence, the slower lane uses the normal persistence duration.
 
 These signals only authorize detection. A backup never creates an empty incident: recorded-frame refinement must find an eligible object that either moves across detector samples or explains the EMA motion region. Every completed backup attempt is listed in **Motion Audit** under the **Visual backup** category, including attempts that found nothing.
 

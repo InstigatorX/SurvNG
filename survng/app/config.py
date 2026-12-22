@@ -941,130 +941,6 @@ class DepthConfig(BaseModel):
         return str(self.model_path or "").strip()
 
 
-class ObjectTrackingConfig(BaseModel):
-    # Experimental: initial incident verification stays immediate; only the
-    # optional detailed recorded tracking is admitted by an incident viewer.
-    analysis_mode: Literal["eager", "on_demand"] = "eager"
-    visit_auto_link_enabled: bool = False
-    visit_match_threshold: float = Field(default=0.85, ge=0.0, le=1.0)
-    visit_top_two_margin: float = Field(default=0.08, ge=0.0, le=1.0)
-    visit_min_quality: float = Field(default=0.4, ge=0.0, le=1.0)
-    visit_max_seconds: float = Field(default=1200.0, ge=30.0, le=7200.0)
-    enabled: bool = True
-    implementation: Literal["survng_sparse_identity", "survng_hybrid"] = "survng_sparse_identity"
-    excluded_labels: list[str] = Field(default_factory=lambda: ["face"], max_length=128)
-    sample_fps: float = Field(default=2.0, ge=0.5, le=5.0)
-    adaptive_sampling_enabled: bool = True
-    stable_sample_fps: float = Field(default=0.75, ge=0.5, le=1.0)
-    adaptive_stable_frames: int = Field(default=3, ge=1, le=30)
-    max_catchup_frames_per_tick: int = Field(default=8, ge=1, le=120)
-    persist_interval_seconds: float = Field(default=1.0, ge=0.0, le=60.0)
-    max_session_seconds: float = Field(default=15.0, ge=3.0, le=120.0)
-    recorded_processing_budget_seconds: float = Field(default=60.0, ge=3.0, le=300.0)
-    lost_timeout_seconds: float = Field(default=3.0, ge=0.5, le=15.0)
-    min_confirmations: int = Field(default=2, ge=1, le=10)
-    low_confidence_threshold: float = Field(default=0.25, ge=0.01, le=0.95)
-    confirmation_confidence_threshold: float = Field(default=0.45, ge=0.01, le=0.99)
-    match_iou_threshold: float = Field(default=0.20, ge=0.05, le=0.90)
-    match_center_distance_ratio: float = Field(default=0.65, ge=0.1, le=2.0)
-    max_active_cameras: int = Field(default=2, ge=1, le=16)
-    adaptive_burst_enabled: bool = True
-    burst_max_active_cameras: int = Field(default=3, ge=1, le=16)
-    capacity_wait_seconds: float = Field(default=5.0, ge=0.0, le=30.0)
-    deferred_reid_enabled: bool = True
-    deferred_reid_delay_seconds: float = Field(default=20.0, ge=0.0, le=300.0)
-    deferred_reid_min_crop_pixels: int = Field(default=4096, ge=256, le=10_000_000)
-    deferred_reid_rate_per_minute: int = Field(default=6, ge=1, le=120)
-    related_sequence_window_seconds: float = Field(default=30.0, ge=1.0, le=300.0)
-    camera_transition_routes: list[CameraTransitionRoute] = Field(
-        default_factory=list,
-        max_length=256,
-    )
-    max_tracks_per_session: int = Field(default=100, ge=1, le=1000)
-    reid_enabled: bool = False
-    reid_model_path: str = Field(default="", max_length=4096)
-    reid_device: str = Field(default="AUTO", min_length=1, max_length=64)
-    reid_match_threshold: float = Field(default=0.70, ge=0.0, le=1.0)
-    reid_max_age_seconds: float = Field(default=30.0, ge=1.0, le=300.0)
-    reid_max_embeddings_per_frame: int = Field(default=8, ge=1, le=64)
-    reid_refresh_interval_frames: int = Field(default=8, ge=1, le=120)
-    vehicle_reid_enabled: bool = False
-    vehicle_reid_model_path: str = Field(default="", max_length=4096)
-    vehicle_reid_device: str = Field(default="AUTO", min_length=1, max_length=64)
-    vehicle_reid_match_threshold: float = Field(default=0.80, ge=0.0, le=1.0)
-    vehicle_reid_labels: list[str] = Field(
-        default_factory=lambda: ["car", "truck", "bus", "motorcycle"],
-        max_length=32,
-    )
-    tracking_profile: Literal["default", "person_retention"] = "default"
-    reid_spatial_gate_ratio: float = Field(default=1.35, ge=0.2, le=4.0)
-    reid_top_two_margin: float = Field(default=0.05, ge=0.0, le=0.5)
-    reid_gallery_size: int = Field(default=5, ge=1, le=16)
-    reid_provisional_hits: int = Field(default=2, ge=0, le=10)
-    sparse_buffer_iou_small: float = Field(default=0.08, ge=0.0, le=0.5)
-    sparse_buffer_iou_large: float = Field(default=0.20, ge=0.0, le=0.8)
-    entity_relink_enabled: bool = False
-    ambiguity_min_person_tracks: int = Field(default=2, ge=1, le=32)
-
-
-    @model_validator(mode="after")
-    def validate_reid_model(self) -> "ObjectTrackingConfig":
-        if self.reid_enabled and not self.reid_model_path.strip():
-            raise ValueError("reid_model_path is required when person ReID is enabled")
-        if self.vehicle_reid_enabled and not self.vehicle_reid_model_path.strip():
-            raise ValueError(
-                "vehicle_reid_model_path is required when vehicle ReID is enabled"
-            )
-        self.vehicle_reid_labels = list(dict.fromkeys(
-            label
-            for value in self.vehicle_reid_labels
-            if (label := str(value).strip().lower())
-        ))
-        self.excluded_labels = list(dict.fromkeys(
-            label
-            for value in self.excluded_labels
-            if (label := str(value).strip().lower())
-        ))
-        if self.vehicle_reid_enabled and not self.vehicle_reid_labels:
-            raise ValueError("vehicle_reid_labels must contain at least one label")
-        if self.burst_max_active_cameras < self.max_active_cameras:
-            raise ValueError(
-                "burst_max_active_cameras cannot be lower than max_active_cameras"
-            )
-        if self.sparse_buffer_iou_large < self.sparse_buffer_iou_small:
-            raise ValueError(
-                "sparse_buffer_iou_large cannot be lower than sparse_buffer_iou_small"
-            )
-        if self.tracking_profile == "person_retention":
-            # Raise floors only; operators can still set higher values.
-            self.lost_timeout_seconds = max(self.lost_timeout_seconds, 5.0)
-            self.reid_max_age_seconds = max(self.reid_max_age_seconds, 30.0)
-            self.reid_match_threshold = max(self.reid_match_threshold, 0.72)
-            self.entity_relink_enabled = True
-        return self
-
-    def tracks_label(self, label: object) -> bool:
-        normalized = str(label or "").strip().lower()
-        return bool(normalized and normalized not in self.excluded_labels)
-
-    @property
-    def appearance_reid_enabled(self) -> bool:
-        return self.reid_enabled or self.vehicle_reid_enabled
-
-    def reid_enabled_for_label(self, label: str) -> bool:
-        normalized = str(label or "").strip().lower()
-        if normalized == "person":
-            return self.reid_enabled
-        return self.vehicle_reid_enabled and normalized in self.vehicle_reid_labels
-
-    def reid_threshold_for_label(self, label: str) -> float:
-        return (
-            self.reid_match_threshold
-            if str(label or "").strip().lower() == "person"
-            else self.vehicle_reid_match_threshold
-        )
-
-
 RECORDED_EVENT_FRAME_STAGES = (
     (-1.0, -0.5, 0.0, 0.5, 1.0),
     (1.5, 2.0, 2.5, 3.0),
@@ -1172,7 +1048,32 @@ class DetectorConfig(BaseModel):
     require_incident_zone: bool = True
     labels: list[str] = Field(default_factory=list)
     depth: DepthConfig = Field(default_factory=DepthConfig)
-    tracking: ObjectTrackingConfig = Field(default_factory=ObjectTrackingConfig)
+    # Detector confidence a scene sighting needs before it counts as confirmed.
+    scene_confirmation_confidence_threshold: float = Field(default=0.45, ge=0.01, le=0.99)
+    # Seconds either side of an incident searched for nearby-camera activity.
+    related_sequence_window_seconds: float = Field(default=30.0, ge=1.0, le=300.0)
+    camera_transition_routes: list[CameraTransitionRoute] = Field(
+        default_factory=list,
+        max_length=256,
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def adopt_settings_saved_under_tracking(cls, value: object) -> object:
+        """Keep camera routes and two limits saved under the removed ``tracking`` section."""
+        if not isinstance(value, dict) or not isinstance(value.get("tracking"), dict):
+            return value
+        saved = value["tracking"]
+        adopted = {
+            name: saved[old_name]
+            for name, old_name in (
+                ("scene_confirmation_confidence_threshold", "confirmation_confidence_threshold"),
+                ("related_sequence_window_seconds", "related_sequence_window_seconds"),
+                ("camera_transition_routes", "camera_transition_routes"),
+            )
+            if old_name in saved
+        }
+        return {**adopted, **{key: item for key, item in value.items() if key != "tracking"}}
 
     @staticmethod
     def _normalize_refinement_stages(
@@ -1298,24 +1199,6 @@ class DetectorConfig(BaseModel):
             normalized[label] = threshold
         return normalized
 
-    @model_validator(mode="after")
-    def ensure_tracking_protected_incident_lane(self) -> "DetectorConfig":
-        """Keep a dedicated object worker when tracking shares the accelerator.
-
-        Tracking reuses the object detector. With one worker, an in-flight
-        tracking frame can occupy the only lane long enough for a new live
-        incident check to miss its admission window. A second OpenVINO worker
-        is the protected incident lane already assumed by the supervisor.
-        The stored default is therefore 2 whenever tracking is enabled.
-        """
-        if (
-            self.backend == "openvino"
-            and self.tracking.enabled
-            and self.object_worker_count < 2
-        ):
-            self.object_worker_count = 2
-        return self
-
     def face_worker_enabled(self) -> bool:
         """The isolated face worker runs only for face capture."""
         return bool(self.face_capture_enabled)
@@ -1324,8 +1207,6 @@ class DetectorConfig(BaseModel):
         """Worker processes actually spawned for object inference."""
         if self.backend != "openvino":
             return 1
-        if self.tracking.enabled:
-            return max(int(self.object_worker_count), 2)
         return int(self.object_worker_count)
 
     def resolved_model_path(self) -> str:
@@ -1501,7 +1382,7 @@ class AppConfig(BaseModel):
             raise ValueError("camera ids must be unique")
         known_camera_ids = set(camera_ids)
         route_edges: set[tuple[str, str]] = set()
-        for route in self.detector.tracking.camera_transition_routes:
+        for route in self.detector.camera_transition_routes:
             unknown = {route.from_camera, route.to_camera} - known_camera_ids
             if unknown:
                 raise ValueError(

@@ -38,7 +38,7 @@ from .config_routes import (
     ConfigRouteDependencies,
     create_config_router,
 )
-from .appearance_routes import AppearanceRouteDependencies, create_appearance_router
+from .event_image_routes import EventImageRouteDependencies, create_event_image_router
 from .auth_routes import AuthRouteDependencies, create_auth_router, prepare_bootstrap_token
 from .camera_api_routes import (
     CameraApiDependencies,
@@ -1487,8 +1487,8 @@ _detection_route_bundle = create_detection_router(
 app.include_router(_detection_route_bundle.router)
 
 
-_appearance_route_bundle = create_appearance_router(
-    AppearanceRouteDependencies(
+_event_image_route_bundle = create_event_image_router(
+    EventImageRouteDependencies(
         get_manager=get_manager,
         manager_lock=MANAGER_RELOAD_LOCK,
         manager_access=MANAGER_ACCESS,
@@ -1497,7 +1497,7 @@ _appearance_route_bundle = create_appearance_router(
         ),
     )
 )
-app.include_router(_appearance_route_bundle.router)
+app.include_router(_event_image_route_bundle.router)
 
 
 app.include_router(

@@ -141,7 +141,7 @@ def startup_recovery_guard(scope: str, path: Path) -> Callable[[], None]:
 
 
 def startup_event_links_intact(
-    connect: Callable[[], sqlite3.Connection], path: Path, scope: Literal["event_store", "appearance_backfill"],
+    connect: Callable[[], sqlite3.Connection], path: Path,
 ) -> bool:
     """Only a stable, complete check can skip the ordinary EXCEPT query.
 
@@ -149,22 +149,20 @@ def startup_event_links_intact(
     only on one connection. This idle observer holds no snapshot. Each
     page uses its own timed reader and releases its read lock promptly.
     """
-    check_file = startup_recovery_guard(scope, path)
+    check_file = startup_recovery_guard("event_store", path)
     with closing(connect()) as observer:
         version = observer.execute("pragma main.data_version").fetchall()
-        clean = bool(version) and not observer.in_transaction and _check_link_pages(connect, scope)
+        clean = bool(version) and not observer.in_transaction and _check_link_pages(connect)
         stable = clean and version == observer.execute("pragma main.data_version").fetchall()
     check_file()
     return stable
 
 
-def _check_link_pages(connect: Callable[[], sqlite3.Connection], scope: str) -> bool:
-    links = (
-        [("motion_audits", "event_id", "event_id", "idx_motion_audits_event"),
-         ("motion_audits", "related_event_id", "related_event_id", "idx_motion_audits_related_event")]
-        if scope == "event_store" else
-        [("appearance_backfill_jobs", "event_id", "updated_at", "idx_appearance_backfill_updated")]
-    )
+def _check_link_pages(connect: Callable[[], sqlite3.Connection]) -> bool:
+    links = [
+        ("motion_audits", "event_id", "event_id", "idx_motion_audits_event"),
+        ("motion_audits", "related_event_id", "related_event_id", "idx_motion_audits_related_event"),
+    ]
     sources = [*links, ("events", "id", "created_at", "idx_events_created_at")]
     with connect() as db:
         db.execute("begin")

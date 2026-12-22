@@ -10,10 +10,9 @@ from enum import StrEnum
 from typing import Any, Iterable, Literal, Mapping
 
 from .object_motion import (
-    MINIMUM_TRACKING_MATCH_IOU,
+    SAME_SUBJECT_MIN_IOU,
     MOVEMENT_BOX_SCALE,
     TemporalObjectMotionEvidence,
-    estimate_object_motion,
     temporal_object_motion_evidence,
 )
 from .scene_context_memory import (
@@ -90,15 +89,15 @@ KNOWN_SUBJECT_JITTER_MIN_PRIOR_SIGHTINGS = 6
 # bound: past that it is another vehicle, not box error.
 KNOWN_SUBJECT_FOOTPRINT_MAX_SIDE_RATIO = 1.2
 KNOWN_SUBJECT_FOOTPRINT_MAX_THIN_SIDE_RATIO = 1.25
-# IoU only confirms that the box is the remembered subject, with the
-# tracker's own same-object test. It is below the plain memory match of 0.72
+# IoU only confirms that the box is the remembered subject, with the usual
+# same-object test. It is below the plain memory match of 0.72
 # on purpose: within the two bounds above, a flat box reaches IoU 0.63 at the
 # allowance and 0.54 with a 20% size error, and the production car's
 # per-sample boxes overlapped the reference at 0.718 to 0.834. The risk is a
 # car that has rolled up to the allowance (about a fifth of a flat box's
 # height) toward or away from the camera, with sparse jitter, being absorbed
 # once; it is never followed, so a further step leaves the footprint.
-KNOWN_SUBJECT_FOOTPRINT_MIN_IOU = MINIMUM_TRACKING_MATCH_IOU
+KNOWN_SUBJECT_FOOTPRINT_MIN_IOU = SAME_SUBJECT_MIN_IOU
 # Up to 1.5 movement thresholds, 6% of the box diagonal, for both displacement
 # and excursion. This covers the production car's largest jitter, 1.33
 # thresholds. The excursion allowance stays below the credible path threshold
@@ -397,95 +396,6 @@ class ObjectIncidentAdmission:
     @property
     def observation(self) -> dict[str, Any]:
         return self.attribution.observation
-
-
-def apply_stationary_alert(
-    observation: dict[str, Any],
-    *,
-    presence: str,
-    mode: str,
-    person_suppression: str = RECORDED_PERSON_SUPPRESSION,
-) -> None:
-    """Clear alert eligibility for an enforced stationary subject.
-
-    An unconfirmed track keeps its temporal reason. Shadow mode records the
-    counterfactual and leaves eligibility unchanged. An exempt person is
-    neither suppressed nor a counterfactual.
-    """
-    effect = stationary_subject_effect(
-        str(observation.get("activity_role") or ""),
-        presence,
-        mode,
-        label=observation.get("label"),
-        person_suppression=person_suppression,
-    )
-    if effect == "shadow":
-        observation["alert_shadow_reasons"] = ["stationary_scene_context"]
-    if effect != "enforce":
-        return
-    if observation.get("alert_reasons") == ["temporal_unconfirmed"]:
-        return
-    if str(observation.get("label") or "").lower() == "face":
-        return
-    observation["alert_eligible"] = False
-    observation["alert_reasons"] = ["stationary_scene_context"]
-
-
-def stationary_subject_effect(
-    role: str,
-    presence: str,
-    mode: str,
-    *,
-    label: object = "",
-    person_suppression: str = RECORDED_PERSON_SUPPRESSION,
-) -> str:
-    """How a proven stationary subject affects establishment and alerts.
-
-    ``enforce`` suppresses presence. ``shadow`` records the counterfactual.
-    Anything else, including a missing role or an exempt person, fails open.
-    """
-    if str(role or "") != "scene_context" or presence != "ignore":
-        return ""
-    if stationary_suppression_exempt(label, person_suppression):
-        return ""
-    if mode == "enforce":
-        return "enforce"
-    if mode == "shadow":
-        return "shadow"
-    return ""
-
-
-def annotate_box_history_motion(
-    observation: dict[str, Any],
-    box_history: Any,
-    *,
-    width: float,
-    height: float,
-) -> None:
-    """Attach bounded-excursion motion from a track's pixel box history."""
-    if width <= 0 or height <= 0 or not isinstance(box_history, list):
-        return
-    centers: list[tuple[float, float, float]] = []
-    for sample in box_history:
-        if not isinstance(sample, (list, tuple)) or len(sample) < 5:
-            continue
-        try:
-            timestamp, x1, y1, x2, y2 = (float(value) for value in sample[:5])
-        except (TypeError, ValueError):
-            continue
-        if not all(math.isfinite(value) for value in (timestamp, x1, y1, x2, y2)):
-            continue
-        centers.append((timestamp, (x1 + x2) / (2.0 * width), (y1 + y2) / (2.0 * height)))
-    estimate = estimate_object_motion(centers)
-    observation["temporal_track_observations"] = estimate.samples
-    observation["temporal_consensus"] = estimate.samples >= 2
-    observation["temporal_pretrigger_observations"] = 1 if estimate.samples >= 2 else 0
-    observation["temporal_posttrigger_observations"] = 1 if estimate.samples >= 2 else 0
-    observation["temporal_center_displacement_ratio"] = estimate.raw_displacement_ratio
-    observation["temporal_center_path_ratio"] = estimate.filtered_path_ratio
-    observation["temporal_motion"] = estimate.as_dict()
-    observation["temporal_robust_new_appearance"] = False
-    observation.setdefault("temporal_zone_entry", False)
 
 
 class ObjectActivityAttributor:

@@ -8,6 +8,26 @@ import numpy as np
 from survng.app.scene_activity_evidence import scene_sample_records
 
 
+def add_recorded_looks(store, event_id, observations, samples=(), *, zone_policy=None):
+    """Commit further recorded detector looks at an event, as refinement does.
+
+    Looks an earlier call added are replaced in the event; what they observed
+    stays acquired. ``zone_policy`` is stored when the event has none yet.
+    """
+    objects = [item for item in json.loads(store.get(event_id)["objects_json"] or "[]")
+               if not item.get("later_looks")]
+    if zone_policy is not None:
+        qualified = next((item for item in objects if item.get("status") == "motion_qualification"), None)
+        if qualified is None:
+            qualified = {"status": "motion_qualification", "motion_qualification": {}}
+            objects.append(qualified)
+        qualified["motion_qualification"].setdefault("establishment_zone_policy", zone_policy)
+    objects.append({"status": "scene_observations", "later_looks": True,
+                    "observations": list(observations), "samples": list(samples)})
+    return store.refine_event_evidence(event_id, snapshot_path="", recording_path="",
+                                       objects_json=json.dumps(objects))
+
+
 def record_person_motion(store,event_id):
     event=store.get(event_id)
     objects=json.loads(event['objects_json'])
@@ -28,4 +48,4 @@ def record_person_motion(store,event_id):
         frame[int(b['y1']):int(b['y2']),int(b['x1']):int(b['x2'])]=220
         samples.append(SimpleNamespace(offset=at+i,frame=frame,objects=[item],recording_path='',exact_timestamp=True))
     records=scene_sample_records(samples,observed,0,event['camera_id'],source=source)
-    store.update_object_tracking(event_id,{'scene_observations':observed,'scene_samples':records,'state':'complete'})
+    add_recorded_looks(store,event_id,observed,records)

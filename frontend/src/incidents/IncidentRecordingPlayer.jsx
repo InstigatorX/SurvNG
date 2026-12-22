@@ -24,8 +24,7 @@ import { FisheyeView } from "../shared/FisheyeView.jsx";
 import { MediaZoom } from "../shared/MediaZoom.jsx";
 import { NativeRecordingVideo } from "../shared/NativeRecordingVideo.jsx";
 import { RecordingHlsVideo } from "../shared/RecordingHlsVideo.jsx";
-import { DebugDetectionOverlay, StoredTrackVideoOverlay } from "../shared/evidence.jsx";
-import { storedObjectTracks } from "../objectTrackReplay.mjs";
+import { DebugDetectionOverlay } from "../shared/evidence.jsx";
 
 const WINDOW_SECONDS = 15 * 60;
 
@@ -91,13 +90,6 @@ function epochForMediaTime(rows, mediaTime) {
   return clip.start_epoch + offset;
 }
 
-function overlayClock(rows, mediaTime, segment) {
-  if (segment) return { windowStartEpoch: segment.start_epoch, mediaStartTime: segment.video_lead_seconds || 0 };
-  const clip = rows.find((item) => item.media_start <= mediaTime && mediaTime < item.media_end) || rows[0];
-  if (!clip) return { windowStartEpoch: null, mediaStartTime: null };
-  return { windowStartEpoch: clip.start_epoch - clip.media_start, mediaStartTime: 0 };
-}
-
 export function IncidentRecordingPlayer({
   cameraId,
   startEpoch,
@@ -106,7 +98,6 @@ export function IncidentRecordingPlayer({
   autoPlay = true,
   analysisMode = "clean",
   depthLayer = "both",
-  trackingEvent = null,
   timeZone,
   confidence = 0.35,
   onAnalysisStats,
@@ -159,7 +150,6 @@ export function IncidentRecordingPlayer({
   const [muted, setMuted] = useState(true);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
-  const [clock, setClock] = useState({ windowStartEpoch: null, mediaStartTime: null });
   const safeEnd = Number.isFinite(endEpoch) && endEpoch > startEpoch ? endEpoch : startEpoch + 1;
   const fetchEpoch = targetEpoch < startEpoch || targetEpoch > safeEnd ? startEpoch : targetEpoch;
   const windowStart = playbackWindowForEpoch(fetchEpoch).start;
@@ -325,7 +315,6 @@ export function IncidentRecordingPlayer({
     if (Math.abs(Number(video.currentTime || 0) - local) > (measured ? 0 : 0.35)) {
       seekVideoToTime(video, local, { allowFastSeek: !measured });
     }
-    setClock(overlayClock(rows, local, segment));
   }
 
   useEffect(() => {
@@ -350,7 +339,6 @@ export function IncidentRecordingPlayer({
     const epoch = mediaEpoch(video);
     if (!Number.isFinite(epoch) || epoch < startEpoch - 0.5) return;
     setPlayhead(epoch);
-    setClock(overlayClock(rows, video.currentTime, segment));
     if (epoch >= safeEnd - 0.05) {
       video.pause?.();
       finishEpisode();
@@ -440,8 +428,6 @@ export function IncidentRecordingPlayer({
     video?.play?.().catch(() => { });
   }
 
-  const tracks = storedObjectTracks(trackingEvent);
-  const showTracks = analysisMode === "tracks" && trackingEvent?.object_tracking;
   const showAnalysis = analysisMode === "ai" || analysisMode === "depth";
 
   const controls = (
@@ -535,22 +521,6 @@ export function IncidentRecordingPlayer({
       ) : null}
       <FisheyeView camera={camera} interactive sources=":scope > video" disabled={analysisMode !== "clean"} />
       <MediaZoom camera={camera} disabled={analysisMode !== "clean"} />
-      {showTracks ? (
-        <StoredTrackVideoOverlay
-          videoRef={videoRef}
-          tracks={tracks}
-          tracking={trackingEvent.object_tracking}
-          coordinateSize={{
-            width: Number(trackingEvent.object_tracking.frame_width),
-            height: Number(trackingEvent.object_tracking.frame_height),
-          }}
-          windowStartEpoch={clock.windowStartEpoch}
-          mediaStartTime={clock.mediaStartTime}
-          mediaKey={manifestUrl || segmentUrl}
-          sampleFps={trackingEvent.object_tracking.sample_fps}
-          lostTimeoutSeconds={trackingEvent.object_tracking.lost_timeout_seconds}
-        />
-      ) : null}
       <DebugDetectionOverlay
         videoRef={videoRef}
         active={showAnalysis && playing && !loading}

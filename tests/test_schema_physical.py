@@ -4,11 +4,11 @@ import sqlite3
 
 import pytest
 
-from survng.app.appearance_index import AppearanceIndex
 from survng.app.events import EventStore
 from survng.app.schema_migrations import (
     MIGRATIONS, SchemaMigrationError, migrate_schema, preflight_owner_schema, preflight_schema,
 )
+from survng.app.semantic_search import SemanticIndex
 from survng.app.volume_identity import VolumeIdentityStore, VolumeStoreUnavailable
 
 
@@ -120,7 +120,7 @@ def test_only_owner_restores_review_indexes_atomically(tmp_path):
         assert not conn.in_transaction
         assert not conn.execute("select 1 from sqlite_schema where name glob 'scene_review_*'").fetchone()
     with pytest.raises(SchemaMigrationError, match="scene_review_"):
-        AppearanceIndex(owner.db_path)
+        SemanticIndex(owner.db_path)
     for _ in range(2):
         with EventStore(tmp_path)._connect() as conn:
             assert history(conn) == before

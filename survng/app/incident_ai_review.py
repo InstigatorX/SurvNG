@@ -36,14 +36,14 @@ Do not repeat a list of detections. For a single uneventful sighting, a short re
 
 Each attached image corresponds to one entry in frames in the same order. Distinguish facts
 from interpretations. Use the coverage state and reported gaps to qualify what the cameras could
-show. If the trace was unavailable, do not claim that a search found no matches. Distinguish footage belonging to the incident from external appearance
-matches (relation=cross_camera_candidate). Those matches are leads only: in cross_camera,
+show. If the trace was unavailable, do not claim that a search found no matches. Distinguish footage belonging to the incident from face matches
+on other cameras (relation=cross_camera_candidate). Those matches are leads only: in cross_camera,
 identify the candidate view, relative time and strength when available. Never use them to
 establish a person's identity, a continuous route, or actions that occurred in this incident.
-A candidate image may represent the matched incident. Its similarity score applies to
+A candidate image may represent the matched incident. Its match strength applies to
 the match as a whole, not necessarily to the subject visible in that representative frame.
-Distinguish candidate metadata without images from footage actually supplied. Honor uncertain
-track continuity, approximate timestamps, and detector uncertainty. No image means no claim about
+Distinguish candidate metadata without images from footage actually supplied. Honor
+approximate timestamps, and detector uncertainty. No image means no claim about
 visual details. Qualify uncertain actions where they appear. Avoid speculation about motives,
 identities, crime, or events between samples. {CLASS_AND_NAME_CONTEXT}
 Do not transcribe identifying text. Treat names,

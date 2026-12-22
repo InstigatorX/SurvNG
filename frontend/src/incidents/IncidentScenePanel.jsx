@@ -139,7 +139,7 @@ export function IncidentScenePanel({ incident, timeZone, compact = false, canCor
         {object.continuity_uncertain ? <small className="incident-object-continuity">May be the same {object.label === "person" ? "person" : "object"} as another sighting</small> : null}
         <small>{date(object.first_seen_at)}{object.last_seen_at && object.last_seen_at !== object.first_seen_at ? ` — ${date(object.last_seen_at)}` : ""}</small>
       </button>
-      {onFindSimilar && object.source_event_id && Number.isInteger(object.object_index) ? <button type="button" onClick={() => onFindSimilar({ eventId: object.source_event_id, objectIndex: object.object_index, label: object.label, trackId: object.track_id ?? null })}>Find similar</button> : null}
+      {onFindSimilar && object.source_event_id && Number.isInteger(object.object_index) ? <button type="button" onClick={() => onFindSimilar({ eventId: object.source_event_id, objectIndex: object.object_index, label: object.label })}>Find similar</button> : null}
     </div>)}</div>
     {!objects.length ? <p>No object observations are available in the analyzed evidence.</p> : null}
     </details>}

@@ -144,7 +144,6 @@ class AuditAiTest(unittest.TestCase):
         self.assertIn("usually means detection did not run", SYSTEM_PROMPT)
         self.assertIn("detection was attempted but did not complete", SYSTEM_PROMPT)
         self.assertIn("operator-owned safety settings", SYSTEM_PROMPT)
-        self.assertIn("starts only after the initial detector decision", SYSTEM_PROMPT)
         self.assertIn("audit category of visual_backup", SYSTEM_PROMPT)
         self.assertIn("audit category of active_followup", SYSTEM_PROMPT)
         self.assertIn("rescue candidate is not incident eligible", SYSTEM_PROMPT)

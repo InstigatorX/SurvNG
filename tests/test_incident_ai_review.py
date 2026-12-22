@@ -18,7 +18,7 @@ RESULT = {"title": "Person walks up the driveway toward the steps", "summary": "
           "cross_camera": "A possible match appears at the gate."}
 SCENE = {"incident_id": "example", "revision": 3, "scene_objects": [
     {"label": "private corrected name", "observations": [{"label": "person"}]}]}
-CANDIDATE = {"camera": "Gate", "second": 2, "relation": "cross_camera_candidate", "match_strength": "appearance_similarity"}
+CANDIDATE = {"camera": "Gate", "second": 2, "relation": "cross_camera_candidate", "match_strength": "possible_identity"}
 
 
 class Provider:

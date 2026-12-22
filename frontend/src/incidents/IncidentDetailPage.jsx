@@ -11,7 +11,7 @@ import {
   storyObjects, storyline,
 } from "../incidentStory.mjs";
 import { IncidentRecordingPlayer } from "./IncidentRecordingPlayer.jsx";
-import { ReplayAnalysisControls, ReplayAnalysisStats } from "./IncidentReplayAnalysis.jsx";
+import { ReplayAnalysisControls, ReplayAnalysisStats, depthReplayConfigured } from "./IncidentReplayAnalysis.jsx";
 import { PriorityBadge } from "./PriorityBadge.jsx";
 import { PriorityExplanation, PriorityRulesDialog } from "./IncidentPriority.jsx";
 import { sightingRuleSeed } from "../incidentPriority.mjs";
@@ -21,7 +21,6 @@ import { IncidentTechnicalDetails } from "./IncidentTechnicalDetails.jsx";
 import { usePictureZoom } from "./usePictureZoom.js";
 import { useViewportQuery } from "../shared/hooks.js";
 import { ZoneLayer, drawableZones } from "../shared/evidence.jsx";
-import { depthReplayConfigured, replayModeAvailability, segmentReplayTracking } from "../objectTrackReplay.mjs";
 import { visualSearchObjects } from "../visualSearch.mjs";
 import { relatedIncidentThumbnailPath } from "../relatedIncidents.mjs";
 import { IncidentSpeechPanel } from "./IncidentSpeech.jsx";
@@ -340,7 +339,7 @@ function routeState() {
 
 export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = false, onAssistantContextChange = null }) {
   const [faceNames, setFaceNames] = useState([]);
-  // Scene object id -> names from face capture (faces bound to that tracked person).
+  // Scene object id -> names from face capture (faces bound to that person).
   const [faceObjects, setFaceObjects] = useState({});
   const [currentId, setCurrentId] = useState(incidentId);
   const [reviewRequested, setReview] = useState(() => routeState().review);
@@ -354,8 +353,6 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
   const updateIncident = (detail, forId) => setLoaded((current) => (current && current.id === forId
     ? { ...current, payload: { ...current.payload, incident: { ...current.payload.incident, ...detail } } } : current));
   const currentIdRef = useRef(incidentId);
-  const incidentRevisionRef = useRef(0);
-  incidentRevisionRef.current = Number(data?.incident?.revision) || 0;
   const titleRef = useRef(null);
   const topRef = useRef(null);
   const frameElementRef = useRef(null);
@@ -807,14 +804,10 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
   const crumbDay = Number.isFinite(startEpoch) ? dayLabel(startEpoch, zone) : "";
   const timelineHref = recordingsHref({ cameraId: frameCamera, epoch: Number.isFinite(shownEpoch) ? shownEpoch : startEpoch, source: still.source || "main" });
   const segment = playback?.segments[playback.index];
-  // Replay analysis follows the segment playing, or the one Play would start.
-  const replaySegment = segment || segmentsFor(selected)[0] || null;
-  const replayTracking = useMemo(() => segmentReplayTracking(incident, replaySegment),
-    [incident, replaySegment?.cameraId, replaySegment?.episodeId, replaySegment?.start, replaySegment?.end]);
   const depthConfigured = depthReplayConfigured(appConfig);
-  // A mode the current recording cannot show replays clean; the choice is kept for the next one.
-  const replayMode = replayModeAvailability(replayTracking?.object_tracking, depthConfigured)[analysisMode]?.enabled ? analysisMode : "clean";
-  const replayModeLabel = { tracks: "Tracks", ai: "AI detection", depth: "Depth" }[replayMode];
+  // Without depth set up a depth replay plays clean; the choice is kept.
+  const replayMode = analysisMode === "depth" && !depthConfigured ? "clean" : analysisMode;
+  const replayModeLabel = { ai: "AI detection", depth: "Depth" }[replayMode];
   const frameZones = drawableZones((appConfig?.cameras || []).find((camera) => camera.id === frameCamera)?.zones);
   const relatedAnchorId = Number(incident?.representative_event_id) || Number((incident?.events || [])[0]?.id) || null;
   const snapshotEvent = snapshotDownloadEvent(incident);
@@ -927,7 +920,7 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
               <div className="story-frame-media">{/* Media alone in its slot: the player is remounted per camera. */}
               {playback && segment ? <IncidentRecordingPlayer key={playback.key} cameraId={segment.cameraId} startEpoch={segment.start} endEpoch={segment.end}
                 initialEpoch={playback.initialEpoch} timeZone={zone} autoPlay onPlayhead={setCursor} onVideoFrame={onVideoFrame} onEnded={playbackEnded} onClose={stopPlayback}
-                analysisMode={replayMode} depthLayer={depthLayer} trackingEvent={replayTracking} onAnalysisStats={setAnalysisStats}
+                analysisMode={replayMode} depthLayer={depthLayer} onAnalysisStats={setAnalysisStats}
                 controlsContainer={compactFrame ? playbackControlsSlot : null}
                 onUnavailable={() => { if (playback.index + 1 < playback.segments.length) playbackEnded(true); }}
                 camera={(appConfig?.cameras || []).find((camera) => camera.id === segment.cameraId) || null} />
@@ -945,7 +938,7 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
                   {selectedFrame ? <button type="button" onClick={() => selectObject(null)}>Original Incident</button> : null}
                   {!playback ? <button type="button" className="story-play" disabled={!canPlay} onClick={startFollowing}>
                     <Play size={16} fill="currentColor" />{selected ? `Follow ${objectName(selected)}` : "Play incident"}</button> : null}
-                  {canPlay ? <ReplayAnalysisControls tracking={replayTracking?.object_tracking} analysisMode={replayMode} depthLayer={depthLayer} depthConfigured={depthConfigured}
+                  {canPlay ? <ReplayAnalysisControls analysisMode={replayMode} depthLayer={depthLayer} depthConfigured={depthConfigured}
                     onAnalysisModeChange={(next) => { setAnalysisMode(next); setAnalysisStats(null); }} onDepthLayerChange={setDepthLayer} /> : null}
                   {!playback && <>
                     {frameZones.length ? <button type="button" aria-pressed={zonesVisible} onClick={() => setZonesVisible((visible) => !visible)}
@@ -962,7 +955,7 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
                 <div className="story-technical-panel" role="region" aria-label="Technical details" tabIndex={0}>
                   <strong>Technical details</strong>
                   {canPlay && replayMode !== "clean" ? <div className="incident-replay-analysis story-analysis-stats">
-                    <ReplayAnalysisStats tracking={replayTracking?.object_tracking} analysisMode={replayMode} analysisStats={analysisStats} timeZone={zone} />
+                    <ReplayAnalysisStats analysisMode={replayMode} analysisStats={analysisStats} />
                   </div> : null}
                   <IncidentTechnicalDetails incident={incident} event={technicalEvent} imageSize={!playback && still.status === "ready" && imageSize?.src === still.src ? imageSize : null} timeZone={zone} />
                 </div>
@@ -972,11 +965,7 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
             </section>
             <div className="story-side-pane">
               <aside className="story-aside" aria-label="Incident details">
-                <ObservedObjectsPanel incident={incident} cameraName={cameraName} detections={displayedObjects()}
-                  onAnalysisDetail={(detail) => {
-                    // A read that started before a correction must not put the old evidence back.
-                    if (detail && !(Number(detail.revision) < Number(incidentRevisionRef.current || 0))) updateIncident(detail, currentId);
-                  }}>
+                <ObservedObjectsPanel incident={incident} detections={displayedObjects()}>
                   <IncidentPeople key={currentId} day={day} timeZone={zone} incidentId={incident.incident_id || currentId} eventIds={incident.event_ids || (incident.events || []).map((event) => event.id)} revision={incident.revision} onNames={setFaceNames} onObjects={setFaceObjects} />
                   {incident.incident_id && <IncidentAiReview key={incident.incident_id} incidentId={incident.incident_id} revision={incident.revision}
                     timeZone={zone} onReady={applyGeneratedTitle} open={expandedSection === "ai-review"}

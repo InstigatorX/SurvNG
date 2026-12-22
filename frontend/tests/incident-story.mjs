@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import {
-  analysisChips, cardIdentities, coverageChips, cropBackgroundStyle, estimatedBox, establishmentReasonText, followSegments, formatSpan, frameBoxes, incidentStoryTitle,
+  cardIdentities, cropBackgroundStyle, estimatedBox, establishmentReasonText, followSegments, formatSpan, frameBoxes, incidentStoryTitle,
   layoutStoryLane, nearestObservation, objectKind, boxFindsSimilar, canFindSimilar, incidentAssistantContext, snapshotDownloadEvent, objectPath, objectSummary, reviewKeyAction, reviewPosition, storyObjects, storyline,
 } from "../src/incidentStory.mjs";
 import { BASE, CAMERAS, queueFor, storyIncident } from "./fixtures/incident-story.mjs";
@@ -130,39 +130,6 @@ assert.equal(estimatedBox(byLabel.person, "side-yard", BASE + 82), null, "never 
 assert.equal(estimatedBox({ ...byLabel.person, intervals: [] }, "front-door", BASE + 82), null, "a 40 s gap outside one sighting is not bridged");
 assert.equal(estimatedBox(byLabel.dog, "side-yard", BASE + 100), null, "a lone observation far away is not reused");
 assert.equal(estimatedBox(byLabel.person, "front-door", Number.NaN), null);
-
-// Unfinished camera views are named; finished ones are not.
-assert.deepEqual(coverageChips(incident, cameraName), [{ tone: "warn", text: "Side Yard analysis pending" }]);
-assert.deepEqual(coverageChips({ episodes: [{ camera_id: "side-yard", coverage: { state: "incomplete", gaps: [{}] } }] }, cameraName), [{ tone: "warn", text: "Side Yard analysis incomplete" }]);
-assert.deepEqual(coverageChips({ episodes: [{ camera_id: "front-door", coverage: { state: "sampled" } }] }, cameraName), []);
-// Nothing is pending where recorded analysis is not coming: motion alone, or a view that was only sampled.
-const waiting = { camera_id: "side-yard", coverage: { state: "incomplete", reason: "analysis pending", gaps: [] } };
-assert.deepEqual(coverageChips({ episodes: [waiting] }, cameraName), []);
-assert.deepEqual(coverageChips({ labels: ["person"], episodes: [waiting] }, cameraName), [{ tone: "warn", text: "Side Yard analysis pending" }]);
-// An object incident expects analysis; a motion incident that saw a cat does too.
-assert.deepEqual(coverageChips({ kind: "object", episodes: [waiting] }, cameraName), [{ tone: "warn", text: "Side Yard analysis pending" }]);
-assert.deepEqual(coverageChips({ kind: "motion", labels: ["cat"], episodes: [waiting] }, cameraName), [{ tone: "warn", text: "Side Yard analysis pending" }]);
-assert.deepEqual(coverageChips({ kind: "motion", episodes: [waiting] }, cameraName), []);
-// Motion with recorded analysis queued is waiting on it like anything else.
-assert.deepEqual(coverageChips({ episodes: [{ camera_id: "side-yard", coverage: { state: "incomplete", reason: "recorded analysis queued", gaps: [] } }] }, cameraName),
-  [{ tone: "warn", text: "Side Yard analysis pending" }]);
-for (const ended of ["detection turned off before recorded analysis finished", "recorded analysis ended when detection turned off", "failed", "analysis_window_limit"]) {
-  assert.deepEqual(coverageChips({ episodes: [{ camera_id: "side-yard", coverage: { state: "incomplete", reason: ended, gaps: [] } }] }, cameraName), [], ended);
-}
-assert.deepEqual(coverageChips({ labels: ["person"], episodes: [{ camera_id: "side-yard", coverage: { state: "incomplete", gaps: [],
-  reason: "sampled detector frames; continuous coverage not established" } }] }, cameraName), []);
-
-// Chips from the analysis status: what each view is doing, and which can be started.
-assert.deepEqual(analysisChips({ episodes: [
-  { camera_id: "front-door", status: "complete" }, { camera_id: "side-yard", status: "deferred", can_start: false },
-  { camera_id: "front-driveway", status: "running" }, { camera_id: "side-yard", status: "deferred", can_start: true },
-] }, cameraName).map((chip) => [chip.text, chip.start]), [["Side Yard analysis pending", true], ["Front Driveway analysis running", false]],
-"views of one camera in one state share a chip, startable if any is");
-// Work that ran is reported, never offered again; a view nothing can start is left out.
-assert.deepEqual(analysisChips({ episodes: [{ camera_id: "side-yard", status: "unavailable", can_start: false }, { camera_id: "front-door", status: "partial", can_start: true },
-  { camera_id: "front-driveway", status: "unavailable", can_start: true }] }, cameraName).map((chip) => [chip.text, chip.start]),
-[["Front Door analysis incomplete", false], ["Front Driveway not analyzed", true]]);
-assert.deepEqual(analysisChips(null, cameraName), []);
 
 // Find similar needs the object's own detection; a box click also skips uncertain sightings.
 assert.equal(canFindSimilar(byLabel.person), true);

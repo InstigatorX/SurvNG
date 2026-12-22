@@ -7,7 +7,6 @@ from contextlib import closing
 
 import pytest
 
-from survng.app.appearance_index import AppearanceIndex
 from survng.app.ema_route_cache import EmaRouteCandidateCache
 from survng.app.events import EventStore
 from survng.app.face_capture.store import FaceCaptureStore
@@ -20,6 +19,7 @@ from survng.app.schema_migrations import (
     migrate_schema,
     preflight_schema,
 )
+from survng.app.semantic_search import SemanticIndex
 from survng.app.speech.store import SpeechStore
 from survng.app.telemetry_store import TelemetryStore
 from survng.app.volume_identity import VolumeIdentityStore
@@ -204,11 +204,11 @@ def test_invalid_history_stops_main_and_projection_writes_before_bootstrap(tmp_p
     with pytest.raises(SchemaMigrationError, match=reason):
         EventStore(tmp_path)
     with pytest.raises(SchemaMigrationError, match=reason):
-        AppearanceIndex(store.db_path)
+        SemanticIndex(store.db_path)
     with store._connect() as conn:
         tables = {r[0] for r in conn.execute("select name from sqlite_master where type='table'")}
         assert "face_people" in tables
-        assert "appearance_embeddings" not in tables
+        assert "semantic_embeddings" not in tables
 
 
 @pytest.mark.parametrize("factory, name", [(SpeechStore, "speech"), (TelemetryStore, "telemetry")])
@@ -347,13 +347,13 @@ def test_adopted_main_and_projections_require_physical_schema_before_writes(tmp_
         conn.execute("alter table object_crop_classes drop column hint_score")
         conn.execute(damage)
     with pytest.raises(SchemaMigrationError, match=missing):
-        AppearanceIndex(store.db_path)
+        SemanticIndex(store.db_path)
     with pytest.raises(SchemaMigrationError, match=missing):
         EventStore(tmp_path)
     with store._connect() as conn:
         tables = {row[0] for row in conn.execute("select name from sqlite_master where type='table'")}
         assert "face_people" in tables
-        assert "appearance_embeddings" not in tables
+        assert "semantic_embeddings" not in tables
         assert "hint_score" not in {r[1] for r in conn.execute("pragma table_info(object_crop_classes)")}
 
 
@@ -398,7 +398,7 @@ def test_only_applied_steps_are_required_and_only_owner_can_repair_hints(tmp_pat
         conn.execute("alter table object_crop_classes drop column hint_score")
         before = _history(conn)
     with pytest.raises(SchemaMigrationError, match="hint_score"):
-        AppearanceIndex(store.db_path)
+        SemanticIndex(store.db_path)
     with EventStore(tmp_path)._connect() as conn:
         assert _history(conn) == before
         assert preflight_schema(conn, "main") == len(MIGRATIONS["main"])
@@ -445,12 +445,9 @@ def test_system_review_upgrade_uses_recent_ranges_and_retries_atomically(tmp_pat
         conn.set_trace_callback(None)
         plans = [row[3] for sql in queries for row in conn.execute("explain query plan " + sql)]
         assert any("SEARCH" in p and "COVERING INDEX scene_review_decisions" in p for p in plans)
-        assert any("SEARCH" in p and "scene_review_reclaims" in p for p in plans)
 
 
 def test_upgrade_existing_quarantine_preserves_attempts_and_recovers_from_failed_ddl(tmp_path, monkeypatch):
-    from survng.app.semantic_search import SemanticIndex
-
     original = MIGRATIONS["main"]
     monkeypatch.setitem(MIGRATIONS, "main", original[:3])
     store = EventStore(tmp_path)
@@ -586,7 +583,7 @@ def test_recording_issues_wrong_shape_rejected_before_bootstrap(tmp_path, monkey
     with pytest.raises(SchemaMigrationError, match="recording_attachment_issues"):
         EventStore(tmp_path)
     with pytest.raises(SchemaMigrationError, match="recording_attachment_issues"):
-        AppearanceIndex(store.db_path)
+        SemanticIndex(store.db_path)
     with store._connect() as conn:
         assert _history(conn) == before
         assert conn.execute("select 1 from sqlite_master where name='face_people'").fetchone()

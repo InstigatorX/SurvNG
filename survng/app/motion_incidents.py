@@ -3,10 +3,8 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from dataclasses import dataclass, replace
 import copy
-from collections import deque
 import errno
 import hashlib
-import json
 import logging
 import math
 import queue
@@ -15,8 +13,6 @@ import threading
 import time
 import uuid
 from typing import Any, Callable, Protocol
-
-import numpy as np
 
 from .database_polling import database_polling_session
 from .durable_payload import durable_json_copy
@@ -94,14 +90,6 @@ class DetectionJobStore(Protocol):
     ) -> MotionDecisionOutcome: ...
 
 
-TrackingPrewarmer = Callable[[], object | None]
-ImageReader = Callable[[str], np.ndarray | None]
-TrackingEnabled = Callable[[], bool]
-TrackableObjects = Callable[[list[dict[str, Any]]], bool]
-TrackingStarter = Callable[
-    [int, datetime, list[dict[str, Any]], np.ndarray | None],
-    bool | None,
-]
 RefinementCallback = Callable[[MotionDecisionOutcome], None]
 RefinementCompletionHandler = Callable[[MotionDecisionOutcome, dict[str, Any]], None]
 REFINEMENT_MAX_QUEUE_AGE_SECONDS = DETECTION_JOB_MAXIMUM_AGE_SECONDS
@@ -115,7 +103,7 @@ SCENE_DISCOVERY_MAX_AGE_SECONDS = 60.0
 # before the remainder is closed out.
 DETECTION_DRAIN_MAX_SECONDS = 600.0
 REFINEMENT_WORKER_STAGES = (
-    "claim", "refine", "checkpoint", "handoff", "completion", "complete",
+    "claim", "refine", "checkpoint", "completion", "complete",
     "reschedule", "verification", "cover", "discovery", "best_cover",
 )
 
@@ -176,10 +164,7 @@ class _RefinementJob:
     require_motion_correlation: bool
     callback: RefinementCallback | None
     completion_context: dict[str, Any] | None
-    initial_outcome: MotionDecisionOutcome
     refined_outcome: MotionDecisionOutcome | None = None
-    handoff_completed: bool = False
-    handoff_disposition: str = "pending"
     # When recorded evidence is predicted to exist. Claim and freshness are
     # measured from here, not from admission, so segment closure is not
     # charged against the job's age.
@@ -218,14 +203,11 @@ class _RefinementJob:
             "require_eligible_object": self.require_eligible_object,
             "require_motion_correlation": self.require_motion_correlation,
             "completion_context": durable_json_copy(self.completion_context or {}),
-            "initial_outcome": _outcome_payload(self.initial_outcome),
             "refined_outcome": (
                 _outcome_payload(self.refined_outcome)
                 if self.refined_outcome is not None
                 else None
             ),
-            "handoff_completed": self.handoff_completed,
-            "handoff_disposition": self.handoff_disposition,
             **(
                 {"evidence_ready_epoch": self.evidence_ready_epoch}
                 if self.evidence_ready_epoch is not None
@@ -239,7 +221,6 @@ class _RefinementJob:
         payload: dict[str, Any],
         callback: RefinementCallback | None,
     ) -> "_RefinementJob":
-        initial = dict(payload.get("initial_outcome") or {})
         return cls(
             topic=str(payload.get("topic") or ""),
             message=str(payload.get("message") or ""),
@@ -253,14 +234,11 @@ class _RefinementJob:
             require_motion_correlation=bool(payload.get("require_motion_correlation")),
             callback=callback,
             completion_context=(dict(payload.get("completion_context") or {}) or None),
-            initial_outcome=_outcome_from_payload(initial),
             refined_outcome=(
                 _outcome_from_payload(dict(payload["refined_outcome"]))
                 if isinstance(payload.get("refined_outcome"), dict)
                 else None
             ),
-            handoff_completed=bool(payload.get("handoff_completed")),
-            handoff_disposition=str(payload.get("handoff_disposition") or "pending"),
             evidence_ready_epoch=(
                 float(payload["evidence_ready_epoch"])
                 if payload.get("evidence_ready_epoch") is not None
@@ -270,11 +248,9 @@ class _RefinementJob:
 
 
 class MotionIncidentService:
-    """Persists a qualified incident and hands durable results to tracking.
+    """Persists a qualified incident and owns its durable recorded refinement.
 
     Detection and persistence remain the decision processor's responsibility.
-    Tracking is a best-effort post-persistence consumer: its failure must never
-    cause the motion worker to replay detection and create a duplicate incident.
     """
 
     def __init__(
@@ -282,46 +258,17 @@ class MotionIncidentService:
         *,
         camera_id: str,
         decision_processor: MotionDecisionProcessor,
-        tracking_enabled: TrackingEnabled,
-        has_trackable_objects: TrackableObjects,
-        start_tracking: TrackingStarter,
-        prewarm_tracking: TrackingPrewarmer,
-        image_reader: ImageReader,
         refinement_store: DetectionJobStore,
-        scene_analysis_enabled: TrackingEnabled | None = None,
-        resume_scene_analysis: Callable[[], bool] | None = None,
         evidence_ready_at: Callable[[datetime, dict[str, Any]], float | None] | None = None,
-        scene_analysis_pending: Callable[[], bool] | None = None,
-        close_out_scene_analysis: Callable[[str], int] | None = None,
-        recorded_analysis_available: Callable[[], bool] | None = None,
         best_cover_pass: Callable[[Callable[[], bool]], bool] | None = None,
     ) -> None:
         self.best_cover_pass = best_cover_pass
-        self.recorded_analysis_available = recorded_analysis_available or (lambda: False)
-        self._recorded_review = False
         self.camera_id = camera_id
         self.decision_processor = decision_processor
         self.evidence_ready_at = evidence_ready_at
-        self.scene_analysis_pending = scene_analysis_pending
-        self.close_out_scene_analysis = close_out_scene_analysis
-        self.tracking_enabled = tracking_enabled
-        self.scene_analysis_enabled = scene_analysis_enabled or (lambda: False)
-        self.resume_scene_analysis = resume_scene_analysis
-        self.has_trackable_objects = has_trackable_objects
-        self.start_tracking = start_tracking
-        self.prewarm_tracking = prewarm_tracking
-        self.image_reader = image_reader
         self.refinement_store = refinement_store
         self._status_lock = threading.Lock()
-        self._prewarm_failures = 0
-        self._last_prewarm_failure: dict[str, Any] | None = None
-        self._handoff_failures = 0
-        self._last_handoff_failure: dict[str, Any] | None = None
-        self._handoff_lock = threading.Lock()
-        self._handed_off_event_ids: set[int] = set()
-        self._handoff_event_order: deque[int] = deque()
         self._refinement_queue: queue.Queue[bool] = queue.Queue(maxsize=1)
-        self._scene_analysis_wake = threading.Event()
         self._lease_owner = uuid.uuid4().hex
         self._security_work_pending = threading.Event()
         self._refinement_callbacks: dict[str, RefinementCallback] = {}
@@ -332,7 +279,6 @@ class MotionIncidentService:
         self._active_refinement: dict[str, Any] | None = None
         self._refinement_accepting = False
         self._drain_deadline: float | None = None
-        self._drain_cutoff: float | None = None
         self._last_drain: tuple[float, float] | None = None
         self._refinements_queued = 0
         self._refinements_completed = 0
@@ -365,18 +311,6 @@ class MotionIncidentService:
         lock_wait = lock_status() if callable(lock_status) else None
         with self._status_lock:
             return {
-                "prewarm_failures": self._prewarm_failures,
-                "last_prewarm_failure": (
-                    dict(self._last_prewarm_failure)
-                    if self._last_prewarm_failure is not None
-                    else None
-                ),
-                "handoff_failures": self._handoff_failures,
-                "last_handoff_failure": (
-                    dict(self._last_handoff_failure)
-                    if self._last_handoff_failure is not None
-                    else None
-                ),
                 "refinements_queued": self._refinements_queued,
                 "refinements_completed": self._refinements_completed,
                 "refinements_coalesced": self._refinements_coalesced,
@@ -441,7 +375,6 @@ class MotionIncidentService:
         with self._status_lock:
             if self._refinement_thread is not None and self._refinement_thread.is_alive():
                 return
-            self._recorded_review = False
             self._refinement_stop = stop_event
             self._refinement_accepting = not stop_event.is_set() and self._drain_deadline is None
             thread = threading.Thread(
@@ -458,28 +391,28 @@ class MotionIncidentService:
                     self._refinement_thread = None
                     self._refinement_stop = None
                     self._refinement_accepting = False
-                    self._drain_deadline = self._drain_cutoff = None
+                    self._drain_deadline = None
             raise
 
     def start_drain(self, cutoff_epoch: float, seconds: float = DETECTION_DRAIN_MAX_SECONDS) -> bool:
         """Finish durable work for footage recorded before detection turned off.
 
-        Nothing new is admitted. Recorded refinement, verification, cover and
-        scene analysis continue up to ``cutoff_epoch`` until they are done or
-        the bound expires; the remainder is then closed out.
+        Nothing new is admitted. Recorded refinement, verification and cover
+        work continue until they are done or the bound expires; the remainder
+        is then closed out. ``cutoff_epoch`` identifies the detection stop.
         """
         with self._status_lock:
             if self._refinement_thread is not None and self._refinement_thread.is_alive():
                 return False
             self._pending_scene_discovery = None
-            self._drain_cutoff = float(cutoff_epoch)
+            cutoff = float(cutoff_epoch)
             deadline = time.monotonic() + max(0.0, float(seconds))
             # Retrying the same OFF after a failed enable must not renew
             # the time budget when the recorded worker changes hands.
-            if self._last_drain is not None and self._last_drain[0] == self._drain_cutoff:
+            if self._last_drain is not None and self._last_drain[0] == cutoff:
                 deadline = min(deadline, self._last_drain[1])
             self._drain_deadline = deadline
-            self._last_drain = (self._drain_cutoff, deadline)
+            self._last_drain = (cutoff, deadline)
         LOGGER.info("finishing pending detection work for %s after detection turned off", self.camera_id)
         self.start(threading.Event())
         return True
@@ -487,111 +420,40 @@ class MotionIncidentService:
     def stop_drain(self, timeout: float) -> bool:
         """Yield to a fresh detection generation; durable work stays queued."""
         with self._status_lock:
-            draining = self._drain_deadline is not None or self._recorded_review
+            draining = self._drain_deadline is not None
         if not draining:
             return True
         self.request_stop()
         return self.wait_stopped(timeout)
 
-    def drain_cutoff(self) -> float | None:
-        """Recorded-time bound for work finished while detection is off."""
-        with self._status_lock:
-            alive = self._refinement_thread is not None and self._refinement_thread.is_alive()
-            return self._drain_cutoff if alive and self._drain_deadline is not None else None
-
-    def _refinement_worker_accepting(self) -> bool:
-        with self._status_lock:
-            stop = self._refinement_stop
-            return bool(
-                self._refinement_accepting
-                and stop is not None
-                and not stop.is_set()
-                and self._refinement_thread is not None
-                and self._refinement_thread.is_alive()
-            )
-
     def request_stop(self) -> None:
-        # Close admission before publishing the sentinel. A producer that
-        # arrives after this sees no accepting worker and hands tracking off
-        # from live evidence instead of waiting for a job that will not run.
+        # Close admission before publishing the sentinel.
         with self._status_lock:
             self._refinement_accepting = False
             self._security_work_pending.set()
             # A drain owns its stop event; the motion runtime does not set it.
-            if (self._drain_deadline is not None or self._recorded_review) and self._refinement_stop is not None:
+            if self._drain_deadline is not None and self._refinement_stop is not None:
                 self._refinement_stop.set()
         try:
             self._refinement_queue.put_nowait(True)
         except queue.Full:
             pass
 
-    def notify_scene_analysis_requested(self) -> bool:
-        """Advisory wake after durable demand commits; never starts work here."""
-        with self._status_lock:
-            stop = self._refinement_stop
-            if not (
-                (self._refinement_accepting or self._recorded_review or self._drain_deadline is not None)
-                and stop is not None
-                and not stop.is_set()
-                and self._refinement_thread is not None
-                and self._refinement_thread.is_alive()
-            ):
-                return False
-            self._scene_analysis_wake.set()
+    def _recovery_wait_seconds(self, drain_deadline: float | None) -> float:
+        timeout = REFINEMENT_RECOVERY_POLL_SECONDS
+        next_due = getattr(self.refinement_store, "next_camera_work_delay_seconds", None)
+        if callable(next_due):
             try:
-                self._refinement_queue.put_nowait(True)
-            except queue.Full:
-                pass
-        return True
-
-    def _store_delay_hint(self, method_name: str) -> float | None:
-        next_due = getattr(self.refinement_store, method_name, None)
-        if not callable(next_due):
-            return None
-        try:
-            delay = next_due(self.camera_id)
-            if delay is not None and math.isfinite(float(delay)):
-                return max(0.05, float(delay))
-        except Exception:
-            now = time.monotonic()
-            if now - self._last_recovery_hint_failure_log >= 60.0:
-                self._last_recovery_hint_failure_log = now
-                LOGGER.exception("durable-work deadline lookup failed for %s", self.camera_id)
-        return None
-
-    def _scene_recovery_delay_seconds(self, *, draining: bool) -> float:
-        timeout = REFINEMENT_RECOVERY_POLL_SECONDS
-        delay = self._store_delay_hint("next_scene_analysis_delay_seconds")
-        if delay is not None:
-            timeout = min(timeout, delay)
-        if draining:
-            # A drain may expose another recorded chunk without a durable wake.
-            timeout = min(timeout, 1.0)
-        return timeout
-
-    def _recovery_wait_seconds(
-        self,
-        drain_deadline: float | None,
-        scene_recovery_at: float | None = None,
-    ) -> float:
-        timeout = REFINEMENT_RECOVERY_POLL_SECONDS
-        delay = self._store_delay_hint("next_camera_work_delay_seconds")
-        if delay is not None:
-            timeout = min(timeout, delay)
-        if scene_recovery_at is not None:
-            timeout = min(
-                timeout,
-                max(0.05, scene_recovery_at - time.monotonic()),
-            )
+                delay = next_due(self.camera_id)
+                if delay is not None and math.isfinite(float(delay)):
+                    timeout = min(timeout, max(0.05, float(delay)))
+            except Exception:
+                now = time.monotonic()
+                if now - self._last_recovery_hint_failure_log >= 60.0:
+                    self._last_recovery_hint_failure_log = now
+                    LOGGER.exception("durable-work deadline lookup failed for %s", self.camera_id)
         if drain_deadline is not None:
-            # Detection-off drain is a bounded transitional state whose
-            # in-memory tracking session can finish without a durable write or
-            # wake signal. Preserve its prompt completion behavior.
-            timeout = min(
-                timeout,
-                0.5,
-                max(0.05, drain_deadline - time.monotonic()),
-            )
+            timeout = min(timeout, max(0.05, drain_deadline - time.monotonic()))
         return timeout
 
     def _set_refinement_stage(self, stage: str) -> None:
@@ -626,38 +488,12 @@ class MotionIncidentService:
             self._refinement_thread = None
             self._refinement_stop = None
             self._refinement_accepting = False
-            self._drain_deadline = self._drain_cutoff = None
+            self._drain_deadline = None
         self._clear_refinements()
         return True
 
     def running(self) -> bool:
         return bool(self._refinement_thread and self._refinement_thread.is_alive())
-
-    def _record_prewarm_failure(self, error: Exception) -> None:
-        error_text = redact_secret_text(error)[:500]
-        with self._status_lock:
-            self._prewarm_failures += 1
-            self._last_prewarm_failure = {
-                "timestamp": datetime.now(timezone.utc).isoformat(),
-                "error": error_text,
-                "error_type": type(error).__name__,
-            }
-
-    def _record_handoff_failure(
-        self,
-        event_id: int,
-        error_type: str,
-        error: object,
-    ) -> None:
-        error_text = redact_secret_text(error)[:500]
-        with self._status_lock:
-            self._handoff_failures += 1
-            self._last_handoff_failure = {
-                "event_id": event_id,
-                "timestamp": datetime.now(timezone.utc).isoformat(),
-                "error": error_text,
-                "error_type": error_type,
-            }
 
     def discard_queued_work(self, reason: str = "camera_disabled") -> int:
         """Drop unstarted inference that a drain could not finish in time."""
@@ -734,8 +570,6 @@ class MotionIncidentService:
                 LOGGER.exception("scene discovery failed for %s", self.camera_id)
             return True
         self._record_timing(outcome, kind="refine")
-        if outcome.event_id is not None:
-            self._handoff(outcome, event_at)
         with self._status_lock:
             self._scene_discovery_counts["completed"] += 1
         return True
@@ -769,11 +603,8 @@ class MotionIncidentService:
             # Bounded live probes buy coverage of an unresolved episode; a
             # miss must not add recorded work to the shared refinement queue.
             outcome = replace(outcome, refinement_pending=False)
-        refinement_admission = "not_needed"
         if outcome.refinement_pending:
-            # Mandatory delayed discovery is admitted before any optional
-            # capture prewarm or tracking handoff can consume time/resources.
-            refinement_admission = self._queue_refinement(
+            self._queue_refinement(
                 _RefinementJob(
                     topic=topic,
                     message=message,
@@ -788,91 +619,9 @@ class MotionIncidentService:
                     require_motion_correlation=require_motion_correlation,
                     callback=refinement_callback,
                     completion_context=refinement_completion_context,
-                    initial_outcome=outcome,
                 )
-            )
-        # Tracking is identification/cover enrichment, not admission. Wait for
-        # recorded confirmation whenever a refinement worker can actually run
-        # this job. If refinement cannot run now, preserve a live handoff so a
-        # confirmed object is not left without a session.
-        defer_tracking = (
-            outcome.refinement_pending
-            and refinement_admission in {"queued", "coalesced"}
-            and self._refinement_worker_accepting()
-        )
-        if not defer_tracking:
-            self._handoff(outcome, event_at)
-        try:
-            if self.tracking_enabled():
-                # Main-stream startup is optional enrichment. It must happen
-                # only after the protected initial inference and persistence
-                # path has completed.
-                self.prewarm_tracking()
-        except Exception as error:
-            self._record_prewarm_failure(error)
-            LOGGER.warning(
-                "tracking prewarm failed for %s: %s: %s",
-                self.camera_id,
-                type(error).__name__,
-                redact_secret_text(error)[:500],
             )
         return outcome
-
-    def _handoff(self, outcome: MotionDecisionOutcome, event_at: datetime) -> bool:
-        if outcome.event_id is None or (not outcome.object_detected and not self.scene_analysis_enabled()):
-            return False
-
-        with self._handoff_lock:
-            event_id = int(outcome.event_id)
-            if event_id in self._handed_off_event_ids:
-                return True
-            try:
-                detected_objects = list(outcome.detected_objects)
-                if not self.scene_analysis_enabled() and not self.has_trackable_objects(detected_objects):
-                    return False
-                initial_frame = None
-                if outcome.snapshot_path:
-                    initial_frame = self.image_reader(outcome.snapshot_path)
-                started = self.start_tracking(
-                    event_id,
-                    event_at,
-                    detected_objects,
-                    initial_frame,
-                )
-                if started is None:
-                    return False
-                if started:
-                    self._handed_off_event_ids.add(event_id)
-                    self._handoff_event_order.append(event_id)
-                    while len(self._handoff_event_order) > 256:
-                        expired = self._handoff_event_order.popleft()
-                        self._handed_off_event_ids.discard(expired)
-                    return True
-                self._record_handoff_failure(
-                    event_id,
-                    "TrackingDeclined",
-                    "tracking session declined the incident",
-                )
-                LOGGER.warning(
-                    "post-persistence tracking handoff was declined for %s event %d",
-                    self.camera_id,
-                    event_id,
-                )
-                return False
-            except Exception as error:
-                self._record_handoff_failure(
-                    event_id,
-                    type(error).__name__,
-                    error,
-                )
-                LOGGER.error(
-                    "post-persistence tracking handoff failed for %s event %d: %s: %s",
-                    self.camera_id,
-                    event_id,
-                    type(error).__name__,
-                    redact_secret_text(error)[:500],
-                )
-                return False
 
     def _queue_refinement(self, job: _RefinementJob) -> str:
         if self.evidence_ready_at is not None and job.evidence_ready_epoch is None:
@@ -950,19 +699,7 @@ class MotionIncidentService:
         finally:
             with self._status_lock:
                 self._refinement_accepting = False
-                self._drain_deadline = self._drain_cutoff = None
-
-    def _enter_recorded_review(self) -> bool:
-        """Keep the existing owner alive for explicit saved-evidence requests."""
-        if not self.recorded_analysis_available():
-            return False
-        with self._status_lock:
-            if self._refinement_stop is None or self._refinement_stop.is_set():
-                return False
-            self._drain_deadline = self._drain_cutoff = None
-            self._recorded_review = True
-            self._refinement_accepting = False
-        return True
+                self._drain_deadline = None
 
     def _drain_finished(self) -> bool:
         """End a drain once its work is done or its bound has passed."""
@@ -973,23 +710,13 @@ class MotionIncidentService:
         if time.monotonic() < deadline:
             if self.refinement_store.pending_detection_job_ids(self.camera_id):
                 return False
-            if self.scene_analysis_pending is not None and self.scene_analysis_pending():
-                return False
             LOGGER.info("finished pending detection work for %s", self.camera_id)
             return True
         detections = self.discard_queued_work("camera_disabled")
-        try:
-            scenes = self.close_out_scene_analysis("camera_disabled") if self.close_out_scene_analysis else 0
-        except RuntimeError:
-            LOGGER.exception(
-                "could not stop active recorded tracking for %s; durable scene jobs remain open",
-                self.camera_id,
-            )
-            return False
         LOGGER.warning(
-            "closed out %d detection and %d recorded tracking job(s) for %s; "
+            "closed out %d detection job(s) for %s; "
             "detection was off longer than the drain limit",
-            detections, scenes, self.camera_id,
+            detections, self.camera_id,
         )
         return True
 
@@ -1052,12 +779,10 @@ class MotionIncidentService:
             if admitted:
                 outcome = MotionDecisionOutcome(
                     event_id=admitted["id"],
-                    snapshot_path=str(self.refinement_store._snapshot_path_for_retention(admitted["snapshot_path"])) if admitted["snapshot_path"] else "",
+                    snapshot_path="",
                     object_detected=True,
-                    detected_objects=tuple(o for o in json.loads(admitted["objects_json"] or "[]") if o.get("label")),
                     scene_activity_decision_id=admitted["decision_id"],
                 )
-                event_at = datetime.fromisoformat(admitted["created_at"].replace("Z", "+00:00"))
             else:
                 with cancellable_evidence_work(
                     lambda: bool(self._refinement_stop and self._refinement_stop.is_set()),
@@ -1075,10 +800,7 @@ class MotionIncidentService:
             if decision["verdict"] in {"pending", "incomplete"}:
                 self.refinement_store.defer_scene_candidate(job["id"], reason=decision["reason"], **owner)
             else:
-                if outcome.event_id is not None and not self._handoff(outcome, event_at):
-                    self.refinement_store.defer_scene_candidate(job["id"], reason="tracking_handoff_pending", **owner)
-                else:
-                    self.refinement_store.finish_scene_candidate(job["id"], decision_id=decision_id, **owner)
+                self.refinement_store.finish_scene_candidate(job["id"], decision_id=decision_id, **owner)
             self._record_timing(outcome, kind="refine")
         except EvidenceWorkPreempted:
             self.refinement_store.defer_scene_candidate(job["id"], reason="verification_preempted", **owner)
@@ -1179,54 +901,18 @@ class MotionIncidentService:
     def _run_refinements_until_error(self) -> None:
         last_prune = 0.0
         last_stale_expiry = 0.0
-        next_scene_recovery = 0.0
-        last_scene_recovery_log = float("-inf")
         while True:
             stop = self._refinement_stop
             if stop is None or stop.is_set():
                 return
             with self._status_lock:
                 drain_deadline = self._drain_deadline
-                scene_wake = self._scene_analysis_wake.is_set()
-                if scene_wake:
-                    # Notification uses this lock too: a signal published after
-                    # the clear remains visible to the following iteration.
-                    self._scene_analysis_wake.clear()
             draining = drain_deadline is not None
             if drain_deadline is not None and time.monotonic() >= drain_deadline:
-                if self._drain_finished() and self._enter_recorded_review():
-                    continue
+                self._drain_finished()
                 return
             prune = getattr(self.refinement_store, "prune_detection_jobs", None)
             now = time.monotonic()
-            if self.resume_scene_analysis is not None and (
-                scene_wake or now >= next_scene_recovery
-            ):
-                try:
-                    self.resume_scene_analysis()
-                except Exception as error:
-                    with self._status_lock:
-                        self._refinement_failures += 1
-                        self._last_refinement_failure = {
-                            "timestamp": datetime.now(timezone.utc).isoformat(),
-                            "stage": "scene_analysis_recovery",
-                            "error": redact_secret_text(error)[:500],
-                            "error_type": type(error).__name__,
-                        }
-                    if now - last_scene_recovery_log >= 60:
-                        last_scene_recovery_log = now
-                        LOGGER.exception("scene analysis recovery failed for %s", self.camera_id)
-                next_scene_recovery = time.monotonic() + self._scene_recovery_delay_seconds(
-                    draining=draining,
-                )
-            if self._recorded_review:
-                # No discovery, detection, cover acquisition or refinement is
-                # admitted here. Tracking claims only explicit recorded demand.
-                try:
-                    self._refinement_queue.get(timeout=max(0.05, next_scene_recovery - time.monotonic()))
-                except queue.Empty:
-                    pass
-                continue
             if callable(prune) and now - last_prune >= 60.0:
                 last_prune = now
                 try:
@@ -1302,16 +988,9 @@ class MotionIncidentService:
                     self._record_worker_stage("best_cover", started)
                     continue
                 if draining and self._drain_finished():
-                    if self._enter_recorded_review():
-                        continue
                     return
                 try:
-                    self._refinement_queue.get(
-                        timeout=self._recovery_wait_seconds(
-                            drain_deadline,
-                            next_scene_recovery if self.resume_scene_analysis is not None else None,
-                        )
-                    )
+                    self._refinement_queue.get(timeout=self._recovery_wait_seconds(drain_deadline))
                 except queue.Empty:
                     pass
                 continue
@@ -1354,14 +1033,6 @@ class MotionIncidentService:
                         durable_job.refined_outcome
                         if durable_job.refined_outcome is not None
                         else local_progress.refined_outcome
-                    ),
-                    handoff_completed=(
-                        durable_job.handoff_completed
-                        or local_progress.handoff_completed
-                    ),
-                    handoff_disposition=(
-                        durable_job.handoff_disposition if durable_job.handoff_completed
-                        else local_progress.handoff_disposition
                     ),
                 )
             refinement_qualification = dict(job.qualification)
@@ -1419,7 +1090,6 @@ class MotionIncidentService:
                         failure["error"],
                         lease_owner=self._lease_owner,
                     )
-                    self._handoff(job.initial_outcome, job.event_at)
                     LOGGER.exception(
                         "motion refinement failed for %s (%s): %s: %s",
                         self.camera_id,
@@ -1498,22 +1168,6 @@ class MotionIncidentService:
                         self._refinement_progress[job_id] = job
                 if (
                     durable_job.refined_outcome is None
-                    and not self._checkpoint_refinement_progress(job_id, job)
-                ):
-                    continue
-                if not job.handoff_completed:
-                    handoff_started = time.monotonic()
-                    started = self._handoff(outcome, job.event_at)
-                    self._record_worker_stage("handoff", handoff_started)
-                    disposition = (
-                        "started" if started else
-                        "not_applicable" if not outcome.object_detected else "declined"
-                    )
-                    job = replace(job, handoff_completed=True, handoff_disposition=disposition)
-                    with self._status_lock:
-                        self._refinement_progress[job_id] = job
-                if (
-                    not durable_job.handoff_completed
                     and not self._checkpoint_refinement_progress(job_id, job)
                 ):
                     continue

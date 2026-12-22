@@ -58,9 +58,6 @@ class CameraTelemetryBucket:
     object_checks_admitted: int = 0
     object_checks_completed: int = 0
     object_check_failures: int = 0
-    tracking_requested: int = 0
-    tracking_delayed: int = 0
-    tracking_skipped: int = 0
 
 
 SYSTEM_COLUMNS = tuple(
@@ -73,6 +70,9 @@ CAMERA_COLUMNS = tuple(
     for field in CameraTelemetryBucket.__dataclass_fields__
     if field not in {"sampled_at", "camera_id", "resolution_minutes"}
 )
+# Nothing writes or reads these counters any more. The released v2.1 baseline
+# requires the columns, so new files still have them, at their default of 0.
+RETIRED_CAMERA_COLUMNS = ("tracking_requested", "tracking_delayed", "tracking_skipped")
 
 
 class TelemetryStore:
@@ -102,7 +102,7 @@ class TelemetryStore:
         )
         camera_fields = ",\n".join(
             f"{name} {'integer' if name not in {'expected', 'available', 'live_fps', 'main_fps'} else 'real'} not null default 0"
-            for name in CAMERA_COLUMNS
+            for name in (*CAMERA_COLUMNS, *RETIRED_CAMERA_COLUMNS)
         )
         with schema_bootstrap(self.path), self._lock, self._connect() as conn:
             preflight_schema(conn, "telemetry")
@@ -264,6 +264,7 @@ class TelemetryStore:
                 "camera_id",
                 "resolution_minutes",
                 *CAMERA_COLUMNS,
+                *RETIRED_CAMERA_COLUMNS,
             },
         }
         definitions = {
@@ -610,9 +611,6 @@ class TelemetryStore:
                     "object_checks_admitted": sum(int(row.get("object_checks_admitted") or 0) for row in selected),
                     "object_checks_completed": sum(int(row.get("object_checks_completed") or 0) for row in selected),
                     "object_check_failures": sum(int(row.get("object_check_failures") or 0) for row in selected),
-                    "tracking_requested": sum(int(row.get("tracking_requested") or 0) for row in selected),
-                    "tracking_delayed": sum(int(row.get("tracking_delayed") or 0) for row in selected),
-                    "tracking_skipped": sum(int(row.get("tracking_skipped") or 0) for row in selected),
                     "cpu_load_percent": system.get("cpu_load_percent"),
                     "memory_used_percent": system.get("memory_used_percent"),
                     "inference_ms": system.get("inference_ms"),

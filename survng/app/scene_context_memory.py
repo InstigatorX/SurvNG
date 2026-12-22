@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Iterable, Iterator, Mapping, Protocol, Sequence
 
-from .object_motion import MINIMUM_TRACKING_MATCH_IOU
+from .object_motion import SAME_SUBJECT_MIN_IOU
 from .stationary_policy import SCENE_MEMORY_MIN_KNOWN_SECONDS_HIGH
 
 
@@ -48,8 +48,8 @@ Occluder = tuple[str, Box]
 OCCLUSION_SUBJECT_LABELS = INTERCHANGEABLE_SUBJECT_LABELS
 # At least half of the remembered box must still be in view. For a box held
 # inside the reference, IoU is exactly the visible fraction of its area, and
-# 0.5 is the tracker's own test that two boxes are one object.
-OCCLUSION_MIN_VISIBLE_IOU = MINIMUM_TRACKING_MATCH_IOU
+# 0.5 is the usual test that two boxes are one object.
+OCCLUSION_MIN_VISIBLE_IOU = SAME_SUBJECT_MIN_IOU
 # The observed box must lie within the reference and share three of its
 # edges within the footprint bound of round 3 for the reference box (see
 # occlusion_edge_tolerance); exactly one side is drawn in by more than that.
@@ -167,8 +167,8 @@ def recover_sighting_epochs(
     key that is not a timestamp stays without a time. Recovered times are
     held in the working set and written with the subject's next change.
 
-    Two approximations remain. A key names its event's start, which the
-    tracking session may have recorded a sighting some seconds after. And a
+    Two approximations remain. A key names its event's start, which may
+    precede the sighting itself by some seconds. And a
     row whose last sighting time an older merge moved backwards dates a later
     key at that time, so an event between the two counts it, as it did when
     it dated every untimed sighting there.

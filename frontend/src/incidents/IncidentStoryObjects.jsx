@@ -1,4 +1,4 @@
-import React, { useEffect, useId, useRef, useState } from "react";
+import React, { useEffect, useId, useState } from "react";
 import { appUrl, fetch } from "../shared/api.js";
 import { apiErrorDetail } from "../shared/apiErrors.mjs";
 import { formatTimeOnly } from "../shared/format.js";
@@ -6,12 +6,11 @@ import { recordingPreviewUrl } from "../shared/mediaUrls.js";
 import { IncidentObjectIcon } from "../shared/evidence.jsx";
 import { sceneEstablishmentText, sceneObjectDetection } from "../incidentScene.mjs";
 import {
-  analysisChips, canFindSimilar, coverageChips, cropBackgroundStyle, epochOf, objectBestObservation, objectName, objectPath,
+  canFindSimilar, cropBackgroundStyle, epochOf, objectBestObservation, objectName, objectPath,
   objectSummary, observationSnapshotUrl,
 } from "../incidentStory.mjs";
 import { SlidingPanel } from "./IncidentSections.jsx";
 import { VisualSimilarIncidents } from "./IncidentCard.jsx";
-import { IncidentAnalysisStatus } from "./IncidentAnalysisStatus.jsx";
 
 function ObjectThumb({ object }) {
   const observation = objectBestObservation(object);
@@ -55,7 +54,7 @@ export function ObjectCards({ objects, selectedId, cameraName, timeZone, identit
       const selected = String(object.id) === String(selectedId);
       const dimmed = selectedId != null && !selected;
       const detailId = `${listId}-${object.id}`;
-      // Prefer a name bound to this track, then any unambiguous incident name.
+      // Prefer a name bound to this object, then any unambiguous incident name.
       const bound = objectNames?.[object.id];
       const cardIdentities = bound?.length ? bound.map((name) => ({ name })) : bound ? (identities || []) : identities;
       return <div className="story-sighting" key={object.id}>
@@ -73,52 +72,9 @@ export function ObjectCards({ objects, selectedId, cameraName, timeZone, identit
   </div>;
 }
 
-export function ObservedObjectsPanel({ children, incident, detections, cameraName, hidden = false, onAnalysisDetail = null }) {
+export function ObservedObjectsPanel({ children, incident, detections, hidden = false }) {
   const establishment = sceneEstablishmentText(incident?.establishment);
   const reviewable = establishment && establishment.status !== "established";
-  // The analysis status says what each view is doing; the stored coverage is
-  // the fallback until it answers, or where it is not offered.
-  const [analysis, setAnalysis] = useState(null);
-  const [starting, setStarting] = useState(false);
-  const [startNote, setStartNote] = useState("");
-  const analysisControl = useRef(null);
-  const chipsRef = useRef(null);
-  const coverage = analysis?.episodes ? analysisChips(analysis, cameraName) : coverageChips(incident, cameraName);
-  const startable = coverage.filter((chip) => chip.start).length;
-  const startingRef = useRef(false);
-  // The note only stands while something is still waiting to be started.
-  const showStartNote = startNote && analysis?.episodes?.some((episode) => episode.can_start);
-  // One request covers every view of this incident that can be started.
-  const restoreFocusRef = useRef(false);
-  async function startAnalysis() {
-    if (startingRef.current) return;
-    startingRef.current = true;
-    // Disabling the pressed button drops keyboard focus to the page; remember to give it back.
-    restoreFocusRef.current = Boolean(chipsRef.current?.contains(document.activeElement));
-    setStarting(true);
-    setStartNote("");
-    try {
-      const answer = await analysisControl.current?.startUnanalyzed();
-      if (answer?.episodes?.some((episode) => episode.can_start)) setStartNote("Some views could not be started just now. Try again shortly.");
-    } finally {
-      startingRef.current = false;
-      setStarting(false);
-    }
-  }
-  // Once the row has been drawn again: back to a button that is still there,
-  // or to the row. The answer reaches the chips a moment after the request
-  // ends and can remove the button just focused, so this holds for a short
-  // while. Only if focus was in the row when pressed and has gone nowhere
-  // since, and without scrolling the page.
-  const restoreUntilRef = useRef(0);
-  useEffect(() => {
-    if (starting) return;
-    if (restoreFocusRef.current) { restoreFocusRef.current = false; restoreUntilRef.current = Date.now() + 1500; }
-    if (Date.now() > restoreUntilRef.current) return;
-    const row = chipsRef.current;
-    if (!row || (document.activeElement !== document.body && !row.contains(document.activeElement))) { restoreUntilRef.current = 0; return; }
-    (row.querySelector("button.story-chip.action:not(:disabled)") || row).focus({ preventScroll: true });
-  }, [starting, startable]);
   const hasGaps = incident?.coverage?.gaps?.length || incident?.episodes?.some((episode) => episode.coverage?.gaps?.length);
   return <div className="story-context" hidden={hidden}>
     <section className="story-context-section" aria-label="Observed objects">
@@ -134,18 +90,8 @@ export function ObservedObjectsPanel({ children, incident, detections, cameraNam
     </section>
     {children}
     {reviewable ? <h3>{establishment.title}</h3> : null}
-    {hasGaps || coverage.length ? <div className="story-chips" ref={chipsRef} tabIndex={-1} role="group" aria-label="Recording analysis">
-      {coverage.map((chip) => chip.start
-        ? <button key={chip.text} type="button" className={`story-chip action ${chip.tone}`} disabled={starting} onClick={() => void startAnalysis()}
-          title={startable > 1 ? "Analyze every view of this incident that has not been analyzed" : "Analyze this view's recording"}
-          aria-label={`${chip.text}. ${startable > 1 ? "Analyze all" : "Analyze"}`}>{chip.text}{starting ? <span className="story-chip-action">Starting…</span> : null}</button>
-        : <span key={chip.text} className={`story-chip ${chip.tone}`}>{chip.text}</span>)}
-      {hasGaps && !coverage.length ? <span className="story-chip warn">Recording analysis has gaps</span> : null}
-    </div> : null}
-    {showStartNote ? <p role="status" className="story-muted small">{startNote}</p> : null}
+    {hasGaps ? <div className="story-chips"><span className="story-chip warn">Recording analysis has gaps</span></div> : null}
     {reviewable ? <a className="story-link" href={appUrl("/observations")}>Review observations</a> : null}
-    {/* Opening an incident starts nothing: the chip above is the way to ask for analysis. */}
-    <IncidentAnalysisStatus hideComplete errorsOnly autoStart={false} startButton={false} key={incident.incident_id || incident.id} incidentId={incident.incident_id || incident.id} onState={setAnalysis} controlRef={analysisControl} onDetail={onAnalysisDetail} />
   </div>;
 }
 
@@ -178,7 +124,7 @@ export function PathPanel({ object, cameraName, timeZone, activeCameraId, canCor
       </li>)}
     </ol> : null}
     {similar ? <VisualSimilarIncidents active anchorEventId={Number(object.source_event_id)} objectIndex={object.object_index} objectLabel={object.label}
-      trackId={objectBestObservation(object)?.track_id ?? null} anchorAt={object.first_seen_at || objectBestObservation(object)?.captured_at || null}
+      anchorAt={object.first_seen_at || objectBestObservation(object)?.captured_at || null}
       cameraNameById={{ get: cameraName }} timeZone={timeZone}
       onSelect={(row) => onOpenEvent?.(row?.id ?? row?.event_id)} onClear={() => setSimilar(false)} /> : null}
   </section>;

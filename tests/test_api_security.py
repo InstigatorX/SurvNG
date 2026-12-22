@@ -357,7 +357,7 @@ class SameOriginMiddlewareTest(unittest.IsolatedAsyncioTestCase):
                 messages = []
                 with patch.object(main.config, "web_auth", auth):
                     await middleware({"type": "http", "scheme": "http", "method": "POST",
-                                      "path": "/api/incidents/example/analysis", "headers": headers},
+                                      "path": "/api/incidents/example/ai-review", "headers": headers},
                                      self._receive, self._collector(messages))
                 self.assertEqual(messages[0]["status"], expected)
 

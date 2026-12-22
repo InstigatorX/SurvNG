@@ -446,8 +446,6 @@ def test_operational_history_combines_camera_and_system_metrics(tmp_path) -> Non
                 ema_credible_episodes=2,
                 object_checks_admitted=1,
                 object_checks_completed=1,
-                tracking_requested=2,
-                tracking_delayed=1,
             )
         ],
     )
@@ -461,8 +459,6 @@ def test_operational_history_combines_camera_and_system_metrics(tmp_path) -> Non
     assert row["ema_credible_episodes"] == 2
     assert row["detector_requests"] == 4
     assert row["detector_failures"] == 1
-    assert row["tracking_requested"] == 2
-    assert row["tracking_delayed"] == 1
     assert store.sample_times(hours=2, now=sampled_at) == [sampled_at.isoformat()]
 
 

@@ -95,7 +95,11 @@ class RouteDetectionWatch:
             return camera_id in self._inbound_targets
 
     def reconfigure(self, routes: Iterable[CameraTransitionRoute]) -> None:
+        routes = tuple(routes)
         with self._lock:
+            if tuple(route for route in routes if route.enabled) == self._routes:
+                # Another detector setting changed: open watches stay valid.
+                return
             self._set_routes(routes)
             self._watches.clear()
             self._observed_events.clear()

@@ -84,6 +84,23 @@ create table if not exists semantic_media_failures (
     primary key(event_id,model_fingerprint,preprocessing_fingerprint)
 )
 """
+# No build queues recorded scene analysis any more. Main v3, already released,
+# indexes this table and every later check requires it, so new installs still
+# create it, with every column earlier v3 builds need to open the database.
+RETIRED_SCENE_ANALYSIS_TABLE = """
+create table if not exists scene_analysis_jobs (
+    episode_id text primary key references scene_episodes(id) on delete cascade,
+    event_id integer not null references events(id) on delete cascade,
+    camera_id text not null, event_epoch real not null,
+    start_epoch real not null, end_epoch real not null, cursor_epoch real,
+    state text not null default 'queued', lease_owner text not null default '',
+    lease_expires real not null default 0, retry_at real not null default 0,
+    attempts integer not null default 0, last_error text not null default '',
+    analyzed_epoch real, coverage_gaps_json text not null default '[]', end_limit_epoch real,
+    admission text not null default 'automatic', requested_until real not null default 0,
+    request_end_epoch real
+)
+"""
 MEDIA_FAILURE_REVISION = Migration(
     "scope media retries to the failed evidence revision",
     required=(("semantic_media_failures", "event_id model_fingerprint preprocessing_fingerprint "

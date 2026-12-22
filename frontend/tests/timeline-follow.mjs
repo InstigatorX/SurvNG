@@ -1,11 +1,11 @@
 // Zoom, pan and Follow on the full Timeline page (RecordingsPage), in
-// Chromium: zooming and dragging the picture by hand, Follow framing the
-// objects of an incident's stored tracks and moving with them, choosing one
-// object, a manual gesture taking the view over, and Follow using the
-// detector where no tracks are stored (only while playing, at a bounded
-// rate, sharing the AI overlay's requests, and giving up when it fails).
+// Chromium: zooming and dragging the picture by hand, Follow framing what
+// the detector finds in the playing picture and moving with it, choosing one
+// object, a manual gesture taking the view over, and the detector asked only
+// while playing, at a bounded rate, sharing the AI overlay's requests, and
+// given up on when it fails.
 // The page is tests/fixtures/timeline-interactions.jsx against mocked APIs;
-// the incident, its tracks and the detector are answered here.
+// the detector is answered here.
 //   node tests/timeline-follow.mjs
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -23,29 +23,13 @@ const date = "2026-09-09";
 const dayStart = Date.parse(`${date}T00:00:00Z`) / 1000;
 const noon = dayStart + 12 * 3600;
 const cameras = ["gate", "yard"].map((id) => ({ id, name: id[0].toUpperCase() + id.slice(1), enabled: true, recording: true, sub_recording: true, online: true }));
-// An incident at the gate: a person walks across a 1280 x 720 tracking frame
-// while a car stays parked. The Timeline's own copy of it holds no tracks.
-const INCIDENT = { start: noon + 30, end: noon + 50 };
-const personAt = (epoch) => {
-  const x = 100 + (epoch - INCIDENT.start) * 50;
-  return [x, 300, x + 60, 480];
-};
-const sampleTimes = Array.from({ length: 41 }, (_, index) => INCIDENT.start + index * 0.5);
-const incidentSummary = {
-  id: 900, camera_id: "gate", start_epoch: INCIDENT.start, last_epoch: INCIDENT.end,
-  created_at: new Date(INCIDENT.start * 1000).toISOString(), has_objects: true, labels: ["person"], snapshot_path: "available",
-};
-const incidentDetail = {
-  ...incidentSummary,
-  object_tracking: {
-    state: "complete", frame_width: 1280, frame_height: 720, sample_fps: 2,
-    tracks: [
-      { track_id: 1, label: "person", box: { x1: 1100, y1: 300, x2: 1160, y2: 480 }, box_history: sampleTimes.map((time) => [time, ...personAt(time)]) },
-      { track_id: 2, label: "car", box: { x1: 900, y1: 60, x2: 1180, y2: 220 }, box_history: sampleTimes.map((time) => [time, 900, 60, 1180, 220]) },
-    ],
-  },
-};
-const requests = { detail: 0, detector: [] };
+// Where the detector finds the person in the nth frame it is sent (960 x 540).
+// Hurrying, they move by more than their own width, as at Follow's few answers
+// a second; strolling, they stay in the middle of the picture for longer.
+const hurrying = (count) => 80 + (count % 9) * 90;
+const strolling = (count) => Math.min(700, 240 + count * 30);
+let personX = hurrying;
+const requests = { detector: [] };
 let detectorFails = false;
 let detectorRefuses = false;
 let server;
@@ -90,22 +74,19 @@ try {
       }
       if (path === "/api/events/stream") { res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" }); res.write(": fixture\n\n"); req.on("close", () => res.end()); return; }
       if (path === "/api/cameras") { json(res, cameras); return; }
-      if (path === "/api/config") { json(res, { cameras, detector: { tracking: { camera_transition_routes: [] } } }); return; }
+      if (path === "/api/config") { json(res, { cameras, detector: {} }); return; }
       if (path === "/api/semantic-search/status") { json(res, { enabled: false, ready: false }); return; }
       if (path === "/api/exports") { json(res, { exports: [] }); return; }
       if (path === "/api/system/status") { json(res, {}); return; }
-      if (path === "/api/incidents/by-event/900") { requests.detail += 1; json(res, incidentDetail); return; }
       if (path === "/api/detector/frame" && req.method === "POST") {
-        // The detector sees a person further right in each frame it is sent
-        // (by more than their own width, as at Follow's few answers a
-        // second), and a car that does not move.
+        // A person further right in each frame, and a car that does not move.
         req.resume();
         req.on("end", () => {
           const count = requests.detector.length;
           requests.detector.push({ at: Date.now(), confidence: url.searchParams.get("confidence") });
           if (detectorRefuses) { res.writeHead(403); res.end("{}"); return; }
           if (detectorFails) { res.writeHead(503); res.end("{}"); return; }
-          const x = 80 + (count % 9) * 90;
+          const x = personX(count);
           json(res, { width: 960, height: 540, elapsed_ms: 4, detect_ms: 4, objects: [
             { label: "person", confidence: 0.91, box: { x1: x, y1: 250, x2: x + 50, y2: 400 } },
             { label: "car", confidence: 0.88, box: { x1: 60, y1: 40, x2: 300, y2: 170 } },
@@ -116,10 +97,10 @@ try {
       if (/^\/api\/events\/\d+\//.test(path)) { serveFile(req, res, join(media, "preview.jpg")); return; }
       const recording = /^\/api\/cameras\/([^/]+)\/recordings\/(.+)$/.exec(path);
       if (recording) {
-        const [, camera, kind] = recording;
+        const [, , kind] = recording;
         const start = Number(url.searchParams.get("start_epoch"));
         const end = Number(url.searchParams.get("end_epoch"));
-        if (kind === "day") { json(res, { available_sources: ["main", "live"], availability: [{ start_epoch: start + 6 * 3600, end_epoch: start + 22 * 3600 }], incidents: camera === "gate" ? [incidentSummary] : [] }); return; }
+        if (kind === "day") { json(res, { available_sources: ["main", "live"], availability: [{ start_epoch: start + 6 * 3600, end_epoch: start + 22 * 3600 }], incidents: [] }); return; }
         if (kind === "window") { json(res, { start_epoch: start, end_epoch: end, recordings: rows(start, end) }); return; }
         if (kind === "updates") { json(res, { availability: [], incidents: [] }); return; }
         if (kind === "day.m3u8") {
@@ -261,7 +242,7 @@ async function run() {
     await page.mouse.wheel(0, -400);
     await page.hud.locator(".timeline-hud-reset-view").click();
     assert.equal((await page.view()).zoomed, false, "and so does the control");
-    assert.equal(requests.detail + requests.detector.length, 0, "zooming by hand asks nothing of the server");
+    assert.equal(requests.detector.length, 0, "zooming by hand asks nothing of the server");
     // Another camera starts with the whole picture. (The pointer is still
     // where the control was, over the HUD; move it back onto the picture.)
     await page.mouse.move(cursor.x, cursor.y);
@@ -273,32 +254,36 @@ async function run() {
     await page.close();
   }
 
-  // Follow, where the incident's tracks are stored: the view frames the
-  // person and moves with them; the car that never moved is left out.
+  // Follow while the recording plays: the view frames the person and moves
+  // with them; the car that never moved is left out. A pause holds the view.
   {
+    personX = strolling;
     const page = await open(noon + 34);
-    const at = (await page.read()).playhead;
     assert.equal(await page.follow.getAttribute("aria-pressed"), "false");
     const shade = () => page.follow.evaluate((button) => getComputedStyle(button).backgroundColor);
     const off = await shade();
     await page.follow.click();
-    await page.waitForFunction(() => document.querySelector(".timeline-hud-follow")?.dataset.followStatus === "tracks");
     assert.equal(await page.follow.getAttribute("aria-pressed"), "true");
     assert.equal(await shade(), "rgb(31, 95, 191)", "Follow is filled while it is on");
     assert.notEqual(off, "rgb(31, 95, 191)", "and not while it is off");
-    assert.equal(requests.detail, 1, "the incident's tracks are asked for once");
-    let view = await page.settled();
-    const person = personAt(at);
-    const personX = (person[0] + person[2]) / 2 / 1280;
+    // The view on the person where the detector last saw them, once paused.
+    const heldOnPerson = async () => {
+      await page.hud.getByRole("button", { name: "Pause", exact: true }).click();
+      await page.waitForFunction(() => window.timelineFixture.snapshot().paused);
+      await settle(page, 700);
+      const held = await page.settled();
+      const at = { x: (strolling(requests.detector.length - 1) + 25) / 960, y: 325 / 540 };
+      assert.ok(held.zoomed && held.scale > 1.8, `Follow zooms in on the person (${held.scale})`);
+      assert.ok(Math.abs(held.cx - at.x) < 0.06 && Math.abs(held.cy - at.y) < 0.06, `the person is at the centre (${held.cx}, ${held.cy}; person ${at.x}, ${at.y})`);
+      return { held, at };
+    };
+    await page.hud.getByRole("button", { name: "Play", exact: true }).click();
+    await page.waitForFunction(() => document.querySelector(".recording-hero-media").dataset.viewZoomed === "true", null, { timeout: 10000 });
+    let { held: view, at: person } = await heldOnPerson();
     if (process.env.FOLLOW_SCREENSHOTS) await page.hud.screenshot({ path: join(process.env.FOLLOW_SCREENSHOTS, "follow-on.png") });
-    assert.ok(view.zoomed && view.scale > 1.8, `Follow zooms in on the person (${view.scale})`);
-    assert.ok(Math.abs(view.cx - personX) < 0.06, `the person is at the centre (${view.cx}, person ${personX})`);
-    assert.ok(Math.abs(view.cy - 390 / 720) < 0.06, `the person is at the centre (${view.cy})`);
-    // Paused, the detector is not asked: the tracks say what is here.
-    assert.equal(requests.detector.length, 0);
 
     // A sideways scroll over the picture is not a zoom: Follow stays on.
-    const over = await page.pointOf(personX, 390 / 720);
+    const over = await page.pointOf(person.x, person.y);
     await page.mouse.move(over.x, over.y);
     await page.mouse.wheel(60, 0);
     await settle(page, 200);
@@ -307,30 +292,25 @@ async function run() {
     await page.setViewportSize({ width: 1100, height: 760 });
     await settle(page, 400);
     const resized = await page.settled();
-    assert.ok(Math.abs(resized.cx - personX) < 0.06 && Math.abs(resized.cy - 390 / 720) < 0.06, `a resize keeps the person centred (${resized.cx}, ${resized.cy})`);
+    assert.ok(Math.abs(resized.cx - person.x) < 0.06 && Math.abs(resized.cy - person.y) < 0.06, `a resize keeps the person centred (${resized.cx}, ${resized.cy})`);
     await page.setViewportSize({ width: 1440, height: 1000 });
     await settle(page, 400);
     view = await page.settled();
 
     // A click on the person follows them alone; a click on nothing, everyone.
-    const onPerson = await page.pointOf(personX, 390 / 720);
+    const onPerson = await page.pointOf(person.x, person.y);
     await page.mouse.click(onPerson.x, onPerson.y);
     await page.waitForFunction(() => document.querySelector(".timeline-hud-follow").textContent.includes("person"));
     const empty = await page.pointOf(view.cx, view.cy + 0.45 / view.scale);
     await page.mouse.click(empty.x, empty.y);
     await page.waitForFunction(() => document.querySelector(".timeline-hud-follow").textContent.trim() === "Follow");
 
-    // Playing, the view moves right with the person.
+    // Playing on, the view moves right with the person.
+    const asked = requests.detector.length;
     await page.hud.getByRole("button", { name: "Play", exact: true }).click();
-    await page.waitForFunction((from) => window.timelineFixture.snapshot().playhead > from + 3, at, { timeout: 15000 });
-    const later = await page.view();
-    const now = (await page.read()).playhead;
-    const laterX = (personAt(now)[0] + personAt(now)[2]) / 2 / 1280;
+    for (let tries = 0; tries < 100 && requests.detector.length < asked + 5; tries += 1) await settle(page, 100);
+    const { held: later } = await heldOnPerson();
     assert.ok(later.cx > view.cx + 0.08, `the view moved with the person (${view.cx} to ${later.cx})`);
-    assert.ok(Math.abs(later.cx - laterX) < 0.1, `and still holds them (${later.cx}, person ${laterX})`);
-    assert.equal(requests.detector.length, 0, "the detector is not asked while stored tracks cover the footage");
-    assert.equal(requests.detail, 1, "the tracks are not asked for again as playback goes on");
-    await page.hud.getByRole("button", { name: "Pause", exact: true }).click();
 
     // A gesture takes the view over: Follow goes off and the view stays.
     const centre = await page.pointOf(later.cx, later.cy);
@@ -343,17 +323,17 @@ async function run() {
     assert.ok(view.zoomed && view.scale > later.scale, "the view the person made is kept");
     // Follow again, then off by its control: the whole picture.
     await page.follow.click();
-    await page.waitForFunction(() => document.querySelector(".timeline-hud-follow")?.dataset.followStatus === "tracks");
     await page.settled();
     await page.follow.click();
     await page.waitForFunction(() => document.querySelector(".recording-hero-media").dataset.viewZoomed !== "true");
     assert.equal(await page.status(), "off");
+    personX = hurrying;
     assert.deepEqual(page.errors, []);
     await page.close();
   }
 
-  // Follow, where nothing is stored: the detector is asked, only while the
-  // recording plays and no faster than Follow allows.
+  // The detector is asked only while the recording plays, and no faster than
+  // Follow allows.
   {
     requests.detector.length = 0;
     const page = await open(noon + 200);
@@ -453,8 +433,7 @@ async function run() {
     await page.close();
   }
 
-  // An account that may not use the detector is refused once, and told so;
-  // it still follows stored tracks.
+  // An account that may not use the detector is refused once, and told so.
   {
     requests.detector.length = 0;
     detectorRefuses = true;
@@ -465,11 +444,6 @@ async function run() {
     await settle(page, 1500);
     assert.equal(requests.detector.length, 1, "a refused account does not ask again");
     assert.ok((await page.follow.getAttribute("title")).includes("administrator"));
-    // Taken to the incident, it follows the stored tracks there.
-    await page.hud.getByRole("button", { name: "Previous event", exact: true }).click();
-    await page.waitForFunction(() => document.querySelector(".timeline-hud-follow")?.dataset.followStatus === "tracks", null, { timeout: 15000 });
-    await page.waitForFunction(() => document.querySelector(".recording-hero-media").dataset.viewZoomed === "true", null, { timeout: 8000 });
-    assert.equal(requests.detector.length, 1, "still without asking the detector");
     detectorRefuses = false;
     assert.deepEqual(page.errors, []);
     await page.close();

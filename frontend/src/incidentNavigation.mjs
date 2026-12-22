@@ -49,16 +49,7 @@ export function incidentDetectionFrameSize(event) {
     width: Number(detected.detection_frame_width),
     height: Number(detected.detection_frame_height),
   };
-  return incidentTrackingFrameSize(event, false);
-}
-
-export function incidentTrackingFrameSize(event, fallbackToDetection = true) {
-  const trackedWidth = Number(event?.object_tracking?.frame_width);
-  const trackedHeight = Number(event?.object_tracking?.frame_height);
-  if (trackedWidth > 0 && trackedHeight > 0) {
-    return { width: trackedWidth, height: trackedHeight };
-  }
-  return fallbackToDetection ? incidentDetectionFrameSize(event) : null;
+  return null;
 }
 
 function incidentStartEpoch(incident) {
@@ -200,20 +191,6 @@ export function eventCoverTime(event, fallback = "") {
   return event?.snapshot_captured_at || event?.created_at || fallback;
 }
 
-function largestTrackFrame(tracking) {
-  let best = null;
-  for (const track of Array.isArray(tracking?.tracks) ? tracking.tracks : []) {
-    for (const sample of Array.isArray(track?.box_history) ? track.box_history : []) {
-      const [capturedAt, x1, y1, x2, y2] = sample.map(Number);
-      const area = Math.max(0, x2 - x1) * Math.max(0, y2 - y1);
-      if (Number.isFinite(capturedAt) && capturedAt > 0 && (!best || area > best.area)) {
-        best = { epoch: capturedAt, area, label: track.label || "object" };
-      }
-    }
-  }
-  return best;
-}
-
 function positiveEpoch(value) {
   const numeric = Number(value);
   return Number.isFinite(numeric) && numeric > 0 ? numeric : 0;
@@ -233,7 +210,7 @@ export function incidentGalleryFrames(incident) {
       snapshot_captured_at: image.captured_at, frame_captured_at_epoch: image.captured_epoch,
       captured_at_epoch: image.captured_epoch,
       snapshot_path: "available", snapshot_url: image.snapshot_url, snapshot_evidence_id: image.id,
-      evidence_image_id: image.id, objects, labels, scene_objects: undefined, object_tracking: null };
+      evidence_image_id: image.id, objects, labels, scene_objects: undefined };
     return [{ key: image.id, event, epoch: image.captured_epoch,
       label: labels.length ? `Evidence: ${labels.join(", ")}` : "Additional evidence", kind: "retained" }];
   });
@@ -302,7 +279,6 @@ export function incidentEvidenceFrames(event) {
   const selectedEpoch = event?.snapshot_captured_at
     ? eventCoverEpoch(event)
     : (Number.isFinite(selectedOffset) ? epoch + selectedOffset : epoch);
-  const tracking = largestTrackFrame(event?.object_tracking);
   return [
     { key: "trigger", label: "Trigger", epoch, kind: "recording" },
     {
@@ -315,7 +291,6 @@ export function incidentEvidenceFrames(event) {
       confidence: Number(primary?.temporal_peak_confidence || primary?.confidence || 0),
     },
     { key: "selected", label: "Selected", epoch: selectedEpoch, kind: "snapshot" },
-    ...(tracking ? [{ key: "tracking", label: `Best ${tracking.label} track`, epoch: tracking.epoch, kind: "recording" }] : []),
   ];
 }
 

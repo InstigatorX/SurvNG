@@ -1,0 +1,240 @@
+"""Long incidents, per-event alert decisions and notification snapshots."""
+import json
+import random
+from datetime import datetime, timezone
+from unittest.mock import Mock
+
+from survng.app.event_store import EventStore
+from survng.app.event_store.scenes import MAX_SCENE_EPISODE_SECONDS
+from survng.app.main_database import forget_startup_recovery
+from tests.scene_activity_helpers import add_recorded_looks
+
+
+def person():
+    return {"label": "person", "confidence": .75, "incident_eligible": False,
+            "box": {"x1": 10, "y1": 10, "x2": 30, "y2": 70},
+            "detection_frame_width": 100, "detection_frame_height": 100}
+
+
+def create_event(store, epoch):
+    return store.add_event(camera_id="gate", kind="motion",
+                           created_at=datetime.fromtimestamp(epoch, timezone.utc).isoformat(),
+                           objects_json=json.dumps([person()]))
+
+
+def test_historical_decisions_backfill_once_per_event(tmp_path):
+    store = EventStore(tmp_path)
+    event = create_event(store, 1000)
+    eligible = {"alert_eligible": True, "alert_reasons": [], "zones": []}
+    looks = [{**person(), **eligible, "captured_at_epoch": 1001 + i / 2} for i in range(4)]
+    add_recorded_looks(store, event["id"], looks)
+    observation_ids = ("select id from scene_observations where event_id=? "
+                       "and json_type(payload_json,'$.alert_eligible') is not null")
+    with store._connect() as conn:
+        observations = conn.execute(observation_ids, (event["id"],)).fetchall()
+        assert len(observations) == 4
+        conn.execute("delete from scene_observation_decisions where observation_id in "
+                     "(select id from scene_observations where event_id=?)", (event["id"],))
+        conn.execute("delete from scene_event_decision_backfill where event_id=?", (event["id"],))
+
+    add_recorded_looks(store, event["id"], looks)
+    decisions = ("select count(distinct observation_id) from scene_observation_decisions where source='explicit' "
+                 "and observation_id in (select id from scene_observations where event_id=?)")
+    with store._connect() as conn:
+        assert conn.execute(decisions, (event["id"],)).fetchone()[0] == len(observations)
+
+    store._scene_record_decision = Mock(wraps=store._scene_record_decision)
+    add_recorded_looks(store, event["id"], [{**person(), **eligible, "captured_at_epoch":1010}])
+    recorded = {call.args[1] for call in store._scene_record_decision.call_args_list}
+    assert not recorded & {row[0] for row in observations}
+    with store._connect() as conn:
+        assert conn.execute(decisions, (event["id"],)).fetchone()[0] == len(observations) + 1
+
+
+def test_notification_snapshot_matches_lifecycle_payloads_without_history(tmp_path):
+    store = EventStore(tmp_path)
+    event = create_event(store, 1000)
+    add_recorded_looks(store, event["id"], [{**person(), "captured_at_epoch": 1001 + i} for i in range(6)])
+    full = store.list_scene_incidents()
+    assert max(len(subject["observations"]) for subject in full[0]["scene_objects"]) > 1
+    pending = {item["incident_id"]: item["payload"] for item in store.scene_pending_notifications()}
+    snapshot = store.list_scene_incident_notifications()
+    assert [item["id"] for item in snapshot] == [item["id"] for item in full]
+    assert all(len(subject["observations"]) == 1 for subject in snapshot[0]["scene_objects"])
+    assert snapshot[0] == pending[snapshot[0]["id"]]
+
+
+def test_long_activity_continues_the_incident_in_a_bounded_episode(tmp_path):
+    store = EventStore(tmp_path)
+    events = [create_event(store, 1000 + offset) for offset in range(0, int(MAX_SCENE_EPISODE_SECONDS) + 120, 40)]
+    with store._connect() as conn:
+        rows = conn.execute("select m.event_id,p.id,p.incident_id,p.start_epoch,p.boundary_locked from scene_event_membership m "
+                            "join scene_episodes p on p.id=m.episode_id order by m.event_id").fetchall()
+    episodes = list(dict.fromkeys(row["id"] for row in rows))
+    assert len(rows) == len(events)
+    assert len(episodes) == 2
+    assert len({row["incident_id"] for row in rows}) == 1
+    first = [row for row in rows if row["id"] == episodes[0]]
+    assert max(row["event_id"] for row in first) < min(row["event_id"] for row in rows if row["id"] == episodes[1])
+    assert all(row["boundary_locked"] == 1 for row in first)
+    assert {row["boundary_locked"] for row in rows if row["id"] == episodes[1]} == {0}
+    with store._connect() as conn:
+        second_start = conn.execute("select start_epoch from scene_episodes where id=?", (episodes[1],)).fetchone()[0]
+    assert second_start - 1000 >= MAX_SCENE_EPISODE_SECONDS
+
+
+def _reference_alerts(conn, event_id):
+    def canonical(value):
+        return json.dumps(value, sort_keys=True, separators=(",", ":"))
+    policy = conn.execute("select o.id,o.object_id,d.source,d.payload_json "
+                          "from scene_observation_decisions d join scene_observations o on o.id=d.observation_id "
+                          "where o.event_id=? order by o.captured_epoch,coalesce(o.object_index,2147483647),o.id,d.rowid",
+                          (event_id,)).fetchall()
+    explicit = {o["object_id"] for o in policy if o["source"] == "explicit"}
+    decisions = {}
+    for o in policy:
+        if o["source"] != "explicit" and o["object_id"] in explicit:
+            continue
+        decision = {**json.loads(o["payload_json"]), "object_id": o["object_id"], "observation_id": o["id"]}
+        decisions[(decision["object_id"], decision["eligible"], canonical(decision["reasons"]),
+                   canonical(decision["zones"]))] = decision
+    return list(decisions.values())
+
+
+def test_alert_decisions_keep_first_position_and_latest_observation(tmp_path):
+    store = EventStore(tmp_path)
+    event = create_event(store, 1000)
+    add_recorded_looks(store, event["id"], [{**person(), "alert_eligible": True, "alert_reasons": [], "zones": [],
+                               "captured_at_epoch":1001+i} for i in range(3)] + [
+                              {**person(), "label": "car", "box": {"x1": 60, "y1": 60, "x2": 95, "y2": 95},
+                               "alert_eligible": True, "alert_reasons": [], "zones": [],
+                               "captured_at_epoch":1001.5}])
+    with store._connect() as conn:
+        rows = conn.execute("select id,object_id from scene_observations where event_id=? "
+                            "order by captured_epoch", (event["id"],)).fetchall()
+        assert len({row["object_id"] for row in rows}) >= 2
+        for index, row in enumerate(rows):
+            conn.execute("insert into scene_observation_decisions values(?,?,?,?)", (
+                f"legacy-{index}", row["id"], "legacy",
+                json.dumps({"eligible": index % 2 == 0, "label": "person", "reasons": ["legacy"], "zones": []},
+                           sort_keys=True, separators=(",", ":"))))
+            conn.execute("insert into scene_observation_decisions values(?,?,?,?)", (
+                f"relabel-{index}", row["id"], "explicit",
+                json.dumps({"eligible": index < 2, "label": f"label-{index}", "reasons": ["zone"], "zones": ["a"]},
+                           sort_keys=True, separators=(",", ":"))))
+        conn.commit()
+        conn.execute("begin immediate")
+        store._scene_refresh_alerts(conn, event["id"])
+        stored = json.loads(conn.execute("select payload_json from scene_alert_decisions where event_id=?",
+                                         (event["id"],)).fetchone()[0])
+        reference = _reference_alerts(conn, event["id"])
+        conn.rollback()
+    assert stored["objects"] == reference
+    assert stored["eligible"] is any(item["eligible"] for item in reference)
+
+
+def test_incremental_alert_decisions_match_a_full_recompute(tmp_path):
+    store = EventStore(tmp_path)
+    rng = random.Random(7)
+    events = [create_event(store, 1000), create_event(store, 5000)]
+    counter = iter(range(1, 10**6))
+    with store._connect() as conn:
+        scope = {}
+        for event in events:
+            episode = conn.execute("select episode_id from scene_event_membership where event_id=?",
+                                   (event["id"],)).fetchone()[0]
+            objects = [f"object-{event['id']}-{n}" for n in range(3)]
+            conn.executemany("insert into scene_objects(id,episode_id) values(?,?)", [(o, episode) for o in objects])
+            scope[event["id"]] = (episode, objects)
+        conn.commit()
+        incremental = 0
+        for _step in range(400):
+            event_id = rng.choice(list(scope))
+            episode, objects = scope[event_id]
+            observations = [r[0] for r in conn.execute("select id from scene_observations where event_id=? "
+                                                       "and id like 'obs-%'", (event_id,))]
+            decisions = [r[0] for r in conn.execute(
+                "select d.id from scene_observation_decisions d join scene_observations o on o.id=d.observation_id "
+                "where o.event_id=? and d.id like 'decision-%'", (event_id,))]
+            operation = rng.choices(["observe", "decide", "move", "retime", "undecide", "unobserve"],
+                                    weights=[3, 8, 1, 1, 1, 1])[0]
+            if operation == "observe" or not observations:
+                conn.execute("insert into scene_observations(id,event_id,episode_id,object_id,camera_id,captured_epoch,"
+                             "track_key,object_index,payload_json,snapshot_path,recording_path) values(?,?,?,?,?,?,?,?,?,?,?)",
+                             (f"obs-{next(counter)}", event_id, episode, rng.choice(objects), "gate",
+                              rng.choice([1001.0, 1002.0, 1003.0]), "track", rng.choice([None, 0, 1]), "{}", "", ""))
+            elif operation == "decide":
+                payload = {"label": rng.choice(["person", "car"]), "eligible": rng.random() < .5,
+                           "reasons": rng.choice([[], ["zone"]]), "zones": rng.choice([[], ["a"]])}
+                # Repeated decisions on one observation exercise rowid tie-breaks.
+                observation = rng.choice(observations[:3] if rng.random() < .7 else observations)
+                conn.execute("insert into scene_observation_decisions values(?,?,?,?)", (
+                    f"decision-{next(counter)}", observation, rng.choice(["explicit", "legacy"]),
+                    json.dumps(payload, sort_keys=True, separators=(",", ":"))))
+            elif operation == "move":
+                conn.execute("update scene_observations set object_id=? where id=?", (rng.choice(objects), rng.choice(observations)))
+            elif operation == "retime":
+                conn.execute("update scene_observations set captured_epoch=? where id=?",
+                             (rng.choice([1001.0, 1002.0, 1003.0]), rng.choice(observations)))
+            elif operation == "undecide" and decisions:
+                conn.execute("delete from scene_observation_decisions where id=?", (rng.choice(decisions),))
+            elif operation == "unobserve":
+                conn.execute("delete from scene_observations where id=?", (rng.choice(observations),))
+            for refreshed in scope:
+                incremental += conn.execute("select count(*) from scene_alert_state where event_id=?", (refreshed,)).fetchone()[0]
+                store._scene_refresh_alerts(conn, refreshed)
+                stored = json.loads(conn.execute("select payload_json from scene_alert_decisions where event_id=?",
+                                                 (refreshed,)).fetchone()[0])
+                assert stored["objects"] == _reference_alerts(conn, refreshed)
+            conn.commit()
+        assert incremental > 400
+
+
+def test_looked_at_footage_reads_as_sampled_unless_an_older_version_stored_gaps(tmp_path):
+    store = EventStore(tmp_path)
+    event = create_event(store, 1000)
+    add_recorded_looks(store, event["id"], [{**person(), "captured_at_epoch": 1001}])
+
+    def coverage():
+        return store.list_scene_incidents()[0]["coverage"]
+
+    assert coverage()["state"] == "sampled"
+    assert coverage()["gaps"] == []
+
+    gap = {"start_epoch": 1002, "end_epoch": 1004, "reason": "recording missing"}
+    with store._connect() as conn:
+        conn.execute("update scene_episodes set coverage_json=json_set(coverage_json,'$.gaps',json(?))",
+                     (json.dumps([gap]),))
+    add_recorded_looks(store, event["id"], [{**person(), "captured_at_epoch": 1006}])
+    assert coverage()["state"] == "incomplete"
+    assert coverage()["gaps"] == [gap]
+
+
+def test_database_used_by_the_object_tracker_opens_and_keeps_its_incidents(tmp_path):
+    store = EventStore(tmp_path)
+    event = create_event(store, 1000)
+    add_recorded_looks(store, event["id"], [{**person(), "captured_at_epoch": 1001}])
+    before = store.list_scene_incidents()[0]
+    with store._connect() as conn:
+        conn.execute("create table appearance_embeddings(event_id integer, embedding blob)")
+        conn.execute("create table appearance_backfill_jobs(event_id integer primary key, state text)")
+        conn.execute("insert into appearance_embeddings values(?,x'00')", (event["id"],))
+        episode = conn.execute("select * from scene_episodes").fetchone()
+        conn.execute("insert into scene_analysis_jobs(episode_id,event_id,camera_id,event_epoch,start_epoch,end_epoch) "
+                     "values(?,?,'gate',1000,1000,1010)", (episode["id"], event["id"]))
+        stored = json.loads(conn.execute("select objects_json from events").fetchone()[0])
+        stored.append({"status": "object_tracking", "object_tracking": {
+            "state": "complete", "tracks": [{"track_id": 1, "label": "person"}]}})
+        conn.execute("update events set objects_json=?", (json.dumps(stored),))
+
+    forget_startup_recovery()
+    reopened = EventStore(tmp_path)
+    with reopened._connect() as conn:
+        tables = {row[0] for row in conn.execute("select name from sqlite_master where type='table'")}
+    assert not tables & {"appearance_embeddings", "appearance_backfill_jobs"}
+    after = reopened.list_scene_incidents()[0]
+    assert after["id"] == before["id"]
+    assert [item["id"] for item in after["scene_objects"]] == [item["id"] for item in before["scene_objects"]]
+    assert reopened.next_camera_work_delay_seconds("gate") is None
+    add_recorded_looks(reopened, event["id"], [{**person(), "captured_at_epoch": 1003}])
+    assert reopened.list_scene_incidents()[0]["id"] == before["id"]

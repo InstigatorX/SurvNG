@@ -357,7 +357,6 @@ class IncidentVisualReviewerTest(unittest.TestCase):
             summary="The person label agrees with the image.",
             observations=["One person is visible."],
             detector_assessment="consistent",
-            tracking_assessment="consistent",
             changes=[],
         )
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -641,7 +640,6 @@ class AssistantApiTest(unittest.TestCase):
             summary="A person is visible but was not labeled.",
             observations=["One person is visible."],
             detector_assessment="missed",
-            tracking_assessment="unavailable",
             changes=[AuditAiChange(
                 scope="camera",
                 setting="sensitivity",
@@ -902,35 +900,6 @@ class AssistantApiTest(unittest.TestCase):
         self.assertEqual(trace.call_args.args[0].name, "trace_across_cameras")
         self.assertEqual(trace.call_args.args[1].context.incident_event_id, 42)
 
-    def test_trace_candidate_cap_preserves_strong_appearance_matches(self) -> None:
-        from survng.app.cross_camera_trace import prioritize_trace_candidates
-
-        candidates = [
-            {
-                "representative_event_id": event_id,
-                "events": [{"id": event_id}],
-                "distance": event_id,
-            }
-            for event_id in range(1, 602)
-        ]
-        appearance = [{
-            "event_id": 601,
-            "similarity": 0.94,
-            "visually_similar": True,
-        }]
-
-        selected = prioritize_trace_candidates(
-            candidates,
-            appearance,
-            {601},
-            lambda item: item["distance"],
-            limit=500,
-        )
-
-        self.assertEqual(len(selected), 500)
-        self.assertEqual(selected[0]["representative_event_id"], 601)
-        self.assertIn(1, {item["representative_event_id"] for item in selected})
-
     def test_cross_camera_trace_returns_ranked_timeline_and_incident_images(self) -> None:
         from survng.app import main
 
@@ -998,66 +967,6 @@ class AssistantApiTest(unittest.TestCase):
         self.assertEqual(timeline["matches"][0]["match_strength"], "confirmed_identity")
         self.assertEqual(evidence[1].client_payload()["image_url"], "/api/events/42/thumbnail.jpg?width=960&quality=82")
         self.assertEqual(evidence[2].client_payload()["image_url"], "/api/events/43/thumbnail.jpg?width=960&quality=82")
-
-    def test_cross_camera_trace_uses_durable_vehicle_appearance_across_labels(self) -> None:
-        from survng.app import main
-
-        def incident(event_id: int, camera_id: str, started: str, label: str) -> dict:
-            return {
-                "id": f"incident-{camera_id}-{event_id}",
-                "representative_event_id": event_id,
-                "camera_id": camera_id,
-                "start_at": started,
-                "end_at": started,
-                "duration_seconds": 1,
-                "event_count": 1,
-                "trigger_source": "camera",
-                "labels": [label],
-                "zones": [],
-                "motion_observations": [],
-                "faces": [],
-                "events": [{"id": event_id, "kind": "motion", "objects": []}],
-            }
-
-        anchor = incident(42, "gate", "2026-08-01T12:00:00+00:00", "car")
-        match = incident(43, "upper-garage", "2026-08-01T12:04:00+00:00", "truck")
-        manager = SimpleNamespace(
-            events=SimpleNamespace(list_scene_incidents=lambda **_kwargs: [match]),
-            appearance_index=SimpleNamespace(matches=lambda *_args, **_kwargs: [{
-                "event_id": 43,
-                "camera_id": "upper-garage",
-                "created_at": "2026-08-01T12:04:00+00:00",
-                "model_kind": "vehicle",
-                "similarity": 0.91,
-                "threshold": 0.8,
-                "visually_similar": True,
-            }]),
-        )
-        request = AssistantChatRequest.model_validate({
-            "message": "Is this the same vehicle?",
-            "context": {"incident_event_id": 42},
-        })
-        with (
-            patch.object(main.INCIDENT_QUERIES, "resolve_event", return_value=anchor),
-            patch.object(manager.events, "list_scene_incidents", return_value=[match]),
-            patch.object(main.INCIDENT_QUERIES, "hydrate", return_value=[match]),
-            patch.object(main.INCIDENT_QUERIES, "with_faces", return_value=[match]),
-        ):
-            evidence = main._intelligence_route_bundle.service._assistant_trace_across_cameras(
-                AssistantToolCall(
-                    name="trace_across_cameras",
-                    event_id=42,
-                    start_at="2026-08-01T11:45:00+00:00",
-                    end_at="2026-08-01T12:15:00+00:00",
-                ),
-                request,
-                manager,
-            )
-
-        timeline = evidence[0].client_payload()["details"]["timeline"]
-        self.assertEqual(timeline["matches"][0]["match_strength"], "appearance_similarity")
-        self.assertEqual(timeline["matches"][0]["appearance_similarity"], 0.91)
-        self.assertIn("appearance-similar", evidence[0].summary)
 
     def test_configuration_evidence_includes_model_roles_without_provider_secrets(self) -> None:
         from survng.app import main

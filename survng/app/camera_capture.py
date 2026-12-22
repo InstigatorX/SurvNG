@@ -1016,8 +1016,6 @@ class CameraCaptureService:
         source_url: Callable[[str], str],
         backend: CaptureBackend,
         frame_observer: Callable[[CapturedFrame], None] | None = None,
-        source_started_observer: Callable[[str], None] | None = None,
-        source_stopped_observer: Callable[[str], None] | None = None,
         wall_clock: Callable[[], float] = time.time,
         monotonic_clock: Callable[[], float] = time.monotonic,
         stale_seconds: float = FRAME_STALE_SECONDS,
@@ -1032,8 +1030,6 @@ class CameraCaptureService:
         self.camera_id = camera_id
         self._source_url = source_url
         self.backend = backend
-        self._source_started_observer = source_started_observer
-        self._source_stopped_observer = source_stopped_observer
         self._wall_clock = wall_clock
         self._monotonic_clock = monotonic_clock
         self.stale_seconds = stale_seconds
@@ -1169,10 +1165,9 @@ class CameraCaptureService:
             ):
                 return SourceStartResult(True, False)
             stop_event = threading.Event()
-            start_gate = threading.Event()
             thread = threading.Thread(
-                target=self._run_source_when_released,
-                args=(source, stop_event, start_gate),
+                target=self._run_source,
+                args=(source, stop_event),
                 name=f"camera-{self.camera_id}-{source}",
                 daemon=False,
             )
@@ -1187,10 +1182,6 @@ class CameraCaptureService:
                     self._source_stops.pop(source, None)
                 self._all_threads.pop(thread, None)
                 raise
-        try:
-            self._notify_source(self._source_started_observer, source, "started")
-        finally:
-            start_gate.set()
         return SourceStartResult(True, True)
 
     def request_frame(self, source: str) -> CapturedFrame | None:
@@ -1598,15 +1589,6 @@ class CameraCaptureService:
             if session is not None:
                 session.close()
 
-    def _run_source_when_released(
-        self,
-        source: str,
-        stop_event: threading.Event,
-        start_gate: threading.Event,
-    ) -> None:
-        start_gate.wait()
-        self._run_source(source, stop_event)
-
     def _cancelled(self, stop_event: threading.Event) -> bool:
         return self._stop.is_set() or stop_event.is_set()
 
@@ -1721,22 +1703,18 @@ class CameraCaptureService:
 
     def _source_finished(self, source: str, stop_event: threading.Event) -> None:
         current = threading.current_thread()
-        owns_source = False
         with self._lock:
             self._all_threads.pop(current, None)
             if (
                 self._threads.get(source) is current
                 and self._source_stops.get(source) is stop_event
             ):
-                owns_source = True
                 self._threads.pop(source, None)
                 self._source_stops.pop(source, None)
                 self._last_access.pop(source, None)
                 if source != "live":
                     self._frames.pop(source, None)
                     self._errors.pop(source, None)
-        if owns_source:
-            self._notify_source(self._source_stopped_observer, source, "stopped")
 
     def _set_error(self, source: str, message: str) -> None:
         message = redact_secret_text(message)
@@ -1749,21 +1727,3 @@ class CameraCaptureService:
         with self._lock:
             self._stats[source][key] = int(self._stats[source][key]) + 1
             return int(self._stats[source][key])
-
-    def _notify_source(
-        self,
-        observer: Callable[[str], None] | None,
-        source: str,
-        action: str,
-    ) -> None:
-        if observer is None:
-            return
-        try:
-            observer(source)
-        except Exception:
-            LOGGER.exception(
-                "capture source %s observer failed for %s/%s",
-                action,
-                self.camera_id,
-                source,
-            )

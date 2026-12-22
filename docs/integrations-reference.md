@@ -96,7 +96,7 @@ Topics below use the default prefix `survng`. Payloads are JSON.
 | `survng/camera/{id}/state` | yes | Camera running (`ON`/`OFF`) |
 | `survng/camera/{id}/recording/state`, `.../detection/state` | yes | Recording and detection switches |
 | `survng/camera/{id}/activity` | yes | Current camera activity |
-| `survng/camera/{id}/motion`, `.../object`, `.../incident`, `.../object_tracking` | no | Live motion, detected objects, new incidents, tracking results |
+| `survng/camera/{id}/motion`, `.../object`, `.../incident` | no | Live motion, detected objects, new incidents |
 | `survng/camera/{id}/speech` | no | Speech activity, when speech detection is on |
 | `survng/zone/{id}/{zone}/object`, `.../class/{class}` | no | Objects in a zone, and per class, for zones that allow notifications |
 | `survng/events/incidents` | no | Incident lifecycle payload, the same as the native stream, when allowed by the filters above |

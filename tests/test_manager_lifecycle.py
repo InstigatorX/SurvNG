@@ -71,11 +71,7 @@ def manager_with_mocks() -> AppManager:
     manager.detector = Mock()
     manager.inference = Mock()
     manager.inference.detector = manager.detector
-    manager.inference.person_reidentifier = Mock()
     manager.inference.semantic_search = Mock()
-    manager.inference.appearance_backfill = Mock()
-    manager.inference.tracking_limiter = Mock()
-    manager.inference.tracking_factory = Mock()
     manager.inference.status.return_value = {}
     manager._motion_analysis_limiter = Mock()
     manager.evidence_projection = Mock()
@@ -215,13 +211,13 @@ class ManagerLifecycleTest(unittest.TestCase):
                     stream_url="rtsp://back-left/main",
                 ),
             ],
-            detector={"tracking": {"camera_transition_routes": [{
+            detector={"camera_transition_routes": [{
                 "from_camera": "gate",
                 "to_camera": "back-left",
                 "max_seconds": 30,
-            }]}},
+            }]},
         )
-        routes = manager.config.detector.tracking.camera_transition_routes
+        routes = manager.config.detector.camera_transition_routes
         manager.detection_watch = RouteDetectionWatch(routes)
         manager._restored_detection_watches = []
         manager.events = Mock()
@@ -252,14 +248,14 @@ class ManagerLifecycleTest(unittest.TestCase):
                     stream_url="rtsp://back-left/main",
                 ),
             ],
-            detector={"tracking": {"camera_transition_routes": [{
+            detector={"camera_transition_routes": [{
                 "from_camera": "gate",
                 "to_camera": "back-left",
                 "max_seconds": 30,
-            }]}},
+            }]},
         )
         manager.detection_watch = RouteDetectionWatch(
-            manager.config.detector.tracking.camera_transition_routes
+            manager.config.detector.camera_transition_routes
         )
         manager._restored_detection_watches = []
         manager.events = Mock()
@@ -290,14 +286,14 @@ class ManagerLifecycleTest(unittest.TestCase):
                     stream_url="rtsp://back-left/main",
                 ),
             ],
-            detector={"tracking": {"camera_transition_routes": [{
+            detector={"camera_transition_routes": [{
                 "from_camera": "gate",
                 "to_camera": "back-left",
                 "max_seconds": 30,
-            }]}},
+            }]},
         )
         manager.detection_watch = RouteDetectionWatch(
-            manager.config.detector.tracking.camera_transition_routes
+            manager.config.detector.camera_transition_routes
         )
         manager._restored_detection_watches = []
         manager.events = Mock()
@@ -337,7 +333,7 @@ class ManagerLifecycleTest(unittest.TestCase):
                     stream_url="rtsp://upper/main",
                 ),
             ],
-            detector={"tracking": {"camera_transition_routes": [
+            detector={"camera_transition_routes": [
                 {
                     "from_camera": "gate",
                     "to_camera": "lower-garage",
@@ -353,10 +349,10 @@ class ManagerLifecycleTest(unittest.TestCase):
                     "to_camera": "upper-garage",
                     "bidirectional": True,
                 },
-            ]}},
+            ]},
         )
         manager.detection_watch = RouteDetectionWatch(
-            manager.config.detector.tracking.camera_transition_routes
+            manager.config.detector.camera_transition_routes
         )
         manager._restored_detection_watches = []
         manager.events = Mock()
@@ -463,22 +459,6 @@ class ManagerLifecycleTest(unittest.TestCase):
         manager.events.get.return_value = None
         manager.publish_event("object", {"camera_id": "gate", "event_id": 41, "objects": [], "incident_objects": []})
         manager._refresh_incident_notification.assert_called_once_with("gate", 41, allow_new=False)
-
-    def test_demand_tracking_updates_browser_and_cover_index_but_not_live_alerts(self):
-        manager = manager_with_mocks()
-        manager._refresh_incident_notification = Mock()
-        manager.events = Mock()
-        event = {"id": 41, "camera_id": "gate"}
-        manager.events.get.return_value = event
-        payload = {"camera_id": "gate", "event_id": 41, "state": "complete",
-                   "cover_promoted": True, "scene_analysis_job": {"admission": "demand"}}
-        manager.publish_event("object_tracking", payload)
-        manager.mqtt.publish.assert_not_called()
-        manager._refresh_incident_notification.assert_not_called()
-        manager.detection_watch.observe_incident.assert_not_called()
-        manager.semantic_search.refresh_event.assert_called_once_with(event)
-        self.assertEqual(manager.state_events.publish.call_count, 2)
-        manager.state_events.publish.assert_any_call("object_tracking", payload)
 
     def test_native_incident_publication_does_not_require_mqtt(self) -> None:
         manager = manager_with_mocks()
@@ -663,46 +643,13 @@ class ManagerLifecycleTest(unittest.TestCase):
         manager.mqtt.track_incident.assert_not_called()
         manager.mqtt.publish.assert_not_called()
 
-    def test_allocator_trim_ignores_ordinary_main_capture(self) -> None:
-        statuses = [{
-            "main_running": True,
-            "object_tracking": {"active": False, "worker_running": False},
-        }]
+    def test_allocator_trim_is_safe_while_inference_is_idle(self) -> None:
+        self.assertTrue(ApplicationRuntimeMonitor.allocator_trim_safe({}))
 
-        self.assertTrue(ApplicationRuntimeMonitor.allocator_trim_safe(statuses, {}))
-
-    def test_allocator_trim_waits_for_tracking_and_inference(self) -> None:
-        tracking = [{"object_tracking": {"worker_running": True}}]
-
-        self.assertFalse(ApplicationRuntimeMonitor.allocator_trim_safe(tracking, {}))
-        self.assertFalse(ApplicationRuntimeMonitor.allocator_trim_safe([], {"queue_depth": 1}))
-        self.assertFalse(ApplicationRuntimeMonitor.allocator_trim_safe([], {"pending_frames": 1}))
-        self.assertFalse(ApplicationRuntimeMonitor.allocator_trim_safe([], {"active_inferences": 1}))
-
-    def test_tracking_burst_guard_never_waits_for_worker_ipc(self) -> None:
-        from concurrent.futures import ThreadPoolExecutor
-        from survng.app.inference import InferenceSupervisor
-
-        manager = manager_with_mocks()
-        detector = manager.detector = InferenceSupervisor(manager.config.detector)
-        self.addCleanup(detector.stop)
-        worker = detector._object_workers[-1]
-        with (
-            patch("survng.app.manager.system_memory_usage", return_value=(100, 50, 50)) as memory,
-            ThreadPoolExecutor(max_workers=1) as pool,
-        ):
-            with worker._lock:
-                with patch.object(worker, "pending_requests", return_value=1):
-                    self.assertFalse(pool.submit(manager._tracking_burst_available).result(timeout=1))
-                    memory.assert_not_called()
-                self.assertTrue(pool.submit(manager._tracking_burst_available).result(timeout=1))
-                memory.return_value = (100, 85, 85)
-                self.assertFalse(pool.submit(manager._tracking_burst_available).result(timeout=1))
-
-    def test_tracking_burst_guard_fails_closed_during_manager_construction(self) -> None:
-        manager = object.__new__(AppManager)
-
-        self.assertFalse(manager._tracking_burst_available())
+    def test_allocator_trim_waits_for_inference(self) -> None:
+        self.assertFalse(ApplicationRuntimeMonitor.allocator_trim_safe({"queue_depth": 1}))
+        self.assertFalse(ApplicationRuntimeMonitor.allocator_trim_safe({"pending_frames": 1}))
+        self.assertFalse(ApplicationRuntimeMonitor.allocator_trim_safe({"active_inferences": 1}))
 
     def test_detector_status_includes_inference_lifecycle_health(self) -> None:
         manager = manager_with_mocks()
@@ -857,19 +804,6 @@ class ManagerLifecycleTest(unittest.TestCase):
         manager.workers["gate"].stop.assert_not_called()
         manager.workers["gate"].start.assert_not_called()
 
-    def test_tracking_reconfiguration_keeps_camera_capture_and_recorders_running(self) -> None:
-        manager = manager_with_mocks()
-        worker = manager.workers["gate"]
-        next_detector = manager.config.detector.model_copy(deep=True)
-        next_detector.tracking.sample_fps = 3.0
-
-        manager.reconfigure_object_tracking(next_detector)
-
-        manager.inference.reconfigure_tracking.assert_called_once_with(next_detector)
-        worker.stop.assert_not_called()
-        worker.start.assert_not_called()
-        manager.recorder.stop_all.assert_not_called()
-
     def test_inference_cutover_waits_for_detection_stop_without_blocking_status(self) -> None:
         manager = manager_with_mocks()
         joining, release, replacing, replaced = (threading.Event() for _ in range(4))
@@ -926,7 +860,6 @@ class ManagerLifecycleTest(unittest.TestCase):
     def test_inference_reconfiguration_keeps_camera_capture_running(self) -> None:
         manager = manager_with_mocks()
         manager.detector.config = manager.config.detector
-        manager.person_reidentifier = Mock()
         manager._mqtt_connected = Mock()
         next_detector = manager.config.detector.model_copy(deep=True)
         next_detector.device = "GPU"
@@ -936,57 +869,12 @@ class ManagerLifecycleTest(unittest.TestCase):
         manager.inference.reconfigure_roles.assert_called_once_with(
             next_detector,
             {"object"},
-            refresh_tracking=False,
             restore_degraded=False,
         )
         manager.workers["gate"].stop.assert_not_called()
         manager.workers["gate"].start.assert_not_called()
         manager.recorder.stop_all.assert_not_called()
         manager._mqtt_connected.assert_called_once_with()
-
-    def test_output_changing_inference_update_refreshes_tracking_sessions(self) -> None:
-        manager = manager_with_mocks()
-        manager.detector.config = manager.config.detector
-        manager.person_reidentifier = Mock()
-        manager._mqtt_connected = Mock()
-        next_detector = manager.config.detector.model_copy(deep=True)
-        next_detector.model_path = "/models/replacement.xml"
-
-        manager.reconfigure_inference(
-            next_detector,
-            {"object"},
-            refresh_tracking=True,
-        )
-
-        manager.inference.reconfigure_roles.assert_called_once_with(
-            next_detector,
-            {"object"},
-            refresh_tracking=True,
-            restore_degraded=False,
-        )
-        manager.workers["gate"].stop.assert_not_called()
-
-    def test_failed_tracking_refresh_restores_inference_before_resuming_tracking(self) -> None:
-        manager = manager_with_mocks()
-        next_detector = manager.config.detector.model_copy(deep=True)
-        next_detector.device = "GPU"
-        manager.inference.reconfigure_roles.side_effect = RuntimeError(
-            "tracking refresh failed"
-        )
-
-        with self.assertRaisesRegex(RuntimeError, "tracking refresh failed"):
-            manager.reconfigure_inference(
-                next_detector,
-                {"object"},
-                refresh_tracking=True,
-            )
-
-        manager.inference.reconfigure_roles.assert_called_once_with(
-            next_detector,
-            {"object"},
-            refresh_tracking=True,
-            restore_degraded=False,
-        )
 
     def test_failed_face_role_change_leaves_cameras_running(self) -> None:
         manager = manager_with_mocks()
@@ -1000,7 +888,6 @@ class ManagerLifecycleTest(unittest.TestCase):
         manager.inference.reconfigure_roles.assert_called_once_with(
             next_detector,
             {"face"},
-            refresh_tracking=False,
             restore_degraded=False,
         )
         manager.workers["gate"].stop.assert_not_called()
@@ -1143,8 +1030,6 @@ class ManagerLifecycleTest(unittest.TestCase):
     def test_constructor_failure_closes_services_created_before_workers(self) -> None:
         inference = Mock()
         inference.detector = Mock()
-        inference.person_reidentifier = Mock()
-        inference.tracking_factory = Mock()
         recorder = Mock()
         recording = Mock()
         recording.recorder = recorder
@@ -1604,7 +1489,6 @@ class ManagerLifecycleTest(unittest.TestCase):
             side_effect=[RuntimeError("fleet publication failed"), None]
         )
         manager.camera_controls.replace_worker = Mock()
-        manager.inference.replace_worker = Mock()
 
         with self.assertRaisesRegex(RuntimeError, "fleet publication failed"):
             manager.reconfigure_motion(
@@ -1622,10 +1506,6 @@ class ManagerLifecycleTest(unittest.TestCase):
         self.assertEqual(manager.camera_fleet.replace_worker.call_count, 2)
         manager.camera_controls.replace_worker.assert_called_once_with(
             camera,
-            previous,
-        )
-        manager.inference.replace_worker.assert_called_once_with(
-            "gate",
             previous,
         )
 

@@ -9,7 +9,7 @@ SurvNG places each media file on one ordinary filesystem and records its locatio
 | Interface label (Locations tab) | Configuration key | Default | Holds |
 | --- | --- | --- | --- |
 | **Storage Directory** | `storage_dir` | `survng/storage` | Anchor for relative media paths, setup token, TLS files |
-| **Metadata Database Directory** | `database_dir` | storage directory | Event, face, appearance and search databases |
+| **Metadata Database Directory** | `database_dir` | storage directory | Event, face and search databases |
 | **Recording Index Directory** | `recording_index_dir` | storage directory | Continuous-recording index |
 
 Databases, the recording index, model packages and caches, export work files, playback caches, configuration and logs stay on local application storage. Keep them off slow or removable media so a missing media mount cannot block the application.

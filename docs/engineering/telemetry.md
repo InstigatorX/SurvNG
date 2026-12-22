@@ -2,7 +2,7 @@
 
 SurvNG separates always-on operational telemetry from temporary diagnostics.
 Operational telemetry answers whether the service, cameras, detector, motion
-analysis, tracking, database, and storage are healthy. It must remain compact,
+analysis, database, and storage are healthy. It must remain compact,
 bounded, and inexpensive enough to leave enabled in production.
 
 Operational samples are summarized into one-minute intervals, retained at
@@ -26,8 +26,7 @@ object detection.
 System metrics cover CPU, application and worker memory, inference latency,
 and detector demand and failures. Current GPU health remains available in the
 live telemetry response without being duplicated into history. Camera metrics cover availability, live/main FPS, capture
-interruptions, EMA coverage and credible episodes, object-check outcomes,
-and tracking capacity outcomes.
+interruptions, EMA coverage and credible episodes, and object-check outcomes.
 
 An operational event records important transitions such as a controlled
 restart, unexpected interruption, camera outage/recovery, detector failure,

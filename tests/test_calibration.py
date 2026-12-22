@@ -62,15 +62,15 @@ def test_calibration_changes_apply_as_one_validated_candidate() -> None:
         },
         {
             "scope": "global",
-            "setting": "detector.tracking.sample_fps",
-            "proposed": 2.5,
+            "setting": "detector.event_confirmation_frames",
+            "proposed": 3,
         },
     ])
 
     assert config.motion_qualification.visual_backup_min_score == 0.70
     assert candidate.motion_qualification.visual_backup_min_score == 0.76
     assert candidate.cameras[0].motion_qualification.visual_backup_min_consecutive == 4
-    assert candidate.detector.tracking.sample_fps == 2.5
+    assert candidate.detector.event_confirmation_frames == 3
     assert len(changes) == 3
 
 
@@ -248,7 +248,7 @@ def test_calibration_rejects_malformed_class_settings_and_non_finite_values() ->
     with pytest.raises(ValueError, match="finite"):
         apply_calibration_changes(config, [{
             "scope": "global",
-            "setting": "detector.tracking.sample_fps",
+            "setting": "detector.confidence_threshold",
             "proposed": float("nan"),
         }])
 
@@ -586,6 +586,46 @@ def test_calibration_rollback_reports_newer_value_conflict() -> None:
 
     assert raised.value.status_code == 409
     assert raised.value.detail["conflicts"][0]["current"] == 0.80
+
+
+@pytest.mark.parametrize("with_current_setting", [False, True])
+def test_calibration_rollback_skips_settings_this_version_removed(with_current_setting) -> None:
+    config = AppConfig(motion_qualification={"visual_backup_min_score": 0.76})
+    changes = [{
+        "id": "3:1", "scope": "global", "camera_id": "",
+        "setting": "detector.tracking.sample_fps", "before": 2.0, "after": 2.5,
+    }]
+    if with_current_setting:
+        changes.append({
+            "id": "3:2", "scope": "global", "camera_id": "",
+            "setting": "motion.visual_backup_min_score", "before": 0.70, "after": 0.76,
+        })
+    events = SimpleNamespace(
+        calibration_rollback_change_ids=lambda _change_set_id: set(),
+        get_calibration_change_set=lambda _change_set_id: {
+            "id": 8, "run_id": 3, "action": "apply", "changes": changes,
+        },
+    )
+    service = main._intelligence_route_bundle.service
+    persisted = Mock(side_effect=RuntimeError("reached the save step"))
+
+    with (
+        patch.object(main, "config", config),
+        patch.object(main, "manager", SimpleNamespace(events=events)),
+        patch("survng.app.intelligence_routes.apply_calibration_changes", persisted),
+    ):
+        if with_current_setting:
+            with pytest.raises(RuntimeError, match="reached the save step"):
+                service.calibration_rollback(8, CalibrationRollbackRequest(confirmed=True))
+            assert [item["setting"] for item in persisted.call_args.args[1]] == [
+                "motion.visual_backup_min_score",
+            ]
+        else:
+            with pytest.raises(HTTPException) as raised:
+                service.calibration_rollback(8, CalibrationRollbackRequest(confirmed=True))
+            assert raised.value.status_code == 409
+            assert raised.value.detail == "this version no longer has the settings that were changed"
+            persisted.assert_not_called()
 
 
 def test_calibration_evaluation_refuses_confounded_configuration() -> None:

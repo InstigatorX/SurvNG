@@ -65,7 +65,7 @@ try {
       if (path.startsWith("/api/") || path.startsWith("/timeline-interactions-media/")) requests.push({ id: requests.length + 1, path, query: url.search, method: req.method, range: req.headers.range || "", at: Date.now() });
       if (path === "/api/events/stream") { res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" }); res.write(': fixture connected\n\n'); streams.add(res); req.on("close", () => streams.delete(res)); return; }
       if (path === "/api/cameras") { json(res, cameras); return; }
-      if (path === "/api/config") { json(res, { cameras, detector: { tracking: { camera_transition_routes: [{ from_camera: "gate", to_camera: "yard", bidirectional: true }] } } }); return; }
+      if (path === "/api/config") { json(res, { cameras, detector: { camera_transition_routes: [{ from_camera: "gate", to_camera: "yard", bidirectional: true }] } }); return; }
       if (path === "/api/semantic-search/status") { json(res, { enabled: false, ready: false }); return; }
       if (path === "/api/exports") { json(res, { exports: [] }); return; }
       if (path === "/api/system/status") { json(res, {}); return; }

@@ -1,9 +1,9 @@
-"""Whole-episode "best cover" pass: a light search independent of tracking.
+"""Whole-episode "best cover" pass: a light search over a closed episode.
 
 Once a camera episode has closed, sample its recorded window uniformly at a
 low rate on cheap frames (the substream recording when one exists, otherwise
 the main recording decoded at low width), run the object detector on at most
-``detector.best_cover_max_frames`` of them (no tracker, no ReID), rank the
+``detector.best_cover_max_frames`` of them, rank the
 target subject's views with the recorded-evidence cover score, then re-read
 only the winning instant from the main recording at full detail, verify the
 subject there, and promote it when it is materially better than the stored
@@ -36,8 +36,8 @@ from .event_store.best_cover import best_cover_baseline, best_cover_replaces, be
 from .event_store.evidence import EventSnapshotChangedError
 from .evidence_work import EvidenceWorkPreempted
 from .motion_pipeline.recorded_evidence import _normalized_box_metrics, _subject_view_score
-from .recorded_video_frames import sampled_video_frames
-from .recording_media import recording_video_lead
+from .recorded_video_frames import sampled_video_frames, video_frame_at_reference
+from .recording_media import mp4_video_dimensions, recording_video_lead
 from .scene_zone_admission import interpret_establishment_observation
 from .security import redact_secret_text
 from .video_frames import DecodedVideoFrame, VideoFrameReference
@@ -116,10 +116,10 @@ class RecordedBestCoverFrames:
     """Recording access for the pass: cheap uniform search, one full-detail read."""
 
     def __init__(self, *, camera_id: str, recorder: Callable[[], BestCoverRecorder],
-                 main_frame_at: Callable[[float, int, VideoFrameReference | None], np.ndarray | None]) -> None:
+                 stopped: Callable[[], bool] = lambda: False) -> None:
         self.camera_id = camera_id
         self._recorder = recorder
-        self._main_frame_at = main_frame_at
+        self._stopped = stopped
         self._last_log = float("-inf")
 
     def rows(self, source: str, start: float, end: float) -> list[dict[str, Any]]:
@@ -184,7 +184,50 @@ class RecordedBestCoverFrames:
 
     def main_frame(self, captured_at: float, width_hint: int,
                    reference: VideoFrameReference | None) -> np.ndarray | None:
-        return self._main_frame_at(captured_at, max(1, int(width_hint)), reference)
+        """The main recording's frame nearest ``captured_at`` at its native size.
+
+        ``width_hint`` bounds the decode only when a file's own width is unknown.
+        """
+        if self._stopped() or captured_at <= 0.0:
+            return None
+        width_hint = max(1, int(width_hint))
+        recorder = self._recorder()
+        rows = sorted(
+            self.rows("main", captured_at - 0.05, captured_at + 0.05),
+            key=lambda row: (abs(_row_span(row)[0] - captured_at), str(row.get("path") or "")),
+        )
+        if reference is not None and reference.exact:
+            for row in rows:
+                path = Path(str(row["path"]))
+                if reference.source_path.resolve() == path.resolve():
+                    exact = video_frame_at_reference(
+                        reference, ffmpeg_path=recorder.ffmpeg_path,
+                        maximum_width=(mp4_video_dimensions(path) or (width_hint, 0))[0],
+                    )
+                    return exact.frame if exact is not None else None
+            return None
+        for row in rows:
+            row_start, row_end = _row_span(row)
+            if not row_start <= captured_at <= row_end + 1e-6:
+                continue
+            path = Path(str(row["path"]))
+            samples = None
+            try:
+                samples = iter(sampled_video_frames(
+                    path, start_epoch=captured_at, sample_fps=1.0, duration_seconds=0.1,
+                    ffmpeg_path=recorder.ffmpeg_path,
+                    maximum_width=(mp4_video_dimensions(path) or (width_hint, 0))[0],
+                    start_offset_seconds=recording_video_lead(row) + max(0.0, captured_at - row_start),
+                    probe_path=path,
+                ))
+                return next(samples, (None, None))[1]
+            except (OSError, RuntimeError) as error:
+                self._log("best cover main frame decode failed for %s/%s: %s", path.name, error)
+            finally:
+                close = getattr(samples, "close", None)
+                if callable(close):
+                    close()
+        return None
 
     def _log(self, message: str, name: str, error: Exception) -> None:
         now = time.monotonic()
@@ -294,8 +337,6 @@ class BestCoverPass:
             return "skipped", "main_recording_disabled", {}
         event = job["event"]
         objects = [item for item in _json_list(event.get("objects_json")) if isinstance(item, dict)]
-        if any(item.get("snapshot_source") == "object_tracking" for item in objects):
-            return "skipped", "tracking_cover_present", {}
         target = best_cover_target(objects)
         if target is None:
             return "skipped", "ambiguous_cover_subject", {}
@@ -405,7 +446,7 @@ class BestCoverPass:
                     diagnostics=diagnostics,
                 )
             except EventSnapshotChangedError:
-                # Tracking or an operator changed the cover after this job read
+                # Refinement or an operator changed the cover after this job read
                 # it. Re-evaluate against the new cover on the next attempt.
                 result.update(detector_calls=detector_calls)
                 return "retry", "cover_changed_concurrently", result

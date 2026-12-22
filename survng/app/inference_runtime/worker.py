@@ -24,7 +24,6 @@ from .types import (
     INFERENCE_STATUS_TIMEOUT_SECONDS,
     LOGGER,
     MAX_INFERENCE_FRAME_BYTES,
-    PERSON_REID_REQUEST_TIMEOUT_SECONDS,
     InferenceRollbackIncomplete,
     InferenceUnavailable,
     InferenceWorkload,
@@ -96,16 +95,6 @@ class _InferenceWorker:
             return "CPU"
         if self.role == "depth":
             return self.config.depth.device
-        if self.role == "reid":
-            devices = {
-                self.config.tracking.reid_device
-                if self.config.tracking.reid_enabled
-                else "",
-                self.config.tracking.vehicle_reid_device
-                if self.config.tracking.vehicle_reid_enabled
-                else "",
-            } - {""}
-            return next(iter(devices)) if len(devices) == 1 else "AUTO"
         return self.config.device
 
     def update_config_reference(self, config: DetectorConfig) -> None:
@@ -242,11 +231,6 @@ class _InferenceWorker:
             payload["enabled"] = False
             if time.monotonic() < self._fallback_until:
                 payload["depth"]["device"] = "CPU"
-        else:
-            payload["enabled"] = False
-            if time.monotonic() < self._fallback_until:
-                payload["tracking"]["reid_device"] = "CPU"
-                payload["tracking"]["vehicle_reid_device"] = "CPU"
         return payload
 
     def _ensure_worker_locked(
@@ -648,7 +632,7 @@ class _InferenceWorker:
                 completed = True
             finally:
                 self._lock.release()
-            check_evidence_cancellation(after_reply=True)
+            check_evidence_cancellation()
             return self._restore_object_boxes(response.get("result"), box_scale)
         finally:
             with self._admission:
@@ -815,10 +799,6 @@ class _InferenceWorker:
                 },
                 "fallback_active": now < self._fallback_until,
                 "fallback_seconds_remaining": round(max(0.0, self._fallback_until - now), 1),
-                "request_timeout_seconds": (
-                    PERSON_REID_REQUEST_TIMEOUT_SECONDS
-                    if self.role == "reid"
-                    else INFERENCE_REQUEST_TIMEOUT_SECONDS
-                ),
+                "request_timeout_seconds": INFERENCE_REQUEST_TIMEOUT_SECONDS,
                 "max_frame_bytes": MAX_INFERENCE_FRAME_BYTES,
             }

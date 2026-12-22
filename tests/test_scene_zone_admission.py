@@ -18,6 +18,7 @@ from survng.app.scene_zone_admission import (
     evaluate_scene_establishment,
     interpret_establishment_observation,
 )
+from tests.scene_activity_helpers import add_recorded_looks
 from tests.test_manager_lifecycle import manager_with_mocks
 
 
@@ -553,11 +554,7 @@ def test_earlier_frames_connect_without_advancing_activity(tmp_path, reverse, po
     second, _ = commit(store, "gate", 1047.5, frames, restricting())
     newer = store.scene_incident(event_id=second["id"])["incident_id"]
     samples = recorded_frames("gate", 1045.5, [[("car", box(x, 80))] for x in positions])
-    store.update_object_tracking(second["id"], {
-        "scene_observations": [o for sample in samples for o in sample["observations"]],
-        "scene_samples": samples, "state": "complete", "frame_width": 160, "frame_height": 100,
-        "establishment_zone_policy": restricting(),
-    })
+    later_looks(store, second, samples, restricting())
     if reverse:
         store = EventStore(tmp_path)
         first, _ = commit(store, "gate", 1000, frames, restricting())
@@ -576,11 +573,7 @@ def test_refinement_past_newer_incident_keeps_original_id(tmp_path):
     older, newer = [store.scene_incident(event_id=e["id"])["incident_id"] for e in (first, second)]
     assert older != newer
     samples = recorded_frames("gate", 1045.5, [[("car", box(x, 80))] for x in (20, 35, 50, 65)])
-    store.update_object_tracking(first["id"], {
-        "scene_observations": [o for sample in samples for o in sample["observations"]],
-        "scene_samples": samples, "state": "complete", "frame_width": 160, "frame_height": 100,
-        "establishment_zone_policy": restricting(),
-    })
+    later_looks(store, first, samples, restricting())
     for link in (older, newer):
         assert store.scene_incident_version(link)["id"] == older
 
@@ -607,16 +600,12 @@ def test_overlap_after_episode_rollover(tmp_path, monkeypatch):
 def test_long_activity_links_each_sample_to_one_decision_and_its_start(tmp_path):
     store = EventStore(tmp_path)
     event, _ = commit(store, "gate", 1000, [[("car", box(x, 80))] for x in (20, 50)], restricting())
-    # Each save overlaps the last one, as tracking checkpoints do. The first
+    # Each save overlaps the last one. The first
     # shows the activity starting before the event's own two samples.
     for step in range(25):
         frames = [[("car", box(20 + (step * 2 + i) * 15 % 90, 80))] for i in range(3)]
         samples = recorded_frames("gate", 999 + step * 2, frames)
-        store.update_object_tracking(event["id"], {
-            "scene_observations": [o for sample in samples for o in sample["observations"]],
-            "scene_samples": samples, "state": "active", "frame_width": 160, "frame_height": 100,
-            "establishment_zone_policy": restricting(),
-        })
+        later_looks(store, event, samples, restricting())
     with store._connect() as conn:
         links = [row[0] for row in conn.execute(
             "select count(*) from scene_decision_samples group by decision_id")]
@@ -667,10 +656,7 @@ def test_overlap_rechecked_when_held_activity_is_confirmed(tmp_path, monkeypatch
         store.settle_scene_incidents(1056)
     else:
         monkeypatch.setattr(scene_admission, "resolve_provisional_support", lambda *_: "confirm")
-        store.update_object_tracking(bridge["id"], {
-            "scene_observations": [o for sample in samples for o in sample["observations"]],
-            "scene_samples": samples, "state": "complete", "frame_width": 160, "frame_height": 100,
-        })
+        later_looks(store, bridge, samples, None)
     assert store.scene_incident_version(newer)["id"] == older
 
 
@@ -705,7 +691,7 @@ def test_eligible_movement_contains_ignored_uncertain_and_stationary_objects(tmp
     assert not any(decision["eligible"] for item in incident["alert_decisions"] for decision in item["objects"])
     assert incident["establishment"]["zone_interpretation"]["ignored_observation_ids"]
     before = [tuple(row) for row in store._connect().execute("select id,captured_epoch,payload_json from acquired_observations order by id")]
-    store.update_object_tracking(event["id"], {"scene_observations": [], "scene_samples": samples, "state": "complete"})
+    add_recorded_looks(store, event["id"], [], samples)
     with store._connect() as conn:
         assert [tuple(row) for row in conn.execute("select id,captured_epoch,payload_json from acquired_observations order by id")] == before
         assert conn.execute("select count(*) from scene_incidents").fetchone()[0] == 1
@@ -824,7 +810,12 @@ def recorded_frames(camera, at, frames, *, track="subject"):
     return scene_sample_records(recorded, observed, 0, camera, source="recorded_main")
 
 
-def test_tracking_fills_a_missing_zone_snapshot_without_prolonging_ignore_activity(tmp_path):
+def later_looks(store, event, samples, zones):
+    add_recorded_looks(store, event["id"], [item for sample in samples for item in sample["observations"]],
+                       samples, zone_policy=zones)
+
+
+def test_later_looks_in_an_ignored_zone_do_not_prolong_activity(tmp_path):
     store = EventStore(tmp_path)
     zones = restricting()
     event, _ = commit(
@@ -837,53 +828,22 @@ def test_tracking_fills_a_missing_zone_snapshot_without_prolonging_ignore_activi
     samples = recorded_frames("gate", activity + 20, [[("car", box(20, 40))], [("car", box(50, 40))]], track="later")
     assert evaluate_scene_activity(samples)["status"] == "supported"
     assert evaluate_scene_establishment(samples, policy=zones)["status"] == "unsupported"
-    observations = [item for sample in samples for item in sample["observations"]]
-    payload = {
-        "scene_observations": observations, "scene_samples": samples, "state": "complete",
-        "frame_width": 160, "frame_height": 100, "establishment_zone_policy": zones,
-    }
-    store.update_object_tracking(event["id"], payload)
+    later_looks(store, event, samples, zones)
     during = store.scene_incident(event_id=event["id"])
     assert datetime.fromisoformat(during["episodes"][0]["last_activity_at"]).timestamp() == pytest.approx(activity)
     assert during["establishment"]["reason"] == "video_verified_activity"
     with store._connect() as conn:
         stored = json.loads(conn.execute("select objects_json from events where id=?", (event["id"],)).fetchone()[0])
-        tracking = next(item["object_tracking"] for item in stored if item.get("status") == "object_tracking")
         qualification = next(item["motion_qualification"] for item in stored if item.get("status") == "motion_qualification")
         retained = conn.execute("select count(*) from acquired_observations").fetchone()[0]
-    assert "establishment_zone_policy" not in tracking
     assert qualification["establishment_zone_policy"]["zones"][0]["name"] == "NoMotion"
     assert retained >= 4
-    store.update_object_tracking(event["id"], payload)
+    later_looks(store, event, samples, zones)
     with store._connect() as conn:
         assert conn.execute("select count(*) from acquired_observations").fetchone()[0] == retained
         assert conn.execute("select count(*) from scene_incidents").fetchone()[0] == 1
     store.settle_scene_incidents(activity + DEFAULT_INCIDENT_GAP_SECONDS + 1)
     assert store.scene_incident(event_id=event["id"])["state"] == "complete"
-
-
-def test_tracking_does_not_replace_an_existing_zone_snapshot(tmp_path):
-    store = EventStore(tmp_path)
-    zones = restricting()
-    event, _ = commit(store, "gate", 1000, [[("person", box(20, 80))], [("person", box(50, 80))]], zones)
-    incident = store.scene_incident(event_id=event["id"])
-    activity = datetime.fromisoformat(incident["episodes"][0]["last_activity_at"]).timestamp()
-    samples = recorded_frames("gate", activity + 20, [[("car", box(20, 40))], [("car", box(50, 40))]], track="ignored")
-    assert evaluate_scene_activity(samples)["status"] == "supported"
-    assert evaluate_scene_establishment(samples, policy=policy(require=False))["status"] == "supported"
-    store.update_object_tracking(event["id"], {
-        "scene_observations": [item for sample in samples for item in sample["observations"]],
-        "scene_samples": samples, "state": "complete",
-        "frame_width": 160, "frame_height": 100,
-        "establishment_zone_policy": policy(require=False),
-    })
-    during = store.scene_incident(event_id=event["id"])
-    assert datetime.fromisoformat(during["episodes"][0]["last_activity_at"]).timestamp() == pytest.approx(activity)
-    with store._connect() as conn:
-        stored = json.loads(conn.execute("select objects_json from events where id=?", (event["id"],)).fetchone()[0])
-    qualification = next(item["motion_qualification"] for item in stored if item.get("status") == "motion_qualification")
-    assert qualification["establishment_zone_policy"]["zones"][0]["name"] == "NoMotion"
-    assert "establishment_zone_policy" not in next(item["object_tracking"] for item in stored if item.get("status") == "object_tracking")
 
 
 def test_priority_follows_supporting_subject_and_peak_across_cameras(tmp_path):
@@ -964,7 +924,7 @@ def test_priority_uses_new_activity_while_preview_can_match_older_evidence(tmp_p
     original = store.scene_incident(event_id=event["id"])
     assert original["priority"] == "normal"
     assert store.preview_incident_priority(rule)["matches"][0]["incident_id"] == original["id"]
-    store.update_object_tracking(event["id"], {"scene_observations": [], "scene_samples": samples, "state": "complete"})
+    add_recorded_looks(store, event["id"], [], samples)
     assert store.scene_incident(event_id=event["id"])["priority"] == "normal"
     new, _ = commit(store, "gate", 1200, cars, places)
     assert store.scene_incident(event_id=new["id"])["priority"] == "high"
@@ -987,7 +947,7 @@ def test_generic_presence_cannot_raise_a_parked_car_or_lock_in_priority(tmp_path
 
 
 @pytest.mark.parametrize("upgrade", [False, True])
-def test_tracking_scores_only_new_activity_when_priority_rules_change(tmp_path, upgrade):
+def test_later_looks_score_only_new_activity_when_priority_rules_change(tmp_path, upgrade):
     store = EventStore(tmp_path)
     driveway = policy(zone("Driveway", "incident", 0, 1))
     def frames(label):
@@ -1003,21 +963,17 @@ def test_tracking_scores_only_new_activity_when_priority_rules_change(tmp_path, 
     rule = {"label": "car", "priority": "high", "targets": [{"camera_id": "gate", "zone": "Driveway"}]}
     store.save_incident_priority_rule(rule)
 
-    def track(at, label):
+    def look(at, label):
         samples = recorded_frames("gate", at, frames(label), track=f"{label}-{at}")
-        store.update_object_tracking(event["id"], {
-            "scene_observations": [o for sample in samples for o in sample["observations"]],
-            "scene_samples": samples, "state": "complete",
-            "frame_width": 160, "frame_height": 100, "establishment_zone_policy": driveway,
-        })
+        later_looks(store, event, samples, driveway)
         return store.scene_incident(event_id=event["id"])
 
-    # This tracking decision supports both the new person and the earlier car.
+    # This decision supports both the new person and the earlier car.
     # Only the person first qualifies under the current rule.
     store = EventStore(tmp_path)
-    assert track(1006, "person")["priority"] == "normal"
-    assert track(1006, "person")["priority"] == "normal"
-    assert track(1012, "car")["priority"] == "high"
+    assert look(1006, "person")["priority"] == "normal"
+    assert look(1006, "person")["priority"] == "normal"
+    assert look(1012, "car")["priority"] == "high"
 
 
 def test_priority_matches_mixed_case_detector_labels_in_preview_and_assignment(tmp_path):

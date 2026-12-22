@@ -451,7 +451,7 @@ def _manager_for_identities(faces, recorded=()):
     manager = AppManager.__new__(AppManager)
     manager._event_identity_faces = lambda event_id: faces
     manager.events = SimpleNamespace(update_scene_identities=Mock(), scene_identities_of=Mock(return_value=list(recorded)))
-    manager.config = SimpleNamespace(detector=SimpleNamespace(tracking=SimpleNamespace(camera_transition_routes=[])))
+    manager.config = SimpleNamespace(detector=SimpleNamespace(camera_transition_routes=[]))
     manager.state_events = SimpleNamespace(publish=Mock())
     manager.mqtt = SimpleNamespace(publish=Mock())
     manager._refresh_incident_notification = Mock()
@@ -623,7 +623,7 @@ def test_names_come_from_face_capture():
     # Everywhere a person keeps their id; only scene identities, which join
     # episodes by id, give face capture's people ids of their own.
     manager.config = SimpleNamespace(detector=SimpleNamespace(
-        face_capture_enabled=True, tracking=SimpleNamespace(camera_transition_routes=[])))
+        face_capture_enabled=True, camera_transition_routes=[]))
     [face] = manager._event_identity_faces(9)
     assert face["identity_id"] == 3 and face["person_id"] == 3
     manager.events = SimpleNamespace(update_scene_identities=Mock())

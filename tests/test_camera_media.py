@@ -199,6 +199,6 @@ def test_snapshot_filename_uses_normalized_event_time_and_injected_suffix() -> N
         path = Path(stored)
         assert path.is_file()
         assert path.name.startswith("20260806-123001-234567-123456789")
-        decoded = service.read_image(stored)
+        decoded = cv2.imread(stored)
         assert decoded is not None
         assert decoded.shape == (8, 8, 3)

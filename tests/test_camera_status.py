@@ -115,10 +115,8 @@ def _service(*, enabled: bool = True, live_clock: float | None = 99.0):
         "generation_clean": True,
         "events": {"queue_high_water": 3},
     }
-    tracking = Mock()
-    tracking.status.return_value = {"active": True}
     incidents = Mock()
-    incidents.status.return_value = {"handoff_failures": 0}
+    incidents.status.return_value = {"refinement_failures": 0}
     lifecycle = Mock()
     lifecycle.runtime_status.return_value = {"active_worker_count": 4}
     service = CameraStatusService(
@@ -141,7 +139,6 @@ def _service(*, enabled: bool = True, live_clock: float | None = 99.0):
         motion_state=motion_state,
         qualification=qualification,
         motion_runtime=motion_runtime,
-        object_tracking=tracking,
         incidents=incidents,
         lifecycle=lifecycle,
         monotonic=lambda: 100.0,
@@ -154,10 +151,7 @@ def test_status_snapshot_preserves_api_shape_and_dynamic_subsystem_state() -> No
 
     assert status["connected"] is True
     assert status["last_frame_age_seconds"] == 1.0
-    assert status["object_tracking"] == {
-        "active": True,
-        "handoff_failures": 0,
-    }
+    assert status["incidents"] == {"refinement_failures": 0}
     assert status["lifecycle"]["active_worker_count"] == 4
     assert status["onvif_poll_timeouts"] == 2
     assert status["onvif_poll_connection_drops"] == 15

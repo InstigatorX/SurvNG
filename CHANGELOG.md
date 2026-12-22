@@ -2,19 +2,37 @@
 
 ## Unreleased
 
-- **Footage seen by tracking now expires like any other recording.** Every
-  segment in which tracking saw an object used to be kept forever. With a
+- **Object tracking and appearance matching (ReID) are removed.** SurvNG no
+  longer follows objects through a recording after an incident is confirmed,
+  and no longer compares people or vehicles by overall appearance.
+  - Gone from the interface: **Tracking & ReID** settings, the **Tracks**
+    overlay, the button that started analysis of a camera view, and matches
+    based on appearance. **Find similar** uses Smart Search only. **Matches**
+    and **Cross camera** use confirmed faces, timing and camera routes.
+  - Camera routes, the nearby-camera window and the best-cover settings stay.
+    Routes and the window moved to **Admin → Detection → Camera Routes** and
+    are carried over from a saved `detector.tracking` section; the rest of
+    that section is ignored.
+  - Timeline **Follow** now always uses the detector, so it is for
+    administrators only.
+  - An incident keeps up to two extra evidence images instead of four.
+  - Home Assistant zone occupancy updates only when the detector looks at the
+    scene.
+  - Removed from the API: `/api/incidents/{id}/analysis`,
+    `/api/events/{id}/appearance-matches`, `/api/appearance-index/*`,
+    `/api/object-tracking/catalog`, and the MQTT topic
+    `survng/camera/{id}/object_tracking`.
+  - **Stored appearance signatures are deleted at the first start and cannot
+    be recovered.** Tracks saved with older incidents stay in the database but
+    are not shown. Recognized faces and object classifiers are not affected.
+- **Incident footage now expires like any other recording.** Every segment in
+  which object tracking saw something used to be kept forever. With a
   parked car in view that was nearly all footage, so storage never shrank.
   Cleanup now keeps only the one recording each incident links as its own.
   **If automatic cleanup is on, the first runs after this update delete the
   footage kept this way that is past its age or space limit.** Incidents keep
-  their sightings, tracks and images. To keep more, raise the retention days
+  their sightings and images. To keep more, raise the retention days
   before updating.
-- **Tracking keeps what it already found.** An incident that waited for a
-  free tracking slot lost the tracks saved so far. A recording file that could
-  not be read once was recorded as missing footage and never analyzed. It is
-  now read again up to twice. A live stream that reconnected split tracks
-  even though the main recording had no break.
 - **Long incidents take less database space.** Each new activity decision
   linked every earlier sample of its incident, so links grew fourfold whenever
   an incident doubled in length. It now links its own samples and the first
@@ -34,7 +52,7 @@
   over the video to zoom, drag to move around and double-click or use
   *Reset zoom* to see the whole picture again, as the Timeline and fisheye
   and panorama cameras already allowed. Panning stops at the picture's edges.
-  The zoom is off while AI, track or depth overlays are shown so their boxes
+  The zoom is off while AI or depth overlays are shown so their boxes
   line up.
 - Refining an incident's detections or cover no longer drops the recording
   link from its acquired evidence. A link dropped this way is restored when

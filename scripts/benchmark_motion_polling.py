@@ -80,7 +80,7 @@ def main():
 
     methods = [original_function(args.baseline, "survng.app.event_store." + module, name)
                for module, name in [("jobs", "claim_detection_job"), ("scene_acquisition", "claim_scene_candidate"),
-                                    ("evidence", "claim_cover_requirement"), ("scene_tracking", "claim_scene_tracking")]]
+                                    ("evidence", "claim_cover_requirement")]]
     with tempfile.TemporaryDirectory(prefix="survng-poll-benchmark-") as directory:
         store = EventStore(Path(directory))
         def before():

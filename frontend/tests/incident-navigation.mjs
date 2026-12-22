@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { incidentClassOptions, pruneIncidentClassFilter } from "../src/incidentNavigation.mjs";
-import { PICTURE_ZOOM_RESET, clampPictureZoom, pinchPictureZoom, zoomPictureAt, zoomPictureBy, adjacentIncident, createIncidentPageCache, incidentArrowNavigationAllowed, incidentDetectionFrameSize, incidentDetailQuery, incidentEvidenceFrames, incidentGalleryFrames, incidentEvidenceTimeline, incidentImageRenderRect, incidentIndexForEvent, incidentMosaicEvents, incidentMosaicPage, incidentObjectFocusAspect, incidentObjectFocusCropRect, incidentObjectFocusMaxScale, incidentObjectFocusStyle, incidentObjectIconName, incidentOpenedFromHref, incidentProgressiveImageWidth, incidentReturnPath, incidentThumbnailPageSize, incidentTrackingFrameSize, incidentZoomLayout, incidentsNewestFirst, incidentTriggerLabel, linkedIncidentEventFilter, normalizeIncidentThumbnailObjectFocus, normalizeIncidentThumbnailObjectFocusZoom, retainFocusedIncident, showIncidentCardAnnotations } from "../src/incidentNavigation.mjs";
+import { PICTURE_ZOOM_RESET, clampPictureZoom, pinchPictureZoom, zoomPictureAt, zoomPictureBy, adjacentIncident, createIncidentPageCache, incidentArrowNavigationAllowed, incidentDetectionFrameSize, incidentDetailQuery, incidentEvidenceFrames, incidentGalleryFrames, incidentEvidenceTimeline, incidentImageRenderRect, incidentIndexForEvent, incidentMosaicEvents, incidentMosaicPage, incidentObjectFocusAspect, incidentObjectFocusCropRect, incidentObjectFocusMaxScale, incidentObjectFocusStyle, incidentObjectIconName, incidentOpenedFromHref, incidentProgressiveImageWidth, incidentReturnPath, incidentThumbnailPageSize, incidentZoomLayout, incidentsNewestFirst, incidentTriggerLabel, linkedIncidentEventFilter, normalizeIncidentThumbnailObjectFocus, normalizeIncidentThumbnailObjectFocusZoom, retainFocusedIncident, showIncidentCardAnnotations } from "../src/incidentNavigation.mjs";
 
 const incidents = [
   { id: 100, events: [{ id: 101 }, { id: 102 }] },
@@ -71,16 +71,11 @@ const evidenceFrames = incidentEvidenceFrames({
     temporal_peak_confidence_offset_seconds: 4.5,
     temporal_sample_offset_seconds: 8,
   }],
-  object_tracking: { tracks: [{ label: "person", box_history: [
-    [1775649601, 0, 0, 10, 10],
-    [1775649603, 0, 0, 20, 20],
-  ] }] },
 });
 assert.deepEqual(evidenceFrames.map(({ key, label, epoch, kind }) => ({ key, label, epoch, kind })), [
   { key: "trigger", label: "Trigger", epoch: 1786190400, kind: "recording" },
   { key: "detection", label: "Best person", epoch: 1786190404.5, kind: "recording" },
   { key: "selected", label: "Selected", epoch: 1786190408, kind: "snapshot" },
-  { key: "tracking", label: "Best person track", epoch: 1775649603, kind: "recording" },
 ]);
 assert.equal(incidentEvidenceFrames({
   created_epoch: 100,
@@ -238,14 +233,6 @@ assert.equal(incidentObjectIconName("custom_class"), "object");
 assert.deepEqual(incidentDetectionFrameSize({
   objects: [{ detection_frame_width: 2560, detection_frame_height: 1920 }],
 }), { width: 2560, height: 1920 });
-assert.deepEqual(incidentDetectionFrameSize({
-  object_tracking: { frame_width: 1280, frame_height: 720 },
-  objects: [{ detection_frame_width: 2560, detection_frame_height: 1920 }],
-}), { width: 2560, height: 1920 });
-assert.deepEqual(incidentTrackingFrameSize({
-  object_tracking: { frame_width: 1280, frame_height: 720 },
-  objects: [{ detection_frame_width: 2560, detection_frame_height: 1920 }],
-}), { width: 1280, height: 720 });
 assert.equal(incidentDetectionFrameSize({ objects: [{}] }), null);
 assert.equal(incidentThumbnailPageSize({ width: 334, height: 500, density: "compact" }), 6);
 assert.equal(incidentThumbnailPageSize({ width: 334, height: 720, density: "compact" }), 8);

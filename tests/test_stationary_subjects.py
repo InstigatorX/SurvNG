@@ -5,8 +5,6 @@ from survng.app.config import CameraConfig, DetectorConfig
 from survng.app.events import EventStore
 from survng.app.object_activity import (
     ObjectActivityAttributor,
-    apply_stationary_alert,
-    stationary_subject_effect,
 )
 from survng.app.scene_activity import evaluate_scene_activity
 from survng.app.scene_zone_admission import (
@@ -296,23 +294,6 @@ def test_a_new_arrival_fails_open():
         notice={"source": "camera", "epoch": 1000},
     )
     assert decision["status"] == "supported"
-
-
-def test_enforced_stationary_subject_does_not_alert_and_presence_activity_does():
-    parked = {"label": "car", "activity_role": "scene_context", "alert_eligible": True, "alert_reasons": []}
-    apply_stationary_alert(parked, presence="ignore", mode="enforce")
-    assert parked["alert_eligible"] is False
-    assert parked["alert_reasons"] == ["stationary_scene_context"]
-
-    allowed = {"label": "car", "activity_role": "scene_context", "alert_eligible": True, "alert_reasons": []}
-    apply_stationary_alert(allowed, presence="activity", mode="enforce")
-    assert allowed["alert_eligible"] is True
-
-    shadow = {"label": "car", "activity_role": "scene_context", "alert_eligible": True, "alert_reasons": []}
-    apply_stationary_alert(shadow, presence="ignore", mode="shadow")
-    assert shadow["alert_eligible"] is True
-    assert shadow["alert_shadow_reasons"] == ["stationary_scene_context"]
-    assert stationary_subject_effect("indeterminate", "ignore", "enforce") == ""
 
 
 def test_establishment_snapshot_carries_the_effective_presence_policy():
@@ -954,29 +935,6 @@ def test_the_exemption_hot_applies_to_a_running_attributor():
     assert attributor.admit([observation(label="person")], {}, event_key="b",
                             observed_at_epoch=1260.0)[0].admitted is True
     assert attributor.status()["stationary_person_suppression"] == "exempt"
-
-
-@pytest.mark.parametrize(
-    ("label", "setting", "suppressed"),
-    [("person", "exempt", False), ("person", "suppress", True), ("Person", "exempt", False),
-     ("car", "exempt", True), ("dog", "exempt", True)],
-)
-def test_alerts_exempt_only_a_person(label, setting, suppressed):
-    item = {"label": label, "activity_role": "scene_context", "alert_eligible": True, "alert_reasons": []}
-    apply_stationary_alert(item, presence="ignore", mode="enforce", person_suppression=setting)
-    assert item["alert_eligible"] is (not suppressed)
-    shadow = {"label": label, "activity_role": "scene_context", "alert_eligible": True, "alert_reasons": []}
-    apply_stationary_alert(shadow, presence="ignore", mode="shadow", person_suppression=setting)
-    assert ("alert_shadow_reasons" in shadow) is suppressed
-    assert stationary_subject_effect(
-        "scene_context", "ignore", "enforce", label=label, person_suppression=setting,
-    ) == ("enforce" if suppressed else "")
-
-
-def test_an_alert_without_a_person_setting_keeps_suppressing():
-    item = {"label": "person", "activity_role": "scene_context", "alert_eligible": True, "alert_reasons": []}
-    apply_stationary_alert(item, presence="ignore", mode="enforce")
-    assert item["alert_eligible"] is False
 
 
 def _enforcing(**values):

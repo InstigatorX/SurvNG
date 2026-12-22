@@ -16,7 +16,6 @@ import {
   resolveObjectWorkerCount,
   siteEffectiveness,
   siteOnvifHealthy,
-  trackingHealthVerdict,
   visualBackupVerdict,
   worstOccupancyTone,
 } from "../src/detectionOccupancy.mjs";
@@ -171,19 +170,14 @@ assert.equal(visualBackupVerdict({}).tone, OCCUPANCY_TONES.idle);
 assert.equal(visualBackupVerdict({ attempts: 6, objects: 3, none: 3 }).tone, OCCUPANCY_TONES.good);
 assert.equal(visualBackupVerdict({ attempts: 6, objects: 0, none: 6 }).tone, OCCUPANCY_TONES.warning);
 
-assert.equal(detectorLaneVerdict({ trackingEnabled: true, workerCount: 2 }).tone, OCCUPANCY_TONES.good);
-assert.equal(detectorLaneVerdict({ trackingEnabled: true, workerCount: 1 }).tone, OCCUPANCY_TONES.bad);
-assert.match(detectorLaneVerdict({ trackingEnabled: true, workerCount: 1 }).suggestion, /Set Parallel detectors to 2/);
-assert.equal(detectorLaneVerdict({ trackingEnabled: false, workerCount: 1 }).tone, OCCUPANCY_TONES.good);
-assert.equal(detectorLaneVerdict({ backend: "coreml", workerCount: 1 }).tone, OCCUPANCY_TONES.good);
-
-const trackingLane = detectorLaneVerdict({ trackingEnabled: true, workerCount: 2 });
-assert.equal(trackingLane.setting.detectionSection, "object");
-assert.equal(trackingLane.setting.label, "Parallel detectors");
-assert.equal(detectorLaneVerdict({ trackingEnabled: false, workerCount: 3 }).setting.detectionSection, "object");
+for (const lane of [{ workerCount: 1 }, { workerCount: 2 }, { backend: "coreml", workerCount: 1 }]) {
+  assert.equal(detectorLaneVerdict(lane).tone, OCCUPANCY_TONES.good);
+}
+const twoDetectors = detectorLaneVerdict({ workerCount: 2 });
+assert.equal(twoDetectors.setting.detectionSection, "object");
+assert.equal(twoDetectors.setting.label, "Parallel detectors");
 
 const threeDetectors = detectorLaneVerdict({
-  trackingEnabled: true,
   configuredWorkerCount: 3,
   runningWorkerCount: 3,
 });
@@ -192,7 +186,6 @@ assert.match(threeDetectors.headline, /3 detectors/);
 assert.equal(threeDetectors.setting.detectionSection, "object");
 
 const staleWorkers = detectorLaneVerdict({
-  trackingEnabled: true,
   configuredWorkerCount: 3,
   runningWorkerCount: 2,
 });
@@ -205,48 +198,41 @@ assert.equal(staleWorkers.setting.label, "Parallel detectors");
 assert.equal(detectorLaneVerdict({ enabled: false, workerCount: 2 }).tone, OCCUPANCY_TONES.idle);
 assert.equal(detectorLaneVerdict({ loaded: false, workerCount: 2 }).tone, OCCUPANCY_TONES.bad);
 assert.equal(detectorLaneVerdict({
-  trackingEnabled: true,
   configuredWorkerCount: 3,
   runningWorkerCount: 0,
 }).tone, OCCUPANCY_TONES.bad);
 assert.match(detectorLaneVerdict({
-  trackingEnabled: true,
   configuredWorkerCount: 3,
   runningWorkerCount: 0,
 }).headline, /No detector process is running/);
 assert.equal(detectorLaneVerdict({
-  trackingEnabled: true,
   configuredWorkerCount: 2,
   runningWorkerCount: 2,
   fallbackActive: true,
 }).tone, OCCUPANCY_TONES.warning);
 assert.match(detectorLaneVerdict({
-  trackingEnabled: true,
   configuredWorkerCount: 2,
   runningWorkerCount: 2,
   fallbackActive: true,
 }).headline, /CPU fallback/);
 assert.equal(detectorLaneVerdict({
-  trackingEnabled: true,
   configuredWorkerCount: 2,
   runningWorkerCount: 2,
   pending: 3,
 }).tone, OCCUPANCY_TONES.warning);
 assert.equal(detectorLaneVerdict({
-  trackingEnabled: true,
   configuredWorkerCount: 2,
   runningWorkerCount: 2,
   failed: 4,
 }).tone, OCCUPANCY_TONES.warning);
 assert.equal(detectorLaneVerdict({
-  trackingEnabled: true,
   configuredWorkerCount: 2,
   runningWorkerCount: 2,
   crashes: 1,
 }).tone, OCCUPANCY_TONES.warning);
 
 const liveHealth = resolveDetectorHealth({
-  config: { detector: { enabled: true, object_worker_count: 3, tracking: { enabled: true }, backend: "openvino" } },
+  config: { detector: { enabled: true, object_worker_count: 3, backend: "openvino" } },
   telemetry: {
     detector: {
       enabled: true,
@@ -335,7 +321,6 @@ const report = buildOccupancyReport({
     suppression_verification_rescues: 0,
   },
   slotCount: 2,
-  trackingEnabled: true,
   workerCount: 2,
   backend: "openvino",
   requireZone: true,
@@ -345,7 +330,6 @@ const report = buildOccupancyReport({
 assert.equal(report.tone, OCCUPANCY_TONES.good);
 assert.equal(report.summary.headline, "Detection looks healthy");
 assert.match(report.summary.detail, /admission/i);
-assert.match(report.summary.detail, /tracking/i);
 assert.match(report.summary.detail, /worker capacity/i);
 assert.match(report.summary.detail, /visual analysis/i);
 assert.deepEqual(report.rows.map((row) => row.id), [
@@ -359,14 +343,12 @@ assert.deepEqual(report.rows.map((row) => row.id), [
 assert.deepEqual(report.pillars.map((row) => row.id), [
   "admission",
   "engine",
-  "tracking",
   "capacity",
 ]);
 const reportLane = report.rows.find((row) => row.id === "detector-lane");
 assert.equal(reportLane.setting.detectionSection, "object");
 assert.equal(reportLane.setting.label, "Parallel detectors");
 assert.match(report.pillars.find((row) => row.id === "engine").headline, /2 detectors/);
-assert.equal(report.pillars.find((row) => row.id === "tracking").tone, OCCUPANCY_TONES.good);
 assert.match(report.context, /Only objects inside a zone/);
 
 const mismatchedReport = buildOccupancyReport({
@@ -380,7 +362,6 @@ const mismatchedReport = buildOccupancyReport({
     suppression_verification_rescues: 0,
   },
   slotCount: 2,
-  trackingEnabled: true,
   workerCount: 3,
   configuredWorkerCount: 3,
   runningWorkerCount: 2,
@@ -395,18 +376,7 @@ assert.equal(mismatchedReport.summary.headline, "Detection needs a look");
 assert.equal(mismatchedLane.setting.detectionSection, "object");
 assert.match(mismatchedLane.headline, /Parallel detectors is 3/);
 
-assert.equal(trackingHealthVerdict({ trackingEnabled: false }).tone, OCCUPANCY_TONES.idle);
-assert.equal(trackingHealthVerdict({ trackingEnabled: true, workerCount: 2 }).tone, OCCUPANCY_TONES.good);
-assert.equal(trackingHealthVerdict({ trackingEnabled: true, workerCount: 1 }).tone, OCCUPANCY_TONES.bad);
-assert.equal(trackingHealthVerdict({
-  trackingEnabled: true,
-  workerCount: 2,
-  trackingSkipped: 4,
-  trackingAttempts: 12,
-}).tone, OCCUPANCY_TONES.warning);
-assert.equal(trackingHealthVerdict({ trackingEnabled: true, backend: "coreml", workerCount: 1 }).tone, OCCUPANCY_TONES.good);
-
-const trackingShort = buildOccupancyReport({
+const engineDown = buildOccupancyReport({
   coverage: { coveragePercent: 99, deferred: 0, staleSkipped: 0 },
   effectiveness: {
     camera_object_events: 12,
@@ -417,20 +387,17 @@ const trackingShort = buildOccupancyReport({
     suppression_verification_rescues: 0,
   },
   slotCount: 2,
-  trackingEnabled: true,
   workerCount: 1,
   configuredWorkerCount: 1,
-  runningWorkerCount: 1,
+  runningWorkerCount: 0,
   backend: "openvino",
   requireZone: true,
   backupEnabled: true,
   onvifHealthy: true,
 });
-assert.equal(trackingShort.tone, OCCUPANCY_TONES.bad);
-assert.equal(trackingShort.summary.headline, "Detection needs attention");
-assert.match(trackingShort.summary.detail, /only one detector/);
-assert.equal(trackingShort.pillars.find((row) => row.id === "engine").tone, OCCUPANCY_TONES.good);
-assert.equal(trackingShort.pillars.find((row) => row.id === "tracking").tone, OCCUPANCY_TONES.bad);
+assert.equal(engineDown.tone, OCCUPANCY_TONES.bad);
+assert.equal(engineDown.summary.headline, "Detection needs attention");
+assert.equal(engineDown.pillars.find((row) => row.id === "engine").tone, OCCUPANCY_TONES.bad);
 
 const highEmaHealthyEngine = buildOccupancyReport({
   coverage: { coveragePercent: 99, deferred: 0, staleSkipped: 0 },
@@ -443,7 +410,6 @@ const highEmaHealthyEngine = buildOccupancyReport({
     suppression_verification_rescues: 0,
   },
   slotCount: 2,
-  trackingEnabled: true,
   workerCount: 2,
   backend: "openvino",
   requireZone: true,
@@ -469,7 +435,6 @@ const onvifWorkingHighEma = buildOccupancyReport({
     suppression_verification_rescues: 0,
   },
   slotCount: 2,
-  trackingEnabled: true,
   workerCount: 2,
   backend: "openvino",
   requireZone: true,
@@ -495,7 +460,6 @@ const wastedChecks = buildOccupancyReport({
     suppression_verification_rescues: 0,
   },
   slotCount: 2,
-  trackingEnabled: true,
   workerCount: 2,
   backend: "openvino",
   requireZone: true,
@@ -516,7 +480,6 @@ const cameraOnly = buildOccupancyReport({
     suppression_verification_rescues: 0,
   },
   slotCount: 2,
-  trackingEnabled: true,
   workerCount: 1,
   backend: "openvino",
   requireZone: true,

@@ -50,7 +50,6 @@ def aggregate_camera_intelligence(
     categories: Counter[str] = Counter()
     subjects: Counter[str] = Counter()
     detector: Counter[str] = Counter()
-    tracking: Counter[str] = Counter()
     category_verdicts: dict[str, Counter[str]] = defaultdict(Counter)
     grouped_changes: dict[tuple[str, str], dict[str, Any]] = {}
     samples: list[dict[str, Any]] = []
@@ -62,7 +61,6 @@ def aggregate_camera_intelligence(
         categories[category] += 1
         category_verdicts[category][verdict] += 1
         detector[str(row.get("detector_assessment") or "unavailable")] += 1
-        tracking[str(row.get("tracking_assessment") or "unavailable")] += 1
         subjects.update(
             str(subject).strip().lower()
             for subject in row.get("visible_subjects") or []
@@ -73,7 +71,7 @@ def aggregate_camera_intelligence(
             for key in (
                 "kind", "record_id", "event_id", "audit_id", "created_at",
                 "category", "verdict", "confidence", "summary", "image_url",
-                "detector_assessment", "tracking_assessment",
+                "detector_assessment",
             )
         })
         for raw_change in row.get("changes") or []:
@@ -158,7 +156,6 @@ def aggregate_camera_intelligence(
         },
         "visible_subject_counts": dict(subjects.most_common(12)),
         "detector_assessments": dict(detector),
-        "tracking_assessments": dict(tracking),
         "recommendations": recommendations[:8],
         "samples": samples,
     }
