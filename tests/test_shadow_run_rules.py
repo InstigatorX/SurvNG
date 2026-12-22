@@ -886,6 +886,39 @@ def _bush_windows(feed, t, windows=12):
     return t
 
 
+def test_a_look_that_ignored_a_kind_as_not_moving_says_so():
+    # The comparison page explains a missed pair from look rows.
+    feed = Feed()
+    for i in range(4):  # a confident box that never moves
+        feed.look("gate", T0 + i, person(0.8, zone="Drive"))
+    looks = feed.records("look")
+    assert feed.stretches() == []
+    assert [look["still"] for look in looks] == [False, True, True, True]
+    assert looks[-1]["role"] == "window"
+
+
+def test_the_look_that_refused_a_weak_opening_says_so():
+    # The comparison page explains a missed pair from look rows; the refusal
+    # must be on the look that made it, not only in a day counter.
+    feed = Feed()
+    _bush_windows(feed, T0, windows=1)
+    looks = feed.records("look")
+    refused = [look for look in looks if look["weak_refused"]]
+    assert refused and all(look["camera"] == "gate" for look in refused)
+    assert len(refused) < len(looks)
+
+
+def test_a_look_records_which_boxes_were_at_a_staying_spot():
+    feed = Feed()
+    t = T0
+    _bush_windows(feed, t, windows=12)  # the bush becomes scenery
+    last = feed.records("look")[-1]
+    if last["at_spot"]:
+        assert len(last["spot_boxes"]) == last["at_spot"]
+        assert all(len(box) == 4 for box in last["spot_boxes"])
+    assert any(look["spot_boxes"] for look in feed.records("look"))
+
+
 def test_a_faint_box_standing_still_opens_nothing_from_the_very_first_window():
     feed = Feed()
     t = _bush_windows(feed, T0, windows=1)
@@ -1127,6 +1160,7 @@ def test_downstairs_2213_a_clearly_seen_person_opens_without_moving_enough():
     feed = run()
     stretches = feed.stretches()
     assert len(stretches) == 1 and set(stretches[0]["kinds"]) == {"person"}
+    assert stretches[0]["open_rule"] == "two clear frames (person)"
     assert feed.engine.counters["clear_person_opened"] == 1
     # Without the clear-person rule the centre-shift rule alone opens nothing here.
     assert run(ShadowSettings(clear_person_confidence=1.01, movement_min_size_change=1.01)).stretches() == []

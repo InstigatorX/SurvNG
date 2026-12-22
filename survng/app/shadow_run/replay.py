@@ -11,6 +11,11 @@ Examples::
     python -m survng.app.shadow_run.replay --store /var/lib/survng/shadow-run.sqlite3 --day 2026-12-18
     python -m survng.app.shadow_run.replay --store shadow-run.sqlite3 --day 2026-12-18 --incidents --set same_camera_rejoin_s=0
     python -m survng.app.shadow_run.replay --store shadow-run.sqlite3 --day 2026-12-18 --export day.jsonl
+    python -m survng.app.shadow_run.replay day.jsonl --into /tmp/shadow-db --synthetic-pictures
+
+``--into`` writes the replayed records into a shadow store in that directory
+(for trying the comparison page offline); ``--synthetic-pictures`` draws a
+plain stand-in frame for each look so pictures exist without a camera.
 """
 
 from __future__ import annotations
@@ -25,9 +30,77 @@ from datetime import date
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
-from .engine import replay
+from .engine import ShadowEngine, replay
+from .model import Look
 from .report import day_bounds
 from .settings import ShadowSettings
+from .store import ShadowStore, write_picture_files
+
+KIND_COLOURS = {"person": (60, 90, 220), "vehicle": (200, 140, 40), "animal": (60, 170, 90)}
+
+
+def synthetic_frame(record: dict[str, Any], width: int = 960, height: int = 540) -> bytes | None:
+    """A stand-in frame: flat scene, a filled shape per detected object (no camera, no overlay)."""
+    import cv2
+    import numpy as np
+
+    from .settings import DEFAULT_SETTINGS
+
+    night = record.get("light") == "infrared"
+    base = 70 if night else 150
+    image = np.full((height, width, 3), base, dtype=np.uint8)
+    image[int(height * 0.62):, :] = (base - 25, base - 15, base - 20) if not night else (base - 20,) * 3
+    for det in record.get("detections") or ():
+        kind = DEFAULT_SETTINGS.kind_of(det.get("label", ""))
+        x1, y1, x2, y2 = (float(v) for v in det.get("box") or (0, 0, 0, 0))
+        colour = KIND_COLOURS.get(kind or "", (120, 120, 120))
+        if night:
+            colour = (int(sum(colour) / 3) + 40,) * 3
+        cv2.rectangle(image, (int(x1 * width), int(y1 * height)), (int(x2 * width), int(y2 * height)), colour, -1)
+    stamp = time.strftime("%H:%M:%S", time.localtime(float(record.get("t") or 0)))
+    cv2.putText(image, f"{record.get('camera')} {stamp} (synthetic)", (16, 32), cv2.FONT_HERSHEY_SIMPLEX, 0.8,
+                (235, 235, 235), 2)
+    ok, encoded = cv2.imencode(".jpg", image, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+    return encoded.tobytes() if ok else None
+
+
+def replay_into_store(
+    records: Iterable[dict[str, Any]], directory: Path, settings: ShadowSettings, *, synthetic_pictures: bool,
+) -> ShadowStore:
+    """Replay inputs and write everything they produce into a shadow store."""
+    store = ShadowStore(directory)
+    engine = ShadowEngine(settings)
+    picture_dir = Path(directory) / "shadow-run-pictures"
+    gaps: list[dict[str, Any]] = []
+    for record in records:
+        kind = record.get("type")
+        t = float(record.get("t") or 0.0)
+        if kind == "look":
+            look = Look.from_record(record)
+            if synthetic_pictures:
+                look = Look(**{**look.__dict__, "payload": synthetic_frame(record)})
+            engine.look(look)
+        elif kind == "trigger":
+            engine.trigger(str(record["camera"]), t, str(record.get("source") or ""))
+        elif kind == "doorbell":
+            engine.doorbell(str(record["camera"]), t)
+        elif kind == "tick":
+            engine.tick(t)
+        elif kind == "restart":
+            engine.interrupt_all(t)
+        elif kind == "gap":
+            end = record.get("end")
+            engine.gap(str(record["camera"]), t, float(end) if end is not None else None)
+            gaps.append(record)
+        fresh = engine.drain()
+        if fresh:
+            write_picture_files(fresh, picture_dir, store.ledger)
+            store.write(fresh)
+    for gap in gaps:
+        store.open_gap(str(gap["camera"]), float(gap["t"]), str(gap.get("reason") or "camera feed stalled"),
+                       end_t=gap.get("end"))
+    store.save_state("engine", engine.export_state())
+    return store
 
 
 def read_jsonl(path: Path) -> Iterator[dict[str, Any]]:
@@ -146,6 +219,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--set", action="append", default=[], metavar="NAME=VALUE", help="override a threshold")
     parser.add_argument("--export", type=Path, help="write the inputs as JSONL instead of replaying")
     parser.add_argument("--records", action="store_true", help="print every produced record as JSONL")
+    parser.add_argument("--into", type=Path, help="write the replayed records into a shadow store in this directory")
+    parser.add_argument("--synthetic-pictures", action="store_true", help="with --into: draw stand-in frames")
     parser.add_argument("--incidents", action="store_true",
                         help="also print each incident with its parts (to compare runs, e.g. --set same_camera_rejoin_s=0)")
     args = parser.parse_args(argv)
@@ -164,6 +239,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"wrote {len(inputs)} records to {args.export}")
         return 0
     settings = ShadowSettings.from_record(parse_overrides(args.set))
+    if args.into:
+        store = replay_into_store(inputs, args.into, settings, synthetic_pictures=args.synthetic_pictures)
+        counts = {table: store.rows(f"select count(*) n from {table}")[0]["n"]
+                  for table in ("shadow_looks", "shadow_stretches", "shadow_incidents", "shadow_pictures")}
+        print(json.dumps({"inputs": len(inputs), "store": str(store.path), **counts}, indent=1))
+        return 0
     engine = replay(inputs, settings)
     records = engine.records
     if args.records:

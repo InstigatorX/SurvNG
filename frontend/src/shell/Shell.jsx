@@ -5,6 +5,7 @@ import {
   Clock3,
   Cog,
   Download,
+  FlaskConical,
   Map,
   Gauge,
   Search,
@@ -25,6 +26,7 @@ import { compactDesktopNavigation, desktopWorkspacesFor, MOBILE_PRIMARY_WORKSPAC
 import { appUrl, recordingsHref } from "../shared/api.js";
 import { useModalFocus } from "../shared/hooks.js";
 import { RecordingHealthBar } from "./RecordingHealthBar.jsx";
+import { useRuntimeState } from "../shared/runtimeState.jsx";
 
 export const WORKSPACE_ICONS = Object.freeze({
   live: Video,
@@ -35,6 +37,7 @@ export const WORKSPACE_ICONS = Object.freeze({
   search: Search,
   people: Users,
   classifier: Tags,
+  shadow: FlaskConical,
   admin: Cog,
 });
 
@@ -138,7 +141,8 @@ export function Shell({ page, theme, setTheme = null, textSize = "default", inte
       WORKSPACE_ICONS[id],
     ];
   };
-  const workspaceLinks = desktopWorkspacesFor(session?.user?.role).map(workspaceLink);
+  const { appConfig } = useRuntimeState() || {};
+  const workspaceLinks = desktopWorkspacesFor(session?.user?.role, { shadowRun: Boolean(appConfig?.shadow_run?.enabled) }).map(workspaceLink);
   const mobileLinks = MOBILE_PRIMARY_WORKSPACES.filter((id) => id !== "more").map(workspaceLink);
   const mobilePrimaryIds = new Set(MOBILE_PRIMARY_WORKSPACES.filter((id) => id !== "more"));
   const moreLinks = workspaceLinks.filter(([id]) => !mobilePrimaryIds.has(id));
