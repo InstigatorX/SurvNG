@@ -86,13 +86,14 @@ def recording(root: Path, count: int, seed: int) -> dict:
     pressure = choose(early, 128)
     require(pressure == list(map(str, files[:2])), "quota ordering")
     with store._connect() as db:
-        db.execute("insert into acquired_observations values ('ref','test',1,'{}','',?)", (str(files[0]),))
+        db.execute("insert into events(camera_id,kind,recording_path,created_at) "
+                   "values ('test','motion',?,'2025-01-01T00:00:00+00:00')", (str(files[0]),))
     token = recorder.acquire_recording_for_playback({"path": str(files[1])})
     require(bool(token), "playback acquisition")
     require(choose(late)[0] == str(files[2]), "protected prefix")
     recorder.release_recording_playback(token)
     with store._connect() as db:
-        db.execute("update acquired_observations set recording_path=?", (str(files[2]),))
+        db.execute("update events set recording_path=?", (str(files[2]),))
     require(choose(late)[0] == str(files[0]), "reference move or lease release")
     # Change only the time source seen by retention. Keep its real duration budget.
     with patch.object(recording_retention, "time", wraps=time) as clock:

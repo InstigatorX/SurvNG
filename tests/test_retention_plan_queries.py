@@ -1914,6 +1914,14 @@ def test_merged_pages_preserve_stream_limits_before_retries(tmp_path: Path) -> N
     assert [row["path"] for row in rows] == ["/gate/400", "/yard/0"]
 
 
+def _link_incidents(conn, rows) -> None:
+    """Incidents, by ID, that own these recordings."""
+    conn.executemany(
+        "insert into events(id,camera_id,kind,recording_path,objects_json,created_at) "
+        "values(?,'gate','motion',?,'[]','2026-01-01T00:00:00+00:00')", rows,
+    )
+
+
 def test_recorder_checks_only_candidate_references_and_fresh_leases(tmp_path: Path) -> None:
     from survng.app.recorder import Recorder
 
@@ -1931,10 +1939,7 @@ def test_recorder_checks_only_candidate_references_and_fresh_leases(tmp_path: Pa
             [(p, i, i+1) for i, p in enumerate(paths)],
         )
     with store._connect() as conn:
-        conn.executemany(
-            "insert into acquired_observations values(?, 'gate', 1, '{}', '', ?)",
-            [(str(i), f"recordings/{i}.mp4") for i in range(257)],
-        )
+        _link_incidents(conn, [(i, f"recordings/{i}.mp4") for i in range(257)])
     service = recorder.retention
     now = 2_000_000
     plan = service.plan(now_epoch=now)
@@ -1950,7 +1955,7 @@ def test_recorder_checks_only_candidate_references_and_fresh_leases(tmp_path: Pa
     assert selected() == [paths[259]]
     recorder._playback_leases.clear()
     with store._connect() as conn:
-        conn.execute("update acquired_observations set recording_path=? where id='0'", (paths[259],))
+        conn.execute("update events set recording_path=? where id=0", (paths[259],))
     assert selected() == [paths[0], paths[258]]
 
 
@@ -1988,10 +1993,7 @@ def test_batch_rechecks_reference_moved_between_pages(tmp_path: Path, fallback: 
     clips = [str(tmp_path / "recordings" / f"{i}.mp4") for i in range(129)]
     _insert_clips(index, [(path, "gate", i, i + 1, "default") for i, path in enumerate(clips)])
     with store._connect() as writer:
-        writer.execute(
-            "insert into acquired_observations values('event', 'gate', 1, '{}', '', ?)",
-            (clips[-1],),
-        )
+        _link_incidents(writer, [(1, clips[-1])])
 
     pages = []
 
@@ -2003,7 +2005,7 @@ def test_batch_rechecks_reference_moved_between_pages(tmp_path: Path, fallback: 
         if len(pages) == 1:
             # Move the only reference to a file already checked in this page.
             with store._connect() as writer:
-                writer.execute("update acquired_observations set recording_path=?", (clips[0],))
+                writer.execute("update events set recording_path=?", (clips[0],))
         return protected
 
     full = Mock(wraps=store.protected_recording_paths)
@@ -2034,10 +2036,7 @@ def test_batch_refreshes_full_protection_after_retry_filtering(tmp_path, monkeyp
 
     def reference(i):
         with store._connect() as writer:
-            writer.execute(
-                "insert into acquired_observations values(?, 'gate', 1, '{}', '', ?)",
-                (str(i), f"./recordings/{i}.mp4"),
-            )
+            _link_incidents(writer, [(i, f"./recordings/{i}.mp4")])
 
     def lookup(paths):
         if provider == "mutating_fallback":
@@ -2101,10 +2100,7 @@ def test_alias_heavy_selection_falls_back_once_per_scan_and_final_check(tmp_path
             [(str(tmp_path / f"{i}.mp4"), i, i+1) for i in range(501)],
         )
     with store._connect() as conn:
-        conn.executemany(
-            "insert into acquired_observations values(?, 'gate', 1, '{}', '', ?)",
-            [(str(i), f"./{i}.mp4") for i in range(500)],
-        )
+        _link_incidents(conn, [(i, f"./{i}.mp4") for i in range(500)])
     full = Mock(wraps=store.protected_recording_paths)
     subset = Mock(wraps=store.protected_recording_subset)
     service = RecordingRetentionService(
@@ -2122,7 +2118,7 @@ def test_alias_heavy_selection_falls_back_once_per_scan_and_final_check(tmp_path
     assert selected() == [str(tmp_path / "500.mp4")]
     assert full.call_count == subset.call_count == 2
     with store._connect() as conn:
-        conn.execute("update acquired_observations set recording_path='./500.mp4' where id='1'")
+        conn.execute("update events set recording_path='./500.mp4' where id=1")
     assert selected() == [str(tmp_path / "1.mp4")]
     assert full.call_count == subset.call_count == 4
 
