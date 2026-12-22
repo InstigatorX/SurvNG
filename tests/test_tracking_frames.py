@@ -4,6 +4,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -461,6 +462,85 @@ def test_live_capture_restart_is_a_tracking_continuity_boundary() -> None:
     assert batch.interruption == "capture_generation_changed"
 
 
+@pytest.mark.parametrize("read", ["read_recorded_frames", "recorded_frames"])
+@pytest.mark.parametrize("failures,expected,attempts", [
+    (1, [100.0, 100.5, 101.0, 101.5], 2),
+    (2, [100.0, 100.5, 101.0, 101.5], 3),
+    # A file that cannot be read stays a gap and does not hold the queue.
+    (9, [100.0, 100.5], 3),
+])
+def test_failed_recording_read_is_tried_again(
+    tmp_path: Path, monkeypatch, read, failures, expected, attempts,
+) -> None:
+    recorder = Mock()
+    clip = tmp_path / "main.mp4"
+    clip.write_bytes(b"video")
+    recorder.recording_rows_between.return_value = [
+        {"path": str(clip), "start_epoch": 100.0, "end_epoch": 110.0},
+    ]
+    service = _service(recorder=recorder, sample_fps=2.0)
+    monkeypatch.setattr("survng.app.tracking_frames.TRACKING_READ_RETRY_SECONDS", (0.0, 0.0))
+    frame = np.zeros((10, 20, 3), dtype=np.uint8)
+    calls = []
+
+    def decode(*_args, **_options):
+        calls.append(1)
+        for i in range(4):
+            if i == 2 and len(calls) <= failures:
+                raise RuntimeError("storage refused the read")
+            yield 100.0 + i / 2, frame
+
+    with patch("survng.app.tracking_frames.sampled_video_frames", side_effect=decode):
+        samples = list(getattr(service, read)(100.0, 102.0, 2.0, 640))
+
+    assert [sample[0] for sample in samples] == expected
+    assert len(calls) == attempts
+
+
+def test_recording_read_that_hung_is_not_tried_again(tmp_path: Path, monkeypatch) -> None:
+    recorder = Mock()
+    clip = tmp_path / "main.mp4"
+    clip.write_bytes(b"video")
+    recorder.recording_rows_between.return_value = [
+        {"path": str(clip), "start_epoch": 100.0, "end_epoch": 110.0},
+    ]
+    service = _service(recorder=recorder, sample_fps=2.0)
+    monkeypatch.setattr("survng.app.tracking_frames.TRACKING_READ_RETRY_SECONDS", (0.0, 0.0))
+    monkeypatch.setattr("survng.app.tracking_frames.TRACKING_READ_RETRY_FAILED_WITHIN_SECONDS", 0.05)
+    frame = np.zeros((10, 20, 3), dtype=np.uint8)
+    calls = []
+
+    def decode(*_args, **_options):
+        calls.append(1)
+        yield 100.0, frame
+        # A slow reader of these frames is not a slow disk.
+        time.sleep(0.1 if len(calls) == 2 else 0.0)
+        raise RuntimeError("decoder stalled")
+
+    with patch("survng.app.tracking_frames.sampled_video_frames", side_effect=decode):
+        for _sample in service.recorded_frames(100.0, 102.0, 2.0, 640):
+            time.sleep(0.1)
+    assert len(calls) == 2
+
+
+def test_stopping_the_camera_ends_recording_read_retries(tmp_path: Path) -> None:
+    recorder = Mock()
+    clip = tmp_path / "main.mp4"
+    clip.write_bytes(b"video")
+    recorder.recording_rows_between.return_value = [
+        {"path": str(clip), "start_epoch": 100.0, "end_epoch": 110.0},
+    ]
+    service = _service(recorder=recorder)
+
+    def decode(*_args, **_options):
+        service.stop_event.set()
+        raise RuntimeError("storage refused the read")
+
+    with patch("survng.app.tracking_frames.sampled_video_frames", side_effect=decode) as sampled:
+        assert not list(service.read_recorded_frames(100.0, 102.0, 2.0, 640))
+    assert sampled.call_count == 1
+
+
 def test_main_capture_restart_does_not_interrupt_continuous_live_bridge() -> None:
     service = _service(sample_fps=2.0)
     frame = np.zeros((10, 20, 3), dtype=np.uint8)
@@ -647,7 +727,8 @@ def test_tracking_read_ahead_is_not_used_for_a_different_request(tmp_path: Path)
         assert len(opened) == 4
 
 
-def test_failed_tracking_decode_leaves_no_read_ahead(tmp_path: Path) -> None:
+def test_failed_tracking_decode_leaves_no_read_ahead(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr("survng.app.tracking_frames.TRACKING_READ_RETRY_SECONDS", ())
     path = tmp_path / "segment.mp4"
     path.write_bytes(b"segment")
     recorder = Mock()
