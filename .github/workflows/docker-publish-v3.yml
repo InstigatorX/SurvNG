@@ -76,6 +76,15 @@ jobs:
             --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
             --tag "${image}" \
             .
-          docker push "${image}"
+          # GHCR sometimes fails an upload ("unknown blob"). No scheduled run
+          # would repair it on this branch, so try again; finished layers are kept.
+          for attempt in 1 2 3; do
+            if docker push "${image}"; then break; fi
+            if [[ "${attempt}" -eq 3 ]]; then
+              echo "Could not push ${image} after ${attempt} attempts" >&2
+              exit 1
+            fi
+            sleep $((attempt * 15))
+          done
           echo "Pushed ${image}"
           scripts/github-runner-cleanup.sh --publish
