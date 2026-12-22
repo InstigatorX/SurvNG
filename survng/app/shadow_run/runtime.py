@@ -76,7 +76,7 @@ STAGES = (
     "engine", "health", "gap", "report", "store_lock_wait", "store_write", "loop_error",
     "picture", "picture_bytes", "picture_prune",
     "trigger_lost", "trigger_queue_full", "weak_ignored", "weak_open_refused",
-    "sweep", "sweep_window", "still_ignored", "clear_person", "same_camera_rejoin", "crop_unbacked",
+    "sweep", "sweep_window", "still_ignored", "clear_person", "records", "same_camera_rejoin", "crop_unbacked",
 )
 
 
@@ -134,8 +134,13 @@ def recording_mode(camera_config: Any) -> dict[str, bool | None]:
 class ShadowRuntime:
     """Started by the manager only when ``shadow_run.enabled`` is on."""
 
-    def __init__(self, manager: Any, settings: ShadowSettings | None = None, *, config_getter: Callable[[], Any] | None = None) -> None:
+    def __init__(self, manager: Any, settings: ShadowSettings | None = None, *, config_getter: Callable[[], Any] | None = None,
+                 records: Any = None) -> None:
         self.manager = manager
+        # Incident records (incident_records.enabled): kept in step after each
+        # write of this store; rebuilt from it once at start. Never blocks it.
+        self.records = records
+        self._records_rebuilt = False
         self.settings = settings or ShadowSettings()
         self.config_getter = config_getter
         self.ledger = Ledger()
@@ -863,10 +868,21 @@ class ShadowRuntime:
                         Path(dropped["path"]).unlink(missing_ok=True)  # never leave an orphan file
             self._unwritten = records[overflow:]
             raise
+        if self.records is not None:
+            self._guard("records", lambda: self._sync_records(records))
         if self._picture_bytes_since_prune > self.settings.picture_max_bytes * PRUNE_AFTER_SHARE:
             # Enforce the byte cap near write time, not only on the timer. Its
             # own guard: a failed prune must never re-queue written records.
             self._guard("pictures", lambda: self._prune_pictures(time.time()))
+
+    def _sync_records(self, records: list[dict[str, Any]]) -> None:
+        started = time.monotonic()
+        if not self._records_rebuilt:
+            self.records.rebuild(self.store)
+            self._records_rebuilt = True
+        else:
+            self.records.sync_batch(self.store, records, time.time())
+        self.ledger.add("records", seconds=time.monotonic() - started)
 
     def camera_facts(self) -> dict[str, Any]:
         sub_stream: dict[str, str] = {}
@@ -904,6 +920,9 @@ class ShadowRuntime:
             return
         self.write_report(yesterday)
         self.store.prune(now - self.settings.store_keep_days * 86400)
+        if self.records is not None:
+            # Records follow the shadow store's day; Kept ones stay.
+            self._guard("records", lambda: self.records.prune(now))
 
     def _prune_pictures(self, now: float) -> None:
         """Age and size limits for pictures: on their own timer and near write time."""

@@ -21,6 +21,7 @@ from survng.app.schema_migrations import (
 )
 from survng.app.semantic_search import SemanticIndex
 from survng.app.shadow_run.store import ShadowStore
+from survng.app.incident_records.store import RecordStore
 from survng.app.speech.store import SpeechStore
 from survng.app.telemetry_store import TelemetryStore
 from survng.app.volume_identity import VolumeIdentityStore
@@ -45,6 +46,7 @@ def _open_stores(tmp_path):
     ema.close()
     VolumeIdentityStore(tmp_path / "volume-identity.sqlite3").get(tmp_path)
     ShadowStore(tmp_path)
+    RecordStore(tmp_path)
 
 
 def test_each_store_adopts_its_database_once(tmp_path):
@@ -372,6 +374,7 @@ def test_adopted_domains_reject_a_missing_table_even_if_a_view_exposes_all_colum
         "ema": "ema_route_candidates",
         "volume_identity": "volume_identity",
         "shadow": "shadow_stretches",
+        "records": "record_incidents",
     }
     for path in tmp_path.glob("*.sqlite3"):
         with closing(sqlite3.connect(path)) as conn:

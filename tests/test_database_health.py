@@ -505,3 +505,19 @@ def test_admin_get_does_not_hold_manager_lock_and_filters_health_data(tmp_path):
     assert "secret" not in json.dumps(report)
     assert report["retention"]["last_run"]["steps"]["candidate_jobs"]["deleted"] == 3
     assert report["retention"]["error"]
+
+
+def test_incident_records_file_is_monitored_only_while_they_are_on(tmp_path):
+    from survng.app.incident_records.store import RecordStore
+
+    root = tmp_path
+    telemetry = TelemetryStore(root)
+    off = DatabaseHealth(telemetry, root / "recordings.sqlite3", None)
+    assert "records" not in off.snapshot()["files"]
+    on = DatabaseHealth(telemetry, root / "recordings.sqlite3", None,
+                        optional={"records": root / "incident-records.sqlite3"})
+    assert on.snapshot()["files"]["records"]["status"] == "missing"
+    RecordStore(root)
+    on._expires = 0.0
+    files = on.snapshot()["files"]
+    assert files["records"]["status"] == "ready" and files["records"]["version"] == files["records"]["target_version"]
