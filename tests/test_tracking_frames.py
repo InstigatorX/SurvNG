@@ -550,6 +550,26 @@ def test_recording_read_that_hung_is_not_tried_again(tmp_path: Path, monkeypatch
     assert len(calls) == 2
 
 
+def test_repeated_slow_recording_read_failures_share_one_time_limit(tmp_path: Path, monkeypatch) -> None:
+    recorder = Mock()
+    clip = tmp_path / "main.mp4"
+    clip.write_bytes(b"video")
+    recorder.recording_rows_between.return_value = [
+        {"path": str(clip), "start_epoch": 100.0, "end_epoch": 110.0},
+    ]
+    service = _service(recorder=recorder)
+    monkeypatch.setattr("survng.app.tracking_frames.TRACKING_READ_RETRY_SECONDS", (0.0, 0.0, 0.0))
+    monkeypatch.setattr("survng.app.tracking_frames.TRACKING_READ_RETRY_FAILED_WITHIN_SECONDS", 0.3)
+
+    def decode(*_args, **_options):
+        time.sleep(0.2)
+        raise RuntimeError("storage refused the read")
+
+    with patch("survng.app.tracking_frames.sampled_video_frames", side_effect=decode) as sampled:
+        assert not list(service.read_recorded_frames(100.0, 102.0, 2.0, 640))
+    assert sampled.call_count == 2
+
+
 def test_stopping_the_camera_ends_recording_read_retries(tmp_path: Path) -> None:
     recorder = Mock()
     clip = tmp_path / "main.mp4"

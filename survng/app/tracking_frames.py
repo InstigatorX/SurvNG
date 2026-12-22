@@ -31,8 +31,8 @@ TRACKING_CATCHUP_FRAME_WIDTH = 640
 TRACKING_OPEN_SEGMENT_BRIDGE_SECONDS = 12.0
 # Waits before reading a recording file again after a failed read.
 TRACKING_READ_RETRY_SECONDS = (0.25, 1.0)
-# A read that hung this long is not tried again. It would hold the tracking
-# slot, and stopping the session, for another full timeout.
+# Once failed reads of a file took this long in all, it is not read again. That
+# would hold the tracking slot, and stopping the session, for even longer.
 TRACKING_READ_RETRY_FAILED_WITHIN_SECONDS = 2.0
 # A recorded read decodes from the file's preceding keyframe, so reading one
 # file in several short windows decodes its beginning again each time. Decode
@@ -375,6 +375,7 @@ class CameraFrameTimeline:
         recorded that footage as missing and it was never analyzed.
         """
         last_epoch = float("-inf")
+        failing_seconds = 0.0
         for delay in (*TRACKING_READ_RETRY_SECONDS, None):
             waiting_since = time.monotonic()
             try:
@@ -385,8 +386,9 @@ class CameraFrameTimeline:
                     waiting_since = time.monotonic()
                 return
             except RuntimeError:
-                hung = time.monotonic() - waiting_since >= TRACKING_READ_RETRY_FAILED_WITHIN_SECONDS
-                if delay is None or hung or self.stop_event.wait(delay):
+                failing_seconds += time.monotonic() - waiting_since
+                if (delay is None or failing_seconds >= TRACKING_READ_RETRY_FAILED_WITHIN_SECONDS
+                        or self.stop_event.wait(delay)):
                     raise
 
     def _row_samples(
