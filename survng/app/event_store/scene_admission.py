@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import time
+from itertools import batched
 
 from .incident_priority import IncidentPriorityEvidenceMixin, record_priority
 from .scenes import (
@@ -205,7 +206,6 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
                 metadata={"legacy_event_id": row["id"], "analysis_unknown": source in {"legacy", "event_notice"}, **metadata},
                 recording_path=row.get("recording_path") or "", recording_event_id=row["id"],
             )
-            self._link_scene_acquisition(conn, sample_id=sample_id, event_id=row["id"])
             samples.append(sample)
             # Retained events can reference an earlier analysis of this capture
             # while a later analysis contributes more detections. Preserve the
@@ -223,8 +223,9 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
                     metadata={"source":source,"analysis_of_sample_id":sample_id},
                     recording_path=row.get("recording_path") or "", recording_event_id=row["id"],
                 )
-                self._link_scene_acquisition(conn, sample_id=variant_id, event_id=row["id"])
                 samples.append(variant)
+        # Even an event that never establishes an episode owns its acquisitions.
+        self._link_scene_acquisitions(conn, sample_ids=(s["id"] for s in samples), event_id=row["id"])
         return samples
 
     def _mark_pending_look(self, samples, objects):
@@ -369,6 +370,17 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
                     changed = bool(inserted.rowcount) or changed
         return changed
 
+    def _ordered_scene_samples(self, conn, sample_ids):
+        # Batch immutable payloads only. Each projection can change the episode
+        # bounds for the next input, even for a repeated sample ID.
+        for page in batched(sample_ids, 200):
+            with conn.time_phase("sample_load_ms", sql_field="sample_load_sql_ms"):
+                loaded = {sample["id"]: sample for sample in self._sample_payloads(conn, page)}
+            for key in page:
+                sample = loaded.get(str(key)) if key else None
+                if sample is not None:
+                    yield sample
+
     @timed_scene_phase("scene_ingest_ms", "scene_ingest_sql_ms")
     def _scene_ingest(self, conn, row, *, historical=False, notify=True, activity=True, force_revision=False,
                       objects=None, zone_alert_objects=None):
@@ -379,9 +391,8 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
         objects = _objects(row.get("objects_json")) if objects is None else objects
         qualification = next((o.get("motion_qualification", {}) for o in objects if o.get("status") == "motion_qualification"), {})
         sample_ids = qualification.get("scene_sample_ids") or []
+        samples = list(self._ordered_scene_samples(conn, sample_ids))
         with conn.time_phase("sample_load_ms", sql_field="sample_load_sql_ms"):
-            samples = [self._scene_sample(conn, key) for key in sample_ids]
-            samples = [s for s in samples if s is not None]
             samples.extend(self._acquire_event_samples(conn, row, objects))
         conn.count_phase_items("loaded_samples_count", len(samples))
         sample_ids = list(dict.fromkeys(s["id"] for s in samples))
@@ -580,8 +591,7 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
                 conn.execute("insert into scene_candidate_admissions values(?,?,?,?)",
                              (candidate["id"],candidate["lease_generation"],decision_id,row["id"]))
                 conn.execute("update scene_candidate_jobs set decision_id=? where id=?", (decision_id,candidate["id"]))
-        for key in sample_ids:
-            self._link_scene_acquisition(conn, sample_id=key, event_id=row["id"])
+        self._link_scene_acquisitions(conn, sample_ids=sample_ids, event_id=row["id"])
         # The complete bounded scene joins the episode, regardless of whether
         # these observations helped establish it or qualify for an alert.
         context_start = min(episode["start_epoch"], min(s["captured_epoch"] for s in samples))
@@ -720,12 +730,33 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
             return len(ids)
 
     def _project_acquired_context(self, conn, episode, anchor, samples, *, notify=True):
-        evidence = []
-        for sample in samples:
-            if conn.execute("select 1 from acquired_sample_episodes where sample_id=? and episode_id=?", (sample["id"],episode["id"])).fetchone():
+        # Claim a page at once. SQLite does not guarantee RETURNING order,
+        # so project only the first occurrence of each new ID in input order.
+        pending = []
+        for page in batched(samples, 200):
+            if len(page) == 1:
+                if conn.execute(
+                    "insert into acquired_sample_episodes values(?,?) on conflict(sample_id,episode_id) do nothing",
+                    (page[0]["id"], episode["id"]),
+                ).rowcount:
+                    pending.append(page[0])
                 continue
-            conn.execute("insert into acquired_sample_episodes values(?,?)", (sample["id"],episode["id"]))
-            self._link_scene_acquisition(conn, sample_id=sample["id"], event_id=anchor["id"])
+            values = ",".join(["(?,?)"] * len(page))
+            rows = conn.execute(
+                f"insert into acquired_sample_episodes(sample_id,episode_id) values {values} "
+                "on conflict(sample_id,episode_id) do nothing returning sample_id",
+                [value for sample in page for value in (sample["id"], episode["id"])],
+            )
+            added = {row[0] for row in rows}
+            for sample in page:
+                if sample["id"] in added:
+                    pending.append(sample)
+                    added.remove(sample["id"])
+        if not pending:
+            return False
+        self._link_scene_acquisitions(conn, sample_ids=(s["id"] for s in pending), event_id=anchor["id"])
+        evidence = []
+        for sample in pending:
             for observation in sample["observations"]:
                 # Capture clocks may retain more precision than a detector's
                 # timestamp. Source identity belongs to the retained observation;
@@ -742,17 +773,23 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
 
     def _attach_open_episode_context(self, conn, row, samples):
         """Keep in-window observations without prolonging the episode."""
+        anchors = {}
         for sample in samples:
             captured = sample.get("captured_epoch")
             if captured is None:
                 continue
             episodes = _context_episodes(conn, row["camera_id"], captured, include_locked=False)
             for episode in episodes:
-                anchor = conn.execute(
-                    "select e.* from events e join scene_event_membership m on m.event_id=e.id "
-                    "where m.episode_id=? order by e.id limit 1",
-                    (episode["id"],),
-                ).fetchone()
+                # Bounds can change between samples. Membership and the anchor's
+                # source media stay fixed for this transaction.
+                if episode["id"] not in anchors:
+                    anchors[episode["id"]] = conn.execute(
+                        "select e.id,e.camera_id,e.created_at,e.recording_path,e.snapshot_path,e.snapshot_size_bytes "
+                        "from scene_event_membership m join events e on e.id=m.event_id "
+                        "where m.episode_id=? order by m.event_id limit 1",
+                        (episode["id"],),
+                    ).fetchone()
+                anchor = anchors[episode["id"]]
                 if anchor:
                     self._project_acquired_context(conn, episode, anchor, [sample])
 
@@ -762,21 +799,22 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
         with self._lock, self._connect() as conn:
             conn.profile_lookup("association_lookup", phases=SCENE_PROFILE_FIELDS)
             conn.execute("begin immediate")
-            for sample_id in sample_ids:
-                with conn.time_phase("sample_load_ms", sql_field="sample_load_sql_ms"):
-                    sample = self._scene_sample(conn, sample_id)
-                if not sample:
-                    continue
+            for sample in self._ordered_scene_samples(conn, sample_ids):
                 conn.count_phase_items("loaded_samples_count", 1)
                 episodes = _context_episodes(conn, sample["camera_id"], sample["captured_epoch"], include_locked=True)
                 for episode in episodes:
-                    anchor = conn.execute("select e.* from events e join scene_event_membership m on m.event_id=e.id where m.episode_id=? order by e.id limit 1", (episode["id"],)).fetchone()
-                    if anchor:
-                        before = conn.execute("select revision from scene_incidents where id=?", (episode["incident_id"],)).fetchone()[0]
-                        self._project_acquired_context(conn, episode, anchor, [sample])
-                        revision = conn.execute("select revision from scene_incidents where id=?", (episode["incident_id"],)).fetchone()[0]
-                        if revision != before:
-                            updates[episode["incident_id"]] = {"incident_id":episode["incident_id"], "revision":revision, "event_id":anchor["id"], "camera_id":sample["camera_id"]}
+                    # An earlier matching episode may have revised this same incident.
+                    anchor = conn.execute(
+                        "select e.*, i.revision as incident_revision from scene_event_membership m "
+                        "join events e on e.id=m.event_id join scene_incidents i on i.id=? "
+                        "where m.episode_id=? order by m.event_id limit 1",
+                        (episode["incident_id"], episode["id"]),
+                    ).fetchone()
+                    if not anchor or not self._project_acquired_context(conn, episode, anchor, [sample]):
+                        continue
+                    revision = conn.execute("select revision from scene_incidents where id=?", (episode["incident_id"],)).fetchone()[0]
+                    if revision != anchor["incident_revision"]:
+                        updates[episode["incident_id"]] = {"incident_id":episode["incident_id"], "revision":revision, "event_id":anchor["id"], "camera_id":sample["camera_id"]}
         return list(updates.values())
 
     @staticmethod

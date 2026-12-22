@@ -127,7 +127,10 @@ def test_alert_decisions_keep_first_position_and_latest_observation(tmp_path):
                            sort_keys=True, separators=(",", ":"))))
         conn.commit()
         conn.execute("begin immediate")
-        store._scene_refresh_alerts(conn, event["id"])
+        assert store._scene_refresh_alerts(conn, event["id"])
+        changes = conn.total_changes
+        assert not store._scene_refresh_alerts(conn, event["id"])
+        assert conn.total_changes == changes
         stored = json.loads(conn.execute("select payload_json from scene_alert_decisions where event_id=?",
                                          (event["id"],)).fetchone()[0])
         reference = _reference_alerts(conn, event["id"])

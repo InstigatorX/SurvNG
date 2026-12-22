@@ -7,6 +7,7 @@ import math
 import time
 import uuid
 from contextlib import contextmanager, nullcontext
+from itertools import batched
 
 from ..database_polling import polling_connection
 from ..incident_utils import portable_media_path
@@ -419,10 +420,20 @@ class EventStoreSceneAcquisitionMixin:
                 "order by d.activity_epoch,d.id limit ?", (*((camera_id,) if camera_id else ()),max(1,min(int(limit),1000))))]
 
     @staticmethod
-    def _link_scene_acquisition(conn, *, sample_id, event_id):
-        if not conn.execute("select 1 from acquired_samples where id=?",(sample_id,)).fetchone():
-            raise LookupError("sample not found")
-        conn.execute("insert or ignore into acquired_sample_events values(?,?)",(sample_id,event_id))
+    def _link_scene_acquisitions(conn, *, sample_ids, event_id):
+        """Validate all the IDs under the writer before adding any event links."""
+        pages = list(batched(dict.fromkeys(sample_ids), 200))
+        for page in pages:
+            slots = ",".join("?" * len(page))
+            found = conn.execute(f"select count(*) from acquired_samples where id in ({slots})", page)
+            if found.fetchone()[0] != len(page):
+                raise LookupError("sample not found")
+        for page in pages:
+            values = ",".join(["(?,?)"] * len(page))
+            conn.execute(
+                f"insert or ignore into acquired_sample_events(sample_id,event_id) values {values}",
+                [value for key in page for value in (key, event_id)],
+            )
 
     def _admit_scene_activity(self, conn, *, decision_id, event_id, episode_id):
         decision = conn.execute("select * from scene_activity_decisions where id=?",(decision_id,)).fetchone()
@@ -432,8 +443,7 @@ class EventStoreSceneAcquisitionMixin:
         if prior and (prior["event_id"],prior["episode_id"]) != (event_id,episode_id):
             raise ValueError("activity already admitted elsewhere")
         conn.execute("insert or ignore into scene_activity_admissions values(?,?,?,?)",(decision_id,event_id,episode_id,time.time()))
-        for sample_id in json.loads(decision["sample_ids_json"]):
-            self._link_scene_acquisition(conn,sample_id=sample_id,event_id=event_id)
+        self._link_scene_acquisitions(conn, sample_ids=json.loads(decision["sample_ids_json"]), event_id=event_id)
 
     @staticmethod
     def _candidate_payload(row):
