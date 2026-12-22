@@ -42,7 +42,9 @@ Incident snapshots are deleted only by age, never for space.
 
 Footage in which tracking saw objects has no protection of its own. It follows
 the same age and space limits as any other recording. The incident keeps its
-sightings, tracks and images after that footage is deleted.
+sightings, tracks and images after that footage is deleted. An incident without
+a recording of its own, for example one seen only in the live stream, keeps no
+footage past those limits.
 
 Before removing a segment, cleanup reserves it and checks the latest incident
 references and recording index entry again. A reader or writer that already
