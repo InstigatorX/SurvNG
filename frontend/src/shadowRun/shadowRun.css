@@ -213,15 +213,3 @@
 .shadow-run-missed { border-top: 1px solid var(--border, rgba(127, 127, 127, 0.3)); padding-top: 8px; margin-top: 8px; }
 .shadow-run-missed-item { display: inline-block; margin-right: 10px; }
 .shadow-run-missed-looks { margin: 6px 0; padding-left: 18px; font-size: 0.85em; max-height: 220px; overflow-y: auto; }
-
-/* Pictures with the detector's boxes (shared with the review page). The
-   picture keeps its own aspect ratio; the overlay covers exactly it. */
-.boxed-picture { position: relative; display: block; width: 100%; line-height: 0; }
-.boxed-picture > img { display: block; width: 100%; height: auto; border-radius: 8px; }
-.boxed-picture-overlay { position: absolute; inset: 0; pointer-events: none; }
-.boxed-picture-overlay svg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
-.boxed-picture-overlay .box-label {
-  position: absolute; transform: translateY(-100%); line-height: 1.2; white-space: nowrap;
-  font-size: 0.68rem; color: #fff; background: rgba(0, 0, 0, 0.72); border-left: 3px solid; padding: 1px 4px; border-radius: 2px;
-}
-.boxes-switch { display: inline-flex; gap: 6px; align-items: center; }

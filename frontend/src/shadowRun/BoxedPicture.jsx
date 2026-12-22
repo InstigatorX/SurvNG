@@ -1,6 +1,7 @@
 import React, { createContext, useCallback, useContext, useState } from "react";
 
 import { readShowBoxes, writeShowBoxes } from "./boxes.mjs";
+import "./boxedPicture.css";
 
 function storage() {
   try {
