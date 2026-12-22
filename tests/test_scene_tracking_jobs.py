@@ -945,6 +945,34 @@ def test_scene_analysis_continues_after_recording_boundary(tmp_path):
     assert EventStore(tmp_path).scene_incident(event_id=event['id'])['coverage']['gaps']==scene['coverage']['gaps']
 
 
+def test_restart_waits_for_the_recording_around_it(tmp_path):
+    from survng.app.object_track.types import TrackingFrameBatch
+    store = EventStore(tmp_path)
+    start = float(int(time.time())) - 6
+    event = create_event(store, start)
+    store.enqueue_scene_tracking(event["id"], start, start + 4)
+    job = store.claim_scene_tracking("gate", "reconnect-worker")
+    session = make_session(store)
+    frame = np.zeros((100, 100, 3), dtype=np.uint8)
+    reads = []
+
+    def frames(begin, end, fps, width, *, after_epoch=None):
+        reads.append(after_epoch)
+        if len(reads) <= 3:
+            # Only the start is readable. The file around the restart is open.
+            found = () if after_epoch >= start else ((start, frame),)
+            return TrackingFrameBatch(found, max(start, after_epoch), "capture_generation_changed", start + 2)
+        times = [start + i / 2 for i in range(9)]
+        return TrackingFrameBatch(tuple((t, frame) for t in times if after_epoch < t <= end), end)
+
+    session.catchup_frame_provider = frames
+    run_job(session, job, "reconnect-worker")
+    keys, _states = _track_keys(store)
+    assert len(keys) == 9
+    assert len(set(keys)) == 1
+    assert store.scene_incident(event_id=event["id"])["coverage"]["gaps"] == []
+
+
 def test_unavailable_old_window_is_a_gap_not_analyzed_empty_video(tmp_path):
     store=EventStore(tmp_path);event=create_event(store,1000)
     store.enqueue_scene_tracking(event['id'],990,999)

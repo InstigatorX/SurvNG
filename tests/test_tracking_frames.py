@@ -474,6 +474,32 @@ def test_live_capture_restart_is_a_tracking_continuity_boundary() -> None:
     assert batch.interruption == "capture_generation_changed"
 
 
+@pytest.mark.parametrize("rows", [
+    [(95.0, 105.0)],
+    [(91.0, 101.0), (101.2, 111.2)],
+])
+def test_live_capture_restart_does_not_break_recorded_footage(tmp_path: Path, rows) -> None:
+    recorder = Mock()
+    clip = tmp_path / "main.mp4"
+    clip.write_bytes(b"video")
+    recorder.recording_rows_between.side_effect = lambda camera, start, end, **_: [
+        {"path": str(clip), "start_epoch": a, "end_epoch": b} for a, b in rows if b > start and a < end
+    ]
+    service = _service(recorder=recorder, sample_fps=2.0)
+    service.clear("live", captured_at=101.0)
+    frame = np.zeros((10, 20, 3), dtype=np.uint8)
+
+    def decode(path, *, start_epoch, duration_seconds, **_options):
+        return [(100.0 + i / 2, frame) for i in range(5)
+                if start_epoch - 1e-6 <= 100.0 + i / 2 < start_epoch + duration_seconds]
+
+    with patch("survng.app.tracking_frames.sampled_video_frames", side_effect=decode):
+        batch = service.read_recorded_frames(100.0, 102.0, 2.0, 640)
+
+    assert [sample[0] for sample in batch] == [100.0, 100.5, 101.5] if len(rows) == 2 else [100.0, 100.5, 101.0, 101.5]
+    assert batch.interruption is None
+
+
 @pytest.mark.parametrize("read", ["read_recorded_frames", "recorded_frames"])
 @pytest.mark.parametrize("failures,expected,attempts", [
     (1, [100.0, 100.5, 101.0, 101.5], 2),
