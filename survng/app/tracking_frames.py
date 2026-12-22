@@ -245,9 +245,8 @@ class CameraFrameTimeline:
                     return
                 self.frames.append((captured_at, stored))
 
-    def _segments_abut(self, epoch: float, sample_fps: float) -> bool:
-        """True when the next indexed main file starts where the previous one ended."""
-        interval = 1.0 / max(0.1, float(sample_fps))
+    def _main_spans(self, epoch: float, interval: float) -> list[tuple[float, float]]:
+        """Indexed main files within one interval of this moment."""
         try:
             rows = self.recorder.recording_rows_between(
                 self.camera.id,
@@ -257,7 +256,7 @@ class CameraFrameTimeline:
                 discover_missing=False,
             )
         except (TypeError, ValueError, AttributeError):
-            return False
+            return []
         spans: list[tuple[float, float]] = []
         for row in rows:
             if not isinstance(row, dict):
@@ -269,6 +268,12 @@ class CameraFrameTimeline:
                 continue
             if end > start:
                 spans.append((start, end))
+        return spans
+
+    def _segments_abut(self, epoch: float, sample_fps: float) -> bool:
+        """True when the next indexed main file starts where the previous one ended."""
+        interval = 1.0 / max(0.1, float(sample_fps))
+        spans = self._main_spans(epoch, interval)
         for left_start, left_end in spans:
             if abs(left_end - epoch) > interval:
                 continue
@@ -279,6 +284,11 @@ class CameraFrameTimeline:
                 if -interval <= gap <= interval:
                     return True
         return False
+
+    def _recorded_through(self, epoch: float, sample_fps: float) -> bool:
+        """True when the main recording runs through this moment."""
+        spans = self._main_spans(epoch, 1.0 / max(0.1, float(sample_fps)))
+        return any(start <= epoch <= end for start, end in spans) or self._segments_abut(epoch, sample_fps)
 
     def _continuity_boundary(
         self,
@@ -299,6 +309,10 @@ class CameraFrameTimeline:
                 item.reason == "recorder_epoch_changed"
                 and self._segments_abut(item.captured_at, sample_fps)
             ):
+                continue
+            # Live frames only bridge a file that is still open. Their stream
+            # reconnecting breaks nothing in footage that was recorded.
+            if item.source == "live" and self._recorded_through(item.captured_at, sample_fps):
                 continue
             return item
         return None
