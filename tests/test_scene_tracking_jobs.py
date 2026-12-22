@@ -910,7 +910,10 @@ def test_checkpoint_ignores_empty_saves_and_restores_feedback_after_errors():
 
 def test_crowded_batches_adapt_to_their_own_writer_time(tmp_path, monkeypatch):
     from survng.app import main_database
+    from survng.app.object_track import session as tracking
 
+    # The rest after a costly save must not depend on this machine's disk.
+    monkeypatch.setattr(tracking, "TRACKING_PERSIST_COST_MULTIPLIER", 0)
     store = EventStore(tmp_path)
     event = create_event(store, 1000)
     store.enqueue_scene_tracking(event["id"], 1000, 1050)
@@ -955,7 +958,12 @@ def test_crowded_batches_adapt_to_their_own_writer_time(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("per_frame", [0, 1, 2])
-def test_recorded_checkpoints_bound_samples_and_sightings_without_splitting_frames(tmp_path, per_frame):
+def test_recorded_checkpoints_bound_samples_and_sightings_without_splitting_frames(
+        tmp_path, monkeypatch, per_frame):
+    from survng.app.object_track import session as tracking
+
+    # The rest after a costly save must not depend on this machine's disk.
+    monkeypatch.setattr(tracking, "TRACKING_PERSIST_COST_MULTIPLIER", 0)
     store = EventStore(tmp_path)
     event = create_event(store, 1000)
     store.enqueue_scene_tracking(event["id"], 1000, 1050)
@@ -993,6 +1001,66 @@ def test_recorded_checkpoints_bound_samples_and_sightings_without_splitting_fram
             assert checkpoint["scene_cursor_epoch"] >= new[-1]
         seen.extend(new)
     assert seen == [at for at, _ in pictures]
+
+
+@pytest.mark.parametrize("save_seconds, per_frame, seconds_per_frame, frames, largest", [
+    (0.3, 0, 0.05, 301, 90),  # The batch grows until the disk has rested.
+    (0.3, 2, 0.01, 201, 102),  # A crowded view reaches the limit first.
+    (0.05, 2, 0.01, 61, 32),  # A healthy disk keeps its small batches.
+])
+def test_costly_full_batches_leave_the_disk_time_to_rest(
+        tmp_path, monkeypatch, save_seconds, per_frame, seconds_per_frame, frames, largest):
+    from survng.app.object_track import session as tracking
+
+    clock = Mock(wraps=time)
+    elapsed = 0.0
+    clock.monotonic.side_effect = lambda: elapsed
+    monkeypatch.setattr(tracking, "time", clock)
+    store = EventStore(tmp_path)
+    event = create_event(store, 1000)
+    end = 1000 + (frames - 1) / 2
+    store.enqueue_scene_tracking(event["id"], 1000, end)
+    job = store.claim_scene_tracking("gate", "worker", end_limit=end)
+    frame = np.zeros((100, 100, 3), dtype=np.uint8)
+    pictures = [(1000 + index / 2, frame) for index in range(frames)]
+    session = make_session(store)
+    session.config = session.config.model_copy(update={
+        "persist_interval_seconds": 60, "max_catchup_frames_per_tick": 120,
+    })
+    session.catchup_frame_provider = lambda start, end, *_args, **_kwargs: [
+        item for item in pictures if start <= item[0] <= end]
+    observations = [person(), {**person(), "box": {"x1": 65, "y1": 10, "x2": 90, "y2": 70}}][:per_frame]
+
+    def detect(*_args, **_kwargs):
+        nonlocal elapsed
+        elapsed += seconds_per_frame
+        return observations
+
+    session.detector.detect = detect
+    saves = []
+
+    def save(event_id, payload, objects):
+        nonlocal elapsed
+        started = elapsed
+        elapsed += save_seconds
+        saves.append((started, elapsed, len(payload["scene_samples"]) + len(payload["scene_observations"]),
+                      [sample["captured_epoch"] for sample in payload["scene_samples"]], payload["state"]))
+        return store.update_object_tracking(event_id, payload, objects)
+
+    session.update_event = save
+    run_job(session, job, "worker")
+    assert saves[-1][-1] == "complete"
+    assert sorted({at for save in saves for at in save[3]}) == [at for at, _ in pictures]
+    sizes = [size for _started, _ended, size, _epochs, state in saves if state == "active"]
+    assert max(sizes) <= largest
+    # Only the first saves, which announce the job and new tracks, never wait.
+    routine = [(started - before[1], size) for before, (started, _ended, size, _epochs, state)
+               in zip(saves[1:], saves[2:]) if state == "active" and size >= 10]
+    assert len(routine) >= 4
+    if save_seconds >= 0.125:
+        assert all(rest >= 10 * save_seconds - 1e-6 or size >= 100 for rest, size in routine)
+    else:
+        assert max(rest for rest, _size in routine) < 10 * save_seconds
 
 
 @pytest.mark.parametrize("interval, seconds_per_frame, expected", [(0, 0, 11), (60, 0, 0), (60, 3, 2)])
