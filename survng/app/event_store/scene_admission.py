@@ -658,7 +658,7 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
         # A neighboring incident may arrive after this refinement. Preserve both
         # ends of overlapping confirmed sequences, keeping the latest activity's
         # supporting observations and the samples that establish the wider span.
-        # Each decision carries only the sample at its start forward. The ones
+        # Each decision carries only the capture at its start forward. The ones
         # in between stay linked to the event and to their own decisions.
         # Repeating them here made every decision link the whole incident.
         decision_samples = sample_ids
@@ -676,11 +676,15 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
                 decision_samples = sorted(set(sample_ids + decision["sample_ids"]))
             elif newer_activity and old_start < new_start <= decision["activity_epoch"]:
                 assessment = dict(assessment, start_epoch=old_start)
-                start = conn.execute(
-                    "select id from acquired_samples where id in (select value from json_each(?)) "
-                    "order by abs(captured_epoch-?),id limit 1", (_json(decision["sample_ids"]), old_start),
-                ).fetchone()
-                decision_samples = sorted({*sample_ids, *(start or ())})
+                # One moment can hold several captures, such as another model's
+                # or a read that failed. A failed one is evidence of nothing.
+                captures = conn.execute(
+                    "select id,captured_epoch from acquired_samples "
+                    "where status='complete' and id in (select value from json_each(?)) "
+                    "order by abs(captured_epoch-?),captured_epoch", (_json(decision["sample_ids"]), old_start),
+                ).fetchall()
+                decision_samples = sorted({*sample_ids, *(
+                    row["id"] for row in captures if row["captured_epoch"] == captures[0]["captured_epoch"])})
         # A provisional decision still waiting for a clearer look, and one a
         # clearer look already withdrew. The same shaky look again does not
         # bring a withdrawn decision back: only support beyond its hold does.
