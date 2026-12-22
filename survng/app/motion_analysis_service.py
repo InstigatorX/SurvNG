@@ -84,6 +84,7 @@ class MotionAnalysisQualification(Protocol):
     def visual_backup_settings(self) -> dict[str, float | int]: ...
     def visual_backup_policy(self) -> EmaPolicy: ...
     def suppression_verification_rate(self) -> float: ...
+    def reset_qualification_runtime(self) -> None: ...
     def reset_runtime(self, **kwargs: Any) -> None: ...
 
 
@@ -611,6 +612,17 @@ class MotionAnalysisService:
                 self._telemetry["identity_color_reuse_count"] += 1
                 self._telemetry["identity_color_reuse_bytes"] += int(resized.nbytes)
         with self.frame_lock:
+            # A stream or settings change can alter the resized dimensions.
+            # Every frame in a comparison window must use the same pixel grid.
+            size_changed = bool(self.frames) and self.frames[-1][1].shape != gray.shape
+            if size_changed:
+                self.frames.clear()
+                self.color_frames.clear()
+                self.processed_frames.clear()
+                self._pipeline_anchor_at = 0.0
+                self.primary_last_processed_at = 0.0
+                self.last_continuous_result = None
+                self._continuous_failure = None
             self.frames.append((frame_epoch, gray))
             self.color_frames.append((frame_epoch, resized))
             self.evidence_frames.append(MotionEvidenceFrame(
@@ -636,6 +648,11 @@ class MotionAnalysisService:
                 self.processed_frames.append((frame_epoch, processed))
             else:
                 self.processed_frames.clear()
+        if size_changed:
+            # Keep event timing and previously captured evidence intact. Runtime
+            # reset takes the analysis lock, so release the frame lock first.
+            self.qualification.reset_qualification_runtime()
+            self.reset_ema_policy_state()
         return gray, resized, processed
 
     def _bound_evidence_source_frames_locked(self) -> None:

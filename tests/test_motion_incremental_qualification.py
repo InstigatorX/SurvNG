@@ -189,6 +189,48 @@ def test_incremental_analysis_passes_only_new_frames_after_warmup() -> None:
         qualification.qualification_pipeline.close()
 
 
+@pytest.mark.parametrize("new_shape", [(180, 240), (240, 320)])
+def test_continuous_analysis_restarts_window_on_frame_size_change(
+    new_shape: tuple[int, int],
+) -> None:
+    config = MotionQualificationConfig(mode="camera_rescue", frame_width=WIDTH)
+    qualification = _qualification(config)
+    analysis = _analysis(qualification, config)
+
+    def sample(at: float, shape: tuple[int, int]) -> None:
+        frame = np.full((*shape, 3), 80, dtype=np.uint8)
+        analysis._preprocess_frame(frame, at)
+        analysis.analyze_continuous(at)
+
+    try:
+        generation = qualification.pipeline_generation()
+        sample(100.0, (HEIGHT, WIDTH))
+        # A different source resolution can still yield the same analysis size.
+        sample(100.2, (2 * HEIGHT, 2 * WIDTH))
+        assert len(analysis.qualification_results_since(100.2)) == 1
+        assert qualification.pipeline_generation() == generation
+
+        sample(100.4, new_shape)
+        assert analysis.qualification_results_since(100.4) == []
+        sample(100.6, new_shape)
+        [(at, result)] = analysis.qualification_results_since(100.4)
+        assert at == 100.6
+        assert result.frame_count == 2
+        assert not result.accepted
+        assert qualification.pipeline_generation() == generation + 1
+        assert [frame.shape for _, frame in analysis.samples()] == [new_shape] * 2
+        assert analysis.telemetry_snapshot()["clock_discontinuity_resets"] == 0
+        # A delayed event can still refer to the last pre-change capture.
+        evidence = analysis.evidence_frame_near(
+            100.2, sequence=0, capture_generation=0, lifecycle_generation=0,
+        )
+        assert evidence is not None and evidence.captured_at_epoch == 100.2
+        qualification.observation_pipeline.runtime.reset.assert_not_called()
+        qualification.fusion_pipeline.runtime.reset.assert_not_called()
+    finally:
+        qualification.qualification_pipeline.close()
+
+
 def test_illumination_pair_mask_is_frozen_at_first_analysis() -> None:
     """A later call with a different mask for the same frame keeps the first."""
     from types import SimpleNamespace
