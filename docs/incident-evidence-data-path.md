@@ -145,10 +145,9 @@ The event database owns:
   evidence, independent of current event covers.
 - `scene_alert_decisions`: notification significance, separate from membership.
 - `scene_corrections` and `scene_aliases`: operator history and preserved links.
-- `scene_analysis_jobs` stays empty because recorded object tracking was removed.
-  Startup clears old jobs and marks pending episode analysis as discontinued.
-  Recorded gaps and analysis timestamps stay intact. Released schema history
-  still requires the table.
+- Main database migration 7 drops the retired `scene_analysis_jobs` queue,
+  its tracking cache, indexes and triggers. It marks pending episode analysis
+  as discontinued while preserving recorded gaps and analysis timestamps.
 - `scene_notification_outbox`: one pending marker per incident with an
   unpublished change.
 - `event_best_cover_jobs`: optional whole-episode cover search

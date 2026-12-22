@@ -108,8 +108,8 @@ def test_adopt_cache_markers_without_rewriting_history(tmp_path, monkeypatch, da
             assert conn.execute("pragma user_version").fetchone()[0] == previous
             conn.execute(f"drop table {table}")
         migrate_schema(conn, database)
-        assert preflight_schema(conn, database) == previous + 1
-        assert _history(conn)[:-1] == history
+        assert preflight_schema(conn, database) == len(MIGRATIONS[database])
+        assert _history(conn)[:previous] == history
         assert conn.execute(f"select count(*) from {table}").fetchone()[0] == 0
         source = "events" if database == "main" else "recordings"
         assert conn.execute(f"select count(*) from {source}").fetchone()[0] == 1
@@ -475,6 +475,78 @@ def test_upgrade_existing_quarantine_preserves_attempts_and_recovers_from_failed
             "select failure_count, next_attempt_at, evidence_key from semantic_media_failures"
         ).fetchone()) == (45, 910, "")
     SemanticIndex(store.db_path)
+
+
+def test_main_reopens_and_repairs_indexes_without_retired_analysis(tmp_path):
+    store = EventStore(tmp_path)
+    with store._connect() as conn:
+        before = _history(conn)
+        assert not conn.execute(
+            "select 1 from sqlite_schema where name in ('scene_analysis_jobs','scene_review_reclaims')"
+        ).fetchone()
+        assert not conn.execute("select 1 from survng_metadata where key='scene_analysis_retired'").fetchone()
+        conn.execute("drop index scene_review_decisions")
+    with pytest.raises(SchemaMigrationError, match="scene_review_decisions"):
+        SemanticIndex(store.db_path)
+    with EventStore(tmp_path)._connect() as conn:
+        assert preflight_schema(conn, "main", projection=True) == len(MIGRATIONS["main"])
+        assert _history(conn) == before
+        assert not conn.execute("select 1 from sqlite_schema where name='scene_analysis_jobs'").fetchone()
+
+
+def test_retire_analysis_rolls_back_with_receipt_and_retries(tmp_path, monkeypatch):
+    with monkeypatch.context() as previous:
+        previous.setitem(MIGRATIONS, "main", MIGRATIONS["main"][:6])
+        store = EventStore(tmp_path)
+    with closing(sqlite3.connect(store.db_path)) as conn:
+        conn.execute("pragma foreign_keys=on")
+        before = _history(conn)
+        conn.execute("insert into events(id,camera_id,kind,created_at) values(17,'gate','motion','t')")
+        conn.execute("insert into scene_incidents(id,start_epoch,end_epoch) values('i',1,2)")
+        conn.execute("insert into scene_episodes(id,incident_id,camera_id,start_epoch,end_epoch,"
+                     "last_activity_epoch,coverage_json) values('e','i','gate',1,2,2,json_object('reason','active'))")
+        conn.execute("insert into scene_analysis_jobs(episode_id,event_id,camera_id,event_epoch,start_epoch,end_epoch) "
+                     "values('e',17,'gate',1,1,2)")
+        # v3.0 also cached tracking context and invalidated it from a table
+        # that remains in use after the queue goes away.
+        conn.execute("create table scene_tracking_context (episode_id text primary key "
+                     "references scene_analysis_jobs(episode_id) on delete cascade, sample_ids text not null)")
+        conn.execute("insert into scene_tracking_context values('e','[]')")
+        conn.execute("create trigger scene_tracking_context_finished after update of state on scene_analysis_jobs "
+                     "when new.state in ('complete','deferred') begin "
+                     "delete from scene_tracking_context where episode_id=new.episode_id; end")
+        for name, action in (("unlink", "delete"), ("relink", "update")):
+            conn.execute(f"create trigger scene_tracking_{name} after {action} on acquired_sample_episodes "
+                         "begin delete from scene_tracking_context where episode_id=old.episode_id; end")
+        tracking_objects = "select count(*) from sqlite_schema where name glob 'scene_tracking_*'"
+        conn.execute("insert or replace into survng_metadata values('scene_analysis_retired','1')")
+        conn.commit()
+        conn.set_authorizer(lambda action, name, *_: sqlite3.SQLITE_DENY
+                            if action == sqlite3.SQLITE_INSERT and name == "schema_migrations"
+                            else sqlite3.SQLITE_OK)
+        with pytest.raises(sqlite3.DatabaseError, match="authorized"):
+            migrate_schema(conn, "main")
+        conn.set_authorizer(None)
+        assert not conn.in_transaction
+        assert preflight_schema(conn, "main") == 6
+        assert _history(conn) == before
+        assert conn.execute("select event_id from scene_analysis_jobs").fetchone() == (17,)
+        assert conn.execute("select episode_id from scene_tracking_context").fetchone() == ("e",)
+        assert conn.execute(tracking_objects).fetchone() == (4,)
+        assert conn.execute("select revision from scene_incidents").fetchone() == (0,)
+        reason = "select json_extract(coverage_json,'$.reason') from scene_episodes"
+        assert conn.execute(reason).fetchone() == ("active",)
+        migrate_schema(conn, "main")
+        assert _history(conn)[:6] == before
+        assert preflight_schema(conn, "main") == len(MIGRATIONS["main"])
+        assert conn.execute(reason).fetchone() == ("recorded analysis discontinued",)
+        assert conn.execute("select revision from scene_incidents").fetchone() == (1,)
+        assert not conn.execute("select 1 from survng_metadata where key='scene_analysis_retired'").fetchone()
+        assert not conn.execute("select 1 from sqlite_schema where name='scene_analysis_jobs'").fetchone()
+        assert conn.execute(tracking_objects).fetchone() == (0,)
+        conn.execute("delete from acquired_sample_episodes where 0")
+        conn.execute("update acquired_sample_episodes set episode_id=episode_id where 0")
+        assert not conn.execute("pragma foreign_key_check").fetchall()
 
 
 def _populated_main_v4(tmp_path, monkeypatch):
