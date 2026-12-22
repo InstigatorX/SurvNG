@@ -647,6 +647,7 @@ class EventStore(
         )
         # Set to the recorder's lookup, which knows what cleanup has deleted.
         self.deleted_recordings: Callable[[set[str]], set[str]] | None = None
+        self._deleted_recordings_log_after = 0.0
         # Long holds are attributed to the acquiring call site (diagnostic):
         # every camera's event writes queue behind this lock.
         self._lock = TimedLock(
@@ -900,7 +901,8 @@ class EventStore(
         """Correct ``recording_available`` for footage that no longer exists.
 
         A sighting keeps its link after cleanup deletes the recording. Call this
-        with no connection open: it also reads the recording index.
+        with no connection open: it also reads the recording index. It never
+        raises: a caller may already have committed what it is about to report.
         """
         if self.deleted_recordings is None:
             return
@@ -913,14 +915,21 @@ class EventStore(
                             sightings.setdefault(sighting["id"], []).append(sighting)
         if not sightings:
             return
-        with self._connect() as conn:
-            links = conn.execute(
-                "select id,recording_path from scene_observations where id in (select value from json_each(?))",
-                (json.dumps(list(sightings)),),
-            ).fetchall()
-        root, real = os.path.normpath(self._recordings.storage), str(self._recordings.real)
-        keys = {path: self._recording_keys([path], root, real) for path in {str(row[1]) for row in links}}
-        deleted = self.deleted_recordings(set().union(*keys.values()))
+        try:
+            with self._connect() as conn:
+                links = conn.execute(
+                    "select id,recording_path from scene_observations where id in (select value from json_each(?))",
+                    (json.dumps(list(sightings)),),
+                ).fetchall()
+            root, real = os.path.normpath(self._recordings.storage), str(self._recordings.real)
+            keys = {path: self._recording_keys([path], root, real) for path in {str(row[1]) for row in links}}
+            deleted = self.deleted_recordings(set().union(*keys.values()))
+        except Exception:
+            now = time.monotonic()
+            if now >= self._deleted_recordings_log_after:
+                self._deleted_recordings_log_after = now + 60.0
+                LOGGER.exception("Could not check which recordings were deleted; incidents show their saved links")
+            return
         for observation_id, path in links:
             if keys[str(path)] <= deleted:
                 for sighting in sightings[observation_id]:
