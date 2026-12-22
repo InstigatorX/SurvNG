@@ -1,5 +1,6 @@
 """Regression coverage for cache-safe runner maintenance (no Docker daemon)."""
 
+from fnmatch import fnmatch
 import os
 from pathlib import Path
 import subprocess
@@ -50,14 +51,26 @@ class RunnerCachePolicyTest(unittest.TestCase):
         publish = (ROOT / ".github/workflows/docker-publish-v3.yml").read_text()
         self.assertNotIn("docker rmi", publish)
 
-    def test_packages_are_published_only_from_the_v3_branch(self):
+    def test_installer_image_is_published_only_from_the_v3_1_branch(self):
         workflow = ROOT / ".github/workflows/docker-publish-v3.yml"
-        job = yaml.safe_load(workflow.read_text())["jobs"]["publish"]
-        self.assertEqual(job["if"], "github.ref == 'refs/heads/v3.0'")
+        config = yaml.safe_load(workflow.read_text())
+        job = config["jobs"]["publish"]
+        self.assertEqual(job["if"], "github.ref == 'refs/heads/v3.1'")
         self.assertCountEqual(
             [(item["target"], item["tag"]) for item in job["strategy"]["matrix"]["include"]],
-            [("runtime-intel", "v3.0-intel"), ("model-installer", "v3.0-model-installer")],
+            [("model-installer", "v3.1-model-installer")],
         )
+        # YAML 1.1 reads the key "on" as true.
+        push = config[True]["push"]
+        self.assertEqual(push["branches"], ["v3.1"])
+        # Everything the image copies in must start a new build when it changes.
+        dockerfile = (ROOT / "Dockerfile.model-installer").read_text().replace("\\\n", " ")
+        copied = [source for line in dockerfile.splitlines() if line.startswith("COPY ")
+                  for source in line.split()[1:-1]]
+        self.assertIn("scripts/install-docker-models.sh", copied)
+        for source in [*copied, "Dockerfile.model-installer"]:
+            self.assertTrue((ROOT / source).is_file(), source)
+            self.assertTrue(any(fnmatch(source, path) for path in push["paths"]), source)
 
 
 if __name__ == "__main__":

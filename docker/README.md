@@ -81,7 +81,7 @@ runs the model installer image, so the host needs no PyTorch.
 SURVNG_MODELS_DIR=/var/lib/survng/models \
 SURVNG_CONFIG_DIR=/var/lib/survng/config \
 scripts/install-docker-models.sh --device GPU \
-  --installer-image ghcr.io/instigatorx/survng:v3.0-model-installer
+  --installer-image ghcr.io/instigatorx/survng:v3.1-model-installer
 ```
 
 | Option | Effect |
