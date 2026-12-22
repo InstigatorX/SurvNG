@@ -344,12 +344,15 @@ def _merge_snapshot_pages(
 
 # Normal references can be probed by exact absolute or storage-relative path.
 # Keep a sparse index of legacy spellings that require lexical normalization.
-_RECORDING_TABLES = ("events", "scene_observations", "acquired_observations")
+# Only an incident's own segment outlives its age limit. Tracking stores a
+# sighting for every object in view, so protecting those segments too kept
+# nearly all footage forever. They expire like any other recording.
+_RECORDING_TABLES = ("events",)
 _RECORDING_PATH_PAGE = 1024
 
 
 def _recording_paths_sql(*, after: bool) -> str:
-    # Each branch uses its partial covering index, including at page boundaries.
+    # Uses the partial covering index, including at page boundaries.
     suffix = " AND recording_path > :edge" if after else ""
     return " UNION ".join(
         f"SELECT recording_path FROM {table} WHERE recording_path != ''{suffix}"
@@ -680,6 +683,9 @@ class EventStore(
                     f"CREATE INDEX IF NOT EXISTS {index} ON {table}(recording_path) "
                     f"WHERE {_RECORDING_ALIAS}",
                 )
+            # Only the protection probe read these.
+            for table in ("scene_observations", "acquired_observations"):
+                conn.execute(f"DROP INDEX IF EXISTS {table}_recording_aliases")
         self._recover_snapshot_deletion_claims()
 
     def lock_wait_status(self) -> dict[str, dict[str, int | float | None]]:
@@ -723,7 +729,7 @@ class EventStore(
                 yield conn
 
     def protected_recording_paths(self) -> set[str]:
-        """Return continuous segments still referenced by incident history."""
+        """Return the continuous segments that incidents link as their own."""
         # A long reader pins the WAL. The next tracking writer then inherits
         # the entire checkpoint. Transfer compact pages with one SQLite call
         # per page and normalize paths only after releasing the snapshot.

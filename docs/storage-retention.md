@@ -35,10 +35,14 @@ Incident snapshots are deleted only by age, never for space.
 
 ## What is never deleted
 
-- A continuous segment referenced by an incident, an incident observation or an acquired observation.
+- The continuous segment that an incident links as its own recording.
 - An active recording, or any segment from the newest five minutes.
 - Event clips, People-page face pictures, motion-audit images and databases.
 - Files outside the configured recording and snapshot directories.
+
+Footage in which tracking saw objects has no protection of its own. It follows
+the same age and space limits as any other recording. The incident keeps its
+sightings, tracks and images after that footage is deleted.
 
 Before removing a segment, cleanup reserves it and checks the latest incident
 references and recording index entry again. A reader or writer that already
