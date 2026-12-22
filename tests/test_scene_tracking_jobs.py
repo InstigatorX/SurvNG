@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import numpy as np
+import pytest
 
 from survng.app.config import CameraConfig, ObjectTrackingConfig
 from survng.app.event_store import EventStore
@@ -143,6 +144,50 @@ def test_capacity_skip_keeps_the_tracks_already_saved(tmp_path):
     limiter.release()
     last = store.claim_scene_tracking("gate", "last")
     run_job(make_session(store, limiter=limiter), last, "last", resume=store.scene_track_resume(event["id"]))
+    final = _saved_tracking(store, event["id"])
+    assert final["state"] == "complete"
+    history = [sample[0] for track in final["tracks"] for sample in track["box_history"]]
+    assert history == [1000, 1000.5, 1001, 1001.5, 1002]
+    keys, _states = _track_keys(store)
+    assert len(set(keys)) == 1
+
+
+@pytest.mark.parametrize("broken", ["tracker", "detector"])
+def test_failed_run_keeps_the_tracks_already_saved(tmp_path, broken):
+    store = EventStore(tmp_path)
+    event = create_event(store, 1000)
+    store.enqueue_scene_tracking(event["id"], 1000, 1002)
+    first = make_session(store)
+
+    def update(event_id, payload, objects):
+        result = store.update_object_tracking(event_id, payload, objects)
+        if payload["frames_processed"] >= 3:
+            first._deadline = time.monotonic() - 1
+        return result
+
+    first.update_event = update
+    run_job(first, store.claim_scene_tracking("gate", "first"), "first")
+    saved = _saved_tracking(store, event["id"])
+
+    second = make_session(store)
+    if broken == "tracker":
+        second.tracker_registry = Mock(create=Mock(side_effect=RuntimeError("no tracker")))
+    else:
+        second.detector.detect = Mock(side_effect=RuntimeError("no detector"))
+    run_job(second, store.claim_scene_tracking("gate", "second"), "second",
+            resume=store.scene_track_resume(event["id"]))
+    failed = _saved_tracking(store, event["id"])
+    assert failed["state"] == "failed"
+    assert broken in failed["error"]
+    for tracks in (failed["tracks"], saved["tracks"]):
+        assert [[sample[0] for sample in track["box_history"]] for track in tracks] == [[1000, 1000.5, 1001]]
+    with store._connect() as conn:
+        job = conn.execute("select * from scene_analysis_jobs").fetchone()
+        assert (job["state"], job["cursor_epoch"]) == ("queued", 1001)
+        conn.execute("update scene_analysis_jobs set retry_at=0")
+
+    run_job(make_session(store), store.claim_scene_tracking("gate", "last"), "last",
+            resume=store.scene_track_resume(event["id"]))
     final = _saved_tracking(store, event["id"])
     assert final["state"] == "complete"
     history = [sample[0] for track in final["tracks"] for sample in track["box_history"]]
