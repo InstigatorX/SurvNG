@@ -6,7 +6,8 @@
   `v3.1-model-installer` are published when the `v3.1` branch changes. The
   Docker guide installs them; `v3.0-` tags still follow the `v3.0` branch.
 - **The version is 3.1.0,** and the scripted and manual systemd installs check
-  out the `v3.1` branch.
+  out the `v3.1` branch. Startup migrates the main database to schema 7, which
+  3.0 cannot open: going back needs a backup from before the upgrade.
 - **Object tracking and appearance matching (ReID) are removed.** SurvNG no
   longer follows objects through a recording after an incident is confirmed,
   and no longer compares people or vehicles by overall appearance.

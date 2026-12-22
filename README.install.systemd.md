@@ -385,7 +385,7 @@ and that every media location is online and writable.
 ## 12. Upgrade
 
 Before moving to v3.1, stop all SurvNG writers and verify a consistent
-backup (step 13). Startup migrates the main database to schema 6 and the
+backup (step 13). Startup migrates the main database to schema 7 and the
 recording index to schema 2, and deletes the appearance signatures stored by
 earlier versions. Older writers cannot use the upgraded files.
 
