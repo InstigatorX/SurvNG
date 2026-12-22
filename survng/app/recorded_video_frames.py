@@ -359,6 +359,9 @@ def _run_sampled_decoder(
         )
         if not result.ok:
             raise RuntimeError(f"comparison video decoder failed ({result.describe()})")
+        if b"Error during demuxing" in result.stderr:
+            # FFmpeg exits with 0 when a read fails partway through the file.
+            raise RuntimeError("comparison video decoder could not read the whole file")
     finally:
         decoder.close()
 
