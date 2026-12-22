@@ -84,13 +84,15 @@ over HTTP, then HTTPS. What it does and does not check is in
 ## Image tags
 
 The [Docker publishing workflow](https://github.com/InstigatorX/SurvNG/blob/v3.0/.github/workflows/docker-publish-v3.yml)
-runs daily and accepts manual runs on the `v3.0` branch. Only that branch
-can publish the two images below to `ghcr.io/instigatorx/survng`.
+runs daily and accepts manual runs on the `v3.0` branch. The `v3.1` branch
+publishes only the model installer, when a push changes something it is built
+from or by a manual run. The images are in `ghcr.io/instigatorx/survng`.
 
 | Tag | Contents |
 | --- | --- |
 | `v3.0-intel` | SurvNG runtime with Intel GPU support |
 | `v3.0-model-installer` | Tool for downloading and preparing models |
+| `v3.1-model-installer` | The same tool for v3.1, which installs no ReID models; the default of `scripts/install-docker-models.sh` |
 
 The Intel image also runs without a GPU. The CPU-only `runtime` target is not
 published; build it from a checkout (`docker compose build`) if you want it.
