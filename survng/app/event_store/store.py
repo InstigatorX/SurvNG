@@ -390,9 +390,14 @@ _CAPACITY_SKIP_FIELDS = (
 )
 
 
+# What the next run needs to continue the saved tracks.
+_RESUMED_FIELDS = ("tracks", "scene_track_resume", "analyzed_from", "coverage_gaps")
+
+
 def _keep_saved_tracks(objects: list[Any], tracking: dict[str, Any]) -> dict[str, Any]:
-    """A capacity skip analyzed nothing, so it must not replace earlier results."""
-    if tracking.get("state") != "skipped_capacity":
+    """A capacity skip or a failed run must not replace earlier results."""
+    state = tracking.get("state")
+    if state not in {"skipped_capacity", "failed"}:
         return tracking
     saved = next((
         item["object_tracking"] for item in objects
@@ -401,6 +406,12 @@ def _keep_saved_tracks(objects: list[Any], tracking: dict[str, Any]) -> dict[str
     ), {})
     if not saved.get("tracks") and not saved.get("scene_track_resume"):
         return tracking
+    if state == "failed":
+        if tracking.get("tracks") and not saved.get("scene_track_resume"):
+            return tracking
+        # The next run starts again from the last saved position, so it needs
+        # the tracks as they were there.
+        return {**tracking, **{key: saved[key] for key in _RESUMED_FIELDS if key in saved}}
     return {
         # The previous batch of sightings already has its own rows, and how the
         # earlier run ended does not describe this one.
@@ -2978,7 +2989,7 @@ class EventStore(
     ) -> dict[str, Any] | None:
         """Atomically replace tracking metadata without losing concurrent event data.
 
-        A run that found no free tracking slot keeps the tracks already saved.
+        A run that failed or found no free slot keeps the tracks already saved.
         """
         # The session owns this payload. Encode the growing replay history
         # before reserving media or taking either writer lock. Event objects
