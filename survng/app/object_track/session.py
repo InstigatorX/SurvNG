@@ -89,9 +89,9 @@ RECORDED_CHECKPOINT_SIGHTINGS = 12
 RECORDED_CHECKPOINT_ITEMS = 30
 # Leave half of the 250 ms target for contention and WAL checkpoints.
 COSTLY_SAVE_MS = 125
-# A batch can grow this large while a slow disk rests between saves. The
-# store prepares at most 100 samples before it takes the writer.
-RECORDED_CHECKPOINT_MAXIMUM_ITEMS = 100
+# A batch can grow this large while a slow disk rests between saves. Larger
+# batches rest longer, but each save then holds up the other cameras for longer.
+RECORDED_CHECKPOINT_MAXIMUM_ITEMS = 40
 # Small open-segment handoff gaps are expected; escalate only when large
 # or repeated, or when catch-up itself fails (exception path below).
 COVERAGE_GAP_WARNING_SECONDS = 10.0

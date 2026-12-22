@@ -1048,8 +1048,8 @@ def test_recorded_checkpoints_bound_samples_and_sightings_without_splitting_fram
 
 
 @pytest.mark.parametrize("save_seconds, per_frame, seconds_per_frame, frames, largest", [
-    (0.3, 0, 0.05, 301, 90),  # The batch grows until the disk has rested.
-    (0.3, 2, 0.01, 201, 102),  # A crowded view reaches the limit first.
+    (0.3, 0, 0.1, 301, 40),  # The batch grows until the disk has rested.
+    (0.3, 2, 0.01, 201, 42),  # A crowded view reaches the limit first.
     (0.05, 2, 0.01, 61, 32),  # A healthy disk keeps its small batches.
 ])
 def test_costly_full_batches_leave_the_disk_time_to_rest(
@@ -1102,7 +1102,7 @@ def test_costly_full_batches_leave_the_disk_time_to_rest(
                in zip(saves[1:], saves[2:]) if state == "active" and size >= 10]
     assert len(routine) >= 4
     if save_seconds >= 0.125:
-        assert all(rest >= 10 * save_seconds - 1e-6 or size >= 100 for rest, size in routine)
+        assert all(rest >= 10 * save_seconds - 1e-6 or size >= 40 for rest, size in routine)
     else:
         assert max(rest for rest, _size in routine) < 10 * save_seconds
 
