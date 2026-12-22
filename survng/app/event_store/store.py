@@ -288,6 +288,33 @@ _RECORDING_PAGE_MATCHES = (
 )
 
 
+# What a run that never got a tracking slot can report about an event.
+_CAPACITY_SKIP_FIELDS = (
+    "state", "capacity_wait_seconds", "capacity_wait_limit_seconds", "coverage_incomplete",
+    "coverage_interruption", "scene_analysis_job", "establishment_zone_policy",
+)
+
+
+def _keep_saved_tracks(objects: list[Any], tracking: dict[str, Any]) -> dict[str, Any]:
+    """A capacity skip analyzed nothing, so it must not replace earlier results."""
+    if tracking.get("state") != "skipped_capacity":
+        return tracking
+    saved = next((
+        item["object_tracking"] for item in objects
+        if isinstance(item, dict) and item.get("status") == "object_tracking"
+        and isinstance(item.get("object_tracking"), dict)
+    ), {})
+    if not saved.get("tracks") and not saved.get("scene_track_resume"):
+        return tracking
+    return {
+        # The previous batch of sightings already has its own rows, and how the
+        # earlier run ended does not describe this one.
+        **{key: value for key, value in saved.items()
+           if key not in {"scene_observations", "scene_samples", "completion_reason", "error"}},
+        **{key: tracking[key] for key in _CAPACITY_SKIP_FIELDS if key in tracking},
+    }
+
+
 def _matching_recordings(conn: sqlite3.Connection, page: list[str]) -> Iterator[str]:
     if len(page) == _RECORDING_PROBE_PAGE:
         positions = conn.execute(_RECORDING_PAGE_MATCHES, page).fetchone()[0]
@@ -2704,7 +2731,10 @@ class EventStore(
         tracking: dict[str, Any],
         tracked_objects: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any] | None:
-        """Atomically replace tracking metadata without losing concurrent event data."""
+        """Atomically replace tracking metadata without losing concurrent event data.
+
+        A run that found no free tracking slot keeps the tracks already saved.
+        """
         with self._recording_write("", [tracking, tracked_objects]) as conn:
             conn.execute("begin immediate")
             row = conn.execute(
@@ -2725,6 +2755,7 @@ class EventStore(
                 isinstance(item, dict) and item.get("status") == "object_tracking"
                 for item in objects
             )
+            tracking = _keep_saved_tracks(objects, tracking)
             objects = [
                 item
                 for item in objects
