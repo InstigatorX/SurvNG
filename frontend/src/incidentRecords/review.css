@@ -18,6 +18,18 @@
 .review-layout { display: grid; gap: 16px; grid-template-columns: minmax(0, 1fr); }
 .review-layout.with-panel { grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr); }
 @media (max-width: 900px) { .review-layout.with-panel { grid-template-columns: minmax(0, 1fr); } }
+/* Wide screens: the incident stays in place while the list scrolls. It sits
+   under the app's top bar (--topbar-height, measured by the shell) and
+   scrolls inside itself when long. The stacked layout keeps the page flow. */
+@media (min-width: 901px) {
+  .review-layout.with-panel .review-panel {
+    position: sticky;
+    top: calc(var(--topbar-height, 0px) + 12px);
+    max-height: calc(100dvh - var(--topbar-height, 0px) - 24px);
+    overflow-y: auto;
+    align-self: start;
+  }
+}
 .review-list { display: grid; gap: 8px; align-content: start; min-width: 0; }
 .review-today, .review-day { margin: 8px 0 0; display: flex; gap: 12px; align-items: baseline; flex-wrap: wrap; }
 .review-count { font-size: 0.85em; font-weight: normal; color: var(--muted); }

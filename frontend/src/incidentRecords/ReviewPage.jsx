@@ -246,7 +246,6 @@ export function ReviewPage({ timeZone }) {
   const header = (
     <header className="review-header">
       <h2>Incidents (new)</h2>
-      <p>The new incident design, built beside today's system. Nothing here sends anything.</p>
     </header>
   );
   if (state.forbidden) return <main className="review-page">{header}<Notice tone="bad"><CircleAlert size={16} /> {state.error}</Notice></main>;

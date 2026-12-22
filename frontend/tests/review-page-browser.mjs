@@ -39,15 +39,23 @@ try {
         { ...card, day: today, mark },
         ...(url.searchParams.get("movement") === "true" ? [{ ...card, id: "m-1", movement: true, follow_ons: 0, still_going: false, end_t: T - 100, start_t: T - 200, t: T - 200, day: today, cameras: [{ camera: "yard", name: "Yard", kinds: [] }] }] : []),
         { type: "gap", t: T - 300, day: today, camera: "garage", name: "Garage", start_t: T - 300, end_t: T - 60, reason: "camera feed stalled" },
+        { ...card, id: "i-other", t: T - 400, start_t: T - 400, end_t: T - 350, still_going: false, follow_ons: 0, day: today, mark: "done",
+          cover_picture_id: null, cameras: [{ camera: "drive", name: "Driveway", kinds: ["vehicle"] }] },
+        // A long day: enough rows for the list to scroll past the pane.
+        ...Array.from({ length: 40 }, (_, i) => ({ type: "gap", t: T - 500 - i * 60, day: today, camera: "shed", name: "Shed",
+          start_t: T - 500 - i * 60, end_t: T - 480 - i * 60, reason: "camera feed stalled" })),
       ];
       return route.fulfill({ json: { revision: listCalls + (phase === "full" ? 100 : 0) + (mark ? 1000 : 0) + (doneTo ? 5000 : 0), now: NOW, today,
-        done_to_t: doneTo, not_done: mark ? 0 : rows.filter((r) => r.type === "incident" && !r.movement).length, not_done_today: 0, rows, next_before: null } });
+        done_to_t: doneTo, not_done: rows.filter((r) => r.type === "incident" && !r.movement && !r.mark).length, not_done_today: 0, rows, next_before: null } });
     }
     if (path === "/api/incident-records/incidents/i-garden") {
       return route.fulfill({ json: { id: "i-garden", start_t: T, end_t: null, still_going: true, movement: false, kinds: ["person"],
         mark, marked_t: null, revision: 1, follow_ons: ["i-garden~a", "i-garden~b"], keep_pins_nothing: true,
         sounds: [{ n: 1, t: T + 5 }],
-        keep_spans: [{ camera: "back_yard", name: "Back yard", start_t: T, end_t: T + 600, why: "first 10 minutes" }],
+        // A long incident: enough lines for the pane to scroll inside itself.
+        keep_spans: [{ camera: "back_yard", name: "Back yard", start_t: T, end_t: T + 600, why: "first 10 minutes" },
+          ...Array.from({ length: 40 }, (_, i) => ({ camera: "back_yard", name: "Back yard", start_t: T + 700 + i * 90,
+            end_t: T + 760 + i * 90, why: "person came" }))],
         cameras: [{ camera: "back_yard", name: "Back yard", parts: [{ id: "s1", camera: "back_yard", start_t: T, end_t: T + 600, state: "closed",
           kinds: { person: 1 }, start_facts: { person: "appeared in Lawn" }, end_facts: { person: "still going" }, zones: ["Lawn"],
           fact_line: "person: at least 1 · appeared in Lawn · still going", flags: ["still_going", "camera_waking"], presses: 0, follow_on: false,
@@ -62,6 +70,14 @@ try {
       const colour = { 7: "#3a7", 8: "#a73" }[picture[1]] || "#777";
       return route.fulfill({ contentType: "image/svg+xml",
         body: `<svg xmlns="http://www.w3.org/2000/svg" width="896" height="672"><rect width="896" height="672" fill="${colour}"/></svg>` });
+    }
+    if (path === "/api/incident-records/incidents/i-other") {
+      return route.fulfill({ json: { id: "i-other", start_t: T - 400, end_t: T - 350, still_going: false, movement: false,
+        kinds: ["vehicle"], mark: "done", marked_t: NOW, revision: 1, follow_ons: [], keep_pins_nothing: true, sounds: [],
+        keep_spans: [], cameras: [{ camera: "drive", name: "Driveway", parts: [{ id: "s9", camera: "drive", start_t: T - 400,
+          end_t: T - 350, state: "closed", kinds: { vehicle: 1 }, start_facts: { vehicle: "appeared in Driveway" },
+          end_facts: { vehicle: "no longer seen in Driveway" }, zones: ["Driveway"], fact_line: "vehicle: at least 1",
+          flags: [], presses: 0, follow_on: false, pictures: [] }] }] } });
     }
     if (path === "/api/incident-records/incidents/i-garden/mark") {
       posts.push(request.postDataJSON());
@@ -85,6 +101,8 @@ try {
   await page.getByText("Loading…").waitFor();
   releaseFirst();
   await page.getByText("Nothing yet.").waitFor();
+  assert.equal(await page.getByText("The new incident design, built beside today's system").count(), 0);  // the subheading is gone
+  assert.equal((await page.locator(".review-header h2").innerText()).trim(), "Incidents (new)");  // the title stays
   await page.getByText("Not done: 0").waitFor();
   phase = "full";
   await page.getByRole("button", { name: "Refresh" }).click();
@@ -166,6 +184,53 @@ try {
   phase = "full";
   await page.getByRole("button", { name: "Refresh" }).click();
   await page.locator(".review-page > .review-notice.warn").waitFor({ state: "detached" });
+  // Wide screens: the incident stays in place while the list scrolls, and scrolls inside itself.
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await list.locator(".review-card").first().click();
+  const pane = page.locator(".review-panel");
+  await pane.getByText("Would sound: 1 at", { exact: false }).waitFor();
+  const scroller = await page.evaluate(() => {
+    // Whichever element scrolls the page: the document or the shell's main area.
+    const candidates = [document.scrollingElement, ...document.querySelectorAll("main, .workspace-main, .shell-main")];
+    return candidates.findIndex((el) => el && el.scrollHeight > el.clientHeight + 200 && getComputedStyle(el).overflowY !== "hidden");
+  });
+  assert.ok(scroller >= 0, "the page should be long enough to scroll");
+  const scrollBy = (delta) => page.evaluate(([index, by]) => {
+    const candidates = [document.scrollingElement, ...document.querySelectorAll("main, .workspace-main, .shell-main")];
+    candidates[index].scrollTop += by;
+  }, [scroller, delta]);
+  await scrollBy(300);  // past the page header: the pane now sits under the top bar
+  await page.waitForTimeout(100);
+  const before = await pane.evaluate((el) => el.getBoundingClientRect().top);
+  const cardBefore = await list.locator(".review-thin").last().evaluate((el) => el.getBoundingClientRect().top);
+  await scrollBy(700);
+  await page.waitForTimeout(100);
+  const after = await pane.evaluate((el) => el.getBoundingClientRect().top);
+  const cardAfter = await list.locator(".review-thin").last().evaluate((el) => el.getBoundingClientRect().top);
+  assert.ok(cardBefore - cardAfter > 300, `the list scrolled (${cardBefore} -> ${cardAfter})`);
+  assert.ok(Math.abs(after - before) <= 2, `the pane stays in place (${before} -> ${after})`);
+  const topbar = await page.evaluate(() => parseFloat(getComputedStyle(document.querySelector(".review-panel")).top));
+  assert.ok(Math.abs(after - topbar) <= 2, `under the top bar (${after} vs ${topbar})`);
+  const inner = await pane.evaluate((el) => ({ sticky: getComputedStyle(el).position, scroll: el.scrollHeight, client: el.clientHeight,
+    bottom: el.getBoundingClientRect().bottom, view: window.innerHeight }));
+  assert.equal(inner.sticky, "sticky");
+  assert.ok(inner.scroll > inner.client + 100 && inner.bottom <= inner.view + 1, JSON.stringify(inner));  // scrolls inside itself
+  await pane.evaluate((el) => { el.scrollTop = 400; });
+  assert.ok(await pane.evaluate((el) => el.scrollTop) > 0);
+  // Opening another incident starts it at the top.
+  await list.locator(".review-card").nth(1).click();
+  await pane.getByText("vehicle: at least 1").waitFor();
+  assert.equal(await page.locator(".review-panel").evaluate((el) => el.scrollTop), 0);
+  // Keyboard stepping still works in the pane.
+  await list.locator(".review-card").first().click();
+  await page.locator(".review-large img").waitFor();
+  await page.locator(".review-large").focus();
+  await page.keyboard.press("ArrowRight");
+  assert.match(await page.locator(".review-large img").getAttribute("src"), /\/pictures\/8$/);
+  // The stacked layout under 900 px keeps the page flow: no sticky pane.
+  await page.setViewportSize({ width: 820, height: 900 });
+  assert.equal(await page.locator(".review-panel").evaluate((el) => getComputedStyle(el).position), "static");
+  assert.equal(await page.locator(".review-panel").evaluate((el) => getComputedStyle(el).overflowY), "visible");
   await page.setViewportSize({ width: 390, height: 844 });
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1));
   // Phones: the cover spans the card above the text.
