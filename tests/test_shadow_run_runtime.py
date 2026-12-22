@@ -777,3 +777,41 @@ def test_replay_prints_incidents_with_the_rejoin_on_and_off(tmp_path, capsys):
     off = capsys.readouterr().out
     off_summary = json.loads(off[off.index("{"):])
     assert off_summary["incidents"] == 2 and off_summary["same_camera_rejoins"] == 0
+
+
+def test_detections_from_the_crop_pass_are_marked_as_found_by_it(tmp_path):
+    person = {"label": "person", "confidence": 0.8, "box": {"x1": 10, "y1": 10, "x2": 60, "y2": 150}}
+    detector = _SequenceDetector([[], [person]])  # nothing on the whole frame, a person in the crop
+    manager = _manager(tmp_path, detector)
+    worker = manager.workers["door"]
+    result = SimpleNamespace(features={"motion_regions": [[0.4, 0.2, 0.6, 0.8]]})
+    worker.motion_analysis = SimpleNamespace(qualification_results_since=lambda since: [(time.time(), result)])
+    runtime = ShadowRuntime(manager)
+    from survng.app.shadow_run.runtime import _Job
+    from survng.app.shadow_run.schedule import PlannedLook
+
+    image = np.zeros((360, 640, 3), dtype=np.uint8)
+    now = time.time()
+    job = _Job(PlannedLook(now, now, "door", "live"), image, now, 1, "s", "live", time.monotonic() + 5, False)
+    look, crop_hit = runtime._run_look(worker, job)
+    assert look.crop and crop_hit
+    assert [d.found_by for d in look.detections] == ["crop"]
+    assert look.to_record()["detections"][0]["found_by"] == "crop"
+
+
+def test_crop_unbacked_detections_are_counted_for_the_report_and_snapshot(tmp_path):
+    runtime = ShadowRuntime(_manager(tmp_path, _Detector([])))
+    runtime.engine.counters["crop_unbacked"] += 4
+    runtime._flush()
+    runtime.engine.counters["crop_unbacked"] += 3
+    runtime._flush()
+    assert runtime.ledger.totals()["crop_unbacked"]["count"] == 7
+    report = build_report(runtime.store, date.today(), ShadowSettings())
+    assert summary(report)["crop_unbacked"] == 7
+    assert "only the zoomed (crop) pass saw, with no normal pass to back them up, ignored: 7" in render_markdown(report)
+    service = Mock()
+    service.status.return_value = {"running": True, "ledger": {"crop_unbacked": {"count": 7}}, "today": {"crop_unbacked": 7}}
+    config = AppConfig.model_validate({"shadow_run": {"enabled": True}})
+    status = build_runtime_status(config, SimpleNamespace(shadow_run=service), instance_id="one",
+                                  uptime_seconds=1.0, stopping=False)["shadow_run"]
+    assert status["ledger"]["crop_unbacked"]["count"] == 7 and status["today"]["crop_unbacked"] == 7

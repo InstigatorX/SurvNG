@@ -23,6 +23,12 @@ assert.deepEqual(shapes.map((s) => [s.counted, s.dashed, s.opacity < 1]), [[fals
 assert.deepEqual(shapes.map((s) => s.label), ["vehicle 90% · parked or staying", "person 70% · outside zones", "animal 20% · below floor"]);
 assert.deepEqual(shapes.map((s) => s.colour), [KIND_COLOURS.vehicle, KIND_COLOURS.person, KIND_COLOURS.animal]);  // one colour per kind
 assert.equal(ignoredReason({ confidence: 0.3 }, 0.4), "below floor");
+// Only the zoomed (crop) pass saw it, no normal pass to back it up: dashed, faint, with the reason.
+const [zoomed] = boxShapes([{ kind: "person", confidence: 0.92, box: [0.1, 0.1, 0.2, 0.4], in_zone: true, at_spot: false,
+  found_by: "crop", ignored: "crop_unbacked" }]);
+assert.ok(!zoomed.counted && zoomed.dashed && zoomed.opacity < 1);
+assert.equal(zoomed.label, "person 92% · zoomed pass only");
+assert.equal(boxShapes([{ kind: "person", confidence: 0.92, box: [0.1, 0.1, 0.2, 0.4], in_zone: true, found_by: "crop" }])[0].counted, true);  // backed
 
 // Today's covers: the Incidents page's boxes, in the pixels of each object's detection frame.
 const today = todayBoxShapes(

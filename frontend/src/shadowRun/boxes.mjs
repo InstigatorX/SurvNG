@@ -15,6 +15,7 @@ function clamp(value) {
 
 /** Why a box did not count, in words ("" when it counted). */
 export function ignoredReason(det, floor = FLOOR_CONFIDENCE) {
+  if (det.ignored === "crop_unbacked") return "zoomed pass only";
   if (det.at_spot) return "parked or staying";
   if (det.in_zone === false) return "outside zones";
   if (Number(det.confidence || 0) < floor) return "below floor";
