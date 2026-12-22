@@ -481,6 +481,7 @@ class EventStore(
             conn.execute(MEDIA_FAILURE_TABLE)
             conn.execute(RETIRED_SCENE_ANALYSIS_TABLE)
             migrate_schema(conn, "main")
+            self._retire_scene_analysis(conn)
             for table in _RECORDING_TABLES:
                 index = f"{table}_recording_aliases"
                 create_index_logged(
@@ -492,6 +493,35 @@ class EventStore(
             for table in ("scene_observations", "acquired_observations"):
                 conn.execute(f"DROP INDEX IF EXISTS {table}_recording_aliases")
         self._recover_snapshot_deletion_claims()
+
+    def _retire_scene_analysis(self, conn: sqlite3.Connection) -> None:
+        # An episode can outlive its job's triggering event. Check all episodes
+        # once, and repeat only if an older build has queued work again.
+        marker = "scene_analysis_retired"
+        if self._metadata_value(conn, marker) and not conn.execute(
+            "select 1 from scene_analysis_jobs limit 1"
+        ).fetchone():
+            return
+        # A damaged coverage record must not prevent other incidents from opening.
+        pending = """
+            case when json_valid(coverage_json) then json_extract(coverage_json, '$.reason') end in (
+                'recorded analysis queued', 'recorded analysis deferred until viewed',
+                'analysis pending', 'active'
+            )
+        """
+        # Change each affected incident's revision once without sending alerts.
+        # Preserve incomplete coverage, analyzed timestamps and reported gaps.
+        conn.execute(f"""
+            update scene_incidents set revision=revision+1
+            where id in (select incident_id from scene_episodes where {pending})
+        """)
+        conn.execute(f"""
+            update scene_episodes
+            set coverage_json=json_set(coverage_json, '$.reason', 'recorded analysis discontinued')
+            where {pending}
+        """)
+        conn.execute("delete from scene_analysis_jobs")
+        self._set_metadata_value(conn, marker, "1")
 
     def lock_wait_status(self) -> dict[str, dict[str, int | float | None]]:
         """Contended waits on the in-process serialization locks."""
