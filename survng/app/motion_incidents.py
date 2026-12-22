@@ -25,6 +25,7 @@ from .event_store.jobs import (
     DETECTION_EVENT_JOB_MAXIMUM_AGE_SECONDS,
     DETECTION_JOB_MAXIMUM_AGE_SECONDS,
 )
+from .event_store.scene_acquisition import SceneCandidateLeaseExpired
 from .motion_pipeline.decision_handler import MotionDecisionOutcome
 from .perf_samples import RollingLatencySamples
 from .security import redact_secret_text
@@ -1043,6 +1044,7 @@ class MotionIncidentService:
                 "scene_confirmation": True, "trigger_source": "scene_confirmation",
                 "scene_candidate_id": job["id"], "scene_candidate_lease_owner": self._lease_owner,
                 "scene_candidate_lease_token": job["lease_token"],
+                "scene_candidate_lease_expires_at_epoch": job.get("lease_expires_at_epoch"),
                 "scene_seed_sample_ids": job["seed_sample_ids"],
                 "scene_confirmation_window": {"start_epoch": job["start_epoch"], "end_epoch": job["end_epoch"]},
                 "detection_intent_id": "scene-confirmation:" + job["id"] + ":" + str(job["lease_generation"]),
@@ -1082,6 +1084,14 @@ class MotionIncidentService:
             self._record_timing(outcome, kind="refine")
         except EvidenceWorkPreempted:
             self.refinement_store.defer_scene_candidate(job["id"], reason="verification_preempted", **owner)
+        except SceneCandidateLeaseExpired:
+            # The admission transaction refused the result and rolled back.
+            # The lease is gone, so there is nothing to defer: a later claim
+            # retries the candidate, or records it incomplete past its deadline.
+            LOGGER.warning(
+                "scene verification for %s candidate %s outlived its lease; result discarded",
+                self.camera_id, job["id"],
+            )
         except Exception as error:
             self.refinement_store.defer_scene_candidate(job["id"], reason="verification_failed:" + type(error).__name__, **owner)
             LOGGER.exception("scene verification failed for %s candidate %s", self.camera_id, job["id"])

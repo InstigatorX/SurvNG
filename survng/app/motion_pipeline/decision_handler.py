@@ -846,6 +846,15 @@ class MotionDecisionHandler:
                         if cover_promoted
                         else str(diagnostics.get("reason") or "refinement_cover_not_eligible")
                     )
+                    if cover_promotion_reason == "cover_requirement_lease_lost":
+                        # Bounded by the requirement's three attempts. Another
+                        # worker may own the requirement now, so this line is
+                        # the only record outside the event's last attempts.
+                        LOGGER.warning(
+                            "refinement cover for %s event %d lost its requirement lease; result discarded",
+                            self.camera_id,
+                            int(existing_event_id),
+                        )
                 except Exception:
                     # Presentation enrichment is never allowed to make a
                     # completed security decision retry or fail terminally.
@@ -903,6 +912,35 @@ class MotionDecisionHandler:
                 depth_attribution=depth_attribution,
                 cover_promoted=cover_promoted,
                 cover_promotion_reason=cover_promotion_reason,
+            )
+
+        candidate_lease_expires = qualification.get("scene_candidate_lease_expires_at_epoch")
+        if (
+            existing_event_id is None
+            and qualification.get("scene_candidate_id")
+            and candidate_lease_expires is not None
+            and time.time() >= float(candidate_lease_expires)
+        ):
+            # The candidate's lease (capped at its deadline) ran out while it
+            # was verified. Admission would refuse the event inside its
+            # transaction, so stop here and leave the decision on record.
+            LOGGER.warning(
+                "scene verification for %s candidate %s finished after its lease expired; "
+                "supported activity was not admitted",
+                self.camera_id,
+                qualification["scene_candidate_id"],
+            )
+            release_gallery_reservation()
+            return MotionDecisionOutcome(
+                event_id=None,
+                snapshot_path=snapshot_path,
+                object_detected=bool(eligible_objects) if detection_completed else None,
+                detected_objects=tuple(eligible_objects),
+                rejection_reason="scene_candidate_lease_expired",
+                processing_timing=processing_timing,
+                scene_activity_decision_id=(
+                    acquisition["decision_id"] if acquisition is not None else None
+                ),
             )
 
         stored_objects = [

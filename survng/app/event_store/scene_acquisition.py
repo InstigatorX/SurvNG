@@ -21,6 +21,10 @@ from ..schema_contracts import DECISION_TRIGGERS
 SCENE_CONFIRMATION_MAX_WINDOW_SECONDS = 40.0
 
 
+class SceneCandidateLeaseExpired(ValueError):
+    """The worker no longer owns the candidate it verified; its result is fenced."""
+
+
 def _json(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
@@ -684,7 +688,7 @@ class EventStoreSceneAcquisitionMixin:
         # The owner and token are protected by the writer. The lease clock
         # can still cross expiry while SQLite fetches the candidate.
         if row is None or row["lease_expires_at_epoch"] <= time.time():
-            raise ValueError("candidate verification lease expired or superseded")
+            raise SceneCandidateLeaseExpired("candidate verification lease expired or superseded")
         return dict(row)
 
     def finish_scene_candidate(self, candidate_id, *, lease_owner, lease_token, decision_id):

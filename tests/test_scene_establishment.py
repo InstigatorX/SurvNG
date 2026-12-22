@@ -180,6 +180,59 @@ def test_supported_activity_attaches_original_context_and_does_not_use_alert_rul
     assert store.scene_observation_review(job['id'])['review_images'][0]['source']=='recorded_main'
 
 
+def test_verification_finishing_after_candidate_lease_stops_before_admission(tmp_path, caplog):
+    # Boiler 2026-12-21: the lease was capped at the deadline about 5 s after
+    # the claim, and the supported verification finished after it.
+    import logging
+    from survng.app import main_database
+    store=EventStore(tmp_path); acquire(store,tmp_path)
+    with store._connect() as conn:
+        conn.execute('update scene_candidate_jobs set available_at_epoch=0')
+    job=store.claim_scene_candidate('gate',lease_owner='test')
+    import time
+    expired=time.time()-1
+    with store._connect() as conn:
+        conn.execute('update scene_candidate_jobs set lease_expires_at_epoch=? where id=?',(expired,job['id']))
+    q={'scene_confirmation':True,'scene_seed_sample_ids':job['seed_sample_ids'],
+       'scene_candidate_id':job['id'],'scene_candidate_lease_owner':'test','scene_candidate_lease_token':job['lease_token'],
+       'scene_candidate_lease_expires_at_epoch':expired,
+       'detection_intent_id':'scene-confirmation:'+job['id']+':1'}
+    with store._connect() as conn:
+        events_before=conn.execute('select count(*) from events').fetchone()[0]
+    failed=main_database.database_metrics_snapshot()['domains']['main']['transactions_failed']
+    with caplog.at_level(logging.WARNING):
+        outcome=processor(store,confirmation_result(),tmp_path).refine(
+            'scene/confirmation','',datetime.fromtimestamp(1000,timezone.utc),q,existing_event_id=None)
+    assert outcome.event_id is None
+    assert outcome.rejection_reason=='scene_candidate_lease_expired'
+    assert store.scene_activity_decision(outcome.scene_activity_decision_id)['verdict']=='supported'
+    assert main_database.database_metrics_snapshot()['domains']['main']['transactions_failed']==failed
+    with store._connect() as conn:
+        assert conn.execute('select count(*) from events').fetchone()[0]==events_before
+    assert [r.levelno for r in caplog.records if 'after its lease expired' in r.getMessage()]==[logging.WARNING]
+
+
+def test_lease_lost_inside_admission_logs_one_warning_without_traceback(tmp_path, caplog):
+    import logging
+    from tests.test_motion_incidents import _service
+    from survng.app.event_store.scene_acquisition import SceneCandidateLeaseExpired
+    from survng.app.motion_pipeline.decision_handler import MotionDecisionOutcome
+    store=EventStore(tmp_path); acquire(store,tmp_path)
+    with store._connect() as conn:
+        conn.execute('update scene_candidate_jobs set available_at_epoch=0')
+    service,decision,_,_,_= _service(MotionDecisionOutcome(None,'',False),refinement_store=store)
+    service.scene_analysis_enabled=lambda:True
+    decision.refine.side_effect=SceneCandidateLeaseExpired('candidate verification lease expired or superseded')
+    with caplog.at_level(logging.WARNING):
+        assert service._run_scene_candidate()
+    assert issubclass(SceneCandidateLeaseExpired, ValueError)
+    warnings=[r for r in caplog.records if 'outlived its lease' in r.getMessage()]
+    assert len(warnings)==1 and warnings[0].levelno==logging.WARNING and warnings[0].exc_info is None
+    assert not any(r.levelno>=logging.ERROR for r in caplog.records)
+    # The claim passed the lease expiry through for the pre-admission check.
+    assert 'scene_candidate_lease_expires_at_epoch' in decision.refine.call_args.args[3]
+
+
 def test_restart_after_admission_recovers_without_inference_or_duplicate_event(tmp_path):
     from tests.test_motion_incidents import _service
     from survng.app.motion_pipeline.decision_handler import MotionDecisionOutcome
