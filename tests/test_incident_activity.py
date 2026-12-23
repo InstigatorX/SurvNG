@@ -14,6 +14,7 @@ from unittest.mock import patch
 from survng.app.event_store import scenes
 from survng.app.events import EventStore
 from survng.app.incident_queries import IncidentQueryService
+from tests.test_scene_zone_admission import box, restricting
 
 BASE = 1780000000
 
@@ -100,13 +101,14 @@ class IncidentActivityTest(unittest.TestCase):
         def instrumented():
             db = connect()
             db.create_function("json_extract", 2, confidence, deterministic=True)
-            db.set_trace_callback(lambda sql: scopes.append(1) if "scene_event_membership" in sql else None)
+            db.set_trace_callback(lambda sql: scopes.append(1) if "i.end_epoch>=" in sql else None)
             return db
 
         with patch.object(self.store, "_connect", instrumented):
             result = self.store.scene_activity_digest(start_epoch=BASE, end_epoch=BASE + 1)
         self.assertEqual([item["labels"] for item in result["incidents"]], [["car"]])
-        self.assertLessEqual(len(probes), 2)
+        # For the incident's kind, the label, and whether it is only scenery.
+        self.assertLessEqual(len(probes), 3)
         self.assertEqual(len(scopes), 1)
 
     def test_corrected_labels_merge_only_after_visibility_and_keep_their_own_zones(self):
@@ -122,7 +124,7 @@ class IncidentActivityTest(unittest.TestCase):
         payload = IncidentQueryService.activity(SimpleNamespace(events=self.store), days=1, now=BASE)
         self.assertEqual(payload["labels"], ["van", "visitor"])
         self.assertEqual(payload["zones"], ["door", "edge", "face-zone"])
-        self.assertEqual(payload["rows"], [[BASE, 0, [0], [0, 1], [0, 1, 2]]])
+        self.assertEqual(payload["rows"], [[BASE, 0, [0], [0, 1], [0, 1, 2], 1, 1]])
         with self.store._connect() as db:
             db.execute("update scene_objects set label_override='hidden' where facet_label='dog'")
         again = IncidentQueryService.activity(SimpleNamespace(events=self.store), days=1, now=BASE)
@@ -170,7 +172,7 @@ class IncidentActivityTest(unittest.TestCase):
         self.assertEqual(result, {
             "generated_at": now, "start_epoch": now - 2 * 86400, "end_epoch": now, "days": 1,
             "truncated": False, "cameras": ["yard", "drive"], "labels": ["van"], "zones": ["lane", "entry"],
-            "rows": [[now, 0, [0], [], [0]], [BASE, 0, [1], [0], [1]]],
+            "rows": [[now, 0, [0], [], [0], 1, 1], [BASE, 0, [1], [0], [1], 1, 1]],
         })
         self.assertEqual(IncidentQueryService.activity(manager, days=1, now=now), result)
 
@@ -250,13 +252,81 @@ class IncidentActivityTest(unittest.TestCase):
                 data = IncidentQueryService.activity(SimpleNamespace(events=self.store), days=days, now=BASE)
                 replay["check"](data, expected, days)
 
+    def test_priority_is_the_cards_priority(self):
+        ranks = {"low": [0], "normal": [], "high": [0, 2]}
+        for hour, (level, saved) in enumerate(ranks.items()):
+            event = self.add(hour * 7200, [detection("car")], camera=level)
+            with self.store._connect() as db:
+                episode, incident = db.execute(
+                    "select p.id,p.incident_id from scene_episodes p join scene_event_membership m "
+                    "on m.episode_id=p.id where m.event_id=?", (event["id"],)).fetchone()
+                for index, rank in enumerate(saved):
+                    if index:  # A second camera's episode in the same incident: the highest wins.
+                        db.execute("insert into scene_episodes(id,incident_id,camera_id,start_epoch,end_epoch,"
+                                   "last_activity_epoch,coverage_json) values('second',?,'second',?,?,?,'{}')",
+                                   (incident, BASE, BASE, BASE))
+                        episode = "second"
+                    db.execute("insert into scene_episode_priorities(episode_id,priority_rank,priority_reason) "
+                               "values(?,?,'')", (episode, rank))
+        cards = {card["id"]: card["priority"] for card in self.store.list_scene_incident_cards()}
+        window = {"start_epoch": BASE - 60, "end_epoch": BASE + 8 * 3600}
+        rows = self.store.scene_activity_digest(**window)["incidents"]
+        self.assertEqual({row["id"]: row["priority"] for row in rows}, cards)
+        self.assertEqual(sorted(cards.values()), ["high", "low", "normal"])
+        payload = IncidentQueryService.activity(SimpleNamespace(events=self.store), days=1, now=BASE + 8 * 3600)
+        self.assertEqual([row[5] for row in payload["rows"]], [2, 1, 0])
+
+    def add_motion(self, seconds, objects, camera="drive"):
+        qualification = {"trigger_source": "camera", "establishment_zone_policy": restricting(),
+                         "features": {"motion_regions": [[.3, .6, .5, .9]]}}
+        return self.add(seconds, [*objects, {"status": "motion_qualification", "motion_qualification": qualification}], camera)
+
+    def test_only_object_incidents_are_marked_to_count(self):
+        # A motion incident can still have seen a person who did not qualify.
+        seen = {"label": "person", "confidence": .9, "box": box(20, 40), "detection_frame_width": 160,
+                "detection_frame_height": 100, "captured_at_epoch": BASE}
+        self.add_motion(0, [], "bare")
+        self.add_motion(0, [seen], "seen")
+        self.add(0, [detection("person", zones=["Porch"])], "drive")
+        window = {"start_epoch": BASE - 60, "end_epoch": BASE + 60}
+        rows = {row["cameras"][0]: row for row in self.store.scene_activity_digest(**window)["incidents"]}
+        self.assertEqual({camera: (row["object"], row["labels"], row["zones"]) for camera, row in rows.items()}, {
+            "bare": (False, [], []), "seen": (False, [], []), "drive": (True, ["person"], ["Porch"])})
+        self.assertEqual(sum(row["object"] for row in rows.values()),
+                         self.store.count_scene_incidents(event_type="object", **window))
+        payload = IncidentQueryService.activity(SimpleNamespace(events=self.store), days=1, now=BASE)
+        self.assertEqual(sorted(row[6] for row in payload["rows"]), [0, 0, 1])
+
+    def test_scenery_is_left_out_unless_nothing_else_was_seen(self):
+        still = {"activity_role": "scene_context", "incident_eligible": False}
+        parked = detection("car", x=400, zones=["Driveway"], **still)
+        self.add(0, [detection("person", zones=["Porch"]), parked], "beside")
+        self.add(0, [parked], "alone")
+        self.add(0, [detection("person", zones=["Porch"], **still), parked], "standing")
+        rows = self.store.scene_activity_digest(start_epoch=BASE, end_epoch=BASE + 1)["incidents"]
+        self.assertEqual({row["cameras"][0]: (row["labels"], row["zones"]) for row in rows}, {
+            "beside": (["person"], ["Porch"]), "alone": (["car"], ["Driveway"]), "standing": (["person"], ["Porch"])})
+
+    def test_overview_counts_incidents_not_their_events(self):
+        for index in range(6):
+            self.add(index * 10, [detection("person", x=10 + index * 30)])
+        self.add_motion(0, [], "bare")
+        now = datetime.fromtimestamp(BASE + 120, timezone.utc)
+        activity = self.store.telemetry_activity(now=now)
+        counts = {key: activity["last_24h"][key] for key in ("events", "object_events", "object_incidents")}
+        self.assertEqual(counts, {"events": 7, "object_events": 6, "object_incidents": 1})
+        self.assertEqual(sum(hour["object_incidents"] for hour in activity["hourly"]), 1)
+        self.assertEqual(activity["last_hour"]["object_incidents"], 1)
+        self.assertEqual({camera: item["last_24h"]["object_incidents"] for camera, item in activity["by_camera"].items()},
+                         {"drive": 1, "bare": 0})
+
     def test_service_payload_indexes_names(self):
         self.add(0, [detection("person", zones=["Porch"])])
         payload = IncidentQueryService.activity(SimpleNamespace(events=self.store), days=7, now=BASE + 60)
         self.assertEqual(payload["days"], 7)
         self.assertEqual((payload["cameras"], payload["labels"], payload["zones"]), (["drive"], ["person"], ["Porch"]))
         [row] = payload["rows"]
-        self.assertEqual(row[1:], [0, [0], [0], [0]])
+        self.assertEqual(row[1:], [0, [0], [0], [0], 1, 1])
         self.assertAlmostEqual(row[0], BASE, delta=1)
         self.assertEqual(IncidentQueryService.activity(SimpleNamespace(events=self.store), days=999, now=BASE)["days"], 62)
 

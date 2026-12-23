@@ -504,6 +504,36 @@ export function incidentFilterValues(filter) {
     ? [...new Set(String(filter).split(",").map((value) => value.trim().replaceAll("%2C", ",").replaceAll("%25", "%")).filter(Boolean))] : [];
 }
 
+const listValues = (values) => (Array.isArray(values) ? values : [values]).filter(Boolean).map(encodeIncidentFilterValue).join(",");
+
+// Address of one day's object incidents, narrowed as given. Every incident of the
+// day is listed, reviewed or not, unless ``review`` says otherwise.
+export function incidentListHref({ day, cameras = [], objects = [], priority = "", review = "all" }) {
+  const params = new URLSearchParams({ day, review });
+  if (listValues(cameras)) params.set("camera", listValues(cameras));
+  if (listValues(objects)) params.set("object", listValues(objects));
+  if (priority) params.set("priority", priority);
+  return `/incidents?${params}`;
+}
+
+// The filters such an address carries, or null for any other address.
+export function linkedIncidentList(search = "") {
+  const params = new URLSearchParams(search);
+  const day = params.get("day") || "";
+  const epoch = Date.parse(`${day}T00:00:00Z`);
+  if (!Number.isFinite(epoch) || new Date(epoch).toISOString().slice(0, 10) !== day) return null;
+  if (["person_id", "incident_id", "event_ids"].some((name) => params.has(name))) return null;
+  const review = params.get("review");
+  const priority = params.get("priority");
+  return {
+    day,
+    camera: params.get("camera") || "all",
+    object: params.get("object") || "all",
+    priority: ["low", "normal", "high"].includes(priority) ? priority : "all",
+    review: ["reviewed", "unreviewed"].includes(review) ? review : "all",
+  };
+}
+
 export function toggleIncidentFilterValue(filter, value) {
   const chosen = incidentFilterValues(filter);
   const key = String(value);

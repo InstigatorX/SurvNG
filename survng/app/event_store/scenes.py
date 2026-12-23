@@ -63,17 +63,21 @@ _ACTIVITY_PAGE_SIZE = 500
 # Card cover choices kept in memory, one per incident listed recently.
 _CARD_COVER_CACHE_ENTRIES = 4000
 
-# Live acquisition can precede activity attribution. The observation's
-# stationary decision survives later cover changes. Other alert rejections
-# (e.g. motion correlation) do not make a detection a bystander.
-_INCIDENT_SUBJECT_SQL = (
-    "(coalesce(json_extract(o.payload_json,'$.incident_eligible'),1)!=0 and "
-    "coalesce(json_extract(o.payload_json,'$.activity_role'),'')!='scene_context' and "
+# Whether observation ``o`` is not scenery, such as a parked car.
+_NOT_SCENERY_SQL = (
+    "(coalesce(json_extract(o.payload_json,'$.activity_role'),'')!='scene_context' and "
     "coalesce(json_extract(o.payload_json,'$.cover_scene_context'),0)=0 and "
     "not exists(select 1 from scene_observation_decisions d "
     "where d.observation_id=o.id and json_extract(d.payload_json,'$.eligible')=0 "
     "and exists(select 1 from json_each(d.payload_json,'$.reasons') "
     "where value='stationary_scene_context')))"
+)
+
+# Live acquisition can precede activity attribution. The observation's
+# stationary decision survives later cover changes. Other alert rejections
+# (e.g. motion correlation) do not make a detection a bystander.
+_INCIDENT_SUBJECT_SQL = (
+    "(coalesce(json_extract(o.payload_json,'$.incident_eligible'),1)!=0 and " + _NOT_SCENERY_SQL + ")"
 )
 
 # display_confidence as SQL, for bounded card/label queries before loading payloads.
@@ -204,6 +208,25 @@ _INCIDENT_SUPPORTED_SQL = (
     "join scene_activity_decisions d on d.id=x.decision_id "
     "where p.incident_id=i.id and d.verdict='supported'"
 )
+
+_INCIDENT_OBSERVED_SQL = (
+    "select 1 from scene_observations o join scene_episodes p on p.id=o.episode_id "
+    "where p.incident_id=i.id and " + _DISPLAY_CONFIDENCE_SQL
+)
+
+# Whether incident ``i`` is an object incident: a qualifying object
+# established it. Anything else established is motion, doorbell or speech.
+# Incidents from before establishment fall back to whether they have a
+# displayable detection.
+_OBJECT_INCIDENT_SQL = (
+    "(exists(" + _INCIDENT_SUPPORTED_SQL + " and " + _DECISION_KIND_SQL + "='object') or "
+    "(not exists(" + _INCIDENT_SUPPORTED_SQL + " and " + _DECISION_KIND_SQL + " is not null) "
+    "and exists(" + _INCIDENT_OBSERVED_SQL + ")))"
+)
+
+# Whether observation ``o`` counts on the Activity dashboard. A still person is marked as scene context too but opens incidents by default, so a
+# person always counts.
+_FOREGROUND_SQL = "(json_extract(o.payload_json,'$.label')='person' or " + _NOT_SCENERY_SQL + ")"
 
 
 def _summary_key(item):
@@ -1764,16 +1787,9 @@ class EventStoreSceneMixin:
         if cameras:
             clauses.append("exists(select 1 from scene_episodes p where p.incident_id=i.id and p.camera_id in ("+",".join("?"*len(cameras))+"))")
             args.extend(cameras)
-        observed="select 1 from scene_observations o join scene_episodes p on p.id=o.episode_id where p.incident_id=i.id and " + _DISPLAY_CONFIDENCE_SQL
+        observed=_INCIDENT_OBSERVED_SQL
         if event_type in {"object","motion"}:
-            # An object incident has a qualifying object (its establishment
-            # says so); anything else established is motion, doorbell or
-            # speech. Incidents from before establishment fall back to whether
-            # they have a displayable detection.
-            object_kind=("(exists("+_INCIDENT_SUPPORTED_SQL+" and "+_DECISION_KIND_SQL+"='object') or "
-                         "(not exists("+_INCIDENT_SUPPORTED_SQL+" and "+_DECISION_KIND_SQL+" is not null) "
-                         "and exists("+observed+")))")
-            clauses.append(("not " if event_type=="motion" else "")+object_kind)
+            clauses.append(("not " if event_type=="motion" else "")+_OBJECT_INCIDENT_SQL)
         # A confidence floor asks for one displayable observation at or above it.
         # With labels selected, the same observation must satisfy both.
         floor=max(0.0,min(float(min_confidence or 0.0),1.0)) if event_type!="motion" else 0.0
@@ -1900,6 +1916,15 @@ class EventStoreSceneMixin:
         with self._connect() as conn:
             return [float(row[0]) for row in conn.execute("select i.start_epoch from scene_incidents i where "+where,args)]
 
+    def object_incident_starts(self, start_epoch, end_epoch):
+        """(start, cameras) of each object incident that starts in a window, as Activity counts them."""
+        where,args=self._scene_query_where(start_epoch=start_epoch,end_epoch=end_epoch,event_type="object")
+        with self._connect() as conn:
+            return [(float(row[0]),json.loads(row[1])) for row in conn.execute(
+                "select i.start_epoch,(select json_group_array(distinct p.camera_id) from scene_episodes p "
+                "where p.incident_id=i.id and p.camera_id!='') from scene_incidents i where "+where+
+                " and i.start_epoch>=?",(*args,start_epoch))]
+
     def count_scene_incidents(self, **filters):
         where,args=self._scene_query_where(**filters)
         with self._connect() as conn:
@@ -1907,7 +1932,12 @@ class EventStoreSceneMixin:
 
     @staticmethod
     def _activity_episode_details(conn, incidents, episodes):
-        """Resolve each label once per episode, using the same snapshot as the headers."""
+        """Resolve each label once per episode, using the same snapshot as the headers.
+
+        Scenery (a parked car) and its zones are left out, unless the incident
+        shows nothing else.
+        """
+        shown = {}
         ids = list(episodes)
         for offset in range(0, len(ids), _ACTIVITY_PAGE_SIZE):
             page = ids[offset:offset + _ACTIVITY_PAGE_SIZE]
@@ -1916,32 +1946,45 @@ class EventStoreSceneMixin:
             # effective label. Check observation payloads only until one
             # qualifies. Keep the object ids, even for labels shared by both
             # hidden and displayable detections. A correction wins over a face.
-            for episode_id, label in conn.execute(
+            observed = ("exists (select 1 from json_each(candidates.object_ids) j "
+                        "cross join scene_observations o on o.object_id=j.value where " + _DISPLAY_CONFIDENCE_SQL)
+            for episode_id, label, foreground in conn.execute(
                 "with candidates as materialized ("
                 "select s.episode_id,coalesce(nullif(s.label_override,''),nullif(s.facet_label,'')) label,"
                 "json_group_array(s.id) object_ids "
                 f"from scene_objects s where s.episode_id in ({slots}) group by s.episode_id,label"
-                ") select episode_id,label from candidates where label!='face' and exists ("
-                "select 1 from json_each(candidates.object_ids) j "
-                "cross join scene_observations o on o.object_id=j.value where " + _DISPLAY_CONFIDENCE_SQL + ")",
+                ") select episode_id,label," + observed + " and " + _FOREGROUND_SQL + ") from candidates "
+                "where label is not null and " + observed + ")",
                 page,
             ):
-                incidents[episodes[episode_id]]["labels"].add(label)
-            for episode_id, zone in conn.execute(
-                "select distinct episode_id,zone from scene_observation_zones "
-                f"where episode_id in ({slots}) and displayable=1 and zone!=''",
+                shown.setdefault(episodes[episode_id], []).append(("labels", label, foreground))
+            for episode_id, zone, foreground in conn.execute(
+                "with candidates as materialized ("
+                "select episode_id,zone,json_group_array(observation_id) observation_ids "
+                f"from scene_observation_zones where episode_id in ({slots}) and displayable=1 and zone!='' "
+                "group by episode_id,zone"
+                ") select episode_id,zone,exists (select 1 from json_each(candidates.observation_ids) j "
+                "cross join scene_observations o on o.id=j.value where " + _FOREGROUND_SQL + ") from candidates",
                 page,
             ):
-                incidents[episodes[episode_id]]["zones"].add(zone)
+                shown.setdefault(episodes[episode_id], []).append(("zones", zone, foreground))
+        for incident_id, values in shown.items():
+            scenery_only = not any(foreground for _field, _value, foreground in values)
+            for field, value, foreground in values:
+                if (foreground or scenery_only) and (field, value) != ("labels", "face"):
+                    incidents[incident_id][field].add(value)
 
     def scene_activity_digest(self, *, start_epoch, end_epoch, limit=60000):
         """One compact row per incident in a window, newest first, for Activity.
 
-        It applies the Incidents page's own filter, so a window's count is the
-        rail's count. Labels follow the cards (a corrected label wins, only
-        displayable detections count, faces are left out), zones are the
-        displayable ones, and "reviewed" matches the review filter: Reviewed or
-        Nothing here, not Keep. ``truncated`` says the newest ``limit`` were kept.
+        It applies the Incidents page's own filters, so a window's count is the
+        rail's count, and the rows with ``object`` are its Objects count. Motion,
+        doorbell and speech incidents carry only their cameras: the dashboard
+        uses them to tell whether a camera has gone silent. Labels and zones
+        follow the cards (a corrected label wins, only displayable detections
+        count, faces are left out) without scenery such as a parked car, and
+        "reviewed" matches the review filter: Reviewed or Nothing here, not Keep. Priority is the highest of its episodes, as on
+        the cards. ``truncated`` says the newest ``limit`` were kept.
 
         Only incidents that start in the window are returned (the dashboard
         counts each one on its start time); the extra bound also keeps the
@@ -1961,23 +2004,36 @@ class EventStoreSceneMixin:
                 " order by i.start_epoch desc,i.id limit ?",(*args,cap+1)).fetchall()
             truncated=len(rows)>cap
             incidents={row["id"]:{"id":row["id"],"start_epoch":float(row["start_epoch"]),"reviewed":bool(row["reviewed"]),
-                                  "cameras":set(),"labels":set(),"zones":set()} for row in rows[:cap]}
+                                  "object":False,"priority_ranks":set(),"cameras":set(),"labels":set(),"zones":set()} for row in rows[:cap]}
             # Resolve only the retained ids. Do not repeat the range scan,
             # membership test and sort for each dimension of the dashboard.
             ids = list(incidents)
             for offset in range(0, len(ids), _ACTIVITY_PAGE_SIZE):
                 page = ids[offset:offset + _ACTIVITY_PAGE_SIZE]
                 slots = ",".join("?" * len(page))
-                episodes = {}
-                for episode_id, incident_id, camera_id in conn.execute(
-                    f"select id,incident_id,camera_id from scene_episodes where incident_id in ({slots})", page,
+                for incident_id, in conn.execute(
+                    f"select i.id from scene_incidents i where i.id in ({slots}) and " + _OBJECT_INCIDENT_SQL, page,
                 ):
-                    episodes[episode_id] = incident_id
+                    incidents[incident_id]["object"] = True
+                episodes = {}
+                for episode_id, incident_id, camera_id, priority_rank in conn.execute(
+                    "select p.id,p.incident_id,p.camera_id,q.priority_rank from scene_episodes p "
+                    "left join scene_episode_priorities q on q.episode_id=p.id "
+                    f"where p.incident_id in ({slots})", page,
+                ):
+                    if incidents[incident_id]["object"]:
+                        episodes[episode_id] = incident_id
+                    if priority_rank is not None:
+                        incidents[incident_id]["priority_ranks"].add(priority_rank)
                     if camera_id:
                         incidents[incident_id]["cameras"].add(camera_id)
                 self._activity_episode_details(conn, incidents, episodes)
             conn.commit()
-        return {"incidents":[{**item,"cameras":sorted(item["cameras"]),"labels":sorted(item["labels"]),
+        normal=PRIORITY_LEVELS.index("normal")
+        return {"incidents":[{"id":item["id"],"start_epoch":item["start_epoch"],"reviewed":item["reviewed"],
+                              "object":item["object"],
+                              "priority":PRIORITY_LEVELS[max(item["priority_ranks"],default=normal)],
+                              "cameras":sorted(item["cameras"]),"labels":sorted(item["labels"]),
                               "zones":sorted(item["zones"])} for item in incidents.values()],
                 "truncated":truncated}
 

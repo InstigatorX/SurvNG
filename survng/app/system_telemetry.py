@@ -809,8 +809,8 @@ class SystemTelemetryService:
             "activity": per_camera_activity.get(
                 camera_id,
                 {
-                    "last_hour": {"events": 0, "object_incidents": 0, "objects": 0, "labels": {}},
-                    "last_24h": {"events": 0, "object_incidents": 0, "objects": 0, "labels": {}},
+                    "last_hour": {"events": 0, "object_events": 0, "object_incidents": 0, "objects": 0, "labels": {}},
+                    "last_24h": {"events": 0, "object_events": 0, "object_incidents": 0, "objects": 0, "labels": {}},
                     "hourly": [],
                 },
             ),

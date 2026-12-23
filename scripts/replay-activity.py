@@ -42,7 +42,12 @@ def populate(store: EventStore, count: int, width: int, seed: int, shape: str) -
             db.execute("insert into events(id,camera_id,kind,created_at) values(?,?,'motion',?)",
                        (i + 1, camera, stamp))
             db.execute("insert into scene_event_membership(event_id,episode_id) values(?,?)", (i + 1, episode))
-            labels, zones = set(), set()
+            # Every fourth episode has no saved priority, which reads as normal.
+            rank = i % 4
+            if rank < 3:
+                db.execute("insert into scene_episode_priorities(episode_id,priority_rank,priority_reason) "
+                           "values(?,?,'')", (episode, rank))
+            labels, zones, seen = set(), set(), False
             for j in range(width if shape != "sparse" or i % 7 == 0 else 0):
                 key = f"obj-{i}-{j}"
                 facet = f"t-{i}-{j}" if shape == "unique" else ("car", "car", "face", "dog")[j % 4]
@@ -59,10 +64,12 @@ def populate(store: EventStore, count: int, width: int, seed: int, shape: str) -
                 db.execute("insert into scene_observation_zones(observation_id,episode_id,zone,displayable) "
                            "values(?,?,?,?)", (key, episode, zone, int(visible)))
                 if visible:
+                    seen = True  # Without decisions, a displayable detection makes an object incident.
                     zones.add(zone)
                     if label != "face":
                         labels.add(label)
-            expected.append((-start, incident, int(reviewed), [camera], sorted(labels), sorted(zones)))
+            expected.append((-start, incident, int(reviewed), [camera], sorted(labels), sorted(zones),
+                             rank if rank < 3 else 1, int(seen)))
     return sorted(expected)
 
 
@@ -80,7 +87,7 @@ def check(payload: dict, oracle: list[tuple], days: int) -> None:
             if any(type(i) is not int or i < 0 or i >= len(payload[name]) for i in row[col]):
                 raise RuntimeError("invalid dashboard index")
             decoded.append([payload[name][i] for i in row[col]])
-        if [-entry[0], *entry[2:]] != [*row[:2], *decoded]:
+        if [-entry[0], *entry[2:]] != [*row[:2], *decoded, *row[5:]]:
             raise RuntimeError("dashboard content mismatch")
 
 

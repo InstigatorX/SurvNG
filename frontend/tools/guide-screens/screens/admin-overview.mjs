@@ -26,13 +26,14 @@ function counts(incidents, motionOnly = 0) {
     left -= value;
   }
   if (left > 0) labels.person = (labels.person || 0) + left;
-  return { events: incidents + motionOnly, object_incidents: incidents, objects, labels };
+  return { events: incidents + motionOnly, object_events: incidents, object_incidents: incidents, objects, labels };
 }
 
 function sumCounts(items) {
-  const total = { events: 0, object_incidents: 0, objects: 0, labels: {} };
+  const total = { events: 0, object_events: 0, object_incidents: 0, objects: 0, labels: {} };
   for (const item of items) {
     total.events += item.events;
+    total.object_events += item.object_events;
     total.object_incidents += item.object_incidents;
     total.objects += item.objects;
     for (const [label, value] of Object.entries(item.labels)) total.labels[label] = (total.labels[label] || 0) + value;

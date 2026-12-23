@@ -13,7 +13,7 @@ import {
   X,
 } from "lucide-react";
 import { useVisiblePolling } from "../visibilityPolling.mjs";
-import { incidentDetailQuery, incidentReturnPath, incidentGalleryColumns, INCIDENT_GALLERY_CHUNK, incidentClassOptions, incidentFilterValues, keepIncidentIdentity, pruneIncidentClassFilter, mergeIncidentHead, toggleIncidentFilterValue, linkedIncidentEventFilter } from "../incidentNavigation.mjs";
+import { incidentDetailQuery, incidentReturnPath, incidentGalleryColumns, INCIDENT_GALLERY_CHUNK, incidentClassOptions, incidentFilterValues, keepIncidentIdentity, pruneIncidentClassFilter, mergeIncidentHead, toggleIncidentFilterValue, linkedIncidentEventFilter, linkedIncidentList } from "../incidentNavigation.mjs";
 import { keepListedIncidents, mapWithConcurrency, rankSemanticIncidentDetails, semanticIncidentRequest } from "../incidentSemanticSearch.mjs";
 import { appUrl, incidentRecordingContext, fetch } from "../shared/api.js";
 import { eventThumbnailUrl, thumbnailWidthFor } from "../shared/mediaUrls.js";
@@ -106,14 +106,15 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
   const thumbnailAnnotations = appConfig?.incident_thumbnail_annotations ?? false;
   const thumbnailObjectFocus = appConfig?.incident_thumbnail_object_focus ?? "off";
   const thumbnailObjectFocusZoom = appConfig?.incident_thumbnail_object_focus_zoom ?? 1;
-  const [priorityFilter, setPriorityFilter] = useState("all");
+  const [listLink] = useState(() => linkedIncidentList(window.location.search));
+  const [priorityFilter, setPriorityFilter] = useState(listLink?.priority || "all");
   const [explainedIncident, setExplainedIncident] = useState(null);
   const [managingPriority, setManagingPriority] = useState(false);
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
   const [personLink] = useState(linkedPersonFilters);
   const [eventFilter, setEventFilter] = useState(personLink ? "all" : "object");
-  const [incidentCameraFilter, setIncidentCameraFilter] = useState("all");
-  const [incidentObjectFilter, setIncidentObjectFilter] = useState("all");
+  const [incidentCameraFilter, setIncidentCameraFilter] = useState(listLink?.camera || "all");
+  const [incidentObjectFilter, setIncidentObjectFilter] = useState(listLink?.object || "all");
   const [incidentZoneFilter, setIncidentZoneFilter] = useState("all");
   const [incidentClassFilter, setIncidentClassFilter] = useState("all");
   // Object classifiers, for the Class filter's names and which objects they work on.
@@ -123,13 +124,16 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
   const [incidentMinConfidence, setIncidentMinConfidence] = useState(0);
   const [confidenceDraft, setConfidenceDraft] = useState(0);
   // Which incidents to list by review mark. The page opens on what is still to look at.
-  const [reviewFilter, setReviewFilter] = useState(personLink ? "all" : "unreviewed");
+  const [reviewFilter, setReviewFilter] = useState(personLink ? "all" : listLink?.review || "unreviewed");
   // "reviewed" or "unreviewed" while a mark-all is waiting to be confirmed.
   const [bulkReview, setBulkReview] = useState(null);
   const [bulkBusy, setBulkBusy] = useState(false);
   const [incidentPeople, setIncidentPeople] = useState([]);
   const today = dateKeyForTimeZone(Date.now(), timeZone);
-  const [incidentDay, setIncidentDay] = useState(personLink?.day && personLink.day <= today ? personLink.day : today);
+  const [incidentDay, setIncidentDay] = useState(() => {
+    const linkedDay = personLink?.day || listLink?.day;
+    return linkedDay && linkedDay <= today ? linkedDay : today;
+  });
   // Day view by default. A range lists incidentRangeStart through incidentDay.
   const [incidentRangeStart, setIncidentRangeStart] = useState("");
   const incidentRangeActive = Boolean(incidentRangeStart);

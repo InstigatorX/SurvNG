@@ -6,7 +6,9 @@ import {
   activityModel,
   decodeActivity,
   localClock,
+  ruleCandidates,
   silentCameras,
+  stackHeights,
   zonedFormat,
 } from "../src/activityAnalytics.mjs";
 
@@ -168,5 +170,79 @@ for (const transition of ["2026-10-03T15:30:00Z", "2026-04-04T15:00:00Z"]) {
   assert.equal(model.chart.starts.at(-1), start);
   assert.deepEqual(model.chart.current.slice(-2), [1, 2]);
 }
+
+// Priority splits each bar: the levels add up to it, follow the chosen metric,
+// and a row without one (an older server) is Normal.
+const ranked = decodeActivity({ ...payload, rows: payload.rows.map((row, index) => (index < 5 ? [...row, [0, 2, 2, 2, 1][index]] : row)) });
+const split = activityModel({ ...ranked, timeZone: zone, range: "7d" }).chart;
+split.current.forEach((value, index) => assert.equal(split.priority.high[index] + split.priority.normal[index] + split.priority.low[index], value));
+assert.deepEqual([split.priority.high[6], split.priority.high[5], split.priority.low[6]], [1, 1, 1]); // the row after "now" is not counted
+const splitPeople = activityModel({ ...ranked, timeZone: zone, range: "7d", metric: "person" }).chart.priority;
+assert.deepEqual([splitPeople.high, splitPeople.low].map((list) => list.reduce((sum, value) => sum + value, 0)), [2, 0]);
+
+// Motion, doorbell and speech incidents are not counted anywhere, but they show
+// that a camera is alive.
+const plain = { t: now - 3600, reviewed: false, cameras: ["garage"], labels: [], zones: [], object: false };
+const withMotion = activityModel({ ...data, incidents: [...data.incidents, plain], timeZone: zone, range: "7d" });
+assert.deepEqual(withMotion.kpis, model.kpis);
+assert.deepEqual(withMotion.chart, model.chart);
+assert.deepEqual(withMotion.heat, model.heat);
+assert.equal(withMotion.cameras.find((row) => row.key === "garage").count, 37);
+assert.equal(withMotion.cameras.find((row) => row.key === "garage").silentHours, 0);
+assert.deepEqual(decodeActivity({ rows: [[1, 0, [], [], [], 1, 0], [1, 0, [], [], [], 1, 1], [1, 0, [], [], []]] }).incidents.map((row) => row.object), [false, true, true]);
+
+// Every name the detector or a correction uses for a vehicle counts once.
+const named = (labels) => activityModel({ now, timeZone: zone, incidents: labels.map((label) => ({ t: now - 60, reviewed: true, cameras: [], labels: [label], zones: [] })) }).kpis[2].value;
+assert.equal(named(["van", "SUV", "pickup", "motorbike", "delivery truck", "car"]), 6);
+assert.equal(named(["person", "dog"]), 0);
+
+// Hours are flagged only while the After hours tile is.
+const weekly = activityModel({ now, timeZone: zone, range: "30d", incidents: [at(8, 2), at(1, 2)].map((t) => ({ t, reviewed: true, cameras: [], labels: ["person"], zones: [] })) });
+assert.deepEqual([weekly.heat.nightPeople[1][2], weekly.heat.nightProblem], [2, false]);
+assert.equal(model.heat.nightProblem, true);
+
+// The previous period ends at the same time of day across a clock change:
+// Tuesday Nov 3 10:00 EST against Tuesday Oct 27, 10:00 EDT.
+const afterChange = Date.UTC(2026, 10, 3, 15) / 1000;
+const before = [[13, 59], [14, 0], [14, 30]].map(([hour, minute]) => dstRow(Date.UTC(2026, 9, 27, hour, minute) / 1000));
+assert.equal(activityModel({ now: afterChange, timeZone: zone, range: "7d", incidents: before }).kpis[0].previous, 2);
+// and in spring: Tuesday Mar 10 10:00 EDT against Tuesday Mar 3, 10:00 EST.
+const spring = [[14, 30], [15, 0], [15, 30]].map(([hour, minute]) => dstRow(Date.UTC(2026, 2, 3, hour, minute) / 1000));
+assert.equal(activityModel({ now: Date.UTC(2026, 2, 10, 14) / 1000, timeZone: zone, range: "7d", incidents: spring }).kpis[0].previous, 2);
+
+// Unreviewed is flagged by High priority, however few or many there are.
+const unreviewed = (priorities, reviewed = false) => activityModel({ now, timeZone: zone,
+  incidents: priorities.map((priority) => ({ t: now - 60, reviewed, priority, cameras: ["drive"], labels: ["car"], zones: [] })) }).kpis.find((item) => item.key === "unreviewed");
+assert.deepEqual([unreviewed(Array(40).fill("normal")).problem, unreviewed(["high", "low"]).problem, unreviewed(["high", "low"]).high], [false, true, 1]);
+assert.equal(unreviewed(["high"], true).problem, false);
+
+// One priority narrows every number; the legend's totals stay.
+const everyLevel = activityModel({ ...ranked, timeZone: zone, range: "7d" });
+const onlyHigh = activityModel({ ...ranked, timeZone: zone, range: "7d", priority: "high" });
+assert.deepEqual(onlyHigh.priorityTotals, everyLevel.priorityTotals);
+assert.equal(onlyHigh.total, everyLevel.priorityTotals.high);
+assert.ok(onlyHigh.kpis.every((item) => item.value === item.high));
+assert.equal(onlyHigh.heat.counts.flat().reduce((sum, value) => sum + value, 0), onlyHigh.total);
+assert.deepEqual(onlyHigh.heat.counts, everyLevel.heat.high);
+assert.deepEqual(everyLevel.chart.days, week.keys);
+for (const row of [...everyLevel.cameras, ...everyLevel.labels, ...everyLevel.zones]) assert.equal(row.levels.high + row.levels.normal + row.levels.low, row.count);
+
+// Rules are suggested for busy, nearly always Normal objects in a zone without one.
+const seen = (count, label, zoneName, priority = "normal", cameras = ["drive"]) => Array.from({ length: count }, () => ({ cameras, labels: [label], zones: [zoneName], priority }));
+const targets = [{ camera_id: "drive", zone: "Porch", object_classes: [] }, { camera_id: "drive", zone: "Road", object_classes: ["car"] }];
+const suggested = (rows, rules = []) => ruleCandidates(rows, rules, targets).map((item) => [item.label, item.zone, item.count]);
+assert.deepEqual(suggested([...seen(6, "person", "Porch"), ...seen(9, "car", "Road")]), [["car", "Road", 9], ["person", "Porch", 6]]);
+assert.deepEqual(suggested(seen(4, "person", "Porch")), []); // too few
+assert.deepEqual(suggested([...seen(6, "person", "Porch"), ...seen(2, "person", "Porch", "high")]), []); // already told apart
+assert.deepEqual(suggested(seen(9, "person", "Road")), []); // the zone does not take people
+assert.deepEqual(suggested(seen(9, "person", "Gone")), []); // no such zone now
+assert.deepEqual(suggested(seen(9, "person", "Porch", "normal", ["drive", "gate"])), []); // which camera is unknown
+assert.deepEqual(suggested(seen(9, "Person", "Porch"), [{ label: "person", priority: "normal", targets: [targets[0]] }]), []); // decided
+
+// Stacked heights fill the bar exactly and keep a rare level visible.
+assert.deepEqual(stackHeights([0, 0, 0], 100), [0, 0, 0]);
+assert.deepEqual(stackHeights([1, 2, 1], 100), [25, 50, 25]);
+assert.deepEqual(stackHeights([1, 499, 0], 200), [4, 196, 0]);
+assert.deepEqual(stackHeights([1, 1, 0], 3), [1.5, 1.5, 0]); // too short to raise: keep the proportions
 
 console.log("activity analytics ok");

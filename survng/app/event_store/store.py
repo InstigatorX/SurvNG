@@ -998,7 +998,12 @@ class EventStore(
         hours: int = 24,
         now: datetime | None = None,
     ) -> dict[str, Any]:
-        """Aggregate bounded event/object history into UTC hourly buckets."""
+        """Aggregate bounded event/object history into UTC hourly buckets.
+
+        ``object_events`` counts events that detected something.
+        ``object_incidents`` counts object incidents on their start time, once
+        however many events they have, and once on each of their cameras.
+        """
         bounded_hours = max(1, min(int(hours), 168))
         current = now or datetime.now(timezone.utc)
         if current.tzinfo is None:
@@ -1025,12 +1030,12 @@ class EventStore(
             ).fetchall()
 
         def empty_counts() -> dict[str, Any]:
-            return {"events": 0, "object_incidents": 0, "objects": 0, "labels": {}}
+            return {"events": 0, "object_events": 0, "object_incidents": 0, "objects": 0, "labels": {}}
 
         def add_counts(target: dict[str, Any], detected: list[str]) -> None:
             target["events"] += 1
             if detected:
-                target["object_incidents"] += 1
+                target["object_events"] += 1
             target["objects"] += len(detected)
             labels = target["labels"]
             for label in detected:
@@ -1050,6 +1055,13 @@ class EventStore(
         overall_24h = empty_counts()
         overall_1h = empty_counts()
         cameras: dict[str, dict[str, Any]] = {}
+
+        def camera_counts(camera_id: str) -> dict[str, Any]:
+            return cameras.setdefault(
+                camera_id,
+                {"last_24h": empty_counts(), "last_hour": empty_counts(), "hourly": empty_hourly()},
+            )
+
         for row in rows:
             try:
                 created_at = datetime.fromisoformat(str(row["created_at"]).replace("Z", "+00:00"))
@@ -1085,10 +1097,7 @@ class EventStore(
                     objects = []
                 detected = _countable_object_labels(objects)
             camera_id = str(row["camera_id"])
-            camera = cameras.setdefault(
-                camera_id,
-                {"last_24h": empty_counts(), "last_hour": empty_counts(), "hourly": empty_hourly()},
-            )
+            camera = camera_counts(camera_id)
             add_counts(hourly[bucket_index], detected)
             add_counts(camera["hourly"][bucket_index], detected)
             add_counts(overall_24h, detected)
@@ -1096,6 +1105,21 @@ class EventStore(
             if created_at >= one_hour_ago:
                 add_counts(overall_1h, detected)
                 add_counts(camera["last_hour"], detected)
+
+        first_epoch = first_hour.timestamp()
+        for start, camera_ids in self.object_incident_starts(first_epoch, current.timestamp()):
+            bucket_index = min(bounded_hours - 1, int((start - first_epoch) // 3600))
+            targets = [hourly[bucket_index], overall_24h]
+            recent = start >= one_hour_ago.timestamp()
+            if recent:
+                targets.append(overall_1h)
+            for camera_id in camera_ids:
+                camera = camera_counts(camera_id)
+                targets += [camera["hourly"][bucket_index], camera["last_24h"]]
+                if recent:
+                    targets.append(camera["last_hour"])
+            for target in targets:
+                target["object_incidents"] += 1
 
         return {
             "hours": bounded_hours,

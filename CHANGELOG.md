@@ -58,6 +58,30 @@
 - **Open pages follow every saved correction and class tag.** When reading the
   incident back failed, the change was reported as not saved, open pages did
   not update and saving again was refused.
+- **Activity shows incident priority.** Each bar in the main chart of **Admin →
+  Health → Activity** is split into High, Normal and Low. The legend shows the
+  totals, and hovering over a bar shows its numbers.
+  - The legend filters the whole page to one priority.
+  - A bar opens its day in Incidents, and a colour opens only that priority.
+  - Unreviewed is flagged when a High incident is waiting, not above 20.
+  - The ranked lists show the share of each priority, and **Hour of day** can
+    show High only.
+  - **Priority rules to consider** lists busy objects in a camera zone that are
+    nearly always Normal and have no rule, and opens a rule for them.
+- **Incidents opens on filters from its address:** `day`, `camera`, `object`,
+  `priority` and `review`.
+- **Activity counts incidents with an object only.** Motion, doorbell and speech
+  incidents were counted in every number, so it disagreed with Incidents. They
+  now only show that a camera is not silent. Also on this page:
+  - A car parked in the background no longer adds to Vehicles, Objects or Zones.
+  - A silent camera is always listed. With more than eight cameras it could be
+    left out. **Show all** opens the full list.
+  - Vehicles includes vans, SUVs, pickups, motorbikes and boats.
+  - **Hour of day** marks hours with people only while After hours is flagged.
+  - After a clock change, the previous period ends at the same time of day.
+- **Overview and Health count incidents, not events.** One visit with six events
+  was shown as six incidents. In `/api/telemetry`, `object_incidents` is now the
+  number of incidents, and `object_events` the number of events with an object.
 - **Admin → Health shows object activity again.** Activity attribution,
   context prevented and object admission always read zero, because the server
   did not send the counters.

@@ -1,29 +1,37 @@
-// Activity dashboard model: incidents counted by period, camera, object, zone and
+// Activity dashboard model: object incidents counted by period, camera, object, zone and
 // hour, from the compact rows /api/incidents/activity returns. Pure functions so
 // that each number on the screen can be checked against the others in tests.
 //
 // Periods are local calendar days (hours for 24h) in the display time zone the
 // UI is set to (survng.timeZone; the browser's zone when unset). Each incident is
-// counted once, on its start time. The previous period is the same length, cut at the same elapsed time, so a day in
-// progress is compared with the same part of the day a period earlier.
+// counted once, on its start time. Motion, doorbell and speech incidents are not
+// counted, as on the Incidents page's Objects filter; they only show that a
+// camera is not silent. The previous period is the same length, cut at the same
+// time of day, so a day in progress is compared with the same part of the day a period earlier.
 
 export const ACTIVITY_RANGES = Object.freeze({
   "24h": { label: "24h", buckets: 24, hourly: true, fetchDays: 9, base: "yesterday", previous: "Previous 24h" },
   "7d": { label: "7 days", buckets: 7, hourly: false, fetchDays: 15, base: "last week", previous: "Previous 7 days" },
   "30d": { label: "30 days", buckets: 30, hourly: false, fetchDays: 61, base: "prev 30d", previous: "Previous 30 days" },
 });
-export const UNREVIEWED_TARGET = 20;
-export const VEHICLE_LABELS = new Set(["car", "truck", "bus", "motorcycle", "bicycle", "vehicle"]);
+export const VEHICLE_LABELS = new Set([
+  "vehicle", "car", "van", "suv", "pickup", "truck", "deliverytruck", "bus", "motorcycle", "motorbike", "bicycle", "bike", "boat",
+]);
+export const isVehicle = (label) => VEHICLE_LABELS.has(label.toLowerCase().replace(/[\s_-]/g, ""));
 const NIGHT = (hour) => hour >= 22 || hour < 6;
 const HOUR = 3600;
+// Rows carry priority as 0 low, 1 normal, 2 high. The chart stacks High on the
+// baseline, where its heights can be compared from bar to bar.
+const PRIORITY_RANKS = ["low", "normal", "high"];
+export const PRIORITY_STACK = Object.freeze(["high", "normal", "low"]);
 const DAY = 86400;
 
 export const ACTIVITY_METRICS = Object.freeze([
-  { key: "all", name: "Incidents", match: () => true, help: "Incidents that started in the range, each counted once on its start time." },
+  { key: "all", name: "Incidents", match: () => true, help: "Incidents with an object that started in the range, each counted once on its start time. Motion alone is not counted." },
   { key: "person", name: "People", match: (row) => row.labels.includes("person"), help: "Incidents with a person." },
-  { key: "vehicle", name: "Vehicles", match: (row) => row.labels.some((label) => VEHICLE_LABELS.has(label)), help: "Incidents with a car, truck, bus, motorcycle or bicycle." },
+  { key: "vehicle", name: "Vehicles", match: (row) => row.labels.some(isVehicle), help: "Incidents with a car, van, truck, bus, motorcycle, bicycle or other vehicle. Parked ones in the background are not counted." },
   { key: "unreviewed", name: "Unreviewed", lowerIsBetter: true, match: (row) => !row.reviewed,
-    help: `Incidents not yet marked Reviewed or Nothing here. Flagged above ${UNREVIEWED_TARGET}.` },
+    help: "Incidents not yet marked Reviewed or Nothing here. Flagged when any of them is High priority." },
   { key: "night", name: "After hours", lowerIsBetter: true, match: (row, local) => row.labels.includes("person") && NIGHT(local.hour),
     help: "Incidents with a person starting between 22:00 and 06:00. Flagged at 3 or more and over twice the previous period." },
 ]);
@@ -36,7 +44,7 @@ export function decodeActivity(payload) {
   const pick = (table, indexes) => (Array.isArray(indexes) ? indexes.map((index) => table[index]).filter(Boolean) : []);
   const incidents = (Array.isArray(payload?.rows) ? payload.rows : [])
     .filter((row) => Array.isArray(row) && typeof row[0] === "number" && Number.isFinite(row[0]))
-    .map((row) => ({ t: Number(row[0]), reviewed: Boolean(row[1]), cameras: pick(cameras, row[2]), labels: pick(labels, row[3]), zones: pick(zones, row[4]) }));
+    .map((row) => ({ t: Number(row[0]), reviewed: Boolean(row[1]), cameras: pick(cameras, row[2]), labels: pick(labels, row[3]), zones: pick(zones, row[4]), priority: PRIORITY_RANKS[row[5]] || "normal", object: row[6] !== 0 }));
   return { now: Number(payload?.generated_at) || Date.now() / 1000, days: Number(payload?.days) || 0, truncated: Boolean(payload?.truncated), incidents };
 }
 
@@ -111,12 +119,16 @@ export function activityBuckets(now, range, clock) {
   // Anchor at local noon so stepping whole days never lands on a DST edge.
   const anchor = now - (clock(now).hour - 12) * HOUR;
   const current = Array.from({ length: n }, (_, index) => anchor - (n - 1 - index) * DAY);
-  return { spec, length: n * DAY, current, keys: current.map((t) => clock(t).date), previousKeys: current.map((t) => clock(t - n * DAY).date) };
+  return { spec, current, keys: current.map((t) => clock(t).date), previousKeys: current.map((t) => clock(t - n * DAY).date) };
 }
 
-function tally(map, key, field) {
-  const entry = map.get(key) || { key, count: 0, previous: 0 };
+const levelOf = (row) => row.priority || "normal";
+const noLevels = () => ({ high: 0, normal: 0, low: 0 });
+
+function tally(map, key, field, level) {
+  const entry = map.get(key) || { key, count: 0, previous: 0, levels: noLevels() };
   entry[field] += 1;
+  if (field === "count") entry.levels[level] += 1;
   map.set(key, entry);
 }
 
@@ -145,17 +157,48 @@ export function silentCameras(incidents, now, { configured = null, truncated = f
   return silent;
 }
 
-export function metricProblem(metric, value, previous) {
-  if (metric.key === "unreviewed") return value > UNREVIEWED_TARGET;
+// ``high`` is how many of the ``value`` incidents are High priority.
+export function metricProblem(metric, value, previous, high = 0) {
+  if (metric.key === "unreviewed") return high > 0;
   if (metric.key === "night") return previous != null && value >= 3 && value > 2 * previous;
   return false;
 }
 
-// ``configured`` lists the camera ids in the current config (silent cameras);
-// ``truncated`` marks rows the server cut to its newest: when the cut reaches
-// into the previous period, comparisons are left out (previous is null) rather
-// than measured against a partial count.
-export function activityModel({ incidents = [], now, timeZone = "", range = "7d", metric = "all", camera = "", label = "", configured = null, truncated = false }) {
+// Objects a priority rule could tell apart: at least RULE_MIN incidents in one
+// camera zone, nearly all Normal, and no rule for that object there. A rule that
+// says Normal is a decision too, so it ends the suggestion. Only an incident with
+// one camera and one object says for certain which object was in which zone.
+const RULE_MIN = 5;
+const RULE_NORMAL_SHARE = 0.9;
+export function ruleCandidates(rows, rules = [], targets = []) {
+  const id = (label, camera, zone) => JSON.stringify([label.trim().toLowerCase(), camera, zone]);
+  const ruled = new Set(rules.flatMap((rule) => rule.targets.map((target) => id(rule.label, target.camera_id, target.zone))));
+  const open = new Map(targets.map((target) => [id("", target.camera_id, target.zone), target.object_classes || []]));
+  const found = new Map();
+  for (const row of rows) {
+    if (row.cameras.length !== 1 || row.labels.length !== 1) continue;
+    const [camera] = row.cameras;
+    const label = row.labels[0].trim().toLowerCase();
+    for (const zone of row.zones) {
+      const classes = open.get(id("", camera, zone));
+      const key = id(label, camera, zone);
+      if (!classes || (classes.length && !classes.includes(label)) || ruled.has(key)) continue;
+      const entry = found.get(key) || { key, label, camera, zone, count: 0, normal: 0 };
+      entry.count += 1;
+      if (levelOf(row) === "normal") entry.normal += 1;
+      found.set(key, entry);
+    }
+  }
+  return [...found.values()].filter((entry) => entry.count >= RULE_MIN && entry.normal / entry.count >= RULE_NORMAL_SHARE)
+    .sort((a, b) => b.count - a.count || a.key.localeCompare(b.key));
+}
+
+// ``priority`` narrows everything to one level except the legend's totals, which
+// stay so another level can be chosen. ``configured`` lists the camera ids in the
+// current config (silent cameras); ``truncated`` marks rows the server cut to its
+// newest: when the cut reaches into the previous period, comparisons are left out
+// (previous is null) rather than measured against a partial count.
+export function activityModel({ incidents = [], now, timeZone = "", range = "7d", metric = "all", camera = "", label = "", priority = "", configured = null, truncated = false }) {
   const clock = localClock(timeZone);
   const buckets = activityBuckets(now, range, clock);
   const chosen = ACTIVITY_METRICS.find((item) => item.key === metric) || ACTIVITY_METRICS[0];
@@ -168,9 +211,12 @@ export function activityModel({ incidents = [], now, timeZone = "", range = "7d"
   const comparable = !truncated || (Number.isFinite(oldest) && (hourly
     ? oldest < buckets.previousStart
     : clock(oldest).date < buckets.previousKeys[0]));
-  const current = [];
-  const previous = [];
+  const everyCurrent = [];
+  const everyPrevious = [];
+  // Clock changes make days 23 or 25 hours long: compare times of day, not elapsed time.
+  const timeOfDay = (t) => clock(t).hour * HOUR + clock(t).minute * 60 + (t % 900);
   for (const row of incidents) {
+    if (row.object === false) continue;
     if (camera && !row.cameras.includes(camera)) continue;
     if (label && !row.labels.includes(label)) continue;
     const local = clock(row.t);
@@ -178,42 +224,55 @@ export function activityModel({ incidents = [], now, timeZone = "", range = "7d"
       const slot = buckets.byQuarter.get(Math.floor(row.t / 900));
       if (slot === undefined || row.t > now) continue;
       const n = buckets.current.length;
-      if (slot >= n) current.push({ row, local, index: slot - n });
-      else if (comparable && row.t <= buckets.previousEnd) previous.push({ row, local, index: slot });
+      if (slot >= n) everyCurrent.push({ row, local, index: slot - n });
+      else if (comparable && row.t <= buckets.previousEnd) everyPrevious.push({ row, local, index: slot });
       continue;
     }
     const key = local.date;
-    if (indexOf.has(key) && row.t <= now) current.push({ row, local, index: indexOf.get(key) });
-    else if (comparable && previousIndexOf.has(key) && row.t <= now - buckets.length) previous.push({ row, local, index: previousIndexOf.get(key) });
+    if (indexOf.has(key) && row.t <= now) everyCurrent.push({ row, local, index: indexOf.get(key) });
+    else if (comparable && previousIndexOf.has(key) && (key !== buckets.previousKeys.at(-1) || timeOfDay(row.t) <= timeOfDay(now))) everyPrevious.push({ row, local, index: previousIndexOf.get(key) });
   }
+  const inPriority = ({ row }) => !priority || levelOf(row) === priority;
+  const current = everyCurrent.filter(inPriority);
+  const previous = everyPrevious.filter(inPriority);
+  const priorityTotals = noLevels();
+  for (const { row, local } of everyCurrent) if (chosen.match(row, local)) priorityTotals[levelOf(row)] += 1;
   const kpis = ACTIVITY_METRICS.map((item) => {
-    const value = current.filter(({ row, local }) => item.match(row, local)).length;
+    const matching = current.filter(({ row, local }) => item.match(row, local));
+    const value = matching.length;
+    const high = matching.filter(({ row }) => levelOf(row) === "high").length;
     const before = comparable ? previous.filter(({ row, local }) => item.match(row, local)).length : null;
-    return { key: item.key, name: item.name, help: item.help, lowerIsBetter: Boolean(item.lowerIsBetter), value, previous: before, problem: metricProblem(item, value, before) };
+    return { key: item.key, name: item.name, help: item.help, lowerIsBetter: Boolean(item.lowerIsBetter), value, high, previous: before, problem: metricProblem(item, value, before, high) };
   });
   const currentRows = current.filter(({ row, local }) => chosen.match(row, local));
   const previousRows = previous.filter(({ row, local }) => chosen.match(row, local));
   const series = Array(buckets.keys.length).fill(0);
   const previousSeries = Array(buckets.keys.length).fill(0);
-  currentRows.forEach(({ index }) => { series[index] += 1; });
+  const levels = Object.fromEntries(PRIORITY_STACK.map((level) => [level, Array(buckets.keys.length).fill(0)]));
+  currentRows.forEach(({ row, index }) => {
+    series[index] += 1;
+    levels[levelOf(row)][index] += 1;
+  });
   previousRows.forEach(({ index }) => { previousSeries[index] += 1; });
   const groups = { cameras: new Map(), labels: new Map(), zones: new Map() };
   for (const [rows, field] of [[currentRows, "count"], [previousRows, "previous"]]) {
     for (const { row } of rows) {
-      row.cameras.forEach((value) => tally(groups.cameras, value, field));
-      row.labels.forEach((value) => tally(groups.labels, value, field));
-      row.zones.forEach((value) => tally(groups.zones, value, field));
+      row.cameras.forEach((value) => tally(groups.cameras, value, field, levelOf(row)));
+      row.labels.forEach((value) => tally(groups.labels, value, field, levelOf(row)));
+      row.zones.forEach((value) => tally(groups.zones, value, field, levelOf(row)));
     }
   }
   const silent = silentCameras(incidents, now, { configured, truncated });
-  for (const id of silent.keys()) if (!groups.cameras.has(id) && (!camera || camera === id)) groups.cameras.set(id, { key: id, count: 0, previous: 0 });
+  for (const id of silent.keys()) if (!groups.cameras.has(id) && (!camera || camera === id)) groups.cameras.set(id, { key: id, count: 0, previous: 0, levels: noLevels() });
   const ranked = (map) => [...map.values()].filter((entry) => entry.count || entry.previous || silent.has(entry.key))
     .map((entry) => ({ ...entry, previous: comparable ? entry.previous : null, silentHours: silent.get(entry.key) || 0 }))
     .sort((a, b) => b.count - a.count || b.silentHours - a.silentHours || String(a.key).localeCompare(String(b.key)));
   const heat = Array.from({ length: 7 }, () => Array(24).fill(0));
+  const high = Array.from({ length: 7 }, () => Array(24).fill(0));
   const nightPeople = Array.from({ length: 7 }, () => Array(24).fill(0));
   for (const { row, local } of currentRows) {
     heat[local.weekday][local.hour] += 1;
+    if (levelOf(row) === "high") high[local.weekday][local.hour] += 1;
     if (row.labels.includes("person") && NIGHT(local.hour)) nightPeople[local.weekday][local.hour] += 1;
   }
   return {
@@ -222,12 +281,28 @@ export function activityModel({ incidents = [], now, timeZone = "", range = "7d"
     comparable,
     kpis,
     total: currentRows.length,
-    chart: { starts: buckets.current, current: series, previous: comparable ? previousSeries : null },
+    chart: { starts: buckets.current, current: series, previous: comparable ? previousSeries : null, priority: levels, days: buckets.current.map((t) => clock(t).date) },
+    priorityTotals,
+    rows: everyCurrent.map(({ row }) => row),
     cameras: ranked(groups.cameras),
     labels: ranked(groups.labels).map((entry) => ({ ...entry, silentHours: 0 })),
     zones: ranked(groups.zones).map((entry) => ({ ...entry, silentHours: 0 })),
-    heat: { counts: heat, nightPeople },
+    // Hours with people are marked only while the After hours tile is flagged.
+    heat: { counts: heat, high, nightPeople, nightProblem: kpis.find((item) => item.key === "night").problem },
   };
+}
+
+// Pixel heights for one stacked bar of ``height``, in the order of ``counts``.
+// They always add up to the bar. A level with incidents gets at least ``minimum``
+// pixels, taken from the tallest, so one High among hundreds can still be seen.
+export function stackHeights(counts, height, minimum = 4) {
+  const total = counts.reduce((sum, value) => sum + value, 0);
+  if (!total) return counts.map(() => 0);
+  const heights = counts.map((value) => (value / total) * height);
+  if (height < minimum * counts.filter(Boolean).length * 2) return heights;
+  const raised = heights.map((value, index) => (counts[index] ? Math.max(value, minimum) : 0));
+  raised[raised.indexOf(Math.max(...raised))] -= raised.reduce((sum, value) => sum + value, 0) - height;
+  return raised;
 }
 
 // "+12%", "was 3" or "same"; lower-is-better metrics colour the other way.
