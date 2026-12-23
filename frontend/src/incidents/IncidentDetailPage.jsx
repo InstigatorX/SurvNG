@@ -21,6 +21,7 @@ import { IncidentTechnicalDetails } from "./IncidentTechnicalDetails.jsx";
 import { usePictureZoom } from "./usePictureZoom.js";
 import { useViewportQuery } from "../shared/hooks.js";
 import { ZoneLayer, drawableZones } from "../shared/evidence.jsx";
+import { FisheyeView } from "../shared/FisheyeView.jsx";
 import { visualSearchObjects } from "../visualSearch.mjs";
 import { relatedIncidentThumbnailPath } from "../relatedIncidents.mjs";
 import { IncidentSpeechPanel } from "./IncidentSpeech.jsx";
@@ -808,7 +809,8 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
   // Without depth set up a depth replay plays clean; the choice is kept.
   const replayMode = analysisMode === "depth" && !depthConfigured ? "clean" : analysisMode;
   const replayModeLabel = { ai: "AI detection", depth: "Depth" }[replayMode];
-  const frameZones = drawableZones((appConfig?.cameras || []).find((camera) => camera.id === frameCamera)?.zones);
+  const frameSettings = appConfig?.cameras?.find((camera) => camera.id === frameCamera);
+  const frameZones = drawableZones(frameSettings?.zones);
   const relatedAnchorId = Number(incident?.representative_event_id) || Number((incident?.events || [])[0]?.id) || null;
   const snapshotEvent = snapshotDownloadEvent(incident);
   const snapshotHref = selectedFrame ? (still.status === "ready" ? appUrl(still.src) : "")
@@ -923,10 +925,13 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
                 analysisMode={replayMode} depthLayer={depthLayer} onAnalysisStats={setAnalysisStats}
                 controlsContainer={compactFrame ? playbackControlsSlot : null}
                 onUnavailable={() => { if (playback.index + 1 < playback.segments.length) playbackEnded(true); }}
-                camera={(appConfig?.cameras || []).find((camera) => camera.id === segment.cameraId) || null} />
+                camera={frameSettings} />
                 : <StillFrame still={still} anchor={anchor} boxes={boxes} selectedId={focusId} legacyBoxes={legacyBoxes}
                   label={`${selectedFrame?.frameLabel || "Incident"} at ${cameraName(frameCamera)}`} cameraId={String(frameCamera || "")} onCover={!isCover ? () => selectObject(null) : null}
                   zones={zonesVisible ? frameZones : null} onBoxSelect={findSimilarFromBox} onImageSize={setImageSize} />}
+              {/* Keep lens gestures outside the original picture's zoom surface. */}
+              {!playback && still.status === "ready" ? <FisheyeView key={still.src} camera={frameSettings} interactive
+                sources=":scope > .story-frame-image > img" disabled={zonesVisible && frameZones.length > 0} /> : null}
               </div>
               <div className="story-frame-hud">
                 <div className="story-frame-chips">

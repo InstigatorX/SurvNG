@@ -106,6 +106,9 @@
    stay on the picture at any frame or camera aspect ratio. */
 .story-frame-image { position: relative; width: min(100cqw, calc(100cqh * var(--frame-w) / var(--frame-h))); }
 .story-frame-image img { display: block; width: 100%; height: 100%; object-fit: fill; }
+/* The original picture's detection buttons only line up in the original view. */
+.story-frame-image:has(+ .fisheye-view.drawn) .story-box { display: none; }
+.story-frame-media > .fisheye-view-controls { top: 12px; right: 12px; bottom: auto; }
 .story-heading h1:focus { outline: none; }
 .story-heading h1:focus-visible { outline: 2px solid var(--story-info-ink); outline-offset: 4px; }
 .story-frame-empty { color: #9aa3ad; }
