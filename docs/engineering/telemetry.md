@@ -67,6 +67,10 @@ bucket holding that rank, capped at the window maximum).
     any close. `statements_ms` totals time spent executing SQL, including
     SQLite busy handling, excluding subsequent row fetching. `commit_ms`
     measures pending commits at context exit and calls to `commit()`.
+    On `main` it is normally one sync of the write-ahead log. The
+    `survng-database-checkpoint` thread copies the log into the database file
+    every 30 seconds without the writer lock. A commit does so itself only
+    if the log passes 8,192 pages or that thread is not running.
   - `write_lock_wait_ms` measures only contended main writer acquisitions.
     `write_lock_hold_ms` totals the time the context owned the main writer.
     Holds overlap SQL execution, commit and work between statements.
