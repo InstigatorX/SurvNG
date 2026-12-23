@@ -1835,6 +1835,25 @@ class EventStoreSceneMixin:
                               "zones":sorted(item["zones"])} for item in incidents.values()],
                 "truncated":truncated}
 
+    def scene_incident_memberships(self, *, limit, offset, **filters):
+        """Page incidents for face matching using only the membership index."""
+        where, args = self._scene_query_where(**filters)
+        with self._connect() as conn:
+            rows = conn.execute(
+                "with page as materialized (select i.id, i.start_epoch from scene_incidents i where " + where +
+                " order by i.start_epoch desc, i.id limit ? offset ?) "
+                "select i.id, i.start_epoch, m.event_id from page i "
+                "cross join scene_episodes p on p.incident_id=i.id "
+                "cross join scene_event_membership m on m.episode_id=p.id "
+                "order by i.start_epoch desc, i.id",
+                (*args, limit, offset),
+            )
+            incidents = {}
+            for row in rows:
+                incident = incidents.setdefault(row[0], {"id": row[0], "start_epoch": row[1], "events": []})
+                incident["events"].append({"id": row[2]})
+        return list(incidents.values())
+
     def list_scene_incidents(self,*,start_epoch=None,end_epoch=None,start_at=None,end_at=None,camera_id="",limit=200,offset=0,
                              event_type="all",object_label="",zone="",summary_only=False,min_confidence=0.0,review="",object_class="",priority=""):
         if start_at is not None:

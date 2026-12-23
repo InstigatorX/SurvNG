@@ -63,6 +63,65 @@ function world(total) {
 }
 
 try {
+  // A stream connection and incident updates can arrive before a slow search.
+  // They must not keep cancelling the first page or its follow-up refresh.
+  const slow = world(10);
+  const opening = await browser.newPage();
+  opening.setDefaultTimeout(6000);
+  await opening.addInitScript(() => {
+    window.EventSource = class extends EventTarget {
+      constructor() { super(); window.stream = this; }
+      close() {}
+    };
+  });
+  let release;
+  const held = new Promise((resolve) => { release = resolve; });
+  let searches = 0;
+  await opening.route("**/api/**", async (route) => {
+    if (route.request().url().includes("/incidents/search")) {
+      searches += 1;
+      if (searches === 1) await held;
+    }
+    return slow.route(route);
+  });
+  const first = opening.waitForRequest("**/incidents/search?**");
+  await opening.goto(`${origin}/survng/incidents`);
+  await first;
+  await opening.evaluate(() => window.stream.dispatchEvent(new MessageEvent("connected")));
+  await opening.waitForTimeout(1200);
+  await opening.evaluate(() => window.stream.dispatchEvent(new MessageEvent("incident", { data: "{}" })));
+  await opening.waitForTimeout(1200);
+  assert.equal(searches, 1, "live updates let the current search finish");
+  const refreshed = opening.waitForRequest("**/incidents/search?**");
+  release();
+  await opening.locator("#incident-results .live-activity-item").first().waitFor();
+  await refreshed;
+  assert.equal(searches, 2, "one refresh catches up with all pending updates");
+  await opening.close();
+
+  // The first rows stay usable, with Retry available even if a retry fails.
+  const partial = world(80);
+  const retryPage = await browser.newPage();
+  retryPage.setDefaultTimeout(6000);
+  let attempts = 0;
+  await retryPage.route("**/api/**", async (route) => {
+    if (route.request().url().includes("/incidents/search") && [2, 3].includes(++attempts)) {
+      return route.fulfill({ status: 503, json: {} });
+    }
+    return partial.route(route);
+  });
+  await retryPage.goto(`${origin}/survng/incidents`);
+  const retry = retryPage.getByRole("button", { name: "Retry" });
+  await retry.waitFor();
+  const failed = retryPage.waitForResponse((response) => response.status() === 503);
+  await retry.click();
+  await failed;
+  await retry.waitFor();
+  assert.equal(await retryPage.locator("#incident-results .live-activity-item").count(), 16);
+  await retry.click();
+  await retryPage.waitForFunction((count) => document.querySelectorAll("#incident-results .live-activity-item").length === count, INCIDENT_GALLERY_CHUNK);
+  await retryPage.close();
+
   // Desktop.
   const desk = world(200);
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
@@ -88,7 +147,7 @@ try {
   const unmarked = await page.locator("#incident-results input[type=checkbox]:not(:checked)").evaluateAll((boxes) => boxes.map((box) => box.getAttribute("aria-label")));
   assert.equal(unmarked.length, 197, "every unreviewed incident is shown");
   assert.equal(new Set(unmarked).size, 197, "and none twice");
-  assert.ok(desk.searches.some((search) => search.offset > 0 && search.offset % 60 !== 0), "later chunks start where the server's list now starts");
+  assert.ok(desk.searches.some((search) => search.offset > 0 && search.offset % INCIDENT_GALLERY_CHUNK !== 0 && search.offset !== 16), "later chunks start where the server's list now starts");
   await list.evaluate((element) => { element.scrollTop = 0; });
 
   // Two failed saves in a row leave the box as the server has it, not ticked.
@@ -136,6 +195,7 @@ try {
   await phone.goto(`${origin}/survng/incidents`);
   const phoneTiles = phone.locator("#incident-results .live-activity-item");
   await phoneTiles.first().waitFor();
+  await phone.waitForFunction((count) => document.querySelectorAll("#incident-results .live-activity-item").length === count, INCIDENT_GALLERY_CHUNK);
   const toEnd = () => phone.evaluate(() => { const element = document.querySelector("#incident-results"); element.scrollTop = element.scrollHeight; window.scrollTo(0, document.documentElement.scrollHeight); });
   await toEnd();
   await phone.waitForFunction(() => document.querySelectorAll("#incident-results .live-activity-item").length >= 120);

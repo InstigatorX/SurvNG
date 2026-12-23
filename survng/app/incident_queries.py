@@ -546,7 +546,7 @@ class IncidentQueryService:
             starts: list[float] = []
             total = cursor = 0
             while True:
-                batch = manager.events.list_scene_incidents(**filters,limit=100,offset=cursor,summary_only=True)
+                batch = manager.events.scene_incident_memberships(**filters, limit=100, offset=cursor)
                 matches = _filter_incidents_by_person(manager,batch,selected_person_id)
                 for match in matches:
                     if bounded_offset<=total<bounded_offset+bounded_limit:
@@ -621,7 +621,7 @@ class IncidentQueryService:
         cursor = 0
         complete = True
         while True:
-            batch = manager.events.list_scene_incidents(**filters, limit=100, offset=cursor, summary_only=True)
+            batch = manager.events.scene_incident_memberships(**filters, limit=100, offset=cursor)
             event_ids = [int(event["id"]) for incident in batch for event in incident.get("events", [])
                          if str(event.get("id", "")).isdigit()]
             if event_ids:
@@ -632,7 +632,7 @@ class IncidentQueryService:
                 break
             if cursor >= PEOPLE_FACET_SCAN_LIMIT:
                 # Incomplete only if there is more to see.
-                complete = not manager.events.list_scene_incidents(**filters, limit=1, offset=cursor, summary_only=True)
+                complete = not manager.events.scene_incident_memberships(**filters, limit=1, offset=cursor)
                 break
         people.discard(0)
         return {"person_ids": sorted(people), "complete": complete,
