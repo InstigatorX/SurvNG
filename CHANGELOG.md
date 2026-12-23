@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Saving an event no longer stops to tidy the main database file.** About
+  every 1,000 logged pages, one commit copied the write-ahead log back into
+  the database file while every other writer waited. A background thread now
+  does that every 30 seconds. What survives a power cut is unchanged.
 - **Incident writes hold the main database much less.** Refining a busy
   incident ran about 1,300 SQL statements under the shared write lock, and
   every statement could wait for detector threads. It now runs about 90. Reads

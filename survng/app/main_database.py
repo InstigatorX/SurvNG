@@ -871,6 +871,82 @@ def connect_database(
         raise
 
 
+# SQLite checkpoints inside whichever COMMIT leaves the log above 1,000 pages.
+# That commit then copies every logged page to its place in the database file
+# and waits for two more disk syncs, all while holding the shared writer.
+CHECKPOINT_INTERVAL_SECONDS = 30.0
+# Commits still checkpoint a log this long (32 MB of 4 KB pages), so it stays
+# bounded if the background pass is held up.
+BACKSTOP_CHECKPOINT_PAGES = 8192
+_CHECKPOINTED: set[str] = set()
+
+
+class MainDatabaseCheckpointer:
+    """Copy the main database's log back from a background thread.
+
+    A passive checkpoint never blocks a reader or a writer, so it runs without
+    the shared write lock. Commits keep their own disk sync and durability.
+    """
+
+    def __init__(self, database_path: Path, *, interval: float = CHECKPOINT_INTERVAL_SECONDS) -> None:
+        self._path = database_path
+        self._interval = interval
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._run, name="survng-database-checkpoint", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        thread = self._thread
+        if thread is not None:
+            thread.join(timeout=30.0)
+            if thread.is_alive():
+                raise RuntimeError("main database checkpoint is still running")
+        self._thread = None
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            try:
+                self._checkpoint_until_stopped()
+            except sqlite3.Error:
+                LOGGER.warning("background database checkpoint failed; commits checkpoint until it recovers",
+                               exc_info=True)
+                self._stop.wait(self._interval)
+
+    def _checkpoint_until_stopped(self) -> None:
+        # One connection throughout: closing the last connection to a database
+        # also checkpoints, and would do so after every idle transaction.
+        with closing(sqlite3.connect(
+            self._path.absolute().as_uri() + "?mode=rw", uri=True, timeout=10.0, isolation_level=None,
+        )) as connection:
+            try:
+                while not self._stop.is_set():
+                    self.checkpoint(connection)
+                    # Repeated, because a settings reload can overlap two owners.
+                    _CHECKPOINTED.add(str(self._path))
+                    self._stop.wait(self._interval)
+            finally:
+                _CHECKPOINTED.discard(str(self._path))
+
+    @staticmethod
+    def checkpoint(connection: sqlite3.Connection) -> tuple[int, int]:
+        """Return the pages in the log and how many of them are copied."""
+        logged = copied = 0
+        # The log restarts only once all of it is copied. Pick up the few
+        # pages committed during a pass. An open reader can pin the rest.
+        for _attempt in range(3):
+            _busy, logged, copied = connection.execute("pragma wal_checkpoint(passive)").fetchone()
+            if copied >= logged:
+                break
+        return logged, copied
+
+
 def connect_main_database(
     database_path: Path,
     *,
@@ -888,6 +964,10 @@ def connect_main_database(
         # SQLite's default. Other main owners explicitly enable enforcement.
         if enable_foreign_keys:
             sqlite3.Connection.execute(connection, "pragma foreign_keys=on")
+        if str(database_path) in _CHECKPOINTED:
+            sqlite3.Connection.execute(
+                connection, f"pragma wal_autocheckpoint={BACKSTOP_CHECKPOINT_PAGES}",
+            )
         connection.set_write_lock(write_lock)
         return connection
     except BaseException:
