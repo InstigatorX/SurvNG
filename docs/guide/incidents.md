@@ -47,7 +47,14 @@ the gallery’s **Priority** filter. Rules apply to new activity.
 When several sightings contribute to an incident, the highest priority wins.
 Activity without a matching rule counts as Medium. A passing car and a newly
 arrived car can therefore share a High incident. A parked car that was only
-in the background contributes no priority.
+in the background and a detection rejected at final confirmation contribute
+no priority.
+
+The cover shows the highest-priority activity with a usable snapshot. For
+example, a High driveway sighting replaces a Low road photo even if the road
+photo is better framed. Framing and image quality help choose between photos
+at the same priority. If no ranked photo is available, including for older
+incidents without per-sighting priorities, SurvNG uses the best available image.
 
 **Admin → Health → Activity** counts the incidents you see under **Objects** in
 Incidents. Motion alone is not counted, and neither are cars parked in the

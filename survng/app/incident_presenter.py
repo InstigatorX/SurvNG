@@ -187,13 +187,25 @@ def _cover_detections(event: dict) -> list[dict]:
     ]
 
 
-def _best_incident_event(events: list[dict]) -> dict:
+def _event_cover_rank(event_id, shown, cover_priorities):
+    if not shown:
+        return -1
+    rank = (cover_priorities or {}).get(event_id, -1)
+    for item in shown:
+        if item.get("snapshot_presentation_only") or item.get("snapshot_source") == "best_cover":
+            promoted = item.get("snapshot_priority_rank")
+            if isinstance(promoted, int) and incident_subject(item):
+                rank = max(rank, promoted)
+    return rank
+
+
+def _best_incident_event(events: list[dict], *, cover_priorities=None) -> dict:
     object_events = [event for event in events if event.get("has_objects")]
     candidates = object_events or events
 
     def score(
         event: dict,
-    ) -> tuple[int, int, int, int, int, int, float, float, int, float, int, float, int]:
+    ) -> tuple[int, int, int, int, int, int, int, float, float, int, float, int, float, int]:
         # Framing and quality describe the frame a detection was made on, so
         # only detections on the cover may rank the cover. An event whose
         # cover shows an incident subject ranks first, and an event with no
@@ -251,6 +263,7 @@ def _best_incident_event(events: list[dict]) -> dict:
             clearance >= 0.01 for clearance in primary_clearances
         )
         return (
+            _event_cover_rank(event.get("id"), shown, cover_priorities),
             int(subject_shown),
             int(bool(event.get("snapshot_path"))),
             int(subject_detected),
@@ -415,11 +428,11 @@ def _recording_grid_incident_payload(incident: dict) -> dict:
     }
 
 
-def _incident_row(camera_id: str, events: list[dict]) -> dict:
+def _incident_row(camera_id: str, events: list[dict], *, cover_priorities=None) -> dict:
     ordered = sorted(events, key=event_epoch)
     first = ordered[0]
     last = ordered[-1]
-    representative = _best_incident_event(ordered)
+    representative = _best_incident_event(ordered, cover_priorities=cover_priorities)
     representative_payload = _incident_event_payload(representative)
     labels = sorted({label for event in ordered for label in event.get("labels", [])})
     zones = sorted({zone for event in ordered for zone in event.get("zones", [])})

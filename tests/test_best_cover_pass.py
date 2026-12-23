@@ -184,6 +184,21 @@ def test_later_clearly_better_view_replaces_acceptable_early_cover(tmp_path):
     assert not cover_pass.run(never)  # one job per episode
 
 
+def test_ranked_sighting_keeps_its_best_cover_upgrade(tmp_path):
+    from tests.test_scene_zone_admission import box, commit, policy, zone
+
+    store = EventStore(tmp_path)
+    event, _ = commit(store, "gate", int(time.time()) - 600,
+                      [[("person", box(10, 80))], [("person", box(55, 80))]],
+                      policy(zone("Yard", "incident", 0, 1)), named=["Yard"], alert=True,
+                      confidence=.85, snapshot="early.webp", presentation={"snapshot_primary_subject": True})
+    cover_pass, _, writes = make_pass(store, FakeFrames([SMALL, None, LARGE, SMALL]))
+    assert cover_pass.run(never)
+    assert store.get(event["id"])["snapshot_path"] == writes[-1]
+    assert store.list_scene_incident_cards()[0]["_cover_file"] == writes[-1]
+    assert not store.scene_incident(event_id=event["id"]).get("snapshot_observation_id")
+
+
 def test_view_that_is_not_materially_better_keeps_cover(tmp_path):
     store = EventStore(tmp_path)
     event = add_event(store)

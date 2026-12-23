@@ -14,7 +14,7 @@ from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from functools import wraps
 from datetime import datetime, timezone
-from .incident_priority import LEVELS as PRIORITY_LEVELS, activity_and_candidates, priority_fields
+from .incident_priority import LEVELS as PRIORITY_LEVELS, REJECTED, activity_and_candidates, priority_fields
 from ..incident_utils import display_confidence as _display_confidence, incident_subject, portable_media_path
 from ..main_database import create_index_logged
 from ..perf_samples import ACQUISITION_PROFILE_FIELDS
@@ -79,6 +79,12 @@ _NOT_SCENERY_SQL = (
 # (e.g. motion correlation) do not make a detection a bystander.
 _INCIDENT_SUBJECT_SQL = (
     "(coalesce(json_extract(o.payload_json,'$.incident_eligible'),1)!=0 and " + _NOT_SCENERY_SQL + ")"
+)
+
+# The same acquisition can belong to two episodes with different rules.
+_PRIORITY_JOIN = (
+    " left join scene_priority_observations r on r.episode_id=o.episode_id "
+    "and r.observation_id=coalesce(nullif(o.source_observation_id,''),o.id) "
 )
 
 # display_confidence as SQL, for bounded card/label queries before loading payloads.
@@ -229,6 +235,14 @@ _OBJECT_INCIDENT_SQL = (
 # person always counts.
 _FOREGROUND_SQL = "(json_extract(o.payload_json,'$.label')='person' or " + _NOT_SCENERY_SQL + ")"
 
+# A confirmed sighting supersedes its preliminary eligibility flag. A
+# witnessed person can qualify even when stationary. Keep older evidence
+# without individual ranks on the original subject test.
+_COVER_SUBJECT_SQL = (
+    f"(case when r.priority_rank is null then {_INCIDENT_SUBJECT_SQL} "
+    f"when r.priority_rank={REJECTED} then 0 else {_FOREGROUND_SQL} end)"
+)
+
 
 def _summary_key(item):
     """What the summary calls an object: its first object class ("FedEx vehicle"), else its label."""
@@ -376,8 +390,25 @@ def _scene_pixels(item):
     )
 
 
-def _scene_observation_cover(representative, observations, *, recorded_pixels=None, decoded=None):
+def _cover_rank(row):
+    return row["priority_rank"] if row["cover_subject"] and row["priority_rank"] is not None else -1
+
+
+def _event_cover_priorities(events, observations):
+    # A refinement can keep a different frame from the one that raised
+    # priority. Only credit the actual image showing that sighting.
+    by_path = {}
+    for row in observations:
+        rank = _cover_rank(row)
+        path = row["snapshot_path"]
+        if path and rank > by_path.get(path, -1):
+            by_path[path] = rank
+    return {e["id"]: by_path[e["snapshot_path"]] for e in events if e["snapshot_path"] in by_path}
+
+
+def _scene_observation_cover(representative, observations, *, cover_priorities, recorded_pixels=None, decoded=None):
     """Return the canonical retained-observation cover, if it outranks the event."""
+    from ..incident_presenter import _event_cover_rank
     if representative is None:
         return None
     if decoded is None:
@@ -405,7 +436,8 @@ def _scene_observation_cover(representative, observations, *, recorded_pixels=No
     # An image of the incident's subject outranks a larger one of a bystander.
     cover, evidence = max(
         available,
-        key=lambda pair: (pair[0]["cover_subject"], _scene_pixels(pair[1]), float(pair[1].get("confidence") or 0)),
+        key=lambda pair: (_cover_rank(pair[0]), pair[0]["cover_subject"], _scene_pixels(pair[1]),
+                          float(pair[1].get("confidence") or 0)),
     )
     # A recorded main-stream observation larger than any retained image means
     # the picture was promoted to that stream, unless the picture's own
@@ -420,9 +452,12 @@ def _scene_observation_cover(representative, observations, *, recorded_pixels=No
     if shown:
         shows_subject = any(incident_subject(item) for item in shown)
         retained_subject = bool(cover["cover_subject"])
-        if shows_subject and not retained_subject:
+        current_rank = _event_cover_rank(representative["id"], shown, cover_priorities)
+        current = (current_rank, shows_subject)
+        retained = (_cover_rank(cover), retained_subject)
+        if current > retained:
             return None
-        if shows_subject == retained_subject and (promoted_cover or _scene_pixels(evidence) <= current_pixels):
+        if current == retained and (promoted_cover or _scene_pixels(evidence) <= current_pixels):
             return None
     return {
         "row": cover,
@@ -1457,10 +1492,10 @@ class EventStoreSceneMixin:
                             "join scene_episodes p on p.id=m.episode_id where p.incident_id=? order by e.created_at,e.id",(incident_id,)).fetchall()
         if not rows:
             return None
-        payload = _incident_row(rows[0]["camera_id"],[_event_row(dict(r)) for r in rows])
-        observations = conn.execute("select o.*,s.label_override,s.association_locked, "
-                                    "case when o.snapshot_path!='' then " + _INCIDENT_SUBJECT_SQL + " end as cover_subject "
+        observations = conn.execute("select o.*,s.label_override,s.association_locked,r.priority_rank, "
+                                    "case when o.snapshot_path!='' then " + _COVER_SUBJECT_SQL + " end as cover_subject "
                                     "from scene_observations o join scene_objects s on s.id=o.object_id "
+                                    + _PRIORITY_JOIN +
                                     "join scene_episodes p on p.id=o.episode_id where p.incident_id=? order by o.captured_epoch,o.id",(incident_id,)).fetchall()
         visible, decoded = [], []
         grouped = {}
@@ -1489,6 +1524,9 @@ class EventStoreSceneMixin:
             if row["label_override"] or item.get("historical_track_confirmed") or (item.get("confidence_provenance") != "track_summary" and float(item.get("confidence") or 0)>=float(item.get("scene_confirmation_threshold", .45)) and int(item.get("temporal_observations") or item.get("track_observations") or 1)>=2):
                 subject["certainty"] = "observed"
         observations = visible
+        cover_priorities = _event_cover_priorities(rows, observations)
+        payload = _incident_row(rows[0]["camera_id"], [_event_row(dict(r)) for r in rows],
+                                cover_priorities=cover_priorities)
         episode_by_observation = {row["id"]: row["episode_id"] for row in observations}
         for subject in grouped.values():
             subject["observation_count"]=len(subject["observations"])
@@ -1590,12 +1628,14 @@ class EventStoreSceneMixin:
                 (row for row in rows if int(row["id"]) == int(payload.get("representative_event_id") or 0)),
                 rows[-1],
             )
-            selected = _scene_observation_cover(representative, observations, decoded=decoded)
+            selected = _scene_observation_cover(representative, observations, decoded=decoded,
+                                                cover_priorities=cover_priorities)
             if selected is not None:
                 cover = selected["row"]
                 cover_event = next(row for row in rows if row["id"] == cover["event_id"])
                 payload.update(
                     representative_event_id=cover["event_id"], camera_id=cover["camera_id"],
+                    evidence_revision=int(cover_event["evidence_revision"] or 0),
                     created_at=cover_event["created_at"], snapshot_path="available",
                     snapshot_observation_id=cover["id"], snapshot_captured_at=_iso(cover["captured_epoch"]),
                     snapshot_url=f"/api/incidents/observations/{cover['id']}/snapshot",
@@ -2180,19 +2220,19 @@ class EventStoreSceneMixin:
         self.mark_deleted_recordings(incidents)
         return incidents
 
-    def _card_cover_choice(self, members, present, choose):
+    def _card_cover_choice(self, members, present, choose, cover_priorities):
         """Which event represents an incident on its card, and each event's capture time.
 
         Deciding it reads and scores every event of the incident, which is most
         of the work of listing busy incidents, and the gallery lists the same
         incidents again on every refresh, filter change and scroll. The answer
-        depends only on the stored event rows, so it is kept under a digest of
-        those rows: any change to an event is a different key.
+        depends on the stored event rows and the ranks of their current images.
         """
         if not members:
             return None, {}
         # A digest, not the rows: objects_json can run to kilobytes per event.
         digest = hashlib.blake2b(digest_size=16)
+        digest.update(repr(sorted(cover_priorities.items())).encode())
         for event in members:
             digest.update(repr(tuple(event)).encode("utf-8", "surrogatepass"))
             digest.update(b"\x00")
@@ -2203,7 +2243,7 @@ class EventStoreSceneMixin:
         found = cache.get(key)
         if found is None:
             presented = [present(dict(event)) for event in members]
-            found = (choose(presented)["id"],
+            found = (choose(presented, cover_priorities=cover_priorities)["id"],
                      {event["id"]: event["snapshot_captured_at"] for event in presented if event.get("snapshot_captured_at")})
             if len(cache) >= _CARD_COVER_CACHE_ENTRIES:
                 cache.clear()
@@ -2261,17 +2301,27 @@ class EventStoreSceneMixin:
                 "from events e join scene_event_membership m on m.event_id=e.id "
                 "join scene_episodes p on p.id=m.episode_id "
                 f"where p.incident_id in ({placeholders}) order by e.created_at,e.id", ids).fetchall()
-            cover_rows=conn.execute(
-                "select incident_id,id,event_id,camera_id,captured_epoch,payload_json,snapshot_path from ("
-                "select p.incident_id,o.*,row_number() over(partition by p.incident_id order by "
-                + _INCIDENT_SUBJECT_SQL + " desc,"
-                "coalesce(cast(json_extract(o.payload_json,'$.detection_frame_width') as integer),0)*"
-                "coalesce(cast(json_extract(o.payload_json,'$.detection_frame_height') as integer),0) desc,"
-                "coalesce(cast(json_extract(o.payload_json,'$.confidence') as real),0) desc,"
-                "o.captured_epoch asc,o.id asc) rank "
-                "from scene_observations o join scene_episodes p on p.id=o.episode_id "
-                f"where p.incident_id in ({placeholders}) and o.snapshot_path!='' and "
-                + _DISPLAY_CONFIDENCE_SQL + ") where rank=1", ids).fetchall()
+            # Return only rank metadata for event pictures, and load full
+            # observations for the single best retained frame per incident.
+            ranked_images=conn.execute(f"""
+                with images as (
+                    select p.incident_id,o.id,o.snapshot_path,o.captured_epoch,r.priority_rank,
+                           {_COVER_SUBJECT_SQL} as cover_subject,
+                           coalesce(cast(json_extract(o.payload_json,'$.detection_frame_width') as integer),0)*
+                           coalesce(cast(json_extract(o.payload_json,'$.detection_frame_height') as integer),0) pixels,
+                           coalesce(cast(json_extract(o.payload_json,'$.confidence') as real),0) confidence
+                    from scene_observations o join scene_episodes p on p.id=o.episode_id {_PRIORITY_JOIN}
+                    where p.incident_id in ({placeholders}) and o.snapshot_path!='' and {_DISPLAY_CONFIDENCE_SQL}
+                )
+                select * from (
+                    select incident_id,snapshot_path,priority_rank,cover_subject,
+                           row_number() over(partition by incident_id order by
+                               case when cover_subject then coalesce(priority_rank,-1) else -1 end desc,
+                               cover_subject desc,pixels desc,confidence desc,captured_epoch,id) rank
+                    from images
+                ) where rank=1 or (cover_subject and priority_rank>=0)
+            """, ids).fetchall()
+            cover_rows = [row for row in ranked_images if row["rank"] == 1]
             recorded_rows=conn.execute(
                 "select p.incident_id,max(coalesce(cast(json_extract(o.payload_json,'$.detection_frame_width') as integer),0)*"
                 "coalesce(cast(json_extract(o.payload_json,'$.detection_frame_height') as integer),0)) pixels "
@@ -2284,8 +2334,9 @@ class EventStoreSceneMixin:
                 cover_args=[value for row in cover_rows for value in (row["incident_id"],row["snapshot_path"])]
                 observation_rows=conn.execute(
                     "select p.incident_id,o.id,o.event_id,o.camera_id,o.captured_epoch,o.payload_json,o.snapshot_path, "
-                    + _INCIDENT_SUBJECT_SQL + " as cover_subject "
-                    "from scene_observations o join scene_episodes p on p.id=o.episode_id where "+clauses,
+                    "r.priority_rank," + _COVER_SUBJECT_SQL + " as cover_subject "
+                    "from scene_observations o join scene_episodes p on p.id=o.episode_id " + _PRIORITY_JOIN +
+                    "where " + clauses + " order by o.captured_epoch,o.id",
                     cover_args).fetchall()
         cameras_by={}
         episodes_by = {}
@@ -2304,6 +2355,9 @@ class EventStoreSceneMixin:
         events_by={}
         for row in event_rows:
             events_by.setdefault(row["incident_id"], []).append(row)
+        images_by = {}
+        for row in ranked_images:
+            images_by.setdefault(row["incident_id"], []).append(row)
         observations_by={}
         for row in observation_rows:
             observations_by.setdefault(row["incident_id"], []).append(row)
@@ -2315,7 +2369,8 @@ class EventStoreSceneMixin:
                 continue
             members=events_by.get(incident_id, [])
             labels=sorted(labels_by.get(incident_id, ()))
-            best_id,captured_by=self._card_cover_choice(members,_event_row,_best_incident_event)
+            cover_priorities = _event_cover_priorities(members, images_by.get(incident_id, []))
+            best_id,captured_by=self._card_cover_choice(members,_event_row,_best_incident_event,cover_priorities)
             representative=next(
                 (event for event in members if event["id"] == best_id),
                 members[-1] if members else None,
@@ -2327,6 +2382,7 @@ class EventStoreSceneMixin:
             snapshot_url=None
             selected = _scene_observation_cover(
                 representative, observations_by.get(incident_id, []),
+                cover_priorities=cover_priorities,
                 recorded_pixels=recorded_pixels_by.get(incident_id, 0),
             )
             if selected is not None:

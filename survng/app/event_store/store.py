@@ -1741,6 +1741,7 @@ class EventStore(
             if insufficient:
                 return decline("insufficient_resolution_or_subject_quality")
 
+            self._preserve_cover_priority(conn, row, objects, existing)
             for item in objects:
                 if not isinstance(item, dict) or not item.get("label"):
                     continue

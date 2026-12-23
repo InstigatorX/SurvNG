@@ -5,6 +5,8 @@ import json
 from datetime import datetime, timezone
 
 LEVELS = ("low", "normal", "high")
+# Distinguish a final veto from legacy sightings with no individual rank.
+REJECTED = -1
 DEFAULT_REASON = "Medium is the default for activity without a matching priority rule."
 PREVIEW_WINDOW = 100
 PREVIEW_LIMIT = 10
@@ -67,7 +69,7 @@ def activity_and_candidates(decisions, observations):
         episode_id = decision["episode_id"]
         for source_id, zones in qualifying_zones(evidence).items():
             row = by_source.get((episode_id, source_id))
-            if row is None or not zones:
+            if row is None or row["priority_rank"] == REJECTED or not zones:
                 continue
             label = json.loads(row["payload_json"])["label"].strip().lower()
             for zone in zones:
@@ -77,7 +79,7 @@ def activity_and_candidates(decisions, observations):
     return supporting, list(choices.values())
 
 
-def _supporting_subjects(conn, camera, zones_by_id):
+def _supporting_subjects(conn, camera, zones_by_id, *, episode_id=None):
     if not zones_by_id:
         return
     # Drive the lookup from the unique requested IDs. Starting with camera_id
@@ -85,11 +87,13 @@ def _supporting_subjects(conn, camera, zones_by_id):
     observations = conn.execute(
         "select a.id,json_extract(a.payload_json,'$.label') label "
         "from json_each(?) as requested cross join acquired_observations as a "
-        "where a.id=requested.value and a.camera_id=? order by a.id",
-        (json.dumps(list(zones_by_id)), camera),
+        "where a.id=requested.value and a.camera_id=? and not exists ("
+        "select 1 from scene_priority_observations r where r.episode_id=? and r.observation_id=a.id "
+        "and r.priority_rank=?) order by a.id",
+        (json.dumps(list(zones_by_id)), camera, episode_id, REJECTED),
     )
     for row in observations:
-        yield row["label"].strip().lower(), zones_by_id[row["id"]]
+        yield row["id"], row["label"].strip().lower(), zones_by_id[row["id"]]
 
 
 def _claim_observations(conn, episode_id, source_ids):
@@ -122,7 +126,7 @@ def _new_priority_sightings(conn, episode_id, decision):
     return {key: zones[key] for key in _claim_observations(conn, episode_id, zones)}
 
 
-def record_priority(conn, episode_id, decision):
+def record_priority(conn, episode_id, decision, rejected):
     """Freeze each newly confirmed source sighting and update the peak in its admission transaction."""
     zones_by_id = _new_priority_sightings(conn, episode_id, decision)
     if not zones_by_id:
@@ -140,33 +144,46 @@ def record_priority(conn, episode_id, decision):
         rank = LEVELS.index(rule["priority"])
         by_target[target] = max(rank, by_target.get(target, -1))
     winners = []
-    if by_target:
-        for label, zones in _supporting_subjects(conn, camera, zones_by_id):
-            matches = [(by_target[label, z], z) for z in zones if (label, z) in by_target]
-            if matches:
-                rank, zone = max(matches)
-                winners.append((rank, f"Matched {label} activity in {zone} on {camera}."))
-            else:
-                winners.append((1, f"No priority rule matched {label} activity on {camera}."))
-    rank, reason = max(winners, key=lambda match: match[0], default=(1, DEFAULT_REASON))
-    return bool(conn.execute(
-        "insert into scene_episode_priorities(episode_id,priority_rank,priority_reason) values (?,?,?) "
-        "on conflict(episode_id) do update set priority_rank=excluded.priority_rank,priority_reason=excluded.priority_reason "
-        "where excluded.priority_rank > scene_episode_priorities.priority_rank",
-        (episode_id, rank, reason),
-    ).rowcount)
+    ranks = []
+    for source_id, label, zones in _supporting_subjects(conn, camera, zones_by_id):
+        if source_id in rejected:
+            ranks.append((REJECTED, episode_id, source_id))
+            continue
+        matches = [(by_target[label, z], z) for z in zones if (label, z) in by_target]
+        if matches:
+            rank, zone = max(matches)
+            reason = f"Matched {label} activity in {zone} on {camera}."
+        else:
+            rank = LEVELS.index("normal")
+            location = f" in {', '.join(zones)}" if zones else ""
+            reason = f"Medium by default for {label} activity{location} on {camera}. No priority rule matched."
+        ranks.append((rank, episode_id, source_id))
+        winners.append((rank, reason))
+    conn.executemany(
+        "update scene_priority_observations set priority_rank=? where episode_id=? and observation_id=?", ranks)
+    if winners:
+        rank, reason = max(winners, key=lambda match: match[0])
+        conn.execute(
+            "insert into scene_episode_priorities(episode_id,priority_rank,priority_reason) values (?,?,?) "
+            "on conflict(episode_id) do update set priority_rank=excluded.priority_rank,priority_reason=excluded.priority_reason "
+            "where excluded.priority_rank > scene_episode_priorities.priority_rank",
+            (episode_id, rank, reason),
+        )
+    # A new picture can win a tie even if the episode peak did not change.
+    return bool(ranks)
 
 
 def _preview_match(conn, incident_id, rule, cameras, targets):
     decisions = conn.execute(
-        "select d.camera_id,d.evidence_json from scene_episodes p "
+        "select p.id episode_id,d.camera_id,d.evidence_json from scene_episodes p "
         "join scene_activity_admissions a on a.episode_id=p.id join scene_activity_decisions d on d.id=a.decision_id "
         "where p.incident_id=? and p.camera_id in (select value from json_each(?)) order by d.activity_epoch,d.id",
         (incident_id, json.dumps(cameras)),
     )
     for row in decisions:
         camera = row["camera_id"]
-        for label, zones in _supporting_subjects(conn, camera, qualifying_zones(json.loads(row["evidence_json"]))):
+        eligible = qualifying_zones(json.loads(row["evidence_json"]))
+        for _, label, zones in _supporting_subjects(conn, camera, eligible, episode_id=row["episode_id"]):
             if label == rule["label"]:
                 for zone in zones:
                     if (camera, zone) in targets:

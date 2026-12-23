@@ -368,6 +368,7 @@ class EventStoreBestCoverMixin:
         ):
             return "not_materially_better", None, ""
         captured_iso = datetime.fromtimestamp(float(captured_at), timezone.utc).isoformat()
+        self._preserve_cover_priority(conn, row, objects, target)
         for item in objects:
             if not isinstance(item, dict) or not item.get("label") or item.get("status"):
                 continue

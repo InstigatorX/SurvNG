@@ -55,7 +55,7 @@ def test_priority_lookup_work_depends_on_requested_ids(tmp_path: Path, analyzed:
         connection.set_progress_handler(tick, 100)
         try:
             assert list(_supporting_subjects(connection, "gate", zones)) == [
-                ("person", ["door", "path"]), ("car", ["road"]),
+                ("a", "person", ["door", "path"]), ("c", "car", ["road"]),
             ]
             assert list(_supporting_subjects(connection, "gate", {})) == []
         finally:

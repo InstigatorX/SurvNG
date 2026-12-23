@@ -9,6 +9,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from .activity_events import ActivityEventBus, ActivityTransition
 from .homekit import HomeKitService
@@ -1815,7 +1816,6 @@ class AppManager:
         base_url = self.config.integration_notifications.base_url
         incident_id = str(payload.get("incident_id") or "")
         if incident_id:
-            from urllib.parse import quote
             result["incident_path"] = f"/incidents/{quote(incident_id, safe='')}"
             result["event_url"] = f"{base_url or self.config.base_path}{result['incident_path']}"
         if base_url:
@@ -1823,7 +1823,10 @@ class AppManager:
             result["incidents_url"] = f"{base_url}/incidents"
             if not incident_id:
                 result["event_url"] = f"{base_url}/incidents?event_ids={int(event_id)}" if event_id else result["incidents_url"]
-            if event_id:
+            if payload.get("snapshot_observation_id"):
+                observation_id = quote(str(payload["snapshot_observation_id"]), safe="")
+                result["snapshot_url"] = f"{base_url}/api/incidents/observations/{observation_id}/snapshot"
+            elif event_id:
                 revision_query = f"?v={int(result['evidence_revision'])}" if result.get("evidence_revision") is not None else ""
                 result["snapshot_url"] = f"{base_url}/api/events/{int(event_id)}/snapshot.jpg{revision_query}"
         return result

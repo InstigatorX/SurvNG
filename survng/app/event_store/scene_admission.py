@@ -108,6 +108,12 @@ def _event_observation_epoch(item, event_epoch):
     return _epoch(absolute, event_epoch)
 
 
+def _presentation_sources(camera_id, at, item):
+    """Off-cover detections lack an image index. Acquisition rounds to microseconds."""
+    captured = _event_observation_epoch(item, at)
+    return {observation_identity(camera_id, epoch, item) for epoch in {captured, round(captured, 6)}}
+
+
 class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
     def _init_scene_admission_schema(self, conn):
         conn.executescript("""
@@ -125,6 +131,7 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
             create table if not exists scene_priority_observations (
                 episode_id text not null references scene_episodes(id) on delete cascade,
                 observation_id text not null,
+                priority_rank integer,
                 primary key(episode_id, observation_id)
             ) without rowid;
             create table if not exists scene_episode_priorities (
@@ -165,6 +172,79 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
         columns = {row[1] for row in conn.execute("pragma table_info(scene_context_projection_jobs)")}
         if "notify" not in columns:
             conn.execute("alter table scene_context_projection_jobs add column notify integer not null default 1")
+        # Older sightings have a recorded episode peak but no individual rank.
+        # Leave them NULL rather than replaying today's rules on old evidence.
+        if "priority_rank" not in {r[1] for r in conn.execute("pragma table_info(scene_priority_observations)")}:
+            conn.execute("alter table scene_priority_observations add column priority_rank integer")
+
+    def _preserve_cover_priority(self, conn, row, objects, target):
+        """Carry a verified promotion's own rank across the change of frame and box."""
+        if "snapshot_priority_rank" in target:
+            return
+        # Resolve the old geometry before the writer replaces it. Another
+        # subject in this event may have earned a different priority.
+        index = next(i for i, item in enumerate(objects) if item is target)
+        _, candidates, _ = self._scene_candidates(row, objects)
+        at = _epoch(row["created_at"])
+        sources = {observation_identity(row["camera_id"], _event_observation_epoch(item, at), item)
+                   for position, item in candidates if position == index}
+        if not sources:
+            expected = _presentation_sources(row["camera_id"], at, target)
+            sources = expected.intersection(
+                observation_identity(row["camera_id"], _event_observation_epoch(item, at), item)
+                for _, item in candidates)
+        if len(sources) != 1:
+            return
+        rank = conn.execute(
+            "select r.priority_rank from scene_event_membership m "
+            "join scene_priority_observations r on r.episode_id=m.episode_id "
+            "where m.event_id=? and r.observation_id=? and r.priority_rank>=0",
+            (row["id"], sources.pop()),
+        ).fetchone()
+        if rank is not None:
+            target["snapshot_priority_rank"] = rank[0]
+
+    def _rejected_priority_sources(self, row, objects):
+        """Resolve final detector vetoes back to the raw observations of this pass."""
+        def rejected_detection(item):
+            if item.get("snapshot_presentation_only"):
+                return False
+            # Alert settings and a single ineligible frame on a confirmed
+            # track are independent of the detector's final decision.
+            return item.get("semantic_final_admission") == "rejected" or (
+                item.get("incident_eligible") is False and item.get("temporal_consensus") is False
+                and "temporal_unconfirmed" in (item.get("incident_ineligible_reasons") or []))
+
+        rejected = {i for i, item in enumerate(objects) if rejected_detection(item)}
+        if not rejected:
+            return set()
+        _, candidates, _ = self._scene_candidates(row, objects)
+        at = _epoch(row["created_at"])
+        vetoes = set()
+        for index in rejected:
+            vetoes.update(_presentation_sources(row["camera_id"], at, objects[index]))
+        # Consensus can relabel an outlier and reject that frame while
+        # confirming the same track on another, off-cover frame.
+        confirmed = set()
+        for item in objects:
+            if (item.get("temporal_consensus") is True and item.get("incident_eligible") is True
+                    and not item.get("snapshot_presentation_only")):
+                confirmed.update(_presentation_sources(row["camera_id"], at, item))
+        rejected_tracks, confirmed_tracks = set(), set()
+        sources = []
+        for index, item in candidates:
+            source = observation_identity(row["camera_id"], _event_observation_epoch(item, at), item)
+            track = item.get("scene_track_key")
+            if index in rejected or source in vetoes:
+                vetoes.add(source)
+                if track:
+                    rejected_tracks.add(track)
+            elif source in confirmed and track:
+                confirmed_tracks.add(track)
+            sources.append((source, track))
+        rejected_tracks.difference_update(confirmed_tracks)
+        vetoes.update(source for source, track in sources if track in rejected_tracks)
+        return vetoes
 
     def _acquire_event_samples(self, conn, row, objects=None):
         """Compatibility sources also acquire before incident projection."""
@@ -605,7 +685,9 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
         if supported:
             self._admit_scene_activity(conn, decision_id=decision_id, event_id=row["id"], episode_id=episode["id"])
             if not historical and activity and (prior is None or held is not None):
-                priority_changed = record_priority(conn, episode["id"], decision)
+                detector_objects = zone_alert_objects if zone_alert_objects is not None else objects
+                priority_changed = record_priority(
+                    conn, episode["id"], decision, self._rejected_priority_sources(row, detector_objects))
             if candidate:
                 conn.execute("insert into scene_candidate_admissions values(?,?,?,?)",
                              (candidate["id"],candidate["lease_generation"],decision_id,row["id"]))
