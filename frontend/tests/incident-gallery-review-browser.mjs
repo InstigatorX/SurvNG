@@ -62,18 +62,20 @@ function world(total) {
   return state;
 }
 
+function mockStream() {
+  window.EventSource = class extends EventTarget {
+    constructor() { super(); window.stream = this; }
+    close() {}
+  };
+}
+
 try {
   // A stream connection and incident updates can arrive before a slow search.
   // They must not keep cancelling the first page or its follow-up refresh.
   const slow = world(10);
   const opening = await browser.newPage();
   opening.setDefaultTimeout(6000);
-  await opening.addInitScript(() => {
-    window.EventSource = class extends EventTarget {
-      constructor() { super(); window.stream = this; }
-      close() {}
-    };
-  });
+  await opening.addInitScript(mockStream);
   let release;
   const held = new Promise((resolve) => { release = resolve; });
   let searches = 0;
@@ -98,6 +100,100 @@ try {
   await refreshed;
   assert.equal(searches, 2, "one refresh catches up with all pending updates");
   await opening.close();
+
+  // The first 16 tiles can be marked while the server is still working on
+  // offset 16. After a mark commits the next unseen row is at offset 15.
+  const marking = world(INCIDENT_GALLERY_CHUNK + 1);
+  const markingPage = await browser.newPage();
+  markingPage.setDefaultTimeout(6000);
+  const remaining = Promise.withResolvers();
+  await markingPage.route("**/api/**", async (route) => {
+    if (new URL(route.request().url()).searchParams.get("offset") === "16") await remaining.promise;
+    return marking.route(route);
+  });
+  const reading = markingPage.waitForRequest("**/incidents/search?**offset=16");
+  await markingPage.goto(`${origin}/survng/incidents`);
+  await reading;
+  const saved = markingPage.waitForResponse("**/incidents/incident-0/review");
+  await markingPage.locator("#incident-results input[type=checkbox]").first().click();
+  await saved;
+  remaining.resolve();
+  await markingPage.locator("#incident-results .live-activity-item").nth(INCIDENT_GALLERY_CHUNK - 1).waitFor();
+  await markingPage.locator("#incident-results").evaluate((list) => { list.scrollTop = list.scrollHeight; });
+  await markingPage.locator(".incident-gallery-status").filter({ hasText: "for this day" }).waitFor();
+  assert.equal(await markingPage.locator("#incident-results input[type=checkbox]:not(:checked)").count(), INCIDENT_GALLERY_CHUNK,
+    "a mark saved during the second read must not skip the next unreviewed tile");
+  await markingPage.close();
+
+  // A correction to an older tile queues a full read behind the background
+  // head refresh. Growing the list interrupts that request, not the correction.
+  const growing = world(180);
+  const growingPage = await browser.newPage();
+  growingPage.setDefaultTimeout(6000);
+  await growingPage.addInitScript(mockStream);
+  const head = Promise.withResolvers();
+  let holdHead = false;
+  let failGrowth = false;
+  await growingPage.route("**/api/**", async (route) => {
+    if (failGrowth && new URL(route.request().url()).searchParams.get("offset") === "100") {
+      failGrowth = false;
+      return route.fulfill({ status: 503, json: {} });
+    }
+    if (holdHead && new URL(route.request().url()).searchParams.get("offset") === "0") {
+      holdHead = false;
+      await head.promise;
+    }
+    return growing.route(route);
+  });
+  await growingPage.goto(`${origin}/survng/incidents`);
+  const grow = () => growingPage.locator("#incident-results").evaluate((list) => { list.scrollTop = list.scrollHeight; });
+  const rows = growingPage.locator("#incident-results .live-activity-item");
+  await rows.nth(59).waitFor();
+  await grow();
+  await rows.nth(119).waitFor();
+  holdHead = true;
+  const polling = growingPage.waitForRequest("**/incidents/search?**offset=0");
+  await growingPage.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await polling;
+  growing.incidents[89].priority = "high";
+  await growingPage.evaluate(() => {
+    window.stream.dispatchEvent(new MessageEvent("incident", { data: "{}" }));
+    window.stream.dispatchEvent(new MessageEvent("incident", {
+      data: JSON.stringify({ incident_id: "incident-89", reason: "operator_correction" }),
+    }));
+  });
+  await growingPage.waitForTimeout(1200);
+  const replacement = growingPage.waitForRequest("**/incidents/search?**offset=0");
+  failGrowth = true;
+  await grow();
+  await replacement;
+  head.resolve();
+  await growingPage.getByRole("button", { name: "Retry" }).click();
+  await rows.nth(179).waitFor();
+  await rows.nth(89).getByRole("button", { name: "Explain high priority" }).waitFor();
+
+  // This time the server has already read the first 100 rows of a full
+  // refresh. A mark committed before its response moves the second page.
+  const snapshot = growingPage.waitForRequest("**/incidents/search?**offset=0");
+  const releaseSnapshot = Promise.withResolvers();
+  await growingPage.route("**/incidents/search?**offset=0", async (route) => {
+    const body = { items: structuredClone(growing.incidents.slice(0, 100)), total: 180, facets: {} };
+    await releaseSnapshot.promise;
+    await route.fulfill({ json: body });
+  }, { times: 1 });
+  await growingPage.evaluate(() => window.stream.dispatchEvent(new MessageEvent("incident", {
+    data: JSON.stringify({ incident_id: "incident-89", reason: "operator_correction" }),
+  })));
+  await snapshot;
+  const markSaved = growingPage.waitForResponse("**/incidents/incident-0/review");
+  await rows.first().getByRole("checkbox").click();
+  await markSaved;
+  const lastRead = growingPage.waitForResponse("**/incidents/search?**offset=100");
+  releaseSnapshot.resolve();
+  await lastRead;
+  await growingPage.waitForFunction(() => document.querySelectorAll("#incident-results .live-activity-item").length === 179);
+  assert.equal(await growingPage.locator("#incident-results input[type=checkbox]:not(:checked)").count(), 179);
+  await growingPage.close();
 
   // The first rows stay usable, with Retry available even if a retry fails.
   const partial = world(80);

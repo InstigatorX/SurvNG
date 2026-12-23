@@ -292,6 +292,22 @@ def test_superseded_cover_is_reported_without_an_error(tmp_path, caplog):
     assert not [record for record in caplog.records if record.levelname == "ERROR"]
 
 
+@pytest.mark.parametrize("renew", [False, True])
+def test_stopped_cover_worker_does_not_delay_expiration_past_deadline(tmp_path, monkeypatch, renew):
+    store, event, *_ = make_pipeline(tmp_path)
+    due(store)
+    deadline = store.cover_requirement(event["id"])["deadline_epoch"]
+    now = deadline - (61 if renew else 46)
+    monkeypatch.setattr(time, "time", lambda: now)
+    assert store.claim_cover_requirement("gate", lease_owner="worker")
+    if renew:
+        now += 15
+        assert store.renew_cover_requirement(event["id"], lease_owner="worker")
+    now = deadline
+    assert store.expire_cover_requirements() == 1
+    assert store.cover_requirement(event["id"])["reason"] == "deadline_expired"
+
+
 def test_renewal_never_takes_back_a_claim_or_passes_the_deadline(tmp_path):
     store, event, _, _, _ = make_pipeline(tmp_path)
     due(store)

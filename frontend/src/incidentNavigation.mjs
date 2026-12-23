@@ -508,8 +508,10 @@ const listValues = (values) => (Array.isArray(values) ? values : [values]).filte
 
 // Address of one day's object incidents, narrowed as given. Every incident of the
 // day is listed, reviewed or not, unless ``review`` says otherwise.
-export function incidentListHref({ day, cameras = [], objects = [], priority = "", review = "all" }) {
+export function incidentListHref({ day, cameras = [], objects = [], priority = "", review = "all", activity = "", activityLabels = [] }) {
   const params = new URLSearchParams({ day, review });
+  if (activity) params.set("activity", activity);
+  if (listValues(activityLabels)) params.set("activity_labels", listValues(activityLabels));
   if (listValues(cameras)) params.set("camera", listValues(cameras));
   if (listValues(objects)) params.set("object", listValues(objects));
   if (priority) params.set("priority", priority);
@@ -525,8 +527,12 @@ export function linkedIncidentList(search = "") {
   if (["person_id", "incident_id", "event_ids"].some((name) => params.has(name))) return null;
   const review = params.get("review");
   const priority = params.get("priority");
+  const activity = params.get("activity");
+  const scope = ["day", "night"].includes(activity) ? { activity } : null;
+  if (scope && params.get("activity_labels")) scope.activity_labels = params.get("activity_labels");
   return {
     day,
+    ...(scope && { scope }),
     camera: params.get("camera") || "all",
     object: params.get("object") || "all",
     priority: ["low", "normal", "high"].includes(priority) ? priority : "all",

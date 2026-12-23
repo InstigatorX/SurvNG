@@ -175,8 +175,8 @@ def _preview_match(conn, incident_id, rule, cameras, targets):
 
 
 class IncidentPriorityEvidenceMixin:
-    def incident_priority_for_event(self, event_id: int) -> str:
-        """Read the incident peak for a live detection without loading its evidence."""
+    def incident_priority_for_event(self, event_id: int) -> str | None:
+        """Read the recorded peak, keeping unranked evidence distinct from Medium."""
         with self._connect() as conn:
             rank = conn.execute(
                 "select max(q.priority_rank) from scene_event_membership m "
@@ -185,7 +185,7 @@ class IncidentPriorityEvidenceMixin:
                 "join scene_episode_priorities q on q.episode_id=p.id where m.event_id=?",
                 (event_id,),
             ).fetchone()[0]
-        return LEVELS[rank] if rank is not None else "normal"
+        return LEVELS[rank] if rank is not None else None
 
     def preview_incident_priority(self, rule):
         """Sample recent established incidents without writing rules, revisions, or notifications."""

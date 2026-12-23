@@ -43,6 +43,8 @@ Check **Trigger HomeKit motion from object detection** for the camera. Choose **
 
 Each qualifying detection starts or extends a ten-second motion window. SurvNG checks the incident's current priority at each detection, so an incident that starts at Low can trigger motion later if its priority rises.
 
+If a live detection has no priority yet, only **Low or higher** can trigger motion immediately. **Medium or higher** and **High only** wait for a qualifying detection within 30 seconds of the original event.
+
 - The camera's **Detection** must be on in SurvNG.
 - Turn off activity zones for this camera in the Home app. If they are on, the panel warns that they are blocking these motion events.
 - Recording in Apple Home also needs **Stream & Allow Recording** in the Home app.

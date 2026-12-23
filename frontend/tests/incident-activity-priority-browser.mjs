@@ -104,7 +104,7 @@ try {
   await dialog.getByRole("button", { name: "Save rule" }).click();
   await dialog.getByText("Rule saved.").waitFor();
 
-  await page.goto("https://survng.test/incidents");
+  await page.goto("https://survng.test/incidents?day=2026-03-08&activity=day&camera=front-driveway&review=unreviewed");
   const filtered = Promise.all(["/api/incidents/search", "/api/incidents/people"].map((path) =>
     page.waitForResponse((response) => {
       const url = new URL(response.url());
@@ -122,6 +122,9 @@ try {
   await page.getByText("All 1 match.", { exact: true }).waitFor();
   assert.equal(semanticPriority, "high");
   assert.equal(membershipQuery.get("priority"), "high");
+  assert.equal(membershipQuery.get("incident_ids"), String(incident.incident_id || incident.id));
+  assert.equal(membershipQuery.get("camera_id"), "front-driveway");
+  assert.equal(membershipQuery.get("activity"), "day");
   assert.equal(membershipQuery.get("review"), "unreviewed");
   assert.equal(await page.locator("#incident-results").getByRole("button", { name: "Explain high priority" }).count(), 1);
   await page.getByRole("button", { name: "Reset semantic incident search" }).click();

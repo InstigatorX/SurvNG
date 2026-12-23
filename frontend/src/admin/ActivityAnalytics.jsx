@@ -4,7 +4,7 @@ import { useVisiblePolling } from "../visibilityPolling.mjs";
 import { appUrl, fetch } from "../shared/api.js";
 import { useStoredState } from "../shared/hooks.js";
 import { useRuntimeState } from "../shared/runtimeState.jsx";
-import { ACTIVITY_RANGES, activityCovers, activityDelta, activityModel, decodeActivity, isVehicle, PRIORITY_STACK, ruleCandidates, stackHeights, zonedFormat } from "../activityAnalytics.mjs";
+import { ACTIVITY_RANGES, activityCovers, activityDelta, activityModel, decodeActivity, VEHICLE_LABELS, PRIORITY_STACK, ruleCandidates, stackHeights, zonedFormat } from "../activityAnalytics.mjs";
 import { priorityNames } from "../incidentPriority.mjs";
 import { incidentListHref } from "../incidentNavigation.mjs";
 import { PriorityRulesDialog } from "../incidents/IncidentPriority.jsx";
@@ -171,6 +171,8 @@ function RankedList({ rows, total, metric, base, nameOf = (key) => key, selected
 
 function HourGrid({ heat, metric, highOnly }) {
   const counts = highOnly ? heat.high : heat.counts;
+  const nightPeople = highOnly ? heat.highNightPeople : heat.nightPeople;
+  const nightProblem = highOnly ? heat.highNightProblem : heat.nightProblem;
   const values = counts.flat().filter(Boolean).sort((a, b) => a - b);
   const quantile = (fraction) => values[Math.floor(fraction * (values.length - 1))] || 1;
   const low = quantile(0.33);
@@ -182,8 +184,8 @@ function HourGrid({ heat, metric, highOnly }) {
       {DAYS.map((day, row) => <React.Fragment key={day}>
         <span className="day">{day}</span>
         {counts[row].map((value, hour) => {
-          const night = heat.nightPeople[row][hour];
-          const tone = heat.nightProblem && night >= 2 ? "warn" : !value ? "" : value <= low ? "t1" : value <= high ? "t2" : "t3";
+          const night = nightPeople[row][hour];
+          const tone = nightProblem && night >= 2 ? "warn" : !value ? "" : value <= low ? "t1" : value <= high ? "t2" : "t3";
           return <span key={hour} role="gridcell" className={`cell ${tone}`} title={`${day} ${String(hour).padStart(2, "0")}:00 · ${value}${night >= 2 ? ` · ${night} with people after hours` : ""}`} />;
         })}
       </React.Fragment>)}
@@ -192,10 +194,10 @@ function HourGrid({ heat, metric, highOnly }) {
 }
 
 // Busy camera zones where no rule says how much an object matters.
-function RuleCheck({ rows, catalog, error, nameOf, timeZone, onReload }) {
+function RuleCheck({ rows, mediumOnly, catalog, error, nameOf, timeZone, onReload }) {
   const [seed, setSeed] = useState(null);
   const [all, setAll] = useState(false);
-  const found = useMemo(() => (catalog ? ruleCandidates(rows, catalog.rules, catalog.targets) : []), [rows, catalog]);
+  const found = useMemo(() => (catalog ? ruleCandidates(rows, catalog.rules, catalog.targets, mediumOnly) : []), [rows, catalog, mediumOnly]);
   const shown = all ? found : found.slice(0, 5);
   return (
     <section className="activity-card activity-rules">
@@ -277,11 +279,12 @@ const ActivityDashboard = React.memo(function ActivityDashboard({ cameras, camer
   const covered = activityCovers(data, range);
   const model = useMemo(() => (covered ? activityModel({ ...data, timeZone, range, metric: metricKey, camera: cameraId, label, priority, configured: cameraIds }) : null), [covered, data, timeZone, range, metricKey, cameraId, label, priority, cameraIds]);
   const base = ACTIVITY_RANGES[range].base;
-  // The incident list has no hour filter, so After hours opens the day's people.
-  const objects = label || (metricKey === "vehicle" ? (model?.labels || []).map((row) => row.key).filter(isVehicle)
-    : metricKey === "person" || metricKey === "night" ? "person" : "");
+  // A selected object narrows the metric. People + dog must match both.
+  const activityLabels = metricKey === "vehicle" ? [...VEHICLE_LABELS]
+    : metricKey === "person" || metricKey === "night" ? "person" : "";
   const hrefFor = (day, level = priority) => appUrl(incidentListHref({
-    day, cameras: cameraId, objects, priority: level, review: metricKey === "unreviewed" ? "unreviewed" : "all" }));
+    day, cameras: cameraId, objects: label, activity: metricKey === "night" ? "night" : "day",
+    activityLabels, priority: level, review: metricKey === "unreviewed" ? "unreviewed" : "all" }));
   const updated = data ? zonedFormat(timeZone, { hour: "numeric", minute: "2-digit" }).format(new Date(data.now * 1000)) : "";
 
   return (
@@ -332,7 +335,8 @@ const ActivityDashboard = React.memo(function ActivityDashboard({ cameras, camer
           <article className="activity-card"><header><h3>Zones</h3><span>{model.metric.name}</span></header>
             <RankedList rows={model.zones} total={model.total} metric={model.metric} base={base} empty="No zone activity in this range" /></article>
         </section>
-        <RuleCheck rows={model.rows} catalog={catalog} error={catalogError} nameOf={nameOf} timeZone={timeZone} onReload={() => setCatalogToken((value) => value + 1)} />
+        {model.ruleRows && <RuleCheck rows={model.ruleRows} mediumOnly={priority === "normal"} catalog={catalog} error={catalogError}
+          nameOf={nameOf} timeZone={timeZone} onReload={() => setCatalogToken((value) => value + 1)} />}
       </>}
     </div>
   );

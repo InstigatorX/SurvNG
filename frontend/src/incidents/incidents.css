@@ -358,6 +358,19 @@
   border-bottom: 1px solid var(--line);
 }
 
+.incident-filter-reset {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 7px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--active);
+  color: var(--active-ink);
+  font-size: var(--text-sm);
+}
+
 .incident-filter-pane .incident-filter-toggle.incident-filter-segments {
   display: grid;
   width: 100%;

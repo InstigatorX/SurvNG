@@ -47,6 +47,24 @@ def test_recorded_and_preroll_sightings_fuse_stably(tmp_path, later_source):
     assert set(aliases(restarted).values()) == {original}
 
 
+def test_shared_frame_fuses_after_recording_retry_in_the_same_projection(tmp_path):
+    store = EventStore(tmp_path)
+    clip = tmp_path / "recordings" / ("20260105-000000.000000+0000-" + "a"*32 + "-000000001.mp4")
+    clip.parent.mkdir()
+    clip.write_bytes(b"video")
+    with store._recordings.locks.exclusive([str(clip)]):
+        event = add(store, [observation(0, recording_path=str(clip))])
+    # Replay repairs the first track's refused recording before matching
+    # a second analysis of that exact frame in another track namespace.
+    store.record_scene_observations(event["id"], [
+        observation(0, "refined:T", source="recorded_live", recording_path=str(clip)),
+    ])
+    with store._connect() as conn:
+        paths = [row[0] for row in conn.execute("select recording_path from scene_observations")]
+    assert paths == [f"recordings/{clip.name}"] * 2
+    assert len(store.scene_incident(event_id=event["id"])["scene_objects"]) == 1
+
+
 def test_simultaneous_second_person_stays_distinct(tmp_path):
     store = EventStore(tmp_path)
     raw = [observation(t, key, x) for t in (0, 1, 2) for key, x in (("recorded:R", 10), ("recorded:S", 70))]

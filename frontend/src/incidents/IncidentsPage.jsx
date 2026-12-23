@@ -107,6 +107,7 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
   const thumbnailObjectFocus = appConfig?.incident_thumbnail_object_focus ?? "off";
   const thumbnailObjectFocusZoom = appConfig?.incident_thumbnail_object_focus_zoom ?? 1;
   const [listLink] = useState(() => linkedIncidentList(window.location.search));
+  const [activityScope, setActivityScope] = useState(listLink?.scope || null);
   const [priorityFilter, setPriorityFilter] = useState(listLink?.priority || "all");
   const [explainedIncident, setExplainedIncident] = useState(null);
   const [managingPriority, setManagingPriority] = useState(false);
@@ -166,6 +167,7 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
   // search refused while they were not can run again once they are.
   const attributesWereSettledRef = useRef(false);
   const incidentEventRefreshTimer = useRef(null);
+  const pendingFullRefresh = useRef(false);
   const incidentEvidenceRefreshSequence = useRef(0);
   const {
     incidentDetailCacheRef,
@@ -186,7 +188,7 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
   // The count belongs to one set of filters. Under any other it starts over, in
   // the same render as the filter change, so a change costs one search and not
   // a first one for the old count followed by a second for the reset.
-  const galleryScope = [eventFilter, incidentCameraFilter, incidentObjectFilter, incidentClassFilter, incidentZoneFilter, priorityFilter, incidentPersonFilter,
+  const galleryScope = [activityScope?.activity, activityScope?.activity_labels, eventFilter, incidentCameraFilter, incidentObjectFilter, incidentClassFilter, incidentZoneFilter, priorityFilter, incidentPersonFilter,
     incidentMinConfidence, reviewFilter, incidentDay, incidentRangeStart, semanticIncidentActiveQuery, incidentAttributes.join(",")].join("\u0001");
   const [galleryWantedState, setGalleryWantedState] = useState({ scope: galleryScope, count: INCIDENT_GALLERY_CHUNK });
   const galleryWanted = galleryWantedState.scope === galleryScope ? galleryWantedState.count : INCIDENT_GALLERY_CHUNK;
@@ -234,7 +236,7 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
   const attributesSettled = semanticAttributesSettled(semanticStatus);
   const confidenceApplies = eventFilter !== "motion";
   const activeIncidentFilterCount = [incidentCameraFilter, incidentObjectFilter, incidentClassFilter, incidentZoneFilter, priorityFilter, incidentPersonFilter].filter((value) => value !== "all").length
-    + (confidenceApplies && incidentMinConfidence > 0 ? 1 : 0) + (incidentAttributes.length ? 1 : 0);
+    + (activityScope ? 1 : 0) + (confidenceApplies && incidentMinConfidence > 0 ? 1 : 0) + (incidentAttributes.length ? 1 : 0);
   const incidentResultSource = semanticIncidentActive ? semanticIncidentResults : incidents;
   const displayedIncidentTotal = semanticIncidentActive ? semanticIncidentResults.length : incidentTotal;
   const displayedIncidentLoading = semanticIncidentActive ? semanticIncidentLoading : incidentLoading;
@@ -278,8 +280,6 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
 
   // Review marks: the checkbox answers at once, then the server confirms.
   const [reviewOverrides, setReviewOverrides] = useState({});
-  const reviewOverridesRef = useRef(reviewOverrides);
-  reviewOverridesRef.current = reviewOverrides;
   const [reviewError, setReviewError] = useState("");
   const isReviewed = (incident) => reviewOverrides[String(incident.id)] ?? REVIEWED_VERDICTS.has(incident.review_verdict);
   // The verdict as far as this page knows: a mark made here, or the listed one.
@@ -289,6 +289,11 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
   };
   const reviewSavesRef = useRef(new Map());
   const reviewConfirmedRef = useRef(new Map());
+  const reviewVersion = useRef(0);
+  function invalidateReviewPages() {
+    reviewVersion.current += 1;
+    galleryAheadRef.current = null;
+  }
   async function changeReview(incident, checked) {
     const key = String(incident.id);
     setReviewError("");
@@ -300,6 +305,7 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
       });
       if (!response.ok) throw new Error(response.status === 403 ? "Only an administrator can mark incidents as reviewed." : "Could not save the review mark. Try again.");
       reviewConfirmedRef.current.set(key, checked);
+      invalidateReviewPages();
     });
     const settled = save.catch(() => {});
     reviewSavesRef.current.set(key, settled);
@@ -346,6 +352,7 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
         });
         if (!response.ok) throw Object.assign(new Error("refused"), { forbidden: response.status === 403 });
         for (const incident of batch) reviewConfirmedRef.current.set(String(incident.id), checked);
+        invalidateReviewPages();
         setReviewOverrides((current) => ({ ...current, ...Object.fromEntries(batch.map((incident) => [String(incident.id), checked])) }));
       }
     } catch (failure) {
@@ -643,22 +650,25 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
       // The review and people filters are decided by the list itself, so ask it
       // which of the day's incidents pass them, and for their review marks.
       const listed = new Map();
-      const listFilters = new URLSearchParams({ ...incidentWindowParams(incidentRangeStart, incidentDay || today), time_zone: timeZone, event_type: "object", gap_seconds: "45", compact: "true", limit: "100" });
+      const listFilters = new URLSearchParams({ ...activityScope, ...incidentWindowParams(incidentRangeStart, incidentDay || today), time_zone: timeZone, event_type: "object", gap_seconds: "45", compact: "true", limit: "100" });
+      // Check the actual hits, including matches beyond the first 1,000 incidents of a busy day.
+      const hitIds = [...new Set(hydrated.map((item) => item?.incident_id || item?.id).filter(Boolean))];
+      if (incidentCameraFilter !== "all") listFilters.set("camera_id", incidentCameraFilter);
+      if (activityScope && incidentObjectFilter !== "all") listFilters.set("object_label", incidentObjectFilter);
       if (reviewFilter !== "all") listFilters.set("review", reviewFilter);
       if (priorityFilter !== "all") listFilters.set("priority", priorityFilter);
       if (incidentPersonFilter !== "all") listFilters.set("person_id", incidentPersonFilter);
       if (incidentClassFilter !== "all") listFilters.set("object_class", incidentClassFilter);
-      for (let offset = 0; hydrated.some(Boolean) && offset < 1000; offset += 100) {
-        listFilters.set("offset", String(offset));
+      for (let offset = 0; offset < hitIds.length; offset += 100) {
+        listFilters.set("incident_ids", hitIds.slice(offset, offset + 100).join(","));
         const listResponse = await fetch(`/api/incidents/search?${listFilters}`, { signal: controller.signal });
         if (!listResponse.ok) throw new Error("Could not apply the review, people and class filters to the matches.");
         const page = (await listResponse.json()).items || [];
         for (const item of page) listed.set(String(item.incident_id || item.id), item.review_verdict ?? null);
-        if (page.length < 100) break;
       }
       if (semanticIncidentRequestRef.current !== controller) return;
       // With no review, people or class filter the list only supplies marks, so a match it did not reach is kept.
-      const unfiltered = reviewFilter === "all" && incidentPersonFilter === "all" && incidentClassFilter === "all";
+      const unfiltered = !activityScope && reviewFilter === "all" && incidentPersonFilter === "all" && incidentClassFilter === "all";
       const matchingPriority = priorityFilter === "all" ? hydrated : hydrated.filter((item) => item && priorityFilter.split(",").includes(item.priority || "normal"));
       setSemanticIncidentResults(rankSemanticIncidentDetails(keepListedIncidents(matchingPriority, listed, { keepUnlisted: unfiltered }), incidentZoneFilter, {
         minConfidence: incidentMinConfidence / 100, labels: incidentFilterValues(incidentObjectFilter),
@@ -716,6 +726,7 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
   }
 
   function clearIncidentFilters() {
+    setActivityScope(null);
     setIncidentAttributes([]);
     setIncidentCameraFilter("all");
     setIncidentObjectFilter("all");
@@ -747,7 +758,7 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
     }
     // The last attribute was unticked with nothing typed: back to the list.
     if (semanticIncidentRequestRef.current || semanticIncidentResults.length || semanticIncidentError) clearSemanticIncidentResults();
-  }, [incidentAttributes, incidentCameraFilter, incidentDay, incidentRangeStart, incidentObjectFilter, incidentClassFilter, incidentZoneFilter, priorityFilter, incidentMinConfidence, incidentPersonFilter, reviewFilter]);
+  }, [incidentAttributes, incidentCameraFilter, incidentDay, incidentRangeStart, incidentObjectFilter, incidentClassFilter, incidentZoneFilter, activityScope, priorityFilter, incidentMinConfidence, incidentPersonFilter, reviewFilter]);
 
   useEffect(() => {
     void loadSemanticStatus();
@@ -797,12 +808,14 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
       || incident?.event_ids?.some((eventId) => Number(eventId) === affectedId)
     ));
     if (type !== "resync" && !forceReconcile && !affectsVisibleEvidence && incidentDay !== today) return;
+    pendingFullRefresh.current ||= type === "resync" || forceReconcile || affectsVisibleEvidence;
     if (incidentEventRefreshTimer.current) return;
     incidentEventRefreshTimer.current = window.setTimeout(
       () => {
         incidentEventRefreshTimer.current = null;
         // A new incident elsewhere only changes the top of the list.
-        refreshIncidentEvidence(type === "resync" || forceReconcile || affectsVisibleEvidence);
+        refreshIncidentEvidence(pendingFullRefresh.current);
+        pendingFullRefresh.current = false;
       },
       1000,
     );
@@ -830,7 +843,7 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
   useEffect(() => {
     // People offered follow the listed days and the chosen cameras and objects.
     const controller = new AbortController();
-    const query = new URLSearchParams({ ...incidentWindowParams(incidentRangeStart, incidentDay || today), time_zone: timeZone });
+    const query = new URLSearchParams({ ...activityScope, ...incidentWindowParams(incidentRangeStart, incidentDay || today), time_zone: timeZone });
     if (incidentCameraFilter !== "all") query.set("camera_id", incidentCameraFilter);
     if (incidentObjectFilter !== "all") query.set("object_label", incidentObjectFilter);
     if (incidentClassFilter !== "all") query.set("object_class", incidentClassFilter);
@@ -845,7 +858,7 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
         if (!controller.signal.aborted) setIncidentPeopleInScope(null);
       });
     return () => controller.abort();
-  }, [incidentDay, incidentRangeStart, today, timeZone, incidentCameraFilter, incidentObjectFilter, incidentClassFilter, priorityFilter]);
+  }, [incidentDay, incidentRangeStart, today, timeZone, incidentCameraFilter, incidentObjectFilter, incidentClassFilter, activityScope, priorityFilter]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -901,6 +914,10 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
       galleryAheadRef.current = { key: baseKey, token: incidentRefreshToken, offset, limit: INCIDENT_GALLERY_CHUNK, promise };
     }
     async function loadGallery(filters) {
+      // Committed marks move filtered offsets. Retry the read if even one
+      // lands while we wait, including during a refresh or a mark then undo.
+      const version = reviewVersion.current;
+      const moved = () => reviewFilter !== "all" && (reviewSavesRef.current.size || reviewVersion.current !== version);
       const baseKey = `gallery:${filters}`;
       const loaded = galleryLoadedRef.current;
       const sameList = loaded.key === baseKey && loaded.token === incidentRefreshToken;
@@ -911,10 +928,13 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
       }
       const previous = loaded.key === baseKey ? loaded.items : [];
       const foregroundLoad = loaded.key !== baseKey;
-      function showResults(items, payload, dayCounts, partial = false) {
+      function showResults(items, payload, offset, dayCounts, partial = false) {
         galleryLoadedRef.current = { key: baseKey, token: incidentRefreshToken, items, partial };
         setIncidents(items);
-        setIncidentTotal(Math.max(Number(payload.total || 0), items.length));
+        // Keep retained review tiles in the displayed total. At a chunk
+        // boundary the last unseen server row would otherwise be unreachable.
+        const retained = Math.max(0, items.length - offset);
+        setIncidentTotal(Math.max(Number(payload.total || 0) + retained, items.length));
         setIncidentFacets(payload.facets || { camera_ids: [], labels: [], zones: [] });
         if (dayCounts) setIncidentDayCounts(dayCounts);
         else if (!sameList) setIncidentDayCounts(null);
@@ -928,11 +948,11 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
       try {
         // Scrolling adds to the end. A filter change reads again from the top. A
         // routine refresh re-reads the newest incidents and keeps the rest.
-        // An incident marked here stays in view until the next refresh but has
+        // An incident with a saved mark stays in view until the next refresh but has
         // already left the server's filtered list, so it does not count towards
         // the position to read from.
         const departed = (list) => reviewFilter === "all" ? 0 : list.filter((item) => {
-          const marked = reviewOverridesRef.current[String(item.id)];
+          const marked = reviewConfirmedRef.current.get(String(item.id));
           return marked !== undefined && marked !== (reviewFilter === "reviewed");
         }).length;
         let items = sameList ? loaded.items : [];
@@ -943,6 +963,7 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
         if (!sameList && previous.length && !galleryFullRefreshRef.current) {
           const head = await searchPage(filters, INCIDENT_GALLERY_CHUNK, 0);
           if (cancelled) return;
+          if (moved()) return "retry";
           const merged = mergeIncidentHead(previous, head.items || [], Number(head.total));
           if (head.day_counts) dayCounts = head.day_counts;
           if (merged) {
@@ -952,16 +973,6 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
           }
         }
         while (items.length < galleryWanted) {
-          // A mark still being saved has not left the server's list yet. Wait
-          // for it, and any started meanwhile, so the position counts the list
-          // as it will be read.
-          let waited = false;
-          while (reviewFilter !== "all" && reviewSavesRef.current.size) {
-            waited = true;
-            await Promise.all([...reviewSavesRef.current.values()]);
-            if (cancelled) return;
-          }
-          if (waited) offset = Math.min(offset, items.length - departed(items));
           if (payload && offset >= Number(payload.total || 0)) break;
           // On opening, show the first few rows while the rest of the
           // chunk loads. Keep the usual page size for scrolling and refresh.
@@ -970,8 +981,10 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
           const ahead = galleryAheadRef.current;
           const prepared = ahead && ahead.key === baseKey && ahead.token === incidentRefreshToken && ahead.offset === offset && ahead.limit === limit
             ? await ahead.promise : null;
-          payload = prepared || await searchPage(filters, limit, offset);
+          const result = prepared || await searchPage(filters, limit, offset);
           if (cancelled) return;
+          if (moved()) return "retry";
+          payload = result;
           if (payload.day_counts) dayCounts = payload.day_counts;
           const page = payload.items || [];
           const seen = new Set(items.map((item) => String(item.id)));
@@ -979,7 +992,7 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
           offset += page.length;
           if (page.length < limit || offset >= Number(payload.total || 0)) break;
           if (opening) {
-            showResults(items, payload, dayCounts, true);
+            showResults(items, payload, offset, dayCounts, true);
             setIncidentLoading(false);
           }
         }
@@ -988,7 +1001,7 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
           items = keepIncidentIdentity(previous, items);
           galleryFullRefreshRef.current = false;
         }
-        showResults(items, payload, dayCounts);
+        showResults(items, payload, offset, dayCounts);
         if (!request.refresh && offset < Number(payload.total || 0)) fetchAhead(filters, baseKey, offset);
       } catch (error) {
         if (cancelled) return;
@@ -998,7 +1011,7 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
           setIncidents([]);
           setIncidentTotal(0);
           setIncidentLoadError(error.message || "Unable to load incidents");
-        } else if (sameList || partial) {
+        } else if (sameList || partial || previous.length < Math.min(galleryWanted, galleryGrowthRef.current.total)) {
           // Keep what is shown; say that the rest did not arrive.
           setGalleryMoreError("Could not load more incidents.");
         }
@@ -1010,6 +1023,7 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
     }
     async function loadIncidentPage() {
       const filters = new URLSearchParams({
+        ...activityScope,
         ...incidentWindowParams(incidentRangeStart, incidentDay || today),
         time_zone: timeZone,
         event_type: eventFilter,
@@ -1025,7 +1039,12 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
       if (reviewFilter !== "all") filters.set("review", reviewFilter);
       // Gallery tiles do not draw the per-event list, which is most of a busy incident's card.
       filters.set("compact", "true");
-      return loadGallery(filters);
+      do {
+        while (reviewFilter !== "all" && reviewSavesRef.current.size) {
+          await Promise.all([...reviewSavesRef.current.values()]);
+          if (cancelled) return;
+        }
+      } while (await loadGallery(filters) === "retry" && !cancelled);
     }
     loadIncidentPage().finally(() => {
       if (cancelled) return;
@@ -1037,15 +1056,23 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
     });
     return () => {
       cancelled = true;
+      // Scrolling can supersede a load with a larger request for the same
+      // filters. Carry its queued refresh into that read instead of appending
+      // to stale rows or reusing a page fetched before the correction.
+      if (galleryRequestRef.current === request && request.refresh) {
+        if (request.full) galleryFullRefreshRef.current = true;
+        galleryLoadedRef.current.token = -1;
+        galleryAheadRef.current = null;
+      }
       galleryRequestRef.current = null;
       superseded.abort();
     };
-  }, [incidentDay, incidentRangeStart, today, timeZone, eventFilter, incidentCameraFilter, incidentObjectFilter, incidentClassFilter, incidentZoneFilter, priorityFilter, incidentPersonFilter, incidentMinConfidence, confidenceApplies, reviewFilter, galleryWanted, incidentRefreshToken]);
+  }, [incidentDay, incidentRangeStart, today, timeZone, eventFilter, incidentCameraFilter, incidentObjectFilter, incidentClassFilter, incidentZoneFilter, activityScope, priorityFilter, incidentPersonFilter, incidentMinConfidence, confidenceApplies, reviewFilter, galleryWanted, incidentRefreshToken]);
 
   useEffect(() => {
     const list = incidentRailListRef.current || document.getElementById("incident-results");
     if (list) list.scrollTop = 0;
-  }, [eventFilter, incidentCameraFilter, incidentObjectFilter, incidentClassFilter, incidentZoneFilter, priorityFilter, incidentPersonFilter, incidentMinConfidence, reviewFilter, incidentDay, incidentRangeStart]);
+  }, [eventFilter, incidentCameraFilter, incidentObjectFilter, incidentClassFilter, incidentZoneFilter, activityScope, priorityFilter, incidentPersonFilter, incidentMinConfidence, reviewFilter, incidentDay, incidentRangeStart]);
 
   useEffect(() => {
     const context = incidentRecordingContext(selectedEvent);
@@ -1229,9 +1256,11 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
   );
   // Objects and motion work as the review toggles do: both pressed lists both.
   // Visual search finds objects only, so showing motion as well ends it.
-  function toggleEventFilter(value) {
-    const next = togglePairedFilter(eventFilter, value, ["object", "motion"]);
-    if (next !== "object") resetSemanticIncidentSearch();
+  function changeEventFilter(next) {
+    if (next !== "object") {
+      resetSemanticIncidentSearch();
+      setActivityScope(null);
+    }
     setEventFilter(next);
   }
   // Two toggles; both pressed shows everything. One always stays pressed:
@@ -1273,6 +1302,14 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
         <button key="unreviewed" type="button" disabled={!canCorrectIncident || !bulkCount.unreviewed} title="Clears Reviewed marks only" onClick={() => setBulkReview("unreviewed")}>Unreviewed</button>
       </>}
     </div>
+  );
+  const activityControl = activityScope && (
+    <button type="button" className="incident-filter-reset" aria-label="Remove Activity filter"
+      title="Show all incidents overlapping the selected days, including background objects"
+      onClick={() => setActivityScope(null)}>
+      Activity · {activityScope.activity === "night" ? "After hours" : activityScope.activity_labels === "person" ? "People"
+        : activityScope.activity_labels ? "Vehicles" : "Started in range"} <X size={14} aria-hidden="true" />
+    </button>
   );
   const priorityControl = <PriorityFilter value={priorityFilter} onChange={setPriorityFilter}>
     {canCorrectIncident && <button type="button" onClick={() => setManagingPriority(true)} aria-label="Priority rules">Rules</button>}
@@ -1331,11 +1368,12 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
               <div className="incident-filter-toggle compact incident-filter-segments" role="group" aria-label="Incident type filter">
                 {[["object", "Objects", ScanSearch], ["motion", "Motion", Radar]].map(([value, label, Icon]) => {
                   const pressed = eventFilter === value || eventFilter === "all";
-                  return <button key={value} type="button" className={pressed ? "active" : ""} aria-pressed={pressed} onClick={() => toggleEventFilter(value)}><Icon size={15} aria-hidden="true" />{label}</button>;
+                  return <button key={value} type="button" className={pressed ? "active" : ""} aria-pressed={pressed} onClick={() => changeEventFilter(togglePairedFilter(eventFilter, value, ["object", "motion"]))}><Icon size={15} aria-hidden="true" />{label}</button>;
                 })}
               </div>
               {reviewFilterControl}
               {priorityControl}
+              {activityControl}
               {semanticIncidentControl}
               {incidentDayControl()}
             </div>
@@ -1403,11 +1441,12 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
           </div>
         {mobileFiltersOpen ? <div className="event-filter incident-filter-panel">
           <div className="incident-filter-selects">
-            <label><span>Activity</span><select value={eventFilter} aria-label="Incident type" onChange={(event) => { if (event.target.value !== "object") resetSemanticIncidentSearch(); setEventFilter(event.target.value); }}><option value="object">Objects</option><option value="motion">Motion</option><option value="all">Objects and motion</option></select></label>
+            <label><span>Activity</span><select value={eventFilter} aria-label="Incident type" onChange={(event) => changeEventFilter(event.target.value)}><option value="object">Objects</option><option value="motion">Motion</option><option value="all">Objects and motion</option></select></label>
             {incidentDayControl()}
           </div>
           {reviewFilterControl}
           {priorityControl}
+          {activityControl}
           {semanticIncidentControl}
           <div className="mobile-filter-actions">
             <button type="button" onClick={() => { clearIncidentFilters(); showIncidentDay(today); setEventFilter("object"); resetSemanticIncidentSearch(); }}>Reset filters</button>

@@ -76,6 +76,53 @@ class IncidentActivityTest(unittest.TestCase):
         digest = self.store.scene_activity_digest(start_epoch=BASE + 3600, end_epoch=BASE + 3 * 3600)
         self.assertEqual([row["cameras"] for row in digest["incidents"]], [["late"]])
 
+    def test_chart_links_intersect_metric_and_object_and_skip_scenery(self):
+        self.add(0, [detection("person"), detection("dog", x=400)])
+        self.add(120, [detection("dog")])
+        self.add(240, [detection("person"), detection("car", x=400, activity_role="scene_context",
+                                                      incident_eligible=False)])
+        self.add(360, [detection("car")])
+        manager = SimpleNamespace(events=self.store)
+        options = dict(day="2026-05-28", time_zone="UTC", event_type="object")
+        search = IncidentQueryService.search
+        self.assertEqual(search(manager, **options, object_label="car")["total"], 2)
+        for filters in [dict(activity_labels="person", object_label="dog"),
+                        dict(activity_labels="car,van"), dict(object_label="car")]:
+            result = search(manager, **options, activity="day", **filters)
+            self.assertEqual((result["total"], len(result["items"])), (1, 1), filters)
+
+    def test_chart_vehicle_group_and_semantic_membership_use_the_same_filter(self):
+        truck = self.add(0, [detection("Delivery\u00a0Truck")])
+        self.add(120, [detection("car")])
+        self.add(240, [detection("dog")])
+        self.add(360, [detection("Delivery_Truck")])
+        manager = SimpleNamespace(events=self.store)
+        options = dict(day="2026-05-28", time_zone="UTC", event_type="object",
+                       activity="day", activity_labels="car,deliverytruck")
+        search = IncidentQueryService.search
+        self.assertEqual(search(manager, **options)["total"], 3)
+        truck_id = self.store.scene_incident(event_id=truck["id"])["id"]
+        hits = search(manager, **options, incident_ids=f"unknown,{truck_id}")
+        self.assertEqual(hits["total"], 1)
+        self.assertEqual([item["incident_id"] for item in hits["items"]], [truck_id])
+
+    def test_chart_links_use_local_start_day_and_after_hours(self):
+        midnight = int(datetime(2026, 5, 29, tzinfo=timezone.utc).timestamp()) - BASE
+        self.add(midnight - .0001, [detection("person")])
+        self.add(midnight + 5, [detection("person")])
+        self.add(midnight + 120, [detection("person")])
+        self.add(midnight + 6 * 3600, [detection("person")])
+        self.add(midnight + 22 * 3600, [detection("person")])
+        manager = SimpleNamespace(events=self.store)
+        chart = IncidentQueryService.activity(manager, days=2, now=BASE + midnight + 86400)
+        self.assertLess(chart["rows"][-1][0], BASE + midnight)
+        options = dict(day="2026-05-29", time_zone="UTC", event_type="object")
+        search = IncidentQueryService.search
+        self.assertEqual(search(manager, **options)["total"], 4)
+        self.assertEqual(search(manager, **options, activity="day")["total"], 3)
+        result = search(manager, **options, activity="night", activity_labels="person")
+        self.assertEqual((result["total"], len(result["items"])), (2, 2))
+
     def test_repeated_label_stops_after_a_visible_observation(self):
         event = self.add(0, [detection("car")])
         with self.store._connect() as db:
@@ -110,6 +157,19 @@ class IncidentActivityTest(unittest.TestCase):
         # For the incident's kind, the label, and whether it is only scenery.
         self.assertLessEqual(len(probes), 3)
         self.assertEqual(len(scopes), 1)
+
+        # A car seen throughout an incident may be only scenery. Checking
+        # each sighting must not scan the entire incident again.
+        with connect() as db:
+            parked = json.dumps(detection("car", activity_role="scene_context", incident_eligible=False))
+            db.execute("update scene_observations set payload_json=?", (parked,))
+            db.execute("update scene_observations set payload_json=? where id='seen-255'",
+                       (json.dumps(detection("person")),))
+            db.execute("update scene_objects set facet_label='person' where id='car-255'")
+        probes.clear()
+        with patch.object(self.store, "_connect", instrumented):
+            self.assertEqual(self.store.count_scene_incidents(activity_labels=["car"]), 0)
+        self.assertLessEqual(len(probes), 3 * 257)
 
     def test_corrected_labels_merge_only_after_visibility_and_keep_their_own_zones(self):
         self.add(0, [detection("car", zones=["edge"]),

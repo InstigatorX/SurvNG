@@ -220,6 +220,74 @@ def test_motion_uses_current_incident_priority(tmp_path, minimum, accepted):
         service.clear_motion("porch")
 
 
+@pytest.mark.parametrize(("validated", "priority"), [(False, "low"), (True, "low"), (True, "normal"), (True, "high")])
+def test_motion_waits_for_priority_on_provisional_detection(tmp_path, validated, priority):
+    import numpy as np
+
+    from survng.app.detector import objects_to_json
+    from survng.app.events import EventStore
+    from survng.app.motion_pipeline import MotionDecisionHandler
+    from survng.app.motion_pipeline.object_detection import RecordedDetectionResult
+    from tests.test_scene_zone_admission import box, policy, recorded_frames, zone
+
+    store = EventStore(tmp_path)
+    if priority != "normal":
+        store.save_incident_priority_rule({"label": "car", "priority": priority,
+                                            "targets": [{"camera_id": "porch", "zone": "Road"}]})
+    service = HomeKitService(configuration(tmp_path), MediaSessionManager(), "generation", lambda _: True,
+                             incident_priority=store.incident_priority_for_event)
+    now = datetime.now(timezone.utc)
+    at = now.timestamp()
+    qualification = {
+        "trigger_source": "camera",
+        "establishment_zone_policy": policy(zone("Road", "incident", 0, 1)),
+        "camera_notice_admission": {"version": 1, "trigger_class": "generic_camera", "motion_validated": validated},
+        "features": {"motion_regions": [[0.1, 0.5, 0.3, 0.9]]},
+    }
+    frame = np.zeros((100, 160, 3), dtype=np.uint8)
+    live = {"label": "car", "confidence": 0.94, "box": box(20, 80), "zones": ["Road"],
+            "incident_eligible": True, "provisional_detection": True, "frame_geometry_trusted": True,
+            "detection_frame_width": 160, "detection_frame_height": 100}
+    samples = recorded_frames("porch", at, [[("car", box(x, 80))] for x in (20, 50)])
+    items = [item for sample in samples for item in sample["observations"]]
+    for item in items:
+        item.update(incident_eligible=True, temporal_consensus=True, activity_role="active", zones=["Road"])
+    batch = {"status": "scene_observations", "observations": items, "samples": samples}
+    handler = MotionDecisionHandler(
+        camera_id="porch", events=store, snapshot_writer=lambda *_: "", object_serializer=objects_to_json,
+        initial_detection_provider=lambda *_: RecordedDetectionResult(
+            frame, [live], "", {}, refinement_pending=True, frame_source="live_fast_path", frame_captured_at_epoch=at),
+        detection_provider=lambda *_: RecordedDetectionResult(
+            frame, [items[-1], batch], "", {}, frame_source="recorded_main", frame_captured_at_epoch=at + 1),
+        event_callback=lambda kind, payload: service.observe_objects(payload) if kind == "object" else None,
+    )
+    args = ("onvif/motion", "motion", now, qualification)
+    event_id = handler.handle(*args).event_id
+    # A validated notice can open a motion-only incident before the car is confirmed.
+    assert (store.scene_incident(event_id=event_id) is not None) == validated
+    assert not service.motion_active("porch")
+    handler.refine(*args, existing_event_id=event_id)
+    assert store.incident_priority_for_event(event_id) == priority
+    assert service.motion_active("porch") == (priority != "low")
+
+
+def test_unranked_motion_uses_low_only_while_provisional(tmp_path):
+    config = configuration(tmp_path)
+    lookup = Mock(return_value=None)
+    service = HomeKitService(config, MediaSessionManager(), "generation", lambda _: True, incident_priority=lookup)
+    payload = {"camera_id": "porch", "event_id": 1, "timestamp": datetime.now(timezone.utc).isoformat(),
+               "objects": [{"label": "car", "provisional_detection": True}]}
+    low = config.model_copy(deep=True)
+    low.cameras[0].homekit.motion_min_priority = "low"
+    service.reconfigure(low)
+    service.observe_objects(payload)
+    assert service.motion_active("porch")
+    service.reconfigure(config)
+    assert not service.motion_active("porch")
+    service.observe_objects({**payload, "objects": [{"label": "car"}]})
+    assert service.motion_active("porch")
+
+
 def test_raising_minimum_preserves_only_the_high_motion_deadline(tmp_path):
     config = configuration(tmp_path)
     service = HomeKitService(config, MediaSessionManager(), "generation", lambda _: True)

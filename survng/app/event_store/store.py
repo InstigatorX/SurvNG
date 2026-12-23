@@ -380,6 +380,24 @@ def _countable_object_labels(objects: Any) -> list[str]:
     ]
 
 
+def _telemetry_event_labels(conn: sqlite3.Connection, row: sqlite3.Row) -> list[str]:
+    raw_objects = row["raw_objects"]
+    if row["labels"] is not None:
+        try:
+            return [str(label or "unknown") for label in json.loads(row["labels"]) if label is not None]
+        except ValueError:
+            # A label Python cannot load (an integer past its digit limit):
+            # retry the original document in this same read snapshot.
+            raw_objects = conn.execute(
+                "select objects_json from events where id = ?", (row["id"],)
+            ).fetchone()[0]
+    try:
+        objects = json.loads(str(raw_objects or "[]"))
+    except (TypeError, ValueError):
+        objects = []
+    return _countable_object_labels(objects)
+
+
 def _utc_now(now: datetime | None) -> datetime:
     current = now or datetime.now(timezone.utc)
     if current.tzinfo is None:
@@ -1012,7 +1030,11 @@ class EventStore(
         current_hour = current.replace(minute=0, second=0, microsecond=0)
         first_hour = current_hour - timedelta(hours=bounded_hours - 1)
         one_hour_ago = current - timedelta(hours=1)
+        first_epoch = first_hour.timestamp()
         with self._connect() as conn:
+            # Event admission also writes incident membership. Read both sides
+            # at one revision and release the snapshot before bucketing.
+            conn.execute("begin")
             rows = conn.execute(
                 f"""
                 select id, camera_id, created_at,
@@ -1027,7 +1049,10 @@ class EventStore(
                 order by created_at, id
                 """,
                 (first_hour.isoformat(),),
-            ).fetchall()
+            )
+            events = [(str(row["camera_id"]), row["created_at"], _telemetry_event_labels(conn, row))
+                      for row in rows]
+            incidents = self.object_incident_starts(first_epoch, current.timestamp(), conn=conn)
 
         def empty_counts() -> dict[str, Any]:
             return {"events": 0, "object_events": 0, "object_incidents": 0, "objects": 0, "labels": {}}
@@ -1062,9 +1087,9 @@ class EventStore(
                 {"last_24h": empty_counts(), "last_hour": empty_counts(), "hourly": empty_hourly()},
             )
 
-        for row in rows:
+        for camera_id, created, detected in events:
             try:
-                created_at = datetime.fromisoformat(str(row["created_at"]).replace("Z", "+00:00"))
+                created_at = datetime.fromisoformat(str(created).replace("Z", "+00:00"))
                 if created_at.tzinfo is None:
                     created_at = created_at.replace(tzinfo=timezone.utc)
                 created_at = created_at.astimezone(timezone.utc)
@@ -1073,30 +1098,6 @@ class EventStore(
             bucket_index = int((created_at.replace(minute=0, second=0, microsecond=0) - first_hour).total_seconds() // 3600)
             if bucket_index < 0 or bucket_index >= bounded_hours:
                 continue
-            detected: list[str] | None = None
-            raw_objects = row["raw_objects"]
-            if row["labels"] is not None:
-                try:
-                    detected = [
-                        str(label or "unknown")
-                        for label in json.loads(row["labels"])
-                        if label is not None
-                    ]
-                except ValueError:
-                    # A label Python cannot load (an integer past its digit
-                    # limit): count this event exactly as the original parse.
-                    with self._connect() as conn:
-                        raw_row = conn.execute(
-                            "select objects_json from events where id = ?", (row["id"],)
-                        ).fetchone()
-                    raw_objects = raw_row["objects_json"] if raw_row is not None else None
-            if detected is None:
-                try:
-                    objects = json.loads(str(raw_objects or "[]"))
-                except (TypeError, ValueError):
-                    objects = []
-                detected = _countable_object_labels(objects)
-            camera_id = str(row["camera_id"])
             camera = camera_counts(camera_id)
             add_counts(hourly[bucket_index], detected)
             add_counts(camera["hourly"][bucket_index], detected)
@@ -1106,8 +1107,7 @@ class EventStore(
                 add_counts(overall_1h, detected)
                 add_counts(camera["last_hour"], detected)
 
-        first_epoch = first_hour.timestamp()
-        for start, camera_ids in self.object_incident_starts(first_epoch, current.timestamp()):
+        for start, camera_ids in incidents:
             bucket_index = min(bounded_hours - 1, int((start - first_epoch) // 3600))
             targets = [hourly[bucket_index], overall_24h]
             recent = start >= one_hour_ago.timestamp()

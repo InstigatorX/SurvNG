@@ -1463,6 +1463,21 @@ class EligibleObjectRequirementTest(unittest.TestCase):
                 self.assertFalse(qualification["object_requirement_evidence_present"])
                 self.assertEqual(outcome.snapshot_path, "garage.webp")
 
+    def test_dominant_motion_cannot_rule_out_nearby_secondary_motion(self):
+        # Only the dominant track's regions survive qualification. A second
+        # track could be beside the parked car, even with reliable alignment.
+        for counts, expected in (({"track_count": 1}, None), ({"track_count": 2}, 42), ({}, 42)):
+            with self.subTest(counts=counts):
+                handler = self._handler([self._stationary_vehicle()])
+                outcome = handler.handle(
+                    "adaptive/visual_backup", "motion", datetime.now(timezone.utc),
+                    {"trigger_source": "visual_backup", "features": {
+                        "motion_regions": _LENS_MOTION, "ema_v2": True, "motion_region_track_id": 1, **counts,
+                    }},
+                    require_eligible_object=True, require_motion_correlation=True,
+                )
+                self.assertEqual(outcome.event_id, expected)
+
     def test_parked_vehicle_preserves_nearby_or_uncertain_evidence(self):
         car = self._stationary_vehicle()
         cases = {

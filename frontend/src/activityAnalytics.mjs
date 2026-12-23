@@ -170,7 +170,7 @@ export function metricProblem(metric, value, previous, high = 0) {
 // one camera and one object says for certain which object was in which zone.
 const RULE_MIN = 5;
 const RULE_NORMAL_SHARE = 0.9;
-export function ruleCandidates(rows, rules = [], targets = []) {
+export function ruleCandidates(rows, rules = [], targets = [], mediumOnly = false) {
   const id = (label, camera, zone) => JSON.stringify([label.trim().toLowerCase(), camera, zone]);
   const ruled = new Set(rules.flatMap((rule) => rule.targets.map((target) => id(rule.label, target.camera_id, target.zone))));
   const open = new Map(targets.map((target) => [id("", target.camera_id, target.zone), target.object_classes || []]));
@@ -189,7 +189,10 @@ export function ruleCandidates(rows, rules = [], targets = []) {
       found.set(key, entry);
     }
   }
-  return [...found.values()].filter((entry) => entry.count >= RULE_MIN && entry.normal / entry.count >= RULE_NORMAL_SHARE)
+  // Test the share against every priority before counting just the selected level.
+  return [...found.values()].filter((entry) => entry.normal / entry.count >= RULE_NORMAL_SHARE)
+    .map((entry) => mediumOnly ? { ...entry, count: entry.normal } : entry)
+    .filter((entry) => entry.count >= RULE_MIN)
     .sort((a, b) => b.count - a.count || a.key.localeCompare(b.key));
 }
 
@@ -235,8 +238,9 @@ export function activityModel({ incidents = [], now, timeZone = "", range = "7d"
   const inPriority = ({ row }) => !priority || levelOf(row) === priority;
   const current = everyCurrent.filter(inPriority);
   const previous = everyPrevious.filter(inPriority);
+  const metricRows = everyCurrent.filter(({ row, local }) => chosen.match(row, local));
   const priorityTotals = noLevels();
-  for (const { row, local } of everyCurrent) if (chosen.match(row, local)) priorityTotals[levelOf(row)] += 1;
+  for (const { row } of metricRows) priorityTotals[levelOf(row)] += 1;
   const kpis = ACTIVITY_METRICS.map((item) => {
     const matching = current.filter(({ row, local }) => item.match(row, local));
     const value = matching.length;
@@ -244,7 +248,7 @@ export function activityModel({ incidents = [], now, timeZone = "", range = "7d"
     const before = comparable ? previous.filter(({ row, local }) => item.match(row, local)).length : null;
     return { key: item.key, name: item.name, help: item.help, lowerIsBetter: Boolean(item.lowerIsBetter), value, high, previous: before, problem: metricProblem(item, value, before, high) };
   });
-  const currentRows = current.filter(({ row, local }) => chosen.match(row, local));
+  const currentRows = priority ? metricRows.filter(inPriority) : metricRows;
   const previousRows = previous.filter(({ row, local }) => chosen.match(row, local));
   const series = Array(buckets.keys.length).fill(0);
   const previousSeries = Array(buckets.keys.length).fill(0);
@@ -267,14 +271,29 @@ export function activityModel({ incidents = [], now, timeZone = "", range = "7d"
   const ranked = (map) => [...map.values()].filter((entry) => entry.count || entry.previous || silent.has(entry.key))
     .map((entry) => ({ ...entry, previous: comparable ? entry.previous : null, silentHours: silent.get(entry.key) || 0 }))
     .sort((a, b) => b.count - a.count || b.silentHours - a.silentHours || String(a.key).localeCompare(String(b.key)));
-  const heat = Array.from({ length: 7 }, () => Array(24).fill(0));
-  const high = Array.from({ length: 7 }, () => Array(24).fill(0));
-  const nightPeople = Array.from({ length: 7 }, () => Array(24).fill(0));
+  const hours = () => Array.from({ length: 7 }, () => Array(24).fill(0));
+  const heat = hours();
+  const high = hours();
+  const nightPeople = hours();
+  const highNightPeople = hours();
+  const night = ACTIVITY_METRICS.find((item) => item.key === "night");
+  let nights = 0;
+  let highNights = 0;
   for (const { row, local } of currentRows) {
     heat[local.weekday][local.hour] += 1;
-    if (levelOf(row) === "high") high[local.weekday][local.hour] += 1;
-    if (row.labels.includes("person") && NIGHT(local.hour)) nightPeople[local.weekday][local.hour] += 1;
+    const isHigh = levelOf(row) === "high";
+    if (isHigh) high[local.weekday][local.hour] += 1;
+    if (night.match(row, local)) {
+      nights += 1;
+      nightPeople[local.weekday][local.hour] += 1;
+      if (isHigh) {
+        highNightPeople[local.weekday][local.hour] += 1;
+        highNights += 1;
+      }
+    }
   }
+  const previousNights = comparable ? previousRows.filter(({ row, local }) => night.match(row, local)) : null;
+  const previousHighNights = previousNights?.filter(({ row }) => levelOf(row) === "high").length;
   return {
     range: buckets.spec,
     metric: chosen,
@@ -283,12 +302,13 @@ export function activityModel({ incidents = [], now, timeZone = "", range = "7d"
     total: currentRows.length,
     chart: { starts: buckets.current, current: series, previous: comparable ? previousSeries : null, priority: levels, days: buckets.current.map((t) => clock(t).date) },
     priorityTotals,
-    rows: everyCurrent.map(({ row }) => row),
+    ruleRows: !priority || priority === "normal" ? metricRows.map(({ row }) => row) : null,
     cameras: ranked(groups.cameras),
     labels: ranked(groups.labels).map((entry) => ({ ...entry, silentHours: 0 })),
     zones: ranked(groups.zones).map((entry) => ({ ...entry, silentHours: 0 })),
-    // Hours with people are marked only while the After hours tile is flagged.
-    heat: { counts: heat, high, nightPeople, nightProblem: kpis.find((item) => item.key === "night").problem },
+    // High only compares the same metric's High incidents across both periods.
+    heat: { counts: heat, high, nightPeople, nightProblem: metricProblem(night, nights, previousNights?.length),
+      highNightPeople, highNightProblem: metricProblem(night, highNights, previousHighNights) },
   };
 }
 

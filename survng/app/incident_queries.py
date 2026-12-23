@@ -223,6 +223,22 @@ def _local_window(day: str, start_day: str, end_day: str, time_zone: str) -> tup
     return first, after, first_day, last_day
 
 
+def _activity_filters(activity: str, labels: str, start: datetime, end: datetime) -> dict:
+    """Chart links use incident start times and a metric independent of the Objects filter."""
+    if not activity:
+        return {}
+    if activity not in {"day", "night"}:
+        raise HTTPException(status_code=422, detail="activity must be day or night")
+    daylight = []
+    if activity == "night":
+        # Use local wall time even on a 23- or 25-hour day.
+        while start < end:
+            daylight.append((start.replace(hour=6).timestamp(), start.replace(hour=22).timestamp()))
+            start += timedelta(days=1)
+    # The metric supplies canonical names, independent of observed labels.
+    return {"activity_labels": [key for key in labels.split(",") if key], "exclude_daylight": daylight}
+
+
 def _day_counts(epochs: list[float], window_start: datetime) -> dict[str, int]:
     """Incidents per local day, by the day each starts (or the window's first day)."""
     zone = window_start.tzinfo
@@ -514,6 +530,9 @@ class IncidentQueryService:
         object_class: str = "",
         start_day: str = "",
         end_day: str = "",
+        activity: str = "",
+        activity_labels: str = "",
+        incident_ids: str = "",
     ) -> dict[str, Any]:
         if review not in {"", "all", "reviewed", "unreviewed"}:
             raise HTTPException(status_code=422, detail="review must be reviewed, unreviewed or all")
@@ -522,6 +541,12 @@ class IncidentQueryService:
         ranged = bool(start_day or end_day)
         bounds = {"start_epoch":day_start.timestamp(), "end_epoch":day_end.timestamp()}
         filters = {**bounds, "event_type":event_type, "camera_id":camera_id, "object_label":object_label, "zone":zone}
+        filters.update(_activity_filters(activity, activity_labels, day_start, day_end))
+        if incident_ids:
+            ids = list(dict.fromkeys(incident_ids.split(",")))
+            if len(ids) > 100:
+                raise HTTPException(status_code=422, detail="at most 100 incident IDs")
+            filters["incident_ids"] = ids
         if priority:
             filters["priority"] = priority
         if math.isfinite(min_confidence) and min_confidence > 0:
@@ -604,6 +629,8 @@ class IncidentQueryService:
         priority: str = "",
         object_label: str = "",
         object_class: str = "",
+        activity: str = "",
+        activity_labels: str = "",
     ) -> dict[str, Any]:
         """Named people seen in the window's incidents with these cameras, labels and classes.
 
@@ -616,6 +643,7 @@ class IncidentQueryService:
             raise HTTPException(status_code=422, detail=f"at most {MAX_OBJECT_CLASS_VALUES} object_class values")
         filters = {"start_epoch": day_start.timestamp(), "end_epoch": day_end.timestamp(),
                    "camera_id": camera_id, "object_label": object_label, "object_class": object_class}
+        filters.update(_activity_filters(activity, activity_labels, day_start, day_end))
         if priority:
             filters["priority"] = priority
         people: set[int] = set()
@@ -684,7 +712,8 @@ class IncidentQueryService:
         # lists; priority is 0 low, 1 normal or 2 high; object is 0 for a
         # motion, doorbell or speech incident, which is not counted.
         rows = [
-            [round(item["start_epoch"], 3), int(item["reviewed"]), indexes("cameras", item["cameras"]),
+            # Rounding up can move an incident into the next hour or day.
+            [math.floor(item["start_epoch"] * 1000) / 1000, int(item["reviewed"]), indexes("cameras", item["cameras"]),
              indexes("labels", item["labels"]), indexes("zones", item["zones"]),
              PRIORITY_LEVELS.index(item["priority"]), int(item["object"])]
             for item in digest["incidents"]
@@ -849,6 +878,9 @@ def create_incident_query_router(
         start_day: str = "",
         end_day: str = "",
         priority: IncidentPriorityFilter | None = None,
+        activity: str = "",
+        activity_labels: str = "",
+        incident_ids: str = "",
     ) -> dict[str, Any]:
         return with_manager(
             lambda active: service.search(
@@ -857,6 +889,7 @@ def create_incident_query_router(
                 start_day=start_day,
                 end_day=end_day,
                 time_zone=time_zone,
+                activity=activity, activity_labels=activity_labels, incident_ids=incident_ids,
                 camera_id=camera_id,
                 priority=priority or "",
                 event_type=event_type,
@@ -883,9 +916,12 @@ def create_incident_query_router(
         object_label: str = "",
         object_class: str = "",
         priority: IncidentPriorityFilter | None = None,
+        activity: str = "",
+        activity_labels: str = "",
     ) -> dict[str, Any]:
         return with_manager(lambda active: service.people_facet(
             active, day=day, start_day=start_day, end_day=end_day, time_zone=time_zone,
+            activity=activity, activity_labels=activity_labels,
             camera_id=camera_id, priority=priority or "", object_label=object_label, object_class=object_class))
 
     @router.get("/api/incidents/review-queue")

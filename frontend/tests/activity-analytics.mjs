@@ -196,10 +196,31 @@ const named = (labels) => activityModel({ now, timeZone: zone, incidents: labels
 assert.equal(named(["van", "SUV", "pickup", "motorbike", "delivery truck", "car"]), 6);
 assert.equal(named(["person", "dog"]), 0);
 
-// Hours are flagged only while the After hours tile is.
+// Hours compare after-hours incidents in the displayed metric.
 const weekly = activityModel({ now, timeZone: zone, range: "30d", incidents: [at(8, 2), at(1, 2)].map((t) => ({ t, reviewed: true, cameras: [], labels: ["person"], zones: [] })) });
 assert.deepEqual([weekly.heat.nightPeople[1][2], weekly.heat.nightProblem], [2, false]);
 assert.equal(model.heat.nightProblem, true);
+
+// High only has its own after-hours counts and comparison, even when there are
+// many Medium incidents in the same cell or in the previous period.
+const nightRows = (day, count, priority) => Array.from({ length: count }, (_, minute) =>
+  ({ t: at(day, 2, minute), priority, cameras: ["drive"], labels: ["person"], zones: [] }));
+const nightHeat = (incidents, options = {}) => activityModel({ now, timeZone: zone, incidents, ...options }).heat;
+const mediumNights = nightHeat(nightRows(8, 5, "normal"));
+assert.equal(mediumNights.nightProblem, true);
+assert.deepEqual([mediumNights.highNightPeople[1][2], mediumNights.highNightProblem], [0, false]);
+const busyHigh = [...nightRows(8, 3, "high"), ...nightRows(1, 5, "normal")];
+const highNights = nightHeat(busyHigh);
+assert.equal(highNights.nightProblem, false);
+assert.deepEqual([highNights.highNightPeople[1][2], highNights.highNightProblem], [3, true]);
+assert.equal(nightHeat([...busyHigh, ...nightRows(1, 2, "high")]).highNightProblem, false);
+assert.equal(nightHeat(busyHigh, { truncated: true }).highNightProblem, false);
+assert.equal(nightHeat(busyHigh, { metric: "vehicle" }).highNightProblem, false);
+const mixed = nightRows(8, 3, "high");
+mixed[0].labels.push("car");
+mixed[1].labels.push("car");
+assert.equal(nightHeat(mixed, { metric: "vehicle", priority: "high" }).nightProblem, false);
+assert.equal(nightHeat(mixed, { metric: "vehicle" }).highNightProblem, false);
 
 // The previous period ends at the same time of day across a clock change:
 // Tuesday Nov 3 10:00 EST against Tuesday Oct 27, 10:00 EDT.
@@ -238,6 +259,20 @@ assert.deepEqual(suggested(seen(9, "person", "Road")), []); // the zone does not
 assert.deepEqual(suggested(seen(9, "person", "Gone")), []); // no such zone now
 assert.deepEqual(suggested(seen(9, "person", "Porch", "normal", ["drive", "gate"])), []); // which camera is unknown
 assert.deepEqual(suggested(seen(9, "Person", "Porch"), [{ label: "person", priority: "normal", targets: [targets[0]] }]), []); // decided
+
+// Suggest only what's in the chosen metric. Selecting Medium must not turn a
+// mixed-priority zone into a candidate by removing other levels from the sample.
+const ruleIncidents = [
+  ...seen(6, "person", "Porch"), ...seen(2, "person", "Porch", "high"),
+  ...seen(9, "car", "Road"), ...seen(1, "car", "Road", "low"),
+].map((row) => ({ ...row, t: now - 60 }));
+const ruleRows = (priority, metric = "all") => activityModel({ now, timeZone: zone, incidents: ruleIncidents, priority, metric }).ruleRows;
+assert.deepEqual(suggested(ruleRows("", "person")), []);
+assert.deepEqual(suggested(ruleRows("", "vehicle")), [["car", "Road", 10]]);
+const mediumCandidates = ruleCandidates(ruleRows("normal"), [], targets, true);
+assert.deepEqual(mediumCandidates.map(({ label, count }) => [label, count]), [["car", 9]]);
+assert.equal(ruleRows("high"), null);
+assert.equal(ruleRows("low"), null);
 
 // Stacked heights fill the bar exactly and keep a rare level visible.
 assert.deepEqual(stackHeights([0, 0, 0], 100), [0, 0, 0]);

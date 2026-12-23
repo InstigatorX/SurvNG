@@ -363,7 +363,7 @@ class CameraWorker:
 class HomeKitService:
     def __init__(self, config, media: MediaSessionManager, generation: str, camera_active: Callable[[str], bool],
                  detection_active: Callable[[str], bool] | None = None, *,
-                 incident_priority: Callable[[int], str] | None = None) -> None:
+                 incident_priority: Callable[[int], str | None] | None = None) -> None:
         self.config, self.media, self.generation, self.camera_active = config, media, generation, camera_active
         self.directory = Path(config.database_dir or config.storage_dir).resolve() / "homekit"
         self.lock = threading.RLock()
@@ -550,7 +550,7 @@ class HomeKitService:
             return
         # Read the committed incident outside the service lock. A later look can
         # promote the same incident, so resolve its priority on every detection.
-        priority = payload.get("priority", "normal")
+        priority = payload.get("priority")
         if self.incident_priority and payload.get("event_id"):
             try:
                 priority = self.incident_priority(int(payload["event_id"]))
@@ -560,6 +560,12 @@ class HomeKitService:
                     self._next_priority_warning = now + 30
                     LOGGER.warning("HomeKit motion skipped for %s: incident priority unavailable", camera_id, exc_info=True)
                 return
+        if priority is None:
+            # A first live look may have no incident yet, or only an unranked
+            # motion notice. Only Low accepts every possible refinement. The
+            # recorded pass publishes again with its own eligibility and rank.
+            provisional = any(isinstance(item, dict) and item.get("provisional_detection") for item in objects)
+            priority = "low" if provisional else "normal"
         with self.lock:
             if self.config is not config:
                 camera = next((camera for camera in self.config.cameras if camera.id == camera_id), None)

@@ -387,8 +387,11 @@ def test_global_expiry_handles_stopped_cameras_and_preserves_live_leases(tmp_pat
     monkeypatch.setattr("survng.app.event_store.evidence.time.time", lambda: now[0])
     store = EventStore(tmp_path)
     idle = add(store)
+    # The live lease still has time left when the idle camera expires.
+    # Neither worker can publish after its own deadline.
+    now[0] += 30
     leased = add(store)
-    now[0] += 280
+    now[0] += 250
     with store._connect() as conn:
         conn.execute("update event_cover_requirements set available_at_epoch=2000 where event_id=?", (idle["id"],))
     assert store.claim_cover_requirement("gate", lease_owner="live")["event_id"] == leased["id"]
@@ -396,7 +399,7 @@ def test_global_expiry_handles_stopped_cameras_and_preserves_live_leases(tmp_pat
     assert store.expire_cover_requirements() == 1
     assert store.cover_requirement(idle["id"])["state"] == "exhausted"
     assert store.cover_requirement(leased["id"])["state"] == "pending"
-    now[0] += 40
+    now[0] += 29
     assert store.expire_cover_requirements() == 1
     assert store.cover_requirement(leased["id"])["state"] == "exhausted"
     assert store.expire_cover_requirements() == 0

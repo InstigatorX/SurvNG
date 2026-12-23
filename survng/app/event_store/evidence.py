@@ -215,7 +215,7 @@ class EventStoreEvidenceMixin:
             if row is None:
                 return None
             conn.execute("update event_cover_requirements set attempts=attempts+1,lease_owner=?, "
-                         "lease_expires_at_epoch=?,updated_at=? where event_id=?",
+                         "lease_expires_at_epoch=min(deadline_epoch,?),updated_at=? where event_id=?",
                          (lease_owner, now + max(1, lease_seconds), now, row["event_id"]))
             result = self._decode_requirement(conn.execute("select * from event_cover_requirements where event_id=?",
                                                            (row["event_id"],)).fetchone())
@@ -227,7 +227,7 @@ class EventStoreEvidenceMixin:
         now = time.time()
         with self._lock, self._connect() as conn:
             return conn.execute(
-                "update event_cover_requirements set lease_expires_at_epoch=?,updated_at=? "
+                "update event_cover_requirements set lease_expires_at_epoch=min(deadline_epoch,?),updated_at=? "
                 "where event_id=? and state='pending' and lease_owner=? and deadline_epoch>?",
                 (now + max(1, lease_seconds), now, event_id, lease_owner, now)).rowcount == 1
 

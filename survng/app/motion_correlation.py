@@ -78,6 +78,13 @@ def motion_clearly_separate(
     if not isinstance(regions, list) or not regions or alignment.get("reliable") is not True:
         return False
 
+    # Qualification retains regions for the dominant track only. A second
+    # track could overlap the vehicle, so the available regions cannot prove
+    # separation even if every one of them is distant. Cached EMA replays
+    # omit the count, so they cannot rule out a second track either.
+    if (features.get("ema_v2") or "track_count" in features) and features.get("track_count") != 1:
+        return False
+
     def valid(box: object) -> bool:
         if not isinstance(box, (list, tuple)) or len(box) != 4:
             return False

@@ -5,6 +5,10 @@ import { PICTURE_ZOOM_RESET, clampPictureZoom, pinchPictureZoom, zoomPictureAt, 
 // A list address gives back the filters it was made from.
 const listHref = incidentListHref({ day: "2026-12-08", cameras: "drive", objects: ["car", "van, white"], priority: "high" });
 const list = linkedIncidentList(new URL(listHref, "http://x").search);
+const chartHref = incidentListHref({ day: "2026-05-28", objects: "dog", activity: "day", activityLabels: ["car", "van"] });
+const chart = linkedIncidentList(new URL(chartHref, "http://x").search);
+assert.equal(chart.object, "dog");
+assert.deepEqual(chart.scope, { activity: "day", activity_labels: "car,van" });
 assert.deepEqual({ ...list, object: incidentFilterValues(list.object) }, { day: "2026-12-08", camera: "drive", object: ["car", "van, white"], priority: "high", review: "all" });
 assert.deepEqual(linkedIncidentList("?day=2026-12-08&priority=urgent&review=unreviewed"), { day: "2026-12-08", camera: "all", object: "all", priority: "all", review: "unreviewed" });
 for (const other of ["", "?day=2026-02-31", "?priority=high", "?day=2026-12-08&person_id=7", "?day=2026-12-08&incident_id=a"]) assert.equal(linkedIncidentList(other), null);

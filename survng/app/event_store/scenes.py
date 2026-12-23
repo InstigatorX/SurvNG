@@ -10,6 +10,7 @@ import json
 import math
 import time
 import uuid
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from functools import wraps
 from datetime import datetime, timezone
@@ -259,6 +260,37 @@ ANALYZED_FRAME_SOURCES = frozenset({"recorded_main", "live_discovery", "live_fas
 # lock.
 JOIN_SUBJECT_ALIASES_SQL = "update scene_track_aliases set object_id=? where object_id=?"
 MERGE_INCIDENT_ALIASES_SQL = "update scene_aliases set incident_id=? where incident_id=?"
+
+
+# Match isVehicle in activityAnalytics.mjs, including JavaScript whitespace.
+_VEHICLE_SEPARATORS = str.maketrans("", "", "_- \t\n\v\f\r\u00a0\u1680\u2028\u2029\u202f\u205f\u3000\ufeff"
+                                    + "".join(map(chr, range(0x2000, 0x200B))))
+
+
+def _activity_vehicle_key(label):
+    return label.lower().translate(_VEHICLE_SEPARATORS) if label else None
+
+
+def _activity_label_match(labels, floor=0.0, *, vehicle=False):
+    # Match the effective labels in _activity_episode_details. A background
+    # object counts only when no foreground was seen in the entire incident.
+    visible = (
+        "select 1 from scene_episodes p cross join scene_objects s on s.episode_id=p.id "
+        "cross join scene_observations o on o.object_id=s.id where p.incident_id=i.id and "
+        + _DISPLAY_CONFIDENCE_SQL
+    )
+    label = "coalesce(nullif(s.label_override,''),nullif(s.facet_label,''))"
+    match = f"activity_vehicle_key({label})" if vehicle else label
+    matched = visible + " and " + label + "!='face' and " + match + " in (select value from json_each(?))"
+    args = [json.dumps(labels)]
+    if floor > 0:
+        matched += " and cast(json_extract(o.payload_json,'$.confidence') as real)>=?"
+        args.append(floor)
+    # Test for foreground once per incident. Nesting this check inside
+    # the match would rescan the scene for every sighting of a parked car.
+    return ("(exists(" + matched + " and " + _FOREGROUND_SQL + ") or "
+            "(not exists(" + visible + " and " + _FOREGROUND_SQL + ") and exists(" + matched + ")))",
+            args * 2)
 
 
 def filter_values(value):
@@ -858,9 +890,13 @@ class EventStoreSceneMixin:
         # A lost attachment does not change which frame was analyzed.
         source = row["recording_path"]
         if recording and not source:
-            issue = conn.execute("select attempted_path from recording_attachment_issues where scene_id=?",
-                                 (row["id"],)).fetchone()
-            source = issue[0] if issue else ""
+            # A retry earlier in this projection may have attached the recording
+            # and cleared the issue since we cached this observation.
+            source = conn.execute(
+                "select coalesce(nullif(o.recording_path,''),a.attempted_path,'') "
+                "from scene_observations o left join recording_attachment_issues a on a.scene_id=o.id "
+                "where o.id=?", (row["id"],),
+            ).fetchone()[0]
         return bool(recording and recording==source
                     and original.get("frame_timestamp_exact") and item.get("frame_timestamp_exact"))
 
@@ -1766,11 +1802,19 @@ class EventStoreSceneMixin:
         return result
 
     @staticmethod
-    def _scene_query_where(*, start_epoch=None, end_epoch=None, camera_id="", event_type="all", object_label="", zone="", min_confidence=0.0, review="", object_class="", priority=""):
+    def _scene_query_where(*, start_epoch=None, end_epoch=None, camera_id="", event_type="all", object_label="", zone="", min_confidence=0.0, review="", object_class="", priority="",
+                          activity_labels=None, exclude_daylight=(), incident_ids=()):
         clauses=["i.state != 'unconfirmed'", "exists(select 1 from scene_episodes p join scene_event_membership m on m.episode_id=p.id where p.incident_id=i.id)"]
         args=[]
         if start_epoch is not None:
-            clauses.append("i.end_epoch>=?"); args.append(start_epoch)
+            clauses.append("i.start_epoch>=?" if activity_labels is not None else "i.end_epoch>=?")
+            args.append(start_epoch)
+        if incident_ids:
+            clauses.append("i.id in (select value from json_each(?))")
+            args.append(json.dumps(incident_ids))
+        for morning, evening in exclude_daylight:
+            clauses.append("(i.start_epoch<? or i.start_epoch>=?)")
+            args.extend((morning, evening))
         if end_epoch is not None:
             clauses.append("i.start_epoch<?"); args.append(end_epoch)
         # Cameras, labels and zones each take several values separated by commas;
@@ -1795,7 +1839,15 @@ class EventStoreSceneMixin:
         floor=max(0.0,min(float(min_confidence or 0.0),1.0)) if event_type!="motion" else 0.0
         confident=" and cast(json_extract(o.payload_json,'$.confidence') as real)>=?" if floor>0 else ""
         labels=chosen(object_label)
-        if labels:
+        if activity_labels:
+            clause,values=_activity_label_match(activity_labels,vehicle=activity_labels != ["person"])
+            clauses.append(clause)
+            args.extend(values)
+        if labels and activity_labels is not None:
+            clause,values=_activity_label_match(labels,floor)
+            clauses.append(clause)
+            args.extend(values)
+        elif labels:
             clauses.append("exists(select 1 from scene_observations o join scene_objects s on s.id=o.object_id "
                            "join scene_episodes p on p.id=o.episode_id where p.incident_id=i.id and "+_DISPLAY_CONFIDENCE_SQL+" and "+EventStoreSceneMixin._scene_label_sql()+" in ("+",".join("?"*len(labels))+")"+confident+")")
             args.extend(labels)
@@ -1910,24 +1962,31 @@ class EventStoreSceneMixin:
                 "select distinct z.zone from episodes p cross join scene_observation_zones z on z.episode_id=p.id "
                 "where z.zone!='' order by z.zone", (*args, *cameras)) if r[0]]
 
+    @contextmanager
+    def _scene_filter_reader(self):
+        """Register the Activity label matcher only on gallery readers."""
+        with self._connect() as conn:
+            conn.create_function("activity_vehicle_key", 1, _activity_vehicle_key, deterministic=True)
+            yield conn
+
     def scene_incident_start_epochs(self, **filters):
         """When each matching incident starts, for counting them per day."""
         where,args=self._scene_query_where(**filters)
-        with self._connect() as conn:
+        with self._scene_filter_reader() as conn:
             return [float(row[0]) for row in conn.execute("select i.start_epoch from scene_incidents i where "+where,args)]
 
-    def object_incident_starts(self, start_epoch, end_epoch):
+    def object_incident_starts(self, start_epoch, end_epoch, *, conn=None):
         """(start, cameras) of each object incident that starts in a window, as Activity counts them."""
         where,args=self._scene_query_where(start_epoch=start_epoch,end_epoch=end_epoch,event_type="object")
-        with self._connect() as conn:
-            return [(float(row[0]),json.loads(row[1])) for row in conn.execute(
+        with self._connect() if conn is None else nullcontext(conn) as reader:
+            return [(float(row[0]),json.loads(row[1])) for row in reader.execute(
                 "select i.start_epoch,(select json_group_array(distinct p.camera_id) from scene_episodes p "
                 "where p.incident_id=i.id and p.camera_id!='') from scene_incidents i where "+where+
                 " and i.start_epoch>=?",(*args,start_epoch))]
 
     def count_scene_incidents(self, **filters):
         where,args=self._scene_query_where(**filters)
-        with self._connect() as conn:
+        with self._scene_filter_reader() as conn:
             return conn.execute("select count(*) from scene_incidents i where "+where,args).fetchone()[0]
 
     @staticmethod
@@ -2040,7 +2099,7 @@ class EventStoreSceneMixin:
     def scene_incident_memberships(self, *, limit, offset, **filters):
         """Page incidents for face matching using only the membership index."""
         where, args = self._scene_query_where(**filters)
-        with self._connect() as conn:
+        with self._scene_filter_reader() as conn:
             rows = conn.execute(
                 "with page as materialized (select i.id, i.start_epoch from scene_incidents i where " + where +
                 " order by i.start_epoch desc, i.id limit ? offset ?) "
@@ -2152,7 +2211,8 @@ class EventStoreSceneMixin:
         return found[0], dict(found[1])
 
     def list_scene_incident_cards(self,*,start_epoch=None,end_epoch=None,start_at=None,end_at=None,camera_id="",limit=200,offset=0,
-                                  event_type="all",object_label="",zone="",min_confidence=0.0,review="",object_class="",priority=""):
+                                  event_type="all",object_label="",zone="",min_confidence=0.0,review="",object_class="",priority="",
+                                  activity_labels=None, exclude_daylight=(), incident_ids=()):
         """Page rows for the incident rail: cover, labels, and time, without observation history."""
         from ..incident_presenter import _best_incident_event, _event_row
         if start_at is not None:
@@ -2160,8 +2220,9 @@ class EventStoreSceneMixin:
         if end_at is not None:
             end_epoch=_epoch(end_at)
         where,args=self._scene_query_where(start_epoch=start_epoch,end_epoch=end_epoch,camera_id=camera_id,
-                                          event_type=event_type,object_label=object_label,zone=zone,min_confidence=min_confidence,review=review,object_class=object_class,priority=priority)
-        with self._connect() as conn:
+                                          event_type=event_type,object_label=object_label,zone=zone,min_confidence=min_confidence,review=review,object_class=object_class,priority=priority,
+                                          activity_labels=activity_labels,exclude_daylight=exclude_daylight,incident_ids=incident_ids)
+        with self._scene_filter_reader() as conn:
             ids=[row[0] for row in conn.execute(
                 "select i.id from scene_incidents i where "+where+" order by i.start_epoch desc,i.id limit ? offset ?",
                 (*args,max(1,min(int(limit),1000)),max(0,int(offset))))]

@@ -51,6 +51,7 @@ try {
   assert.deepEqual(await legend.getByRole("button").allTextContents(), legendText);
   assert.equal(await page.locator(".activity-chart .bar rect.priority-normal, .activity-chart .bar rect.priority-low").count(), 0);
   assert.equal(await page.getByRole("button", { name: "High only" }).count(), 0);
+  assert.equal(await page.getByRole("heading", { name: "Priority rules to consider" }).count(), 0);
   await highLegend.click();
   await page.locator(".activity-chart .bar rect.priority-normal").first().waitFor();
 
@@ -68,6 +69,10 @@ try {
   // A bar opens its day in Incidents, and a colour opens only that level.
   const address = async (link) => new URL(await link.getAttribute("href"), base).searchParams;
   const dayLinks = page.getByRole("link", { name: /^Open the incidents of / });
+  await page.locator("button.activity-kpi").filter({ hasText: "Vehicles" }).click();
+  // The category must still cover types absent from the selected camera or priority.
+  assert.ok((await address(dayLinks.first())).get("activity_labels").split(",").includes("deliverytruck"));
+  await page.locator("button.activity-kpi").filter({ hasText: "Incidents" }).click();
   const lastBar = page.locator(".activity-chart .bar").last().locator("a");
   const day = (await address(dayLinks.last())).get("day");
   assert.match(day, /^\d{4}-\d\d-\d\d$/);
@@ -75,8 +80,12 @@ try {
   await lastBar.first().click();
   const search = new URL((await listed).url()).searchParams;
   assert.deepEqual([search.get("day"), search.get("event_type")], [day, "object"]);
+  assert.equal(search.get("activity"), "day");
   assert.ok(["high", "normal", "low"].includes(search.get("priority")));
   assert.equal(new URL(page.url()).pathname, "/incidents");
+  const cleared = page.waitForRequest((request) => request.url().includes("/api/incidents/search") && !request.url().includes("activity="));
+  await page.getByRole("button", { name: "Remove Activity filter" }).click();
+  assert.equal(new URL((await cleared).url()).searchParams.get("priority"), search.get("priority"));
   await page.goBack();
   await workshop.waitFor();
 
@@ -106,7 +115,12 @@ try {
     if (camera === 10 && day < 2) return;
     for (let index = 0; index < 6 + (10 - camera); index += 1) rows.push([now - day * 86400 - index * 60 - 60, 0, [camera], [0], [], 1, 1]);
   });
-  await page.route("**/api/incidents/activity*", (route) => route.fulfill({ json: { generated_at: now, days: 62, cameras: many, labels: ["person"], zones: [], rows } }));
+  // Include two Medium people in every hour, regardless of the browser's zone.
+  for (let hour = 0; hour < 24; hour += 1) {
+    for (const offset of [60, 120]) rows.push([now - hour * 3600 - offset, 0, [0], [0], [], 1, 1]);
+  }
+  rows.push([now - 300, 0, [0], [0, 1], [], 1, 1]);
+  await page.route("**/api/incidents/activity*", (route) => route.fulfill({ json: { generated_at: now, days: 62, cameras: many, labels: ["person", "dog"], zones: [], rows } }));
   await page.route("**/api/config", async (route) => {
     const response = await route.fetch();
     const config = await response.json();
@@ -121,6 +135,17 @@ try {
   assert.equal(await cameras.locator("li").count(), 11);
   await cameras.getByRole("button", { name: "Show fewer" }).click();
   assert.equal(await cameras.locator("li").count(), 9);
+  // Every incident in this fixture is Medium, including those after hours.
+  assert.ok(await page.locator(".activity-hours .cell[title*='with people']").count());
+  await page.getByRole("button", { name: "High only" }).click();
+  await page.getByRole("grid", { name: /^High priority:/ }).waitFor();
+  assert.equal(await page.locator(".activity-hours .cell.warn, .activity-hours .cell[title*='with people']").count(), 0);
+  await page.locator("button.activity-kpi").filter({ hasText: "People" }).click();
+  await page.locator("button.activity-row").filter({ hasText: "dog" }).click();
+  const filtered = page.waitForRequest((request) => request.url().includes("/api/incidents/search"));
+  await page.locator(".activity-chart .bar a").first().click();
+  const query = new URL((await filtered).url()).searchParams;
+  assert.deepEqual([query.get("activity_labels"), query.get("object_label")], ["person", "dog"]);
   console.log("activity dashboard ok");
 } finally {
   await browser.close();

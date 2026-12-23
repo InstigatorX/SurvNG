@@ -2132,6 +2132,26 @@ class EventStoreTest(unittest.TestCase):
             self.assertEqual(sum(item["events"] for item in summary["by_camera"]["foyer"]["hourly"]), 1)
             self.assertEqual(sum(item["objects"] for item in summary["by_camera"]["foyer"]["hourly"]), 2)
 
+    def test_telemetry_activity_uses_one_snapshot_for_events_and_incidents(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = EventStore(Path(tmpdir))
+            now = datetime.fromisoformat("2026-07-28T12:30:00+00:00")
+            starts = store.object_incident_starts
+
+            def commit_between_reads(*args, **kwargs):
+                store.add_event(
+                    "gate", "motion", created_at=(now - timedelta(minutes=1)).isoformat(),
+                    objects_json=json.dumps([{"label": "person", "confidence": 0.9,
+                                              "box": {"x1": 1, "y1": 1, "x2": 20, "y2": 25}}]),
+                )
+                return starts(*args, **kwargs)
+
+            with patch.object(store, "object_incident_starts", side_effect=commit_between_reads):
+                old = store.telemetry_activity(now=now)["last_hour"]
+            new = store.telemetry_activity(now=now)["last_hour"]
+            self.assertEqual((old["object_events"], old["object_incidents"]), (0, 0))
+            self.assertEqual((new["object_events"], new["object_incidents"]), (1, 1))
+
     def test_telemetry_activity_bounds_requested_history(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             store = EventStore(Path(tmpdir))

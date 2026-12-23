@@ -973,7 +973,7 @@ def test_generic_presence_cannot_raise_a_parked_car_or_lock_in_priority(tmp_path
     assert opened["establishment"]["reason"] == "verified_camera_notice"
     assert opened["priority"] == "normal" and not opened["priority_candidates"]
     assert opened["priority_reason"].startswith("Medium ")
-    assert store.incident_priority_for_event(event["id"]) == "normal"
+    assert store.incident_priority_for_event(event["id"]) is None
     moving = [[("car", box(10, 70))], [("car", box(55, 70))]]
     moved, _ = commit(store, "gate", 1010, moving, places)
     later = store.scene_incident(event_id=moved["id"])
