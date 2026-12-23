@@ -1434,6 +1434,98 @@ class EligibleObjectRequirementTest(unittest.TestCase):
     def _qualification(self, extras: dict) -> dict:
         return {"features": {"motion_regions": _LENS_MOTION}, **extras}
 
+    def _stationary_vehicle(self, **changes):
+        return {
+            "label": "car", "confidence": 0.94,
+            "box": {"x1": 20, "y1": 60, "x2": 80, "y2": 95},
+            "detection_frame_width": 100, "detection_frame_height": 100,
+            "incident_eligible": False, "activity_role": "scene_context",
+            "activity_admission_reason": "stationary_scene_context",
+            **changes,
+        }
+
+    def test_distant_stationary_vehicle_cannot_open_adaptive_event(self):
+        for source in ("visual_backup", "active_followup"):
+            with self.subTest(source=source):
+                events = RecordingEventStore()
+                car = self._stationary_vehicle()
+                sample = dict(car, incident_eligible=True)
+                del sample["activity_admission_reason"]
+                handler = self._handler([car, {"status": "scene_observations", "observations": [sample]}], events)
+                qualification = self._qualification({"trigger_source": source})
+                outcome = handler.handle(
+                    f"adaptive/{source}", "motion", datetime.now(timezone.utc), qualification,
+                    require_eligible_object=True, require_motion_correlation=True,
+                )
+                self.assertIsNone(outcome.event_id)
+                self.assertIsNone(events.payload)
+                self.assertTrue(qualification["scene_evidence_present"])
+                self.assertFalse(qualification["object_requirement_evidence_present"])
+                self.assertEqual(outcome.snapshot_path, "garage.webp")
+
+    def test_parked_vehicle_preserves_nearby_or_uncertain_evidence(self):
+        car = self._stationary_vehicle()
+        cases = {
+            "near": (car, [[0.3, 0.5, 0.4, 0.58]], {}, []),
+            "aligned_overlap": (car, _LENS_MOTION, {"offset_y": 0.5}, []),
+            "live_overlap": (dict(car, frame_source="live_fast_path", frame_geometry_trusted=True),
+                             [[0.3, 0.65, 0.4, 0.7]], {"offset_y": -0.4}, []),
+            "uncertain_alignment": (car, _LENS_MOTION, {"reliable": False}, []),
+            "missing_motion": (car, [], {}, []),
+            "invalid_region": (car, [*_LENS_MOTION, [0, 0, float("nan"), 1]], {}, []),
+            "untrusted": (dict(car, frame_geometry_trusted=False), _LENS_MOTION, {}, []),
+            "missing_box": (dict(car, box=None), _LENS_MOTION, {}, []),
+            "shadow": (dict(car, activity_admission_reason="shadow_scene_context"), _LENS_MOTION, {}, []),
+            "person": (dict(car, label="person"), _LENS_MOTION, {}, []),
+            "departing": (dict(car, temporal_center_displacement_ratio=0.1), _LENS_MOTION, {}, []),
+            "other_sample": (car, _LENS_MOTION, {}, [dict(car, activity_role="indeterminate")]),
+            "near_sample": (car, _LENS_MOTION, {}, [dict(car, box=dict(x1=20, y1=20, x2=40, y2=40))]),
+            "weak_person": (car, _LENS_MOTION, {}, [dict(car, label="person", confidence=0.3)]),
+        }
+        for case, (item, regions, alignment, observations) in cases.items():
+            with self.subTest(case=case):
+                handler = self._handler([item, {"status": "scene_observations", "observations": observations}])
+                handler.spatial_alignment.update(alignment)
+                outcome = handler.handle(
+                    "adaptive/visual_backup", "motion", datetime.now(timezone.utc),
+                    {"trigger_source": "visual_backup", "features": {"motion_regions": regions}},
+                    require_eligible_object=True, require_motion_correlation=True,
+                )
+                self.assertEqual(outcome.event_id, 42)
+
+    def test_camera_notice_with_a_parked_vehicle_still_opens_an_event(self):
+        handler = self._handler([self._stationary_vehicle()])
+        outcome = handler.handle(
+            "onvif/motion", "motion", datetime.now(timezone.utc),
+            self._qualification({"trigger_source": "camera", "borderline_candidate": True}),
+            require_eligible_object=True, require_motion_correlation=False,
+        )
+        self.assertEqual(outcome.event_id, 42)
+
+    def test_stationary_live_copy_does_not_bypass_gate_or_cancel_refinement(self):
+        car = self._stationary_vehicle(frame_source="live_fast_path", frame_captured_at_epoch=100.0,
+                                       frame_geometry_trusted=True)
+        sample = dict(car, incident_eligible=True)
+        del sample["activity_role"], sample["activity_admission_reason"]
+        handler = self._handler([self._stationary_vehicle()])
+        handler.initial_detection_provider = lambda *_: RecordedDetectionResult(
+            np.zeros((100, 100, 3), dtype=np.uint8),
+            [car, {"status": "scene_observations", "observations": [sample]}], "", {},
+            refinement_pending=True, frame_source="live_fast_path", frame_captured_at_epoch=100.0,
+        )
+        args = ("adaptive/visual_backup", "motion", datetime.now(timezone.utc),
+                self._qualification({"trigger_source": "visual_backup"}))
+        flags = dict(require_eligible_object=True, require_motion_correlation=True)
+        live = handler.handle(*args, **flags)
+        self.assertIsNone(live.event_id)
+        self.assertTrue(live.refinement_pending)
+        self.assertIsNone(handler.refine(*args, existing_event_id=None, **flags).event_id)
+        handler.events.refine_event_evidence = Mock(return_value={"id": 18})
+        self.assertEqual(handler.refine(*args, existing_event_id=18, **flags).event_id, 18)
+        handler.events.refine_event_evidence.assert_called_once()
+        sample["frame_captured_at_epoch"] = 101.0
+        self.assertEqual(handler.handle(*args, **flags).event_id, 42)
+
     def test_fixture_is_categorically_ignored_by_zone_evaluation(self) -> None:
         car = _parked_car()
         self.assertEqual(car["zone_admission_reason"], "ignored_zone")

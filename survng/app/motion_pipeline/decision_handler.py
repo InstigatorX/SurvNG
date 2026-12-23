@@ -12,7 +12,7 @@ from ..domain_events import IncidentCreated, ObjectDetected
 from ..event_store.evidence import EventSnapshotChangedError
 from ..evidence_work import check_evidence_cancellation
 from ..object_activity import AttributionMode, ObjectActivityAttributor
-from ..motion_correlation import assess_motion_objects
+from ..motion_correlation import assess_motion_objects, motion_clearly_separate
 from .context import Frame
 from .scene_evidence import scene_batches, scene_observation
 
@@ -196,6 +196,46 @@ def _categorically_excluded(detected: dict[str, Any]) -> bool:
         isinstance(zone, dict) and zone.get("behavior") == "ignore"
         for zone in detected.get("spatial_zone_matches") or []
     )
+
+
+def _only_distant_parked_vehicles(
+    objects: list[dict[str, Any]],
+    observations: list[dict[str, Any]],
+    qualification: dict[str, Any],
+    alignment: dict[str, Any],
+) -> bool:
+    """An enforced parking decision can disqualify only unrelated adaptive evidence."""
+    vehicles = {"car", "truck", "bus", "motorcycle"}
+    parked = [item for item in objects if not _categorically_excluded(item)]
+    if not parked or not all(
+        item.get("label") in vehicles
+        and item.get("activity_role") == "scene_context"
+        and item.get("activity_admission_reason") == "stationary_scene_context"
+        and item.get("incident_eligible") is False
+        for item in parked
+    ):
+        return False
+
+    # Recorded samples have their own activity roles. The live provider copies
+    # its single frame before attribution, so only an exact copy can inherit it.
+    samples = [item for item in observations if not _categorically_excluded(item)]
+    for sample in samples:
+        if sample.get("label") in vehicles and sample.get("activity_role") == "scene_context":
+            continue
+        if not (
+            sample.get("activity_role") is None
+            and sample.get("frame_source") == "live_fast_path"
+            and sample.get("frame_captured_at_epoch") is not None
+            and any(
+                all(sample.get(k) == item.get(k) for k in (
+                    "label", "box", "frame_source", "frame_captured_at_epoch",
+                    "detection_frame_width", "detection_frame_height",
+                ))
+                for item in parked
+            )
+        ):
+            return False
+    return motion_clearly_separate([*parked, *samples], qualification, alignment)
 
 
 def _depth_attribution_summary(objects: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -524,7 +564,10 @@ class MotionDecisionHandler:
             if event_at.tzinfo is None
             else event_at.astimezone(timezone.utc)
         )
-        observations = scene_batches(objects)
+        # Only provider samples can add evidence beyond the representatives.
+        # The fallback observations below are copies made before attribution.
+        provider_observations = scene_batches(objects)
+        observations = provider_observations
         if not any(item.get("status") == "scene_observations" for item in objects):
             observations = [
                 observation for detected in objects
@@ -686,12 +729,15 @@ class MotionDecisionHandler:
             }
             qualification["object_activity_attribution"] = activity_summary
 
+        # Keep one calibration for this decision, even if the camera completes
+        # an alignment update while the evidence is being assessed.
+        alignment = self.spatial_alignment
         if frame is not None:
             rescue_summary = _admit_semantic_rescues(
                 frame,
                 objects,
                 qualification,
-                self.spatial_alignment,
+                alignment,
                 stationary_suppressed=(
                     self.activity_attributor.suppresses_stationary
                     if self.activity_attributor is not None
@@ -726,7 +772,7 @@ class MotionDecisionHandler:
         qualification["notice_activity_policy"] = {
             "version": 1,
             "require_motion_correlation": bool(require_motion_correlation),
-            "alignment": dict(self.spatial_alignment),
+            "alignment": dict(alignment),
         }
         correlation: dict[str, Any] | None = None
         uncorrelated_eligible_objects = 0
@@ -736,7 +782,7 @@ class MotionDecisionHandler:
                 frame,
                 eligible_objects,
                 qualification,
-                self.spatial_alignment,
+                alignment,
                 depth_attribution_mode="shadow",
             )
             uncorrelated_eligible_objects -= len(eligible_objects)
@@ -751,6 +797,16 @@ class MotionDecisionHandler:
             not _categorically_excluded(item)
             for item in (*scene_objects, *observations)
         )
+        if (
+            existing_event_id is None
+            and require_eligible_object
+            and require_motion_correlation
+            and qualification.get("trigger_source") in {"visual_backup", "active_followup"}
+            and _only_distant_parked_vehicles(
+                scene_objects, provider_observations, qualification, alignment,
+            )
+        ):
+            requirement_evidence = False
         qualification["object_requirement_evidence_present"] = requirement_evidence
         qualification["alert_eligible"] = bool(eligible_objects)
         for detected in scene_objects:

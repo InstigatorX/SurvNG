@@ -63,6 +63,50 @@ def _aligned_motion_regions(
     return aligned
 
 
+def motion_clearly_separate(
+    subjects: list[dict[str, Any]],
+    qualification: dict[str, Any],
+    alignment: dict[str, Any],
+) -> bool:
+    """Prove separation from every motion region, including the proximity margin.
+
+    Correlation may skip bad regions or reject a stationary spatial match.
+    Neither is evidence that motion was safely away from a parked vehicle.
+    """
+    features = qualification.get("features")
+    regions = features.get("motion_regions") if isinstance(features, dict) else None
+    if not isinstance(regions, list) or not regions or alignment.get("reliable") is not True:
+        return False
+
+    def valid(box: object) -> bool:
+        if not isinstance(box, (list, tuple)) or len(box) != 4:
+            return False
+        if not all(isinstance(v, (int, float)) and math.isfinite(v) for v in box):
+            return False
+        x1, y1, x2, y2 = box
+        return 0 <= x1 < x2 <= 1 and 0 <= y1 < y2 <= 1
+
+    if not all(valid(region) for region in regions):
+        return False
+    aligned = _aligned_motion_regions(regions, alignment)
+    if not all(valid(region) for region in aligned):
+        return False
+    for subject in subjects:
+        if subject.get("frame_geometry_trusted") is False or subject.get("fast_geometry_untrusted"):
+            return False
+        evidence = temporal_object_motion_evidence(subject)
+        if evidence.credible_movement or evidence.zone_entry or evidence.robust_new_appearance:
+            return False
+        box = evidence.normalized_box
+        if box is None or not valid(box) or _intersects_motion_region(box, aligned):
+            return False
+        # Live detections can come from the exact image used for motion.
+        # Mapping that motion to the recording may move it off the live box.
+        if subject.get("frame_source") != "recorded_main" and _intersects_motion_region(box, regions):
+            return False
+    return bool(subjects)
+
+
 def assess_motion_objects(
     objects: list[dict[str, Any]],
     qualification: dict[str, Any],
