@@ -231,6 +231,25 @@ class ObjectClassStoreTest(unittest.TestCase):
         for key in ("ups", "fedex"):
             self.assertEqual(self.store.count_scene_incidents(object_class=f"delivery_vehicle:{key}"), 0)
 
+    def test_named_counts_use_one_automatic_class_per_object(self):
+        live = self.add(objects=[car(frame_source="live_fast_path")])
+        main = self.add(1, objects=[car(frame_source="recorded_main")])
+        later = self.add(2, objects=[car(frame_source="recorded_main")])
+        separate = self.add(3600)
+        self.result(self.observations(live)[0], "ups")
+        self.result(self.observations(separate)[0], "ups")
+        main_id, later_id = self.observations(main)[0], self.observations(later)[0]
+        self.result(main_id, "fedex")
+        self.assertEqual(self.store.object_class_named_counts(self.delivery), {"fedex": 1, "ups": 1})
+        self.result(later_id, "amazon")
+        self.assertEqual(self.store.object_class_named_counts(self.delivery), {"ups": 1})
+        self.result(main_id, OTHER)
+        self.result(later_id, OTHER)
+        self.assertEqual(self.store.object_class_named_counts(self.delivery), {"ups": 2})
+        incident = self.incident(live)
+        self.assertEqual(self.tag(incident, incident["scene_objects"][0]["id"], "amazon", [main_id])[0], "ok")
+        self.assertEqual(self.store.object_class_named_counts(self.delivery), {"ups": 2})
+
     def test_associate_and_separate_change_the_class_with_no_extra_writes(self):
         event = self.add(objects=[car(10), car(600)])
         incident = self.incident(event)
@@ -299,6 +318,7 @@ class ObjectClassStoreTest(unittest.TestCase):
             "operation": "label", "object_id": incident["scene_objects"][0]["id"], "label": "dog"})
         self.assertNotIn("classifications", corrected["scene_objects"][0])
         self.assertEqual(self.store.count_scene_incidents(object_class="delivery_vehicle:fedex"), 0)
+        self.assertEqual(self.store.object_class_named_counts(self.delivery), {})
 
     def test_archived_class_and_disabled_classifier_name_nothing(self):
         event = self.add()
@@ -310,6 +330,7 @@ class ObjectClassStoreTest(unittest.TestCase):
         self.assertEqual(incident["object_classes"], [])
         self.assertEqual(self.store.count_scene_incidents(object_class="delivery_vehicle:fedex"), 0)
         self.assertEqual(self.store.scene_incident_facets()["object_classes"], [])
+        self.assertEqual(self.store.object_class_named_counts(self.delivery), {})
         fedex = next(prompts for key, _label, prompts in DELIVERY_CLASSES if key == "fedex")
         self.assertTrue(self.store.add_object_classifier_class(
             "delivery_vehicle", {"key": "fedex", "label": "FedEx", "prompts": list(fedex)}))
@@ -814,6 +835,7 @@ class ObjectClassStoreTest(unittest.TestCase):
         self.result(live, "ups")
         self.assertEqual(self.incident(event)["object_classes"], ["delivery_vehicle:ups"])
         self.assertEqual(self.store.count_scene_incidents(object_class="delivery_vehicle:ups"), 1)
+        self.assertEqual(self.store.object_class_named_counts(self.delivery), {"ups": 1})
 
     def test_visits_group_hits_by_incident_and_report_tags(self):
         first, second = self.add(), self.add(3600, objects=[car(), car(400)])

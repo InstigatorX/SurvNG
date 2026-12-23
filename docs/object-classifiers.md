@@ -58,6 +58,10 @@ The Classifier page shows main-stream pictures first among visible crops that
 meet the minimum size. Tags use the same source preference, with larger crops
 first within each group.
 
+The **named** counts show automatic predictions before manual tags. Each
+object counts toward at most one class per classifier. Conflicting predictions
+from the preferred source count toward none.
+
 The detector label stays `car`, so object filters are unchanged. Incident
 summaries use the class and the classifier's noun: "FedEx vehicle observed".
 AI-worded titles never receive class names.
@@ -71,8 +75,8 @@ AI-worded titles never receive class names.
   Search indexes them.
 - On first enable, the archive is classified in the background without
   notifications.
-- The probe trains on the newest 400 samples per class. Each tag keeps up to 8
-  crops of the object.
+- The probe trains on up to 400 samples per class, newest tags first. Each tag
+  keeps up to 8 crops. If only part of a tag fits, its preferred crops go first.
 - **Ignore** on the Classifier page means "can't tell": the object leaves the
   review queue and teaches nothing.
 

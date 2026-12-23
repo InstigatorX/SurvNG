@@ -7,6 +7,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 
@@ -111,6 +112,29 @@ class ObjectClassServiceTest(unittest.TestCase):
         self.assertEqual(self.published, [])
         self.assertEqual(self.pending(), set())
         self.assertIsNotNone(self.store.object_classifier_cursor(SIGLIP2_GENERATION))
+
+    def test_training_cap_keeps_newer_tags_then_preferred_crop_of_partial_tag(self):
+        live = self.add(objects=[dict(car(), frame_source="live_discovery")])
+        main = self.add(1, objects=[dict(car(), frame_source="recorded_main")])
+        newer = self.add(3600)
+        self.index_event(live, E[0], side=300)
+        self.index_event(main, E[1], side=150)
+        self.index_event(newer, E[2])
+        for event in (live, newer):
+            incident = self.store.scene_incident(event_id=event["id"])
+            object_id = incident["scene_objects"][0]["id"]
+            crops = self.store.object_crops_for_tagging(object_id, ["car"], SIGLIP2_GENERATION)
+            self.assertEqual(self.store.tag_scene_object_class(
+                incident["id"], incident["revision"], object_id, "delivery_vehicle", "ups", crops,
+                SIGLIP2_GENERATION)[0], "ok")
+        with patch.object(service_module, "MAX_TRAINING_SAMPLES_PER_CLASS", 2), \
+                patch.object(service_module, "probe_classes", return_value=()) as probe:
+            self.service.run_once()
+            samples = probe.call_args.args[1]
+            self.assertCountEqual([int(np.argmax(sample.vector)) for sample in samples], [1, 2])
+            self.service.request_refresh(delay=0.0)
+            self.service.run_once()
+            probe.assert_called_once()
 
     def test_new_crops_wake_the_job_and_publish_a_live_change(self):
         self.service.run_once()  # archive walk (empty)

@@ -208,7 +208,9 @@ create table object_classifier_cursor (
 **Caps.**
 - **Per tag:** up to 8 crops of the object become samples. Among eligible
   crops, recorded main comes first, then other sources, largest first within each group.
-- **Per class:** up to 400 samples; the oldest beyond that are dropped.
+- The probe uses up to **400 samples per class**, newest tags first. When
+  the cutoff splits a tag, its crops keep the preference order from tagging.
+  Older tags remain stored and excluded from automatic background examples.
 
 **Retention.** Production code does not delete scene observations or objects.
 Crop results are small (about 88k car crops have an observation), and a
@@ -401,8 +403,10 @@ training in 20 s", then "Updating past visits · 62% · about 8 min left", then
 "Up to date · trained 9:28 PM". Progress is the re-walk's last embedding id
 within the generation's id range: counting the crops left takes seconds on
 the live archive. The time left comes from the pace over the last 5 minutes
-of polls. Each class chip also shows how many objects the class names (cached
-for a minute; tags not applied). A finished retrain reloads the strip.
+of polls. Each class chip shows how many objects the classifier automatically
+names, cached for a minute. Each object counts once at most, using the same
+main-stream preference and conflict rules as the incident before applying
+manual tags. A finished retrain reloads the strip.
 
 ## Tests (`scripts/run-tests.sh`, assigned in CI)
 

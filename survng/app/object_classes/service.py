@@ -105,6 +105,17 @@ def _digest(value: Any) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:24]
 
 
+def _training_rows(rows: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    # A tag's crops share a timestamp and are stored in preference order.
+    # Stable sorting keeps that order even when only part of the tag fits.
+    newest: dict[str, list[Mapping[str, Any]]] = {}
+    for row in sorted(rows, key=lambda item: item["created_at"], reverse=True):
+        kept = newest.setdefault(str(row["class_key"]), [])
+        if len(kept) < MAX_TRAINING_SAMPLES_PER_CLASS:
+            kept.append(row)
+    return [row for kept in newest.values() for row in kept]
+
+
 @dataclass
 class _Prepared:
     spec: ClassifierSpec
@@ -563,9 +574,15 @@ class ObjectClassificationService:
                 continue
             text = self._text_bank(spec, generation)
             samples = self._events.object_classifier_samples(spec.id, generation)
-            training_key = _digest([generation, spec.revision, [
-                (row["class_key"], row["observation_id"], row["created_at"]) for row in samples]])
-            probe = self._probe(spec, generation, text, samples, training_key)
+            selected = _training_rows(samples)
+            inputs = [generation, spec.revision, [
+                (row["class_key"], row["observation_id"], row["created_at"]) for row in samples]]
+            # Invalidate old capped probes without rescoring uncapped classifiers.
+            if len(selected) < len(samples):
+                inputs.append([row["observation_id"] for row in selected])
+            training_key = _digest(inputs)
+            probe = self._probe(spec, generation, text, selected, training_key,
+                                tagged={str(row["observation_id"]) for row in samples})
             scoring_key = _digest([generation, spec.revision, training_key, probe is not None, RULE_VERSION])
             prepared[spec.id] = _Prepared(spec, text, probe, scoring_key)
         self._prepared = prepared
@@ -593,26 +610,21 @@ class ObjectClassificationService:
 
     def _probe(
         self, spec: ClassifierSpec, generation: tuple[str, str], text: TextBank | None,
-        rows: Sequence[Mapping[str, Any]], training_key: str,
+        rows: Sequence[Mapping[str, Any]], training_key: str, *, tagged: set[str],
     ) -> Probe | None:
         stored = self._events.object_classifier_probe(spec.id, generation)
         if stored is not None:
             meta = json.loads(stored["classes_json"])
             if meta.get("training_key") == training_key:
                 return Probe.from_blob(stored["weights_blob"], stored["classes_json"]) if stored["weights_blob"] else None
-        newest: dict[str, list[Mapping[str, Any]]] = {}
-        for row in reversed(rows):  # rows are oldest first
-            kept = newest.setdefault(str(row["class_key"]), [])
-            if len(kept) < MAX_TRAINING_SAMPLES_PER_CLASS:
-                kept.append(row)
         samples = [Sample(str(row["class_key"]), _decode(row["embedding_blob"]), float(row["captured_epoch"]))
-                   for kept in newest.values() for row in reversed(kept)]
+                   for row in rows]
         classes = probe_classes(spec, samples)
         probe = None
         if classes:
             background = None
             if spec.background == "auto" and text is not None and text.usable:
-                background = self._background(spec, generation, text, {str(row["observation_id"]) for row in rows})
+                background = self._background(spec, generation, text, tagged)
             probe = train_probe(classes, samples, background)
         # A probe trained once per set of tags: the background pool keeps
         # moving, and a retrain per pass would rescore the archive each time.

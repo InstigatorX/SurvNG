@@ -1029,12 +1029,28 @@ class EventStoreObjectClassMixin:
         return None if low is None or high is None else (int(low), int(high))
 
     def object_class_named_counts(self, classifier_id: int) -> dict[str, int]:
-        """Objects with a crop the classifier names, per class (tags not applied)."""
+        """Count each automatically named object once, before manual tags."""
         with self._connect() as conn:
+            # Start with the indexed nonempty scores. The first and last
+            # names agree iff the preferred source group has a single class.
             rows = conn.execute(
-                "select r.class_key, count(distinct o.object_id) from object_crop_classes r "
-                "join scene_observations o on o.id=r.observation_id "
-                "where r.classifier_id=? and r.class_key!='' group by r.class_key", (int(classifier_id),)).fetchall()
+                f"""
+                with names as (
+                    select o.object_id,
+                           coalesce(min(r.class_key) filter (where {_main_stream_sql('o')}), min(r.class_key)) first_name,
+                           coalesce(max(r.class_key) filter (where {_main_stream_sql('o')}), max(r.class_key)) last_name
+                    from object_crop_classes r join scene_observations o on o.id=r.observation_id
+                    where r.classifier_id=:classifier and r.class_key>'' and {_display_sql('o')}
+                    group by o.object_id
+                )
+                select n.first_name, count(*) from names n
+                join scene_objects s on s.id=n.object_id
+                join object_classifier_classes c on c.classifier_id=:classifier and c.key=n.first_name
+                where n.first_name=n.last_name and c.archived=0
+                  and {_effective_label_sql('s')} in (select lower(value) from json_each(
+                      (select labels_json from object_classifiers where id=:classifier)))
+                group by n.first_name
+                """, {"classifier": int(classifier_id)}).fetchall()
         return {str(key): int(count) for key, count in rows}
 
     def object_classifier_meta(self, key: str) -> str | None:
