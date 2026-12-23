@@ -23,7 +23,13 @@ several vehicles even when its cover shows just one.
 - A row of classes along the top shows, for each class, an example picture, how many visits you have tagged and how many objects it has named. A tick means the class has enough tags to learn from. The search icon on a class finds more examples of it.
 - The status line says whether SurvNG is waiting to train, updating past visits, or **Up to date**. **Train now** starts training straight away instead of waiting.
 
-A visit is one incident's worth of the same vehicle. Each class learns once it has tags from at least 2 visits, at least 20 minutes apart.
+A visit groups matching objects in one incident. Each class learns once it has tags from at least 2 visits, at least 20 minutes apart.
+
+**Main** and **Live** below a picture identify the source. The numbers are
+the width and height of the object crop in pixels. An amber size means the
+short side is below the classifier's minimum for automatic naming. You can
+still tag it. Review and training prefer usable main-stream crops when
+available, with larger pictures first within each source.
 
 ## Tag examples
 
@@ -33,6 +39,11 @@ A visit is one incident's worth of the same vehicle. Each class learns once it h
 4. **Tagged** lists what you have tagged for each class. Remove a wrong tag there.
 
 Select a card's picture to preview the incident.
+
+Search shows one matching object per incident. If the first object is
+already answered or has only tiny pictures, another matching object can
+appear. These **Alternate match** cards start unticked. A refreshed visit clears
+its tick if the pictured objects change.
 
 You can also tag a single vehicle from its incident page: select the sighting, choose **Correct this object**, and pick the class.
 

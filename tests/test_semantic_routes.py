@@ -116,6 +116,46 @@ class SemanticVisualFrameRouteTests(TestCase):
         with self.assertRaises(ValidationError):
             SemanticSearchRequest(query="car", priority="urgent")
 
+    def test_classifier_search_uses_an_eligible_hit_before_collapsing_the_incident(self):
+        # Several vehicles share an incident. Each result must keep the image,
+        # event and score of the actual hit that could be tagged.
+        def hit(event, observation, box, score):
+            return SimpleNamespace(**{**vars(self.search_image.return_value[0]), "event_id": event,
+                "object_label": "car", "observation_id": observation, "bbox": box, "score": score})
+
+        self.search_text.return_value = [
+            hit(9, "", [0, 0, 600, 400], .99),
+            hit(9, "hidden", [0, 0, 400, 300], .95),
+            hit(9, "live", [0, 0, 81, 32], .93),
+            hit(10, "only-small", [0, 0, 80, 40], .91),
+            hit(11, "main", [10, 20, 258, 115], .89),
+            hit(11, "another", [0, 0, 460, 205], .85),
+        ]
+        self.scene_incident_metadata.return_value.update({
+            10: {"incident_id": "other-visit"}, 11: {"incident_id": "incident-yard-9"},
+        })
+        self.manager.events.get_many.return_value.extend([{"id": 10}, {"id": 11}])
+        picked = self.manager.events.classifier_search_observations = Mock(return_value={"main": True, "only-small": False})
+
+        plain = self.text_handler(SemanticSearchRequest(query="truck"))
+        self.assertIsNone(plain["results"][0]["evidence"]["observation_id"])
+        self.assertNotIn("alternate_match", plain["results"][0]["evidence"])
+        self.manager.events.classifier_search_observations.assert_not_called()
+        result = self.text_handler(SemanticSearchRequest(query="truck", classifier_key="delivery_vehicle"))
+        self.assertEqual([r["evidence"]["observation_id"] for r in result["results"]], ["only-small", "main"])
+        main = result["results"][1]
+        self.assertTrue(main["evidence"]["alternate_match"])
+        self.assertFalse(result["results"][0]["evidence"]["alternate_match"])
+        self.assertEqual((main["event"]["id"], main["score"]), (11, .89))
+        self.assertEqual(main["snapshot_url"], "/survng/api/object-classifiers/crops/main")
+        self.assertTrue(self.search_text.call_args.kwargs["classifier_crops"])
+        picked.assert_called_once_with("delivery_vehicle", ["hidden", "live", "only-small", "main", "another"],
+                                       generation=None)
+        picked.return_value = None
+        with self.assertRaises(HTTPException) as error:
+            self.text_handler(SemanticSearchRequest(query="truck", classifier_key="missing"))
+        self.assertEqual(error.exception.status_code, 404)
+
     def test_crop_math_clamps_epsilon_at_image_edge(self) -> None:
         self.assertEqual(
             normalized_crop_bounds(

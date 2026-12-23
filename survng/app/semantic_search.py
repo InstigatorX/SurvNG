@@ -1640,6 +1640,7 @@ class SemanticIndex:
         source_kinds: Sequence[str] = (),
         exclude_event_ids: Sequence[int] = (),
         unique_events: bool = False,
+        classifier_crops: bool = False,
         start_at: str = "",
         end_at: str = "",
         limit: int = 100,
@@ -1677,6 +1678,11 @@ class SemanticIndex:
             identity.preprocessing_fingerprint,
         ]
         label_clause: int | None = None
+        if classifier_crops:
+            # A classifier search still starts from an independently viewable
+            # observation. Supplementary photos improve that object's crops
+            # later without using up the search budget or displacing a hit.
+            clauses.append("source_kind='object_crop' and observation_id!=''")
         if camera_ids:
             normalized_cameras = sorted({str(value) for value in camera_ids if str(value)})
             clauses.append(f"camera_id in ({','.join('?' for _ in normalized_cameras)})")

@@ -865,6 +865,114 @@ class ObjectClassStoreTest(unittest.TestCase):
         self.result(main, OTHER)
         self.assertEqual(self.store.object_class_review("delivery_vehicle", 1, 0)["visits"][0]["hint"], "ups")
 
+    def test_search_filters_unconfirmed_hidden_and_relabelled_hits_before_deduplication(self):
+        events = [self.add(n * 3600) for n in range(4)]
+        shown, faint, unconfirmed, changed = [self.index_crops(event)[0] for event in events]
+        with sqlite3.connect(self.store.db_path) as conn:
+            conn.execute("update scene_observations set payload_json=json_set(payload_json,'$.confidence',0.3,"
+                         "'$.confidence_threshold',0.7,'$.confidence_eligible',0) where id=?", (faint,))
+            conn.execute("update scene_incidents set state='unconfirmed' where id=?",
+                         (self.incident(events[2])["id"],))
+            conn.execute("update scene_objects set label_override='cat' where id="
+                         "(select object_id from scene_observations where id=?)", (changed,))
+            conn.execute("update object_classifiers set min_side=88 where id=?", (self.delivery,))
+        self.assertEqual(self.store.classifier_search_observations(
+            "delivery_vehicle", [shown, faint, unconfirmed, changed, "missing"]), {shown: False})
+        self.assertIsNone(self.store.classifier_search_observations("missing", [shown]))
+
+    def test_classifier_search_only_falls_through_when_top_object_has_no_usable_picture(self):
+        live = self.index_crops(self.add(objects=[car(frame_source="live_fast_path")]), side=32)[0]
+        main = self.index_crops(self.add(1, objects=[car(400, frame_source="recorded_main")]), side=80)[0]
+        search = self.store.classifier_search_observations
+        self.assertEqual(search("delivery_vehicle", [live]), {live: False})
+        self.assertEqual(search("delivery_vehicle", [live, main]), {main: True})
+        with sqlite3.connect(self.store.db_path) as conn:
+            conn.execute("update object_classifiers set min_side=88 where id=?", (self.delivery,))
+        self.assertEqual(search("delivery_vehicle", [live, main]), {live: False})
+        # The original object now has its own larger picture. It need not
+        # independently match the text, and no other vehicle gets its score.
+        own = self.index_crops(self.add(2, objects=[car(frame_source="recorded_main")]), side=100)[0]
+        with sqlite3.connect(self.store.db_path) as conn:
+            conn.execute("update object_classifiers set min_side=64 where id=?", (self.delivery,))
+        self.assertEqual(search("delivery_vehicle", [live, main], generation=SIGLIP2_GENERATION), {live: False})
+        [visit] = self.store.object_class_visits("delivery_vehicle", [live])
+        self.assertEqual([crop["observation_id"] for crop in visit["objects"][0]["crops"]], [own])
+
+    def test_classifier_search_preserves_an_unanswered_vehicle_beside_an_answered_one(self):
+        event = self.add(objects=[car(frame_source="live_fast_path")])
+        [a] = self.index_crops(event, side=32)
+        [b] = self.index_crops(self.add(1, objects=[car(400, frame_source="recorded_main")]), side=120)
+        search = self.store.classifier_search_observations
+        self.assertEqual(search("delivery_vehicle", [a, b]), {b: True})
+        incident = self.incident(event)
+        owners = {o["id"]: obj["id"] for obj in incident["scene_objects"] for o in obj["observations"]}
+        self.assertTrue(self.store.set_object_class_ignored("delivery_vehicle", owners[b], True))
+        self.assertEqual(search("delivery_vehicle", [a, b]), {a: False})
+        [visit] = self.store.object_class_visits("delivery_vehicle", [a])
+        self.assertTrue(visit["answered"])
+        self.assertTrue(self.store.set_object_class_ignored("delivery_vehicle", owners[b], False))
+        self.assertEqual(self.tag(self.incident(event), owners[b], OTHER, [b])[0], "ok")
+        self.assertEqual(search("delivery_vehicle", [b, a]), {a: True})
+        self.assertEqual(search("delivery_vehicle", [b]), {b: False})
+
+    def test_review_shows_the_same_usable_images_as_training(self):
+        events = [self.add(n, objects=[car(frame_source="live_fast_path" if n == 0 else "recorded_main")])
+                  for n in range(6)]
+        live, main, tiny, faint, stale, other = [
+            self.index_crops(event, label="dog" if n == 5 else "car", side=side)[0]
+            for n, (event, side) in enumerate(zip(events, [200, 150, 32, 300, 400, 500]))]
+        with sqlite3.connect(self.store.db_path) as conn:
+            conn.execute("update scene_observations set payload_json=json_set(payload_json,'$.confidence',0.3,"
+                         "'$.confidence_threshold',0.7,'$.confidence_eligible',0) where id=?", (faint,))
+            conn.execute("update semantic_embeddings set model_fingerprint='old' where observation_id=?", (stale,))
+        self.hinted(main, "ups", 0.8)
+        [visit] = self.store.object_class_review("delivery_vehicle", 10, 0, generation=SIGLIP2_GENERATION)["visits"]
+        [obj] = visit["objects"]
+        self.assertEqual([c["observation_id"] for c in obj["crops"]], [main, live])
+        self.assertEqual([(c["frame_source"], c["width"], c["height"]) for c in obj["crops"]],
+                         [("recorded_main", 150, 150), ("live_fast_path", 200, 200)])
+        [searched] = self.store.object_class_visits("delivery_vehicle", [live], generation=SIGLIP2_GENERATION)
+        self.assertEqual(searched["objects"][0]["crops"], obj["crops"])
+        eligible = [c for c in self.store.object_crops_for_tagging(obj["object_id"], ["car"], SIGLIP2_GENERATION)
+                    if c["min_side"] >= 64]
+        self.assertEqual([c["observation_id"] for c in eligible], [main, live])
+
+    def test_review_counts_and_ranks_only_hints_with_current_crops(self):
+        live = self.index_crops(self.add(objects=[car(frame_source="live_fast_path")]))[0]
+        stale = self.index_crops(self.add(1, objects=[car(frame_source="recorded_main")]))[0]
+        missing = self.index_crops(self.add(3600))[0]
+        self.hinted(live, "ups", 0.7)
+        self.hinted(stale, "fedex", 0.9)
+        self.hinted(missing, "fedex", 0.99)
+        with sqlite3.connect(self.store.db_path) as conn:
+            conn.execute("update object_crop_classes set model_fingerprint='old' where observation_id=?", (stale,))
+            conn.execute("delete from semantic_embeddings where observation_id=?", (missing,))
+        review = self.store.object_class_review("delivery_vehicle", 1, 0, generation=SIGLIP2_GENERATION)
+        self.assertEqual(review["total"], 1)
+        self.assertFalse(review["has_more"])
+        self.assertEqual(review["visits"][0]["hint"], "ups")
+
+    def test_class_selector_prefers_a_retained_main_picture_to_more_jpeg_bytes(self):
+        event = self.add(objects=[car(frame_source="live_discovery")])
+        refined = self.add(1, objects=[car(frame_source="recorded_main")])
+        live, main = self.observations(event)[0], self.observations(refined)[0]
+        incident = self.incident(event)
+        [obj] = incident["scene_objects"]
+        samples = [{"observation_id": oid, "camera_id": "drive", "captured_epoch": BASE,
+                    "embedding_blob": b"vec", "crop_jpeg": content}
+                   for oid, content in [(main, b"main"), (live, b"large live jpeg")]]
+        self.assertEqual(self.store.tag_scene_object_class(incident["id"], None, obj["id"], "delivery_vehicle",
+                                                         "ups", samples, SIGLIP2_GENERATION)[0], "ok")
+        self.assertEqual(self.store.object_class_examples()[self.delivery]["ups"], main)
+        with sqlite3.connect(self.store.db_path) as conn:
+            conn.execute("update object_classifier_samples set crop_jpeg=null where observation_id=?", (main,))
+        self.assertEqual(self.store.object_class_examples()[self.delivery]["ups"], live)
+        [tagged] = self.store.object_class_tagged("delivery_vehicle", "ups", 10, 0)["visits"]
+        [saved] = tagged["objects"][0]["crops"]
+        self.assertEqual(saved["observation_id"], live)
+        self.assertEqual(self.store.object_crop_image_source(live)["crop_jpeg"], b"large live jpeg")
+        self.assertEqual(self.store.object_class_visits("delivery_vehicle", [live]), [])
+
     def test_tiny_or_hidden_main_crop_does_not_displace_live_review_evidence(self):
         event = self.add(objects=[car(frame_source="live_fast_path")])
         refined = self.add(1, objects=[car(frame_source="recorded_main")])

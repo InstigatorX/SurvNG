@@ -63,8 +63,22 @@ const hasAnswer = (item) => (item.tag !== null && item.tag !== undefined) || Boo
  * answer (``answered``: perhaps the same vehicle) is left for a deliberate tick.
  */
 export function defaultSelection(visits) {
-  return new Set((visits || []).filter((visit) => !visit.answered && !(visit.objects || []).some(hasAnswer))
+  return new Set((visits || []).filter((visit) => !visit.alternate_match && !visit.answered && !(visit.objects || []).some(hasAnswer))
     .map((visit) => visit.incident_id));
+}
+
+/** A refreshed search may now show a different matching object from the same
+ * incident. A tick belongs only to the objects the operator actually saw. */
+export function retainedSelection(previous, visits, selected) {
+  const shown = new Map(previous.map((visit) => [visit.incident_id, visit]));
+  return new Set(visits.filter((visit) => {
+    const before = shown.get(visit.incident_id);
+    if (!selected.has(visit.incident_id) || !before) return false;
+    if ((visit.alternate_match && !before.alternate_match) || (visit.answered && !before.answered)) return false;
+    const earlier = new Set(visitObjectIds(before));
+    const current = visitObjectIds(visit);
+    return current.length === earlier.size && current.every((id) => earlier.has(id));
+  }).map((visit) => visit.incident_id));
 }
 
 /** Up to ``count`` pictures of a visit, across its objects, largest first per object. */
@@ -118,6 +132,9 @@ export function tickedText(visits, target = null) {
   const total = (visits || []).length;
   if (!total) return "";
   const ticked = defaultSelection(visits).size;
+  if (visits.some((visit) => visit.alternate_match)) {
+    return " · Alternate matches start unticked. Check the pictured object before tagging.";
+  }
   const untick = `untick any that ${target ? `are not ${target.label}` : "are wrong"}`;
   if (ticked === total) return ` · ticked: ${untick}`;
   if (!ticked) return " · none ticked: each has another object already answered";
