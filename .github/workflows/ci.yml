@@ -131,6 +131,7 @@ jobs:
             tests/test_export_storage_recovery.py \
             tests/test_main_database_metrics.py \
             tests/test_main_database.py \
+            tests/test_main_database_checkpoint.py \
             tests/test_schema_migrations.py \
             tests/test_schema_physical.py \
             tests/test_schema_bootstrap.py \

@@ -75,6 +75,7 @@ from .motion_pipeline import (
 from .motion_pipeline.recorded_decode_budget import RecordedDecodeBudget
 from .database_health import DatabaseHealth
 from .database_retention import DatabaseRetention
+from .main_database import MainDatabaseCheckpointer
 from .face_capture.service import FaceCaptureService
 from .object_classes.service import ObjectClassificationService
 from .evidence_projection import EvidenceProjection
@@ -294,6 +295,7 @@ class AppManager:
             database_write_lock=self.database_write_lock,
             zone_alert_rules=self._zone_alert_rules,
         )
+        self.database_checkpointer = MainDatabaseCheckpointer(self.events.db_path)
         self.ema_route_candidates = EmaRouteCandidateCache(
             self.database_dir / "ema-route-cache.sqlite3",
         )
@@ -840,6 +842,8 @@ class AppManager:
             self._startup_read_deadline = startup_started + STARTUP_RETENTION_WAIT_SECONDS
             phase_started = startup_started
             try:
+                if getattr(self, "database_checkpointer", None) is not None:
+                    self.database_checkpointer.start()
                 self.ema_route_candidates.start()
                 # Rewrite the restored or explicitly transferred snapshot so
                 # removed cameras are pruned before startup admission.
@@ -1221,6 +1225,9 @@ class AppManager:
         attempt("recording lifecycle", self.recording.close)
         attempt("incident notifications", self.incidents.close)
         attempt("state event broker", self.state_events.close)
+        if getattr(self, "database_checkpointer", None) is not None:
+            # Last, after every worker that still commits.
+            attempt("database checkpoint", self.database_checkpointer.stop)
         LOGGER.info("SurvNG shutdown complete in %.2fs", time.monotonic() - started)
         if errors:
             labels = ", ".join(label for label, _exc in errors)

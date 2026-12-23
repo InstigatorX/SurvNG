@@ -967,6 +967,8 @@ class ManagerLifecycleTest(unittest.TestCase):
             manager.start_all()
             self.assertTrue(manager._started)
             self.assertTrue(manager.runtime_monitor.running)
+            checkpoint = manager.database_checkpointer._thread
+            self.assertTrue(checkpoint.is_alive())
             server = manager._mqtt_server_status()
             self.assertEqual(server["state"]["health"], "ok")
             self.assertEqual(server["metrics"]["cameras_total"], 0)
@@ -976,6 +978,7 @@ class ManagerLifecycleTest(unittest.TestCase):
 
         self.assertTrue(manager._closed)
         self.assertFalse(manager.runtime_monitor.running)
+        self.assertFalse(checkpoint.is_alive())
         self.assertIsNone(manager.recorder._index_thread)
         self.assertIsNone(manager.recorder._watchdog_thread)
 
