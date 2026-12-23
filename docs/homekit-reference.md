@@ -17,7 +17,8 @@ Server settings are under **Admin → HomeKit**; per-camera settings are in the 
 | **Encoder** | `cameras[].homekit.encoder` | `local` | `local` (this server) or an enrolled encoder node ID |
 | **Video source** | `cameras[].homekit.source` | `live` | `live` or `main` camera stream |
 | **Include camera audio** | `cameras[].homekit.audio` | `false` | Include the source's audio |
-| **Trigger HomeKit motion from object detection** | `cameras[].homekit.object_motion` | `false` | Recognized objects open a ten-second HomeKit motion window; needs the camera's detection on |
+| **Trigger HomeKit motion from object detection** | `cameras[].homekit.object_motion` | `false` | Qualifying object detections open or extend a ten-second HomeKit motion window. Requires detection on the camera. |
+| **Minimum motion priority** | `cameras[].homekit.motion_min_priority` | `normal` (Medium) | `low` allows all incident priorities, `normal` allows Medium and High, and `high` allows only High. |
 | **HomeKit port** (Connection details) | `cameras[].homekit.port` | `0` | HAP port; `0` picks a stable port from the camera ID in 52000–61999. An explicit port must be 1024 or higher and unique per camera |
 
 ## Network

@@ -15,6 +15,7 @@ import select
 import signal
 import shutil
 import socket
+import sqlite3
 import stat
 import subprocess
 import threading
@@ -23,6 +24,7 @@ from datetime import datetime, timezone
 from typing import Callable
 
 from . import homekit_build
+from .event_store.incident_priority import LEVELS as PRIORITY_LEVELS
 from .homekit_nodes import EncoderUploadClaim, NodeRegistry, assignment_revision
 
 from .media_sessions import (
@@ -360,14 +362,18 @@ class CameraWorker:
 
 class HomeKitService:
     def __init__(self, config, media: MediaSessionManager, generation: str, camera_active: Callable[[str], bool],
-                 detection_active: Callable[[str], bool] | None = None) -> None:
+                 detection_active: Callable[[str], bool] | None = None, *,
+                 incident_priority: Callable[[int], str] | None = None) -> None:
         self.config, self.media, self.generation, self.camera_active = config, media, generation, camera_active
         self.directory = Path(config.database_dir or config.storage_dir).resolve() / "homekit"
         self.lock = threading.RLock()
         self.workers: dict[str, CameraWorker] = {}
         self._draining: set[str] = set()
         self._closing = False
-        self.motion: dict[str, float] = {}
+        # Keep independent deadlines so raising the minimum preserves qualifying motion.
+        self.motion: dict[str, dict[str, float]] = {}
+        self.incident_priority = incident_priority
+        self._next_priority_warning = 0.0
         self.started = False
         self.operations = threading.RLock()
         self.detection_active = detection_active or camera_active
@@ -443,20 +449,20 @@ class HomeKitService:
 
     def _reconfigure(self, config, *, rollback: bool) -> None:
         def signature(app, camera):
-            settings = camera.homekit.model_dump(exclude={"object_motion"})
+            settings = camera.homekit.model_dump(exclude={"object_motion", "motion_min_priority"})
             return (app.homekit.bind, app.homekit.node_path, app.ffmpeg_path, app.capture_rtsp_transport,
                     camera.name, camera.source_url(camera.homekit.source), settings)
         with self.lock:
             if self._closing:
                 raise RuntimeError("HomeKit shutdown incomplete")
+            incoming = {camera.id: camera for camera in config.cameras}
             if not self.started:
                 if self.workers:
                     raise RuntimeError("HomeKit startup incomplete")
-                self.config = config
+                self._publish_config(config, incoming)
                 return
             self.nodes.reopen()
             previous = self.config
-            incoming = {camera.id: camera for camera in config.cameras}
             retiring = [(key, worker) for key, worker in self.workers.items()
                 if key in self._draining or not config.homekit.enabled or key not in incoming
                 or signature(worker.config, worker.camera) != signature(config, incoming[key])]
@@ -478,10 +484,19 @@ class HomeKitService:
             if not rollback:
                 self._publish_config(target, incoming)
 
+    @staticmethod
+    def _motion_levels(camera) -> tuple[str, ...]:
+        if not camera or not camera.homekit.enabled or not camera.homekit.object_motion:
+            return ()
+        return PRIORITY_LEVELS[PRIORITY_LEVELS.index(camera.homekit.motion_min_priority):]
+
     def _publish_config(self, config, cameras: dict) -> None:
         self.config = config
-        self.motion = {key: value for key, value in self.motion.items()
-            if key in cameras and cameras[key].homekit.enabled and cameras[key].homekit.object_motion}
+        for key, deadlines in list(self.motion.items()):
+            allowed = self._motion_levels(cameras.get(key)) if config.homekit.enabled else ()
+            self.motion[key] = {level: end for level, end in deadlines.items() if level in allowed}
+            if not self.motion[key]:
+                del self.motion[key]
 
     def close(self) -> None:
         with self.operations:
@@ -528,10 +543,29 @@ class HomeKitService:
         camera_id = str(payload.get("camera_id") or "")
         if not self.camera_active(camera_id) or not self.detection_active(camera_id):
             return
+        config = self.config
+        camera = next((camera for camera in config.cameras if camera.id == camera_id), None)
+        allowed = self._motion_levels(camera)
+        if not allowed:
+            return
+        # Read the committed incident outside the service lock. A later look can
+        # promote the same incident, so resolve its priority on every detection.
+        priority = payload.get("priority", "normal")
+        if self.incident_priority and payload.get("event_id"):
+            try:
+                priority = self.incident_priority(int(payload["event_id"]))
+            except (sqlite3.Error, TypeError, ValueError, OverflowError):
+                now = time.monotonic()
+                if now >= self._next_priority_warning:
+                    self._next_priority_warning = now + 30
+                    LOGGER.warning("HomeKit motion skipped for %s: incident priority unavailable", camera_id, exc_info=True)
+                return
         with self.lock:
-            camera = next((camera for camera in self.config.cameras if camera.id == camera_id), None)
-            if camera and camera.homekit.enabled and camera.homekit.object_motion and self.config.homekit.enabled:
-                self.motion[camera_id] = time.monotonic() + 10
+            if self.config is not config:
+                camera = next((camera for camera in self.config.cameras if camera.id == camera_id), None)
+                allowed = self._motion_levels(camera)
+            if self.config.homekit.enabled and priority in allowed:
+                self.motion.setdefault(camera_id, {})[priority] = time.monotonic() + 10
 
     def clear_motion(self, camera_id: str) -> None:
         with self.lock:
@@ -542,7 +576,7 @@ class HomeKitService:
             self.clear_motion(camera_id)
             return False
         with self.lock:
-            return self.motion.get(camera_id, 0) > time.monotonic()
+            return max(self.motion.get(camera_id, {}).values(), default=0) > time.monotonic()
 
     def remove_encoder(self, node_id: str) -> None:
         with self.operations, self.lock:

@@ -44,5 +44,6 @@
   font-weight: 650;
 }
 .incident-priority-badge.priority-high { background: #893829; }
+.incident-priority-badge.priority-normal { background: #946c2d; }
 .incident-priority-badge.priority-low { background: #304658; }
 .incident-priority-badge:focus-visible { outline: 2px solid currentColor; }

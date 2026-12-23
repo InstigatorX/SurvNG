@@ -891,7 +891,9 @@ def test_priority_follows_supporting_subject_and_peak_across_cameras(tmp_path):
               [("person", box(55, 70)), ("car", box(110, 90))]]
     def observed(camera, at, frames, zones):
         event, _ = commit(store, camera, at, frames, zones, confidence=0.85)
-        return store.scene_incident(event_id=event["id"])
+        incident = store.scene_incident(event_id=event["id"])
+        assert store.incident_priority_for_event(event["id"]) == incident["priority"]
+        return incident
 
     passing = observed("back-left", 1000, cars, road)
     driveway_car = observed("gate", 1001, cars, driveway)
@@ -911,6 +913,7 @@ def test_priority_follows_supporting_subject_and_peak_across_cameras(tmp_path):
         "operation": "merge", "incident_ids": [driveway_car["id"]],
         "expected_revisions": {driveway_car["id"]: driveway_car["revision"]}})
     assert merged["priority"] == "high"
+    assert store.incident_priority_for_event(passing["representative_event_id"]) == "high"
     again = EventStore(tmp_path)
     notification = next(item for item in again.list_scene_incident_notifications() if item["id"] == merged["id"])
     assert notification["priority"] == "high" and "Driveway" in notification["priority_reason"]
@@ -918,6 +921,7 @@ def test_priority_follows_supporting_subject_and_peak_across_cameras(tmp_path):
     split = again.correct_scene_incident(merged["id"], merged["revision"], {
         "operation": "split", "episode_ids": [p["id"] for p in merged["episodes"] if p["camera_id"] == "gate"]})
     assert split["priority"] == "low"
+    assert again.incident_priority_for_event(passing["representative_event_id"]) == "low"
     assert len(again.list_scene_incident_cards(priority="high")) == 1
 
 
@@ -968,6 +972,8 @@ def test_generic_presence_cannot_raise_a_parked_car_or_lock_in_priority(tmp_path
     opened = store.scene_incident(event_id=event["id"])
     assert opened["establishment"]["reason"] == "verified_camera_notice"
     assert opened["priority"] == "normal" and not opened["priority_candidates"]
+    assert opened["priority_reason"].startswith("Medium ")
+    assert store.incident_priority_for_event(event["id"]) == "normal"
     moving = [[("car", box(10, 70))], [("car", box(55, 70))]]
     moved, _ = commit(store, "gate", 1010, moving, places)
     later = store.scene_incident(event_id=moved["id"])

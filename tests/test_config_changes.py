@@ -42,6 +42,7 @@ def test_changes_are_labelled_by_camera_name_and_redacted() -> None:
     after = before.model_copy(deep=True)
     after.cameras[0].stream_url = "rtsp://admin:new-secret@10.0.0.4/main?token=abc"
     after.cameras[0].record_sub = not before.cameras[0].record_sub
+    after.cameras[0].homekit.motion_min_priority = "high"
     after.cameras[0].zones = [DetectionZone(name="Street", points=[{"x": 0, "y": 0}, {"x": 1, "y": 0}, {"x": 1, "y": 1}])]
     after.mqtt.password = "new-secret"
     after.mqtt.host = "broker.lan"
@@ -51,6 +52,7 @@ def test_changes_are_labelled_by_camera_name_and_redacted() -> None:
     labels = _labels(changes)
 
     assert ("Driveway › Record sub", "Off", "On") in labels
+    assert ("Driveway › HomeKit › Motion min priority", "Medium", "High") in labels
     assert ("Driveway › Zones › Street", "not set", "added") in labels
     assert ("MQTT › Host", "broker.local", "broker.lan") in labels
     # A password change is recorded without either value.

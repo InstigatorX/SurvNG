@@ -136,6 +136,9 @@ def test_homekit_defaults_validation_and_stable_ports(tmp_path):
     assert not AppConfig().homekit.enabled
     assert not CameraHomeKitConfig().enabled
     assert not CameraHomeKitConfig().object_motion
+    assert CameraHomeKitConfig().motion_min_priority == "normal"
+    with pytest.raises(ValidationError):
+        CameraHomeKitConfig(motion_min_priority="urgent")
     with pytest.raises(ValidationError):
         AppConfig(homekit={"enabled": True})
     with pytest.raises(ValidationError):
@@ -194,6 +197,46 @@ def test_motion_is_opt_in_recent_object_evidence_and_expires(tmp_path):
     assert "private-password" not in json.dumps(service.status())
 
 
+@pytest.mark.parametrize(("minimum", "accepted"), [
+    ("low", {"low", "normal", "high"}),
+    ("normal", {"normal", "high"}),
+    ("high", {"high"}),
+])
+def test_motion_uses_current_incident_priority(tmp_path, minimum, accepted):
+    config = configuration(tmp_path)
+    config.cameras[0].homekit.motion_min_priority = minimum
+    lookup = Mock()
+    service = HomeKitService(config, MediaSessionManager(), "generation", lambda _: True, incident_priority=lookup)
+    payload = {"camera_id": "porch", "event_id": 42, "timestamp": datetime.now(timezone.utc).isoformat(),
+               "incident_objects": [{"label": "person"}]}
+    service.observe_objects({**payload, "camera_id": "yard"})
+    service.observe_objects({**payload, "historical": True})
+    lookup.assert_not_called()
+    for priority in ("low", "normal", "high"):
+        lookup.return_value = priority
+        service.observe_objects(payload)
+        lookup.assert_called_with(42)
+        assert service.motion_active("porch") == (priority in accepted)
+        service.clear_motion("porch")
+
+
+def test_raising_minimum_preserves_only_the_high_motion_deadline(tmp_path):
+    config = configuration(tmp_path)
+    service = HomeKitService(config, MediaSessionManager(), "generation", lambda _: True)
+    payload = {"camera_id": "porch", "timestamp": datetime.now(timezone.utc).isoformat(),
+               "objects": [{"label": "person"}]}
+    high_only = config.model_copy(deep=True)
+    high_only.cameras[0].homekit.motion_min_priority = "high"
+    with patch("survng.app.homekit.time.monotonic", return_value=100) as clock:
+        service.observe_objects({**payload, "priority": "high"})
+        clock.return_value = 105
+        service.observe_objects(payload)
+        service.reconfigure(high_only)
+        assert service.motion_active("porch")
+        clock.return_value = 111
+        assert not service.motion_active("porch")
+
+
 def test_media_admission_releases_only_on_child_release(tmp_path):
     config = configuration(tmp_path)
     manager = MediaSessionManager()
@@ -246,6 +289,16 @@ def test_per_camera_reconfiguration_preserves_other_workers_and_pairing(tmp_path
         next_config = next_config.model_copy(deep=True)
         next_config.cameras[1].homekit.object_motion = True
         service.reconfigure(next_config)
+        payload = {"camera_id": "yard", "timestamp": datetime.now(timezone.utc).isoformat(),
+                   "objects": [{"label": "person"}]}
+        service.observe_objects(payload)
+        assert service.motion_active("yard")
+        next_config = next_config.model_copy(deep=True)
+        next_config.cameras[1].homekit.motion_min_priority = "high"
+        service.reconfigure(next_config)
+        assert not service.motion_active("yard")
+        service.observe_objects(payload)
+        assert not service.motion_active("yard")
         assert service.workers["yard"] is other
         other.close.assert_not_called()
         service.close()

@@ -211,6 +211,11 @@ try {
 
   await page.getByRole("checkbox", { name: "Trigger HomeKit motion from object detection" }).check();
   assert.equal(JSON.parse(await page.getByTestId("config").textContent()).cameras[0].homekit.object_motion, true);
+  const minimum = page.getByRole("combobox", { name: "Minimum motion priority" });
+  assert.equal(await minimum.inputValue(), "normal");
+  assert.deepEqual(await minimum.locator("option").allTextContents(), ["Low or higher", "Medium or higher", "High only"]);
+  await minimum.selectOption("high");
+  assert.equal(JSON.parse(await page.getByTestId("config").textContent()).cameras[0].homekit.motion_min_priority, "high");
   await page.getByRole("button", { name: "Pair with Apple Home" }).click();
   await page.getByRole("img", { name: "HomeKit pairing QR for Porch" }).waitFor();
   await page.getByText("123-45-679", { exact: true }).waitFor();
@@ -223,6 +228,7 @@ try {
     page.getByRole("button", { name: "Pair with Apple Home" }).click(),
   ]);
   await page.getByRole("checkbox", { name: "Trigger HomeKit motion from object detection" }).uncheck();
+  assert.equal(await minimum.count(), 0);
   await page.waitForTimeout(600);
   assert.equal(await page.getByText("123-45-679", { exact: true }).count(), 0, "a delayed response must not restore hidden pairing material");
   delayPairing = false;

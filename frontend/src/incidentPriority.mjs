@@ -1,4 +1,4 @@
-export const priorityNames = { low: "Low", normal: "Normal", high: "High" };
+export const priorityNames = { low: "Low", normal: "Medium", high: "High" };
 
 export function sightingRuleSeed(incident, object, cameraId) {
   const candidates = (incident.priority_candidates || []).filter((candidate) =>

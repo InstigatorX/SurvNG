@@ -165,8 +165,8 @@ export function metricProblem(metric, value, previous, high = 0) {
 }
 
 // Objects a priority rule could tell apart: at least RULE_MIN incidents in one
-// camera zone, nearly all Normal, and no rule for that object there. A rule that
-// says Normal is a decision too, so it ends the suggestion. Only an incident with
+// camera zone, nearly all Medium, and no rule for that object there. A rule that
+// says Medium is a decision too, so it ends the suggestion. Only an incident with
 // one camera and one object says for certain which object was in which zone.
 const RULE_MIN = 5;
 const RULE_NORMAL_SHARE = 0.9;

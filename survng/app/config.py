@@ -773,6 +773,7 @@ class CameraHomeKitConfig(BaseModel):
     source: Literal["main", "live"] = "live"
     audio: bool = False
     object_motion: bool = False
+    motion_min_priority: Literal["low", "normal", "high"] = "normal"
     port: int = Field(default=0, ge=0, le=65535)
     encoder: str = "local"
 

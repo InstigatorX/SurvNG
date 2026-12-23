@@ -5,7 +5,7 @@ import json
 from datetime import datetime, timezone
 
 LEVELS = ("low", "normal", "high")
-DEFAULT_REASON = "Normal is the default for activity without a matching priority rule."
+DEFAULT_REASON = "Medium is the default for activity without a matching priority rule."
 PREVIEW_WINDOW = 100
 PREVIEW_LIMIT = 10
 
@@ -16,7 +16,10 @@ def priority_fields(rows):
                  key=lambda row: row["priority_rank"], default=None)
     if winner is None:
         return {"priority": "normal", "priority_reason": DEFAULT_REASON}
-    return {"priority": LEVELS[winner["priority_rank"]], "priority_reason": winner["priority_reason"]}
+    reason = winner["priority_reason"]
+    if reason == "Normal is the default for activity without a matching priority rule.":
+        reason = DEFAULT_REASON
+    return {"priority": LEVELS[winner["priority_rank"]], "priority_reason": reason}
 
 
 def qualifying_zones(evidence):
@@ -123,7 +126,7 @@ def record_priority(conn, episode_id, decision):
     """Freeze each newly confirmed source sighting and update the peak in its admission transaction."""
     zones_by_id = _new_priority_sightings(conn, episode_id, decision)
     if not zones_by_id:
-        # Normal is the display fallback until a subject can actually be placed.
+        # Medium is the display fallback until a subject can actually be placed.
         # A generic opener must not prevent later Road activity from earning Low.
         return False
     camera = decision["camera_id"]
@@ -172,6 +175,18 @@ def _preview_match(conn, incident_id, rule, cameras, targets):
 
 
 class IncidentPriorityEvidenceMixin:
+    def incident_priority_for_event(self, event_id: int) -> str:
+        """Read the incident peak for a live detection without loading its evidence."""
+        with self._connect() as conn:
+            rank = conn.execute(
+                "select max(q.priority_rank) from scene_event_membership m "
+                "join scene_episodes source on source.id=m.episode_id "
+                "join scene_episodes p on p.incident_id=source.incident_id "
+                "join scene_episode_priorities q on q.episode_id=p.id where m.event_id=?",
+                (event_id,),
+            ).fetchone()[0]
+        return LEVELS[rank] if rank is not None else "normal"
+
     def preview_incident_priority(self, rule):
         """Sample recent established incidents without writing rules, revisions, or notifications."""
         targets = {(target["camera_id"], target["zone"]) for target in rule["targets"]}

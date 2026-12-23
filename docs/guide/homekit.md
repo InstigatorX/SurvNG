@@ -35,7 +35,13 @@ Repeat for each camera. Each camera is paired separately. Keep the setup code pr
 
 ## Motion alerts from SurvNG
 
-To let Apple Home record and notify when SurvNG recognizes something, check **Trigger HomeKit motion from object detection** for the camera. Each recognized object starts a ten-second motion event in Apple Home.
+Check **Trigger HomeKit motion from object detection** for the camera. Choose **Minimum motion priority** to control which [incident priorities](incidents.md#incident-priority) can trigger Apple Home.
+
+- **Low or higher** includes all three priorities.
+- **Medium or higher** (the default) includes Medium and High.
+- **High only** excludes Low and Medium.
+
+Each qualifying detection starts or extends a ten-second motion window. SurvNG checks the incident's current priority at each detection, so an incident that starts at Low can trigger motion later if its priority rises.
 
 - The camera's **Detection** must be on in SurvNG.
 - Turn off activity zones for this camera in the Home app. If they are on, the panel warns that they are blocking these motion events.

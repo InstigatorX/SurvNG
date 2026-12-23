@@ -23,7 +23,7 @@ export function PriorityFilter({ value, onChange, children }) {
       {levels.map((level) => {
         const pressed = value === "all" || value.split(",").includes(level);
         return <button key={level} type="button" aria-pressed={pressed} className={pressed ? "active" : ""}
-          onClick={() => onChange(togglePriority(value, level))}>{priorityNames[level]}</button>;
+          onClick={() => onChange(togglePriority(value, level))}>{level === "normal" ? "Med" : priorityNames[level]}</button>;
       })}
     </div>
   </section>;

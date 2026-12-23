@@ -79,7 +79,7 @@ function ActivityChart({ model, rangeKey, timeZone, hrefFor }) {
   const narrow = width < 520;
   const every = count <= 7 ? 1 : narrow ? Math.ceil(count / 5) : count > 14 ? Math.ceil(count / 10) : 1;
   const previousPath = (previous || []).map((value, index) => `${index ? "L" : "M"}${x(index)},${y(value)}H${x(index + 1)}`).join("");
-  const description = `${model.metric.name}: ${current.map((value, index) => `${bucketTitle(starts[index], rangeKey, timeZone)} ${value}${value ? ` (${PRIORITY_STACK.filter((level) => priority[level][index]).map((level) => `${priority[level][index]} ${level}`).join(", ")} priority)` : ""}`).join("; ")}`;
+  const description = `${model.metric.name}: ${current.map((value, index) => `${bucketTitle(starts[index], rangeKey, timeZone)} ${value}${value ? ` (${PRIORITY_STACK.filter((level) => priority[level][index]).map((level) => `${priority[level][index]} ${priorityNames[level].toLowerCase()}`).join(", ")} priority)` : ""}`).join("; ")}`;
   // A finger has no hover: the first tap shows the numbers, the second opens the list.
   const open = (index) => (event) => {
     if (!touching.current || hover === index) return;
@@ -199,7 +199,7 @@ function RuleCheck({ rows, catalog, error, nameOf, timeZone, onReload }) {
   const shown = all ? found : found.slice(0, 5);
   return (
     <section className="activity-card activity-rules">
-      <header><h3>Priority rules to consider</h3><span>Nearly always Normal, with no rule</span></header>
+      <header><h3>Priority rules to consider</h3><span>Nearly always Medium, with no rule</span></header>
       {error ? <p className="activity-empty" role="alert">{error} <button type="button" className="activity-action" onClick={onReload}>Retry</button></p>
         : !catalog ? <p className="activity-empty">Loading priority rules…</p>
           : !catalog.targets.length ? <p className="activity-empty">Rules apply to camera zones that report objects. No camera has one yet.</p>

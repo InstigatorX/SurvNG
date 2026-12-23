@@ -36,8 +36,8 @@ try {
   const tip = page.locator(".activity-tip");
   await tip.waitFor();
   // The levels add up to the bar's total, and each has a segment to match.
-  const numbers = (await tip.locator("span").allTextContents()).map((text) => /^(High|Normal|Low) ([\d,]+)$/.exec(text)).filter(Boolean);
-  assert.deepEqual(numbers.map((match) => match[1]), ["High", "Normal", "Low"]);
+  const numbers = (await tip.locator("span").allTextContents()).map((text) => /^(High|Medium|Low) ([\d,]+)$/.exec(text)).filter(Boolean);
+  assert.deepEqual(numbers.map((match) => match[1]), ["High", "Medium", "Low"]);
   const count = (text) => Number(text.replace(/,/g, ""));
   assert.equal(numbers.reduce((sum, match) => sum + count(match[2]), 0), count(await tip.locator("b").textContent()));
   assert.equal(await page.locator(".activity-chart .bar").nth(29).locator("rect").count(), numbers.filter((match) => count(match[2])).length);

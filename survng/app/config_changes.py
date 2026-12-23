@@ -73,6 +73,8 @@ def _display(value: Any, path: tuple[str, ...]) -> str:
     if isinstance(value, str):
         if not value:
             return "empty"
+        if path[-2:] == ("homekit", "motion_min_priority") and value in ("low", "normal", "high"):
+            return "Medium" if value == "normal" else value.title()
         text = mask_url_password(value) if "://" in value else value
         # The placeholder is a wire token for the editor's round-trip, not
         # something to show a person; replace it before truncation can split it.

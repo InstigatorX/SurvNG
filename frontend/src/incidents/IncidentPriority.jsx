@@ -27,7 +27,7 @@ function PriorityDialog({ title, children, onClose, busy = false }) {
 }
 
 export function PriorityExplanation({ incident, onClose }) {
-  return <PriorityDialog title={`${priorityNames[incident.priority] || "Normal"} priority`} onClose={onClose}>
+  return <PriorityDialog title={`${priorityNames[incident.priority] || priorityNames.normal} priority`} onClose={onClose}>
     <p>{incident.priority_reason || "This incident has the default priority."}</p>
   </PriorityDialog>;
 }

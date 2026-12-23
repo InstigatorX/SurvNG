@@ -172,7 +172,7 @@ for (const transition of ["2026-10-03T15:30:00Z", "2026-04-04T15:00:00Z"]) {
 }
 
 // Priority splits each bar: the levels add up to it, follow the chosen metric,
-// and a row without one (an older server) is Normal.
+// and a row without one (an older server) is Medium.
 const ranked = decodeActivity({ ...payload, rows: payload.rows.map((row, index) => (index < 5 ? [...row, [0, 2, 2, 2, 1][index]] : row)) });
 const split = activityModel({ ...ranked, timeZone: zone, range: "7d" }).chart;
 split.current.forEach((value, index) => assert.equal(split.priority.high[index] + split.priority.normal[index] + split.priority.low[index], value));
@@ -227,7 +227,7 @@ assert.deepEqual(onlyHigh.heat.counts, everyLevel.heat.high);
 assert.deepEqual(everyLevel.chart.days, week.keys);
 for (const row of [...everyLevel.cameras, ...everyLevel.labels, ...everyLevel.zones]) assert.equal(row.levels.high + row.levels.normal + row.levels.low, row.count);
 
-// Rules are suggested for busy, nearly always Normal objects in a zone without one.
+// Rules are suggested for busy, nearly always Medium objects in a zone without one.
 const seen = (count, label, zoneName, priority = "normal", cameras = ["drive"]) => Array.from({ length: count }, () => ({ cameras, labels: [label], zones: [zoneName], priority }));
 const targets = [{ camera_id: "drive", zone: "Porch", object_classes: [] }, { camera_id: "drive", zone: "Road", object_classes: ["car"] }];
 const suggested = (rows, rules = []) => ruleCandidates(rows, rules, targets).map((item) => [item.label, item.zone, item.count]);

@@ -344,7 +344,8 @@ class AppManager:
         self.activity_events = ActivityEventBus(self._publish_activity_transition)
         self.homekit = HomeKitService(config, self.media_sessions, self.media_session_generation,
             lambda camera_id: self.camera_fleet.camera_enabled(camera_id),
-            lambda camera_id: self.camera_controls.detection_enabled(camera_id))
+            lambda camera_id: self.camera_controls.detection_enabled(camera_id),
+            incident_priority=self.events.incident_priority_for_event)
         try:
             self.incidents = IncidentLifecycle(
                 self.events, self._publish_incident_notification,

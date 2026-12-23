@@ -219,7 +219,7 @@ export function HomeKitSettings({ config, updateConfig, cameraId = "" }) {
     const index = cameras.findIndex((camera) => camera.id === cameraId);
     if (index < 0) return null;
     const camera = cameras[index];
-    const options = { enabled: false, allow_software_encoding: false, source: "live", audio: false, object_motion: false, port: 0, encoder: "local", ...camera.homekit };
+    const options = { enabled: false, allow_software_encoding: false, source: "live", audio: false, object_motion: false, motion_min_priority: "normal", port: 0, encoder: "local", ...camera.homekit };
     const live = status?.cameras?.find((item) => item.id === camera.id);
     const available = settings.enabled && options.enabled && live?.state === "running";
     return <section className="sub-panel homekit-settings homekit-camera camera-homekit-panel" aria-labelledby={`camera-homekit-title-${camera.id}`}>
@@ -238,7 +238,14 @@ export function HomeKitSettings({ config, updateConfig, cameraId = "" }) {
           <label className="check-field"><input type="checkbox" checked={options.audio} onChange={(event) => updateCamera(index, "audio", event.target.checked)} />Include camera audio</label>
         </div>
         <label className="check-field"><input type="checkbox" checked={options.object_motion} onChange={(event) => updateCamera(index, "object_motion", event.target.checked)} />Trigger HomeKit motion from object detection</label>
-        <p className="settings-help">Recent objects recognized by SurvNG trigger a ten-second motion window. Turn Detection on for this camera. Recordings also require Stream &amp; Allow Recording in Apple Home. Leave Home activity zones off for these motion events.</p>
+        {options.object_motion && <label>Minimum motion priority
+          <select value={options.motion_min_priority} onChange={(event) => updateCamera(index, "motion_min_priority", event.target.value)}>
+            <option value="low">Low or higher</option>
+            <option value="normal">Medium or higher</option>
+            <option value="high">High only</option>
+          </select>
+        </label>}
+        <p className="settings-help">Each detection that meets the minimum incident priority starts or extends a ten-second motion window. Turn Detection on for this camera. Recordings also require Stream &amp; Allow Recording in Apple Home. Leave Home activity zones off for these motion events.</p>
         {live?.error ? <p className="settings-help homekit-error">{ERROR_LABELS[live.error] || "HomeKit is unavailable."}</p> : null}
         {live?.runtime?.zonesBlockMotion ? <p className="settings-help homekit-error">Home activity zones are suppressing object-triggered motion. Disable those zones in Apple Home to use this trigger.</p> : null}
         {live?.mediaCapacity === "unavailable" ? <p className="settings-help homekit-error">Media capacity is full. Close another live viewer and retry.</p> : null}

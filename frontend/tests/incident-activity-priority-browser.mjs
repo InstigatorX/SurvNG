@@ -77,9 +77,9 @@ try {
   });
   await Promise.all([feed("normal,high"), page.goto("https://survng.test/live")]);
   await page.locator(".live-activity-filters summary").click();
-  assert.deepEqual(await selected(), ["Normal", "High"]);
+  assert.deepEqual(await selected(), ["Med", "High"]);
   await Promise.all([feed(null), level("Low").click()]);
-  await Promise.all([feed("low,high"), level("Normal").click()]);
+  await Promise.all([feed("low,high"), level("Med").click()]);
   assert.deepEqual(await selected(), ["Low", "High"]);
   await page.goto(`https://survng.test/incidents/${incident.id}`);
   await page.getByRole("button", { name: "Explain high priority" }).click();
@@ -94,6 +94,7 @@ try {
   assert.equal(await dialog.getByLabel("Object", { exact: true }).inputValue(), "car");
   assert.ok(await dialog.getByLabel("Driveway · Front Driveway").isChecked());
   await dialog.getByLabel("Driveway · Lower Garage").check();
+  assert.equal(await dialog.getByLabel("Priority", { exact: true }).locator("option:checked").textContent(), "Medium");
   await dialog.getByLabel("Priority", { exact: true }).selectOption("high");
   await dialog.getByRole("button", { name: "Preview matches" }).click();
   await dialog.getByRole("link").waitFor();
@@ -110,10 +111,10 @@ try {
       return url.pathname === path && url.searchParams.get("priority") === "high";
     })));
   await priorities.waitFor();
-  assert.deepEqual(await selected(), ["Low", "Normal", "High"]);
+  assert.deepEqual(await selected(), ["Low", "Med", "High"]);
   await level("Low").click();
-  assert.deepEqual(await selected(), ["Normal", "High"]);
-  await level("Normal").click();
+  assert.deepEqual(await selected(), ["Med", "High"]);
+  await level("Med").click();
   await filtered;
   const query = page.getByLabel("Describe incidents to find");
   await query.fill("car pulling into the driveway");
@@ -125,7 +126,7 @@ try {
   assert.equal(await page.locator("#incident-results").getByRole("button", { name: "Explain high priority" }).count(), 1);
   await page.getByRole("button", { name: "Reset semantic incident search" }).click();
   await level("High").click();
-  assert.deepEqual(await selected(), ["Low", "Normal"]);
+  assert.deepEqual(await selected(), ["Low", "Med"]);
   await page.getByRole("button", { name: "Priority rules", exact: true }).click();
   await dialog.getByRole("button", { name: "Edit", exact: true }).click();
   await dialog.getByLabel("Priority", { exact: true }).selectOption("low");
@@ -136,8 +137,12 @@ try {
   await dialog.getByRole("button", { name: "Confirm removal" }).click();
   await dialog.getByText("No priority rules yet.").waitFor();
   viewer = true;
+  incident.priority = "normal";
+  incident.priority_reason = "Medium is the default for activity without a matching priority rule.";
   await page.reload();
-  await page.getByRole("button", { name: "Explain high priority" }).waitFor();
+  const badge = page.getByRole("button", { name: "Explain medium priority" });
+  assert.equal(await badge.textContent(), "Medium");
+  assert.equal(await badge.evaluate((button) => getComputedStyle(button).backgroundColor), "rgb(148, 108, 45)");
   assert.equal(await page.getByRole("button", { name: "Priority rules", exact: true }).count(), 0);
   assert.deepEqual(errors, []);
   console.log("Incident priority gallery, rules, preview and viewer permissions passed");

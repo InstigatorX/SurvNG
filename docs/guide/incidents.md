@@ -33,7 +33,7 @@ The pane on the left narrows the gallery:
 ## Incident priority
 
 Use **Priority** to select one or more levels. Incidents starts with all levels
-selected. In Live View, **Advanced filters** starts with Normal and High selected.
+selected. In Live View, **Advanced filters** starts with **Med** (Medium) and **High** selected.
 Turning off the last selected level selects the other two. Select a priority
 badge to see why an incident received that level.
 
@@ -45,7 +45,7 @@ recent examples before saving. Edit or remove saved rules using **Rules** beside
 the gallery’s **Priority** filter. Rules apply to new activity.
 
 When several sightings contribute to an incident, the highest priority wins.
-Activity without a matching rule counts as Normal. A passing car and a newly
+Activity without a matching rule counts as Medium. A passing car and a newly
 arrived car can therefore share a High incident. A parked car that was only
 in the background contributes no priority.
 
@@ -54,7 +54,7 @@ Incidents. Motion alone is not counted, and neither are cars parked in the
 background. The main chart splits each bar by priority, with High at the bottom.
 Hover over a bar for its numbers. To work with priority there:
 
-- Select **High**, **Normal** or **Low** above the chart to count only that
+- Select **High**, **Medium** or **Low** above the chart to count only that
   priority on the whole page. Select it again to count all of them.
 - Select a bar to open that day in Incidents, or one colour of it to open only
   that priority. On a touch screen, tap twice.
@@ -62,7 +62,7 @@ Hover over a bar for its numbers. To work with priority there:
 - The line under each camera, object and zone shows its share of each priority.
 - **High only** beside **Hour of day** shows when High incidents happen.
 - **Priority rules to consider** lists objects seen at least five times in a
-  camera zone that are nearly always Normal and have no rule. **Set priority**
+  camera zone that are nearly always Medium and have no rule. **Set priority**
   opens a new rule for that object and zone.
 
 ## Marking incidents as reviewed
