@@ -16,6 +16,10 @@ export const UNREVIEWED_TARGET = 20;
 export const VEHICLE_LABELS = new Set(["car", "truck", "bus", "motorcycle", "bicycle", "vehicle"]);
 const NIGHT = (hour) => hour >= 22 || hour < 6;
 const HOUR = 3600;
+// Rows carry priority as 0 low, 1 normal, 2 high. The chart stacks High on the
+// baseline, where its heights can be compared from bar to bar.
+const PRIORITY_RANKS = ["low", "normal", "high"];
+export const PRIORITY_STACK = Object.freeze(["high", "normal", "low"]);
 const DAY = 86400;
 
 export const ACTIVITY_METRICS = Object.freeze([
@@ -36,7 +40,7 @@ export function decodeActivity(payload) {
   const pick = (table, indexes) => (Array.isArray(indexes) ? indexes.map((index) => table[index]).filter(Boolean) : []);
   const incidents = (Array.isArray(payload?.rows) ? payload.rows : [])
     .filter((row) => Array.isArray(row) && typeof row[0] === "number" && Number.isFinite(row[0]))
-    .map((row) => ({ t: Number(row[0]), reviewed: Boolean(row[1]), cameras: pick(cameras, row[2]), labels: pick(labels, row[3]), zones: pick(zones, row[4]) }));
+    .map((row) => ({ t: Number(row[0]), reviewed: Boolean(row[1]), cameras: pick(cameras, row[2]), labels: pick(labels, row[3]), zones: pick(zones, row[4]), priority: PRIORITY_RANKS[row[5]] || "normal" }));
   return { now: Number(payload?.generated_at) || Date.now() / 1000, days: Number(payload?.days) || 0, truncated: Boolean(payload?.truncated), incidents };
 }
 
@@ -195,7 +199,11 @@ export function activityModel({ incidents = [], now, timeZone = "", range = "7d"
   const previousRows = previous.filter(({ row, local }) => chosen.match(row, local));
   const series = Array(buckets.keys.length).fill(0);
   const previousSeries = Array(buckets.keys.length).fill(0);
-  currentRows.forEach(({ index }) => { series[index] += 1; });
+  const priority = Object.fromEntries(PRIORITY_STACK.map((level) => [level, Array(buckets.keys.length).fill(0)]));
+  currentRows.forEach(({ row, index }) => {
+    series[index] += 1;
+    priority[row.priority || "normal"][index] += 1;
+  });
   previousRows.forEach(({ index }) => { previousSeries[index] += 1; });
   const groups = { cameras: new Map(), labels: new Map(), zones: new Map() };
   for (const [rows, field] of [[currentRows, "count"], [previousRows, "previous"]]) {
@@ -222,12 +230,25 @@ export function activityModel({ incidents = [], now, timeZone = "", range = "7d"
     comparable,
     kpis,
     total: currentRows.length,
-    chart: { starts: buckets.current, current: series, previous: comparable ? previousSeries : null },
+    chart: { starts: buckets.current, current: series, previous: comparable ? previousSeries : null, priority },
     cameras: ranked(groups.cameras),
     labels: ranked(groups.labels).map((entry) => ({ ...entry, silentHours: 0 })),
     zones: ranked(groups.zones).map((entry) => ({ ...entry, silentHours: 0 })),
     heat: { counts: heat, nightPeople },
   };
+}
+
+// Pixel heights for one stacked bar of ``height``, in the order of ``counts``.
+// They always add up to the bar. A level with incidents gets at least ``minimum``
+// pixels, taken from the tallest, so one High among hundreds can still be seen.
+export function stackHeights(counts, height, minimum = 4) {
+  const total = counts.reduce((sum, value) => sum + value, 0);
+  if (!total) return counts.map(() => 0);
+  const heights = counts.map((value) => (value / total) * height);
+  if (height < minimum * counts.filter(Boolean).length * 2) return heights;
+  const raised = heights.map((value, index) => (counts[index] ? Math.max(value, minimum) : 0));
+  raised[raised.indexOf(Math.max(...raised))] -= raised.reduce((sum, value) => sum + value, 0) - height;
+  return raised;
 }
 
 // "+12%", "was 3" or "same"; lower-is-better metrics colour the other way.

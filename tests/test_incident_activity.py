@@ -122,7 +122,7 @@ class IncidentActivityTest(unittest.TestCase):
         payload = IncidentQueryService.activity(SimpleNamespace(events=self.store), days=1, now=BASE)
         self.assertEqual(payload["labels"], ["van", "visitor"])
         self.assertEqual(payload["zones"], ["door", "edge", "face-zone"])
-        self.assertEqual(payload["rows"], [[BASE, 0, [0], [0, 1], [0, 1, 2]]])
+        self.assertEqual(payload["rows"], [[BASE, 0, [0], [0, 1], [0, 1, 2], 1]])
         with self.store._connect() as db:
             db.execute("update scene_objects set label_override='hidden' where facet_label='dog'")
         again = IncidentQueryService.activity(SimpleNamespace(events=self.store), days=1, now=BASE)
@@ -170,7 +170,7 @@ class IncidentActivityTest(unittest.TestCase):
         self.assertEqual(result, {
             "generated_at": now, "start_epoch": now - 2 * 86400, "end_epoch": now, "days": 1,
             "truncated": False, "cameras": ["yard", "drive"], "labels": ["van"], "zones": ["lane", "entry"],
-            "rows": [[now, 0, [0], [], [0]], [BASE, 0, [1], [0], [1]]],
+            "rows": [[now, 0, [0], [], [0], 1], [BASE, 0, [1], [0], [1], 1]],
         })
         self.assertEqual(IncidentQueryService.activity(manager, days=1, now=now), result)
 
@@ -250,13 +250,37 @@ class IncidentActivityTest(unittest.TestCase):
                 data = IncidentQueryService.activity(SimpleNamespace(events=self.store), days=days, now=BASE)
                 replay["check"](data, expected, days)
 
+    def test_priority_is_the_cards_priority(self):
+        ranks = {"low": [0], "normal": [], "high": [0, 2]}
+        for hour, (level, saved) in enumerate(ranks.items()):
+            event = self.add(hour * 7200, [detection("car")], camera=level)
+            with self.store._connect() as db:
+                episode, incident = db.execute(
+                    "select p.id,p.incident_id from scene_episodes p join scene_event_membership m "
+                    "on m.episode_id=p.id where m.event_id=?", (event["id"],)).fetchone()
+                for index, rank in enumerate(saved):
+                    if index:  # A second camera's episode in the same incident: the highest wins.
+                        db.execute("insert into scene_episodes(id,incident_id,camera_id,start_epoch,end_epoch,"
+                                   "last_activity_epoch,coverage_json) values('second',?,'second',?,?,?,'{}')",
+                                   (incident, BASE, BASE, BASE))
+                        episode = "second"
+                    db.execute("insert into scene_episode_priorities(episode_id,priority_rank,priority_reason) "
+                               "values(?,?,'')", (episode, rank))
+        cards = {card["id"]: card["priority"] for card in self.store.list_scene_incident_cards()}
+        window = {"start_epoch": BASE - 60, "end_epoch": BASE + 8 * 3600}
+        rows = self.store.scene_activity_digest(**window)["incidents"]
+        self.assertEqual({row["id"]: row["priority"] for row in rows}, cards)
+        self.assertEqual(sorted(cards.values()), ["high", "low", "normal"])
+        payload = IncidentQueryService.activity(SimpleNamespace(events=self.store), days=1, now=BASE + 8 * 3600)
+        self.assertEqual([row[5] for row in payload["rows"]], [2, 1, 0])
+
     def test_service_payload_indexes_names(self):
         self.add(0, [detection("person", zones=["Porch"])])
         payload = IncidentQueryService.activity(SimpleNamespace(events=self.store), days=7, now=BASE + 60)
         self.assertEqual(payload["days"], 7)
         self.assertEqual((payload["cameras"], payload["labels"], payload["zones"]), (["drive"], ["person"], ["Porch"]))
         [row] = payload["rows"]
-        self.assertEqual(row[1:], [0, [0], [0], [0]])
+        self.assertEqual(row[1:], [0, [0], [0], [0], 1])
         self.assertAlmostEqual(row[0], BASE, delta=1)
         self.assertEqual(IncidentQueryService.activity(SimpleNamespace(events=self.store), days=999, now=BASE)["days"], 62)
 

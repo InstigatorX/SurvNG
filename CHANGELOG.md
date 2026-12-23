@@ -38,6 +38,9 @@
   footage kept this way that is past its age or space limit.** Incidents keep
   their sightings and images. To keep more, raise the retention days
   before updating.
+- **Activity shows incident priority.** Each bar in the main chart of **Admin →
+  Health → Activity** is split into High, Normal and Low. The legend shows the
+  totals, and hovering over a bar shows its numbers.
 - **Admin → Health shows object activity again.** Activity attribution,
   context prevented and object admission always read zero, because the server
   did not send the counters.

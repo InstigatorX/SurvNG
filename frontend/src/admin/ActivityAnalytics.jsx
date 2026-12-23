@@ -4,7 +4,8 @@ import { useVisiblePolling } from "../visibilityPolling.mjs";
 import { fetch } from "../shared/api.js";
 import { useStoredState } from "../shared/hooks.js";
 import { useRuntimeState } from "../shared/runtimeState.jsx";
-import { ACTIVITY_RANGES, UNREVIEWED_TARGET, activityCovers, activityDelta, activityModel, decodeActivity, zonedFormat } from "../activityAnalytics.mjs";
+import { ACTIVITY_RANGES, UNREVIEWED_TARGET, activityCovers, activityDelta, activityModel, decodeActivity, PRIORITY_STACK, stackHeights, zonedFormat } from "../activityAnalytics.mjs";
+import { priorityNames } from "../incidentPriority.mjs";
 import "./activity.css";
 
 // Activity: what the cameras saw, by period, camera, object, zone and hour.
@@ -57,7 +58,7 @@ function ActivityChart({ model, rangeKey, timeZone }) {
     observer.observe(frame.current);
     return () => observer.disconnect();
   }, []);
-  const { current, previous, starts } = model.chart;
+  const { current, previous, starts, priority } = model.chart;
   const height = 240;
   const left = 36;
   const bottom = 22;
@@ -74,7 +75,7 @@ function ActivityChart({ model, rangeKey, timeZone }) {
   const narrow = width < 520;
   const every = count <= 7 ? 1 : narrow ? Math.ceil(count / 5) : count > 14 ? Math.ceil(count / 10) : 1;
   const previousPath = (previous || []).map((value, index) => `${index ? "L" : "M"}${x(index)},${y(value)}H${x(index + 1)}`).join("");
-  const description = `${model.metric.name}: ${current.map((value, index) => `${bucketTitle(starts[index], rangeKey, timeZone)} ${value}`).join("; ")}`;
+  const description = `${model.metric.name}: ${current.map((value, index) => `${bucketTitle(starts[index], rangeKey, timeZone)} ${value}${value ? ` (${PRIORITY_STACK.filter((level) => priority[level][index]).map((level) => `${priority[level][index]} ${level}`).join(", ")} priority)` : ""}`).join("; ")}`;
   return (
     <div className="activity-chart" ref={frame} onPointerLeave={() => setHover(-1)}>
       {width ? <svg width={width} height={height} role="img" aria-label={description}>
@@ -83,18 +84,30 @@ function ActivityChart({ model, rangeKey, timeZone }) {
           const partial = index === count - 1;
           const barX = x(index) + (slot - barWidth) / 2;
           const barHeight = plotHeight - (y(value) - top);
+          const heights = stackHeights(PRIORITY_STACK.map((level) => priority[level][index]), barHeight);
+          let base = top + plotHeight;
+          const segments = PRIORITY_STACK.map((level, position) => {
+            const full = heights[position];
+            base -= full;
+            // Two pixels of background separate a segment from the one below it.
+            const gap = position && base + full < top + plotHeight - 0.01 && full > 3 ? 2 : 0;
+            return { level, y: base, height: full - gap };
+          }).filter((segment) => segment.height > 0);
           return <g key={starts[index]} onPointerEnter={() => setHover(index)}>
-            <rect x={x(index)} y={top} width={slot} height={plotHeight} fill="transparent" />
-            {value && (!partial || barHeight > 3) ? <rect className={`bar${partial ? " partial" : ""}${hover === index ? " hover" : ""}`} x={barX} y={y(value)} width={barWidth} height={barHeight} rx="2" /> : null}
-            {value && !partial ? <rect className="cap" x={barX} y={y(value)} width={barWidth} height="2" rx="1" /> : null}
+            <rect className={hover === index ? "slot hover" : "slot"} x={x(index)} y={top} width={slot} height={plotHeight} fill="transparent" />
+            <g className="bar">
+              {segments.map((segment) => <rect key={segment.level} className={`priority-${segment.level}`} x={barX} y={segment.y} width={barWidth} height={segment.height} rx={Math.min(2, segment.height / 2)} />)}
+            </g>
+            {value && partial ? <rect className="partial" x={barX - 2.5} y={y(value) - 2.5} width={barWidth + 5} height={barHeight + 2.5} rx="3" /> : null}
             {index % every === 0 ? <text x={x(index) + slot / 2} y={height - 6} textAnchor="middle">{bucketLabel(starts[index], rangeKey, timeZone, narrow)}</text> : null}
           </g>;
         })}
         {previous ? <path d={previousPath} className="previous" /> : null}
       </svg> : null}
-      {hover >= 0 && width ? <div className="activity-tip" style={{ left: Math.min(Math.max(x(hover) + slot / 2, 90), width - 90) }} role="status">
+      {hover >= 0 && width ? <div className="activity-tip" style={hover < count / 2 ? { left: x(hover + 1) + 4 } : { right: width - x(hover) + 4 }} role="status">
         <span>{bucketTitle(starts[hover], rangeKey, timeZone)}{hover === count - 1 ? " · so far" : ""}</span>
         <b>{current[hover].toLocaleString()}</b>
+        {PRIORITY_STACK.map((level) => <span key={level}><i className={`priority-${level}`} aria-hidden="true" />{priorityNames[level]} {priority[level][hover].toLocaleString()}</span>)}
         {previous ? <span>{model.metric.name} · {model.range.previous.toLowerCase()}: {previous[hover].toLocaleString()}</span> : null}
       </div> : null}
     </div>
@@ -225,7 +238,7 @@ const ActivityDashboard = React.memo(function ActivityDashboard({ cameras, camer
           <header>
             <h3>{model.metric.name} {model.range.hourly ? "by hour" : "by day"}</h3>
             <span className="activity-delta">{model.total.toLocaleString()} total</span>
-            <span className="activity-legend"><span><i />This period</span>{model.comparable ? <span><i className="previous" />{model.range.previous}</span> : null}</span>
+            <span className="activity-legend" aria-label="Priority">{PRIORITY_STACK.map((level) => <span key={level}><i className={`priority-${level}`} />{priorityNames[level]} {model.chart.priority[level].reduce((sum, value) => sum + value, 0).toLocaleString()}</span>)}{model.comparable ? <span><i className="previous" />{model.range.previous}</span> : null}</span>
           </header>
           {data.incidents.length ? <ActivityChart key={range} model={model} rangeKey={range} timeZone={timeZone} /> : <p className="activity-empty">No incidents recorded yet. Activity appears here as cameras record.</p>}
         </section>

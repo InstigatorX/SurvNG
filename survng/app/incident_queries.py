@@ -14,6 +14,7 @@ from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import APIRouter, HTTPException, Body, Query, Request
+from .event_store.incident_priority import LEVELS as PRIORITY_LEVELS
 from .event_store.scenes import SceneConflict, filter_values
 from .image_cache import image_version, revalidated_image_response
 from .incident_utils import snapshot_media_type
@@ -678,11 +679,13 @@ class IncidentQueryService:
             table = names[kind]
             return [table.setdefault(value, len(table)) for value in values]
 
-        # One row per incident: [start_epoch, reviewed, cameras, labels, zones],
-        # the last three as indexes into the name lists.
+        # One row per incident: [start_epoch, reviewed, cameras, labels, zones,
+        # priority]. Cameras, labels and zones are indexes into the name lists;
+        # priority is 0 low, 1 normal or 2 high.
         rows = [
             [round(item["start_epoch"], 3), int(item["reviewed"]), indexes("cameras", item["cameras"]),
-             indexes("labels", item["labels"]), indexes("zones", item["zones"])]
+             indexes("labels", item["labels"]), indexes("zones", item["zones"]),
+             PRIORITY_LEVELS.index(item["priority"])]
             for item in digest["incidents"]
         ]
         return {

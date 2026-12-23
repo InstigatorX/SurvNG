@@ -33,7 +33,14 @@ try {
   await page.getByRole("button", { name: "30 days", exact: true }).click();
   const buckets = page.locator('.activity-chart rect[fill="transparent"]');
   await buckets.nth(29).hover({ position: { x: 1, y: 1 } });
-  await page.locator(".activity-tip").waitFor();
+  const tip = page.locator(".activity-tip");
+  await tip.waitFor();
+  // The levels add up to the bar's total, and each has a segment to match.
+  const numbers = (await tip.locator("span").allTextContents()).map((text) => /^(High|Normal|Low) ([\d,]+)$/.exec(text)).filter(Boolean);
+  assert.deepEqual(numbers.map((match) => match[1]), ["High", "Normal", "Low"]);
+  const count = (text) => Number(text.replace(/,/g, ""));
+  assert.equal(numbers.reduce((sum, match) => sum + count(match[2]), 0), count(await tip.locator("b").textContent()));
+  assert.equal(await page.locator(".activity-chart .bar").nth(29).locator("rect").count(), numbers.filter((match) => count(match[2])).length);
   await page.getByRole("button", { name: "7 days", exact: true }).focus();
   await page.keyboard.press("Enter");
   await page.waitForFunction(() => document.querySelectorAll('.activity-chart rect[fill="transparent"]').length === 7);

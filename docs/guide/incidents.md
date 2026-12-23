@@ -49,6 +49,9 @@ Activity without a matching rule counts as Normal. A passing car and a newly
 arrived car can therefore share a High incident. A parked car that was only
 in the background contributes no priority.
 
+Under **Admin → Health → Activity**, the main chart splits each bar by priority,
+with High at the bottom. Hover over a bar for its numbers.
+
 ## Marking incidents as reviewed
 
 Tick the mark on a picture once you have looked at it. It leaves the list at the next refresh unless **Reviewed** is on. **Mark all shown** marks, or clears, the incidents currently loaded in the gallery after you confirm; incidents kept for later are left alone. Review marks are shared by everyone and only administrators can set them.

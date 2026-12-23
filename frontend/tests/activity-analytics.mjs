@@ -7,6 +7,7 @@ import {
   decodeActivity,
   localClock,
   silentCameras,
+  stackHeights,
   zonedFormat,
 } from "../src/activityAnalytics.mjs";
 
@@ -168,5 +169,20 @@ for (const transition of ["2026-10-03T15:30:00Z", "2026-04-04T15:00:00Z"]) {
   assert.equal(model.chart.starts.at(-1), start);
   assert.deepEqual(model.chart.current.slice(-2), [1, 2]);
 }
+
+// Priority splits each bar: the levels add up to it, follow the chosen metric,
+// and a row without one (an older server) is Normal.
+const ranked = decodeActivity({ ...payload, rows: payload.rows.map((row, index) => (index < 5 ? [...row, [0, 2, 2, 2, 1][index]] : row)) });
+const split = activityModel({ ...ranked, timeZone: zone, range: "7d" }).chart;
+split.current.forEach((value, index) => assert.equal(split.priority.high[index] + split.priority.normal[index] + split.priority.low[index], value));
+assert.deepEqual([split.priority.high[6], split.priority.high[5], split.priority.low[6]], [1, 1, 1]); // the row after "now" is not counted
+const splitPeople = activityModel({ ...ranked, timeZone: zone, range: "7d", metric: "person" }).chart.priority;
+assert.deepEqual([splitPeople.high, splitPeople.low].map((list) => list.reduce((sum, value) => sum + value, 0)), [2, 0]);
+
+// Stacked heights fill the bar exactly and keep a rare level visible.
+assert.deepEqual(stackHeights([0, 0, 0], 100), [0, 0, 0]);
+assert.deepEqual(stackHeights([1, 2, 1], 100), [25, 50, 25]);
+assert.deepEqual(stackHeights([1, 499, 0], 200), [4, 196, 0]);
+assert.deepEqual(stackHeights([1, 1, 0], 3), [1.5, 1.5, 0]); // too short to raise: keep the proportions
 
 console.log("activity analytics ok");

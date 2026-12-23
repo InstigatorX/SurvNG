@@ -1,6 +1,13 @@
 /* Activity dashboard (Telemetry › Activity). SurvNG tokens only: --accent for
    data, --warn and --warn-bg for problems, --ok-ink and --bad-ink for the
    direction of lower-is-better changes. */
+/* Priority is ordered, so its levels are one blue ramp: High stands out most from
+   the card. The tooltip is dark in both themes and has its own steps. */
+.activity-dashboard { --priority-low: #8fb3e6; --priority-normal: #3f78cc; --priority-high: #143f82; }
+:root[data-theme="dark"] .activity-dashboard { --priority-low: #2f5a91; --priority-normal: #4f8fd8; --priority-high: #b3d3f8; }
+@media (prefers-color-scheme: dark) {
+  :root[data-theme="auto"] .activity-dashboard { --priority-low: #2f5a91; --priority-normal: #4f8fd8; --priority-high: #b3d3f8; }
+}
 .activity-dashboard { display: grid; gap: 12px; font-variant-numeric: tabular-nums; min-width: 0; }
 .activity-dashboard * { min-width: 0; }
 .activity-dashboard.stale .activity-kpis,
@@ -41,25 +48,31 @@
 .activity-card > header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; margin-bottom: 6px; color: var(--muted); font-size: var(--text-sm); }
 .activity-card > header h3 { margin: 0; font-size: var(--text-md); font-weight: 600; color: var(--ink); margin-right: auto; }
 .activity-main > header h3 { margin-right: 0; }
-.activity-legend { display: flex; gap: 14px; margin-left: auto; }
-.activity-legend i { display: inline-block; width: 12px; height: 8px; margin-right: 5px; border-radius: 2px; background: color-mix(in srgb, var(--accent) 28%, transparent); border-top: 2px solid var(--accent); }
+.activity-legend { display: flex; flex-wrap: wrap; gap: 4px 14px; margin-left: auto; }
+.activity-legend i { display: inline-block; width: 12px; height: 8px; margin-right: 5px; border-radius: 2px; }
+.activity-dashboard i.priority-low { background: var(--priority-low); }
+.activity-dashboard i.priority-normal { background: var(--priority-normal); }
+.activity-dashboard i.priority-high { background: var(--priority-high); }
 .activity-legend i.previous { height: 0; background: none; border-top: 2px dashed var(--muted); vertical-align: middle; }
 
 .activity-chart { position: relative; height: 240px; }
 .activity-chart svg { display: block; overflow: visible; }
 .activity-chart text { font-size: var(--text-2xs); fill: var(--muted); }
 .activity-chart .grid { stroke: var(--line); }
-.activity-chart .bar { fill: color-mix(in srgb, var(--accent) 24%, transparent); }
-.activity-chart .bar.hover { fill: color-mix(in srgb, var(--accent) 40%, transparent); }
-.activity-chart .bar.partial { fill: color-mix(in srgb, var(--accent) 12%, transparent); stroke: var(--accent); stroke-dasharray: 3 2; }
-.activity-chart .cap { fill: var(--accent); }
+.activity-chart .bar .priority-low { fill: var(--priority-low); }
+.activity-chart .bar .priority-normal { fill: var(--priority-normal); }
+.activity-chart .bar .priority-high { fill: var(--priority-high); }
+.activity-chart .partial { fill: none; stroke: var(--muted); stroke-dasharray: 3 2; pointer-events: none; }
+.activity-chart .slot.hover { fill: color-mix(in srgb, var(--ink) 7%, transparent); }
 .activity-chart .previous { fill: none; stroke: var(--muted); stroke-width: 1.2; stroke-dasharray: 4 3; opacity: 0.8; }
 .activity-tip {
-  position: absolute; top: 4px; transform: translateX(-50%); pointer-events: none; white-space: nowrap; z-index: 2;
+  --priority-low: #3a689f; --priority-normal: #5f9ce0; --priority-high: #b9d7f9;
+  position: absolute; top: 4px; pointer-events: none; white-space: nowrap; z-index: 2;
   padding: 8px 10px; border-radius: 8px; background: #1b2530; color: #fff; font-size: var(--text-xs); line-height: 1.4;
   box-shadow: 0 8px 24px -6px rgb(0 0 0 / 0.3);
 }
 .activity-tip span { display: block; color: #b9c3ce; }
+.activity-tip i { display: inline-block; width: 8px; height: 8px; margin-right: 6px; border-radius: 2px; }
 .activity-tip b { display: block; font-size: var(--text-lg); font-weight: 600; }
 
 .activity-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }

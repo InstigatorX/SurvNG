@@ -1781,7 +1781,8 @@ class EventStoreSceneMixin:
         rail's count. Labels follow the cards (a corrected label wins, only
         displayable detections count, faces are left out), zones are the
         displayable ones, and "reviewed" matches the review filter: Reviewed or
-        Nothing here, not Keep. ``truncated`` says the newest ``limit`` were kept.
+        Nothing here, not Keep. Priority is the highest of its episodes, as on
+        the cards. ``truncated`` says the newest ``limit`` were kept.
 
         Only incidents that start in the window are returned (the dashboard
         counts each one on its start time); the extra bound also keeps the
@@ -1801,7 +1802,7 @@ class EventStoreSceneMixin:
                 " order by i.start_epoch desc,i.id limit ?",(*args,cap+1)).fetchall()
             truncated=len(rows)>cap
             incidents={row["id"]:{"id":row["id"],"start_epoch":float(row["start_epoch"]),"reviewed":bool(row["reviewed"]),
-                                  "cameras":set(),"labels":set(),"zones":set()} for row in rows[:cap]}
+                                  "priority_ranks":set(),"cameras":set(),"labels":set(),"zones":set()} for row in rows[:cap]}
             # Resolve only the retained ids. Do not repeat the range scan,
             # membership test and sort for each dimension of the dashboard.
             ids = list(incidents)
@@ -1809,15 +1810,22 @@ class EventStoreSceneMixin:
                 page = ids[offset:offset + _ACTIVITY_PAGE_SIZE]
                 slots = ",".join("?" * len(page))
                 episodes = {}
-                for episode_id, incident_id, camera_id in conn.execute(
-                    f"select id,incident_id,camera_id from scene_episodes where incident_id in ({slots})", page,
+                for episode_id, incident_id, camera_id, priority_rank in conn.execute(
+                    "select p.id,p.incident_id,p.camera_id,q.priority_rank from scene_episodes p "
+                    "left join scene_episode_priorities q on q.episode_id=p.id "
+                    f"where p.incident_id in ({slots})", page,
                 ):
                     episodes[episode_id] = incident_id
+                    if priority_rank is not None:
+                        incidents[incident_id]["priority_ranks"].add(priority_rank)
                     if camera_id:
                         incidents[incident_id]["cameras"].add(camera_id)
                 self._activity_episode_details(conn, incidents, episodes)
             conn.commit()
-        return {"incidents":[{**item,"cameras":sorted(item["cameras"]),"labels":sorted(item["labels"]),
+        normal=PRIORITY_LEVELS.index("normal")
+        return {"incidents":[{"id":item["id"],"start_epoch":item["start_epoch"],"reviewed":item["reviewed"],
+                              "priority":PRIORITY_LEVELS[max(item["priority_ranks"],default=normal)],
+                              "cameras":sorted(item["cameras"]),"labels":sorted(item["labels"]),
                               "zones":sorted(item["zones"])} for item in incidents.values()],
                 "truncated":truncated}
 
