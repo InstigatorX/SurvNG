@@ -118,6 +118,8 @@ def test_only_owner_restores_review_indexes_atomically(tmp_path, main_v6):
         conn.execute("drop index scene_review_reclaims")
         with pytest.raises(SchemaMigrationError, match="scene_review_"):
             preflight_schema(conn, "main")
+        # The writer normally runs without an authorizer. Keep this one through it.
+        conn._authorize_statements = lambda _enabled: None
         conn.set_authorizer(lambda action, name, *_: sqlite3.SQLITE_DENY
                             if action == sqlite3.SQLITE_CREATE_INDEX and name == "scene_review_reclaims"
                             else sqlite3.SQLITE_OK)

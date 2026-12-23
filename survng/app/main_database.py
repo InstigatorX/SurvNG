@@ -27,6 +27,12 @@ _DOMAIN_RE = re.compile(r"[a-z][a-z0-9_]{0,31}")
 # Only the former is allowed through the read authorizer without ownership.
 _COMMENTS = re.compile(r"--[^\n]*|/\*.*?\*/", re.DOTALL)
 _DEFERRED_BEGIN = re.compile(r"\s*begin(?:\s+deferred)?(?:\s+transaction)?\s*;?\s*", re.I)
+# SQLite calls the authorizer once for every table, column and function while it
+# prepares a statement, trigger bodies included. Each call has to take the GIL
+# back, so with detector threads busy a single prepare could wait out dozens of
+# switch intervals. A plain SELECT cannot write and needs no authorization.
+# (Table-valued pragmas can, so those keep it.)
+_PLAIN_SELECT = re.compile(r"\s*select\b(?!.*pragma_)", re.I | re.DOTALL)
 _READ_ACTIONS = frozenset((
     sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION, sqlite3.SQLITE_RECURSIVE,
 ))
@@ -596,6 +602,7 @@ class MainDatabaseConnection(ClosingDatabaseConnection):
     metrics_domain = "main"
     recording_verdicts: dict[str, str]
     _write_lock: threading.RLock | None = None
+    _authorizing = False
     _writer_lock_held = False
     _write_lock_acquired_at = 0.0
     _write_lock_wait_ms = 0.0
@@ -693,7 +700,14 @@ class MainDatabaseConnection(ClosingDatabaseConnection):
         if self._write_lock is None:
             self._readers = WeakSet()
         self._write_lock = write_lock
-        self.set_authorizer(self._authorize)
+        self._authorize_statements(True)
+
+    def _authorize_statements(self, enabled: bool) -> None:
+        # Enabling expires every cached statement, so a write prepared while
+        # this connection owned the writer cannot run again without it.
+        if enabled != self._authorizing:
+            self.set_authorizer(self._authorize if enabled else None)
+            self._authorizing = enabled
 
     def cursor(self, factory: Any = None) -> Any:
         if factory is not None and factory is not sqlite3.Cursor and not issubclass(factory, _MainCursor):
@@ -747,6 +761,8 @@ class MainDatabaseConnection(ClosingDatabaseConnection):
             self._write_lock_wait_ms += (time.perf_counter() - started) * 1000.0
         self._writer_lock_held = True
         self._write_lock_acquired_at = time.perf_counter()
+        # The owner may write anything.
+        self._authorize_statements(False)
 
     def _release_write_lock(self, *, closed: bool = False) -> None:
         if not self._writer_lock_held or (not closed and self.in_transaction):
@@ -755,7 +771,7 @@ class MainDatabaseConnection(ClosingDatabaseConnection):
             # Force cached write statements to be authorized again when a
             # later transaction uses the same SQL on this connection.
             if not closed:
-                self.set_authorizer(self._authorize)
+                self._authorize_statements(True)
         finally:
             self._writer_lock_held = False
             self._write_lock_held_ms += (
@@ -769,6 +785,8 @@ class MainDatabaseConnection(ClosingDatabaseConnection):
             self._batch(call, sql, parameters)
             return
         self._needs_writer = False
+        if self._write_lock is not None:
+            self._authorize_statements(_PLAIN_SELECT.match(sql) is None)
         self._pending_sql = sql
         try:
             self._timed(call, sql, parameters)

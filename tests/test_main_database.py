@@ -5,8 +5,9 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-from survng.app.main_database import ClosingDatabaseConnection, connect_main_database
+from survng.app.main_database import ClosingDatabaseConnection, MainDatabaseConnection, connect_main_database
 
 
 class MainDatabaseConnectionTest(unittest.TestCase):
@@ -131,6 +132,52 @@ class MainDatabaseConnectionTest(unittest.TestCase):
             with self.subTest(name):
                 with self.assertRaisesRegex(sqlite3.OperationalError, "live reader"):
                     self._promote_while_contended(read)
+
+    def test_select_and_owned_writer_prepare_without_authorizer_callbacks(self) -> None:
+        # Each callback takes the GIL back from SQLite, which a busy detector
+        # thread can delay by a whole switch interval.
+        calls: list[int] = []
+        authorize = MainDatabaseConnection._authorize
+
+        def counted(connection, action, *arguments):
+            calls.append(action)
+            return authorize(connection, action, *arguments)
+
+        with patch.object(MainDatabaseConnection, "_authorize", counted), self._connect() as connection:
+            self.assertEqual(connection.execute("select count(*) from values_table").fetchone()[0], 0)
+            self.assertEqual(calls, [])
+            connection.execute("insert into values_table(value) values (1)")
+            denied = len(calls)
+            self.assertGreater(denied, 0)
+            connection.execute("update values_table set value=value+1")
+            self.assertEqual(len(calls), denied)
+
+    def test_cached_write_needs_the_writer_again_after_a_select(self) -> None:
+        connection = self._connect()
+        insert = "insert into values_table(value) values (1)"
+        try:
+            connection.execute(insert)
+            connection.commit()
+            connection.execute("select * from values_table").fetchall()
+            acquired: list[bool] = []
+
+            def contend() -> None:
+                acquired.append(self.write_lock.acquire(False))
+                if acquired[0]:
+                    self.write_lock.release()
+
+            connection.execute(insert)
+            other = threading.Thread(target=contend)
+            other.start()
+            other.join()
+            self.assertEqual(acquired, [False])
+            connection.commit()
+            # Not a plain SELECT, so it is still checked.
+            connection.execute("with added(value) as (values (3)) insert into values_table select value from added")
+            self.assertTrue(connection.in_transaction)
+            connection.rollback()
+        finally:
+            connection.close()
 
     def test_rollback_releases_shared_writer_lock(self) -> None:
         with self.assertRaises(sqlite3.OperationalError):

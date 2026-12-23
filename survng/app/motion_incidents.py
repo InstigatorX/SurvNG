@@ -21,6 +21,7 @@ from .event_store.jobs import (
     DETECTION_EVENT_JOB_MAXIMUM_AGE_SECONDS,
     DETECTION_JOB_MAXIMUM_AGE_SECONDS,
 )
+from .event_store.scene_acquisition import SceneCandidateLeaseLost
 from .motion_pipeline.decision_handler import MotionDecisionOutcome
 from .perf_samples import RollingLatencySamples
 from .security import redact_secret_text
@@ -30,6 +31,8 @@ LOGGER = logging.getLogger(__name__)
 REFINEMENT_COMPLETION_RETRY_SECONDS = 2.0
 REFINEMENT_COMPLETION_MAXIMUM_ATTEMPTS = 2_147_483_647
 REFINEMENT_STORE_RETRY_SECONDS = 2.0
+# A quarter of the 60-second claims it keeps alive.
+LEASE_RENEWAL_SECONDS = 15.0
 
 
 class MotionDecisionProcessor(Protocol):
@@ -753,6 +756,23 @@ class MotionIncidentService:
                     self._refinement_callbacks.pop(job_id, None)
                     self._refinement_progress.pop(job_id, None)
 
+    def _lease_heartbeat(self, renew: Callable[..., Any] | None, *args: Any, **owner: Any) -> Callable[[], None]:
+        """Renew a claim from the cancellation checks its own work already makes.
+
+        Decoding and waiting for inference can outlast one lease on a busy
+        system. Without renewal the finished evidence was refused at commit.
+        """
+        due = time.monotonic() + LEASE_RENEWAL_SECONDS
+
+        def beat() -> None:
+            nonlocal due
+            now = time.monotonic()
+            if callable(renew) and now >= due:
+                due = now + LEASE_RENEWAL_SECONDS
+                renew(*args, **owner)
+
+        return beat
+
     def _run_scene_candidate(self) -> bool:
         """Verify a retained acquisition without inventing an event to own work."""
         claim = getattr(self.refinement_store, "claim_scene_candidate", None)
@@ -762,6 +782,12 @@ class MotionIncidentService:
         if job is None:
             return False
         owner = {"lease_owner": self._lease_owner, "lease_token": job["lease_token"]}
+        beat = self._lease_heartbeat(getattr(self.refinement_store, "renew_scene_candidate", None), job["id"], **owner)
+
+        def stopped() -> bool:
+            beat()
+            return bool(self._refinement_stop and self._refinement_stop.is_set())
+
         try:
             seed = self.refinement_store.scene_sample(job["seed_sample_ids"][0])
             if seed is None:
@@ -785,8 +811,7 @@ class MotionIncidentService:
                 )
             else:
                 with cancellable_evidence_work(
-                    lambda: bool(self._refinement_stop and self._refinement_stop.is_set()),
-                    source="scene_confirmation",
+                    stopped, source="scene_confirmation",
                 ):
                     outcome = self.decision_processor.refine(
                         "scene/confirmation", "Verification of observed activity", event_at,
@@ -804,6 +829,10 @@ class MotionIncidentService:
             self._record_timing(outcome, kind="refine")
         except EvidenceWorkPreempted:
             self.refinement_store.defer_scene_candidate(job["id"], reason="verification_preempted", **owner)
+        except SceneCandidateLeaseLost:
+            # The claim that replaced this one, or the deadline, settles the job.
+            LOGGER.info("scene verification for %s candidate %s ended after its deadline or a newer claim",
+                        self.camera_id, job["id"])
         except Exception as error:
             self.refinement_store.defer_scene_candidate(job["id"], reason="verification_failed:" + type(error).__name__, **owner)
             LOGGER.exception("scene verification failed for %s candidate %s", self.camera_id, job["id"])
@@ -821,9 +850,12 @@ class MotionIncidentService:
         event_id = int(requirement["event_id"])
         reason = "cover_attempt_failed"
         next_priority_check = 0.0
+        beat = self._lease_heartbeat(
+            getattr(self.refinement_store, "renew_cover_requirement", None), event_id, lease_owner=self._lease_owner)
 
         def preempted() -> bool:
             nonlocal next_priority_check
+            beat()
             if self._security_work_pending.is_set() or bool(self._refinement_stop and self._refinement_stop.is_set()):
                 return True
             # A durable retry can become due without a new in-memory enqueue.

@@ -135,13 +135,18 @@ class EventStoreEvidenceMixin:
         self._evidence_outbox(conn, row, "cover_required", policy_version=1, deadline_epoch=now + 300)
 
     def _finish_evidence_commit(self, conn, event_id, before, *, reason, cover_satisfied=False,
-                                notify=True, activity=True, zone_alert_objects=None):
-        """Finish a writer's transaction; bytes/annotations/revision advance together."""
+                                notify=True, activity=True, zone_alert_objects=None,
+                                before_objects=None, after_objects=None):
+        """Finish a writer's transaction; bytes/annotations/revision advance together.
+
+        A writer that already decoded the stored and replacement objects passes
+        them, so large events are not decoded again under the shared writer.
+        """
         row = conn.execute("select * from events where id=?", (event_id,)).fetchone()
         if row is None:
             return None
-        before_objects = _objects(before["objects_json"])
-        after_objects = _objects(row["objects_json"])
+        before_objects = _objects(before["objects_json"]) if before_objects is None else before_objects
+        after_objects = _objects(row["objects_json"]) if after_objects is None else after_objects
         changed = (before["snapshot_path"] or "") != (row["snapshot_path"] or "") or (
             self._presentation_evidence(before_objects) != self._presentation_evidence(after_objects)
         )
@@ -216,6 +221,15 @@ class EventStoreEvidenceMixin:
                                                            (row["event_id"],)).fetchone())
             result["latest_event"] = dict(conn.execute("select * from events where id=?", (row["event_id"],)).fetchone())
             return result
+
+    def renew_cover_requirement(self, event_id: int, *, lease_owner: str, lease_seconds: float = 60) -> bool:
+        """Keep a claim that is still being worked on. A claim someone else took stays theirs."""
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            return conn.execute(
+                "update event_cover_requirements set lease_expires_at_epoch=?,updated_at=? "
+                "where event_id=? and state='pending' and lease_owner=? and deadline_epoch>?",
+                (now + max(1, lease_seconds), now, event_id, lease_owner, now)).rowcount == 1
 
     def finish_cover_attempt(self, event_id: int, *, lease_owner: str, reason: str,
                              retry_delay_seconds: float = 15, maximum_attempts: int = 3) -> bool:

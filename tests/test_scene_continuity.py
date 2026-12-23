@@ -46,9 +46,10 @@ def test_historical_decisions_backfill_once_per_event(tmp_path):
     with store._connect() as conn:
         assert conn.execute(decisions, (event["id"],)).fetchone()[0] == len(observations)
 
-    store._scene_record_decision = Mock(wraps=store._scene_record_decision)
+    store._scene_record_decisions = Mock(wraps=store._scene_record_decisions)
     add_recorded_looks(store, event["id"], [{**person(), **eligible, "captured_at_epoch":1010}])
-    recorded = {call.args[1] for call in store._scene_record_decision.call_args_list}
+    recorded = {row[1] for call in store._scene_record_decisions.call_args_list for row in call.args[1] if row}
+    assert recorded
     assert not recorded & {row[0] for row in observations}
     with store._connect() as conn:
         assert conn.execute(decisions, (event["id"],)).fetchone()[0] == len(observations) + 1

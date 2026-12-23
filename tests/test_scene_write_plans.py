@@ -6,7 +6,9 @@ snapshot refresh (it walked every observation without a snapshot).
 
 from __future__ import annotations
 
+import json
 import sqlite3
+import threading
 from pathlib import Path
 
 import pytest
@@ -15,6 +17,7 @@ from survng.app.event_store import EventStore
 from survng.app.event_store.incident_priority import _supporting_subjects
 from survng.app.event_store.scene_acquisition import REFRESH_SAMPLE_OBSERVATION_SNAPSHOTS_SQL
 from survng.app.event_store.scenes import JOIN_SUBJECT_ALIASES_SQL
+from survng.app.main_database import MainDatabaseConnection
 
 
 def _plan(db_path: Path, sql: str) -> list[str]:
@@ -91,3 +94,78 @@ def test_acquisition_refresh_still_fills_only_missing_snapshots(tmp_path: Path) 
         rows = dict(connection.execute("select id, snapshot_path from acquired_observations"))
 
     assert rows == {"o1": "new.jpg", "o2": "kept.jpg", "o3": ""}
+
+
+def _looks(count: int) -> list[dict]:
+    return [
+        {"label": label, "confidence": 0.9, "captured_at_epoch": 1000 + index / 2, "frame_source": "recorded_main",
+         "box": {"x1": left + index, "y1": 20, "x2": left + 40 + index, "y2": 90}, "scene_track_key": label,
+         "detection_frame_width": 640, "detection_frame_height": 360, "zones": ["Drive"], "alert_eligible": True}
+        for index in range(count) for label, left in (("person", 20), ("car", 200), ("dog", 400))
+    ]
+
+
+def test_replaying_an_incident_does_not_query_per_observation(tmp_path: Path, monkeypatch) -> None:
+    """One refinement of a busy incident ran about 1,300 statements under the write lock."""
+    store = EventStore(tmp_path)
+    event = store.add_event("gate", "motion", created_at="1970-01-01T00:16:40+00:00")
+
+    def refine(count: int) -> int:
+        observations = _looks(count)
+        calls = 0
+        execute = MainDatabaseConnection._execute
+
+        def counted(connection, call, sql, parameters):
+            nonlocal calls
+            calls += 1
+            return execute(connection, call, sql, parameters)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(MainDatabaseConnection, "_execute", counted)
+            store.refine_event_evidence(event["id"], snapshot_path="", recording_path="", objects_json=json.dumps(
+                [{"status": "scene_observations", "observations": observations}]))
+        with store._connect() as connection:
+            assert connection.execute("select count(*) from scene_observations").fetchone()[0] == len(observations)
+            assert connection.execute("select count(*) from scene_objects").fetchone()[0] == 3
+            assert connection.execute("select count(*) from scene_observation_zones").fetchone()[0] == len(observations)
+        return calls
+
+    first = refine(5)
+    # Thirty-five more looks of three subjects, then the same forty again.
+    assert refine(40) <= first + 10
+    assert refine(40) <= first + 10
+
+
+def test_association_reads_each_episode_once(tmp_path: Path) -> None:
+    store = EventStore(tmp_path)
+    event = store.add_event("gate", "motion", created_at="1970-01-01T00:16:40+00:00")
+    before = store.scene_incident(event_id=event["id"])["revision"]
+    samples = []
+    for index in range(6):
+        observation = {"label": "person", "confidence": 0.9, "captured_at_epoch": 1001 + index,
+                       "box": {"x1": 20, "y1": 20, "x2": 60, "y2": 90}}
+        samples.append(store.acquire_scene_sample(
+            sample_id=f"live-{index}", camera_id="gate", captured_epoch=1001 + index, source="live_discovery",
+            status="complete", observations=[observation])["id"])
+    [update] = store.associate_scene_samples(samples)
+    incident = store.scene_incident(event_id=event["id"])
+    assert incident["revision"] == update["revision"] == before + 1
+    assert sum(subject["observation_count"] for subject in incident["scene_objects"]) == 6
+
+
+def test_settling_with_nothing_due_does_not_wait_for_the_event_writer(tmp_path: Path) -> None:
+    store = EventStore(tmp_path)
+    store.add_event("gate", "motion", created_at="1970-01-01T00:16:40+00:00")
+    store.settle_scene_incidents(now=2000)
+    with sqlite3.connect(store.db_path) as connection:
+        assert connection.execute("select state from scene_incidents").fetchone()[0] == "complete"
+    plan = _plan(store.db_path, "select id from scene_incidents where state='active' and ?!=?")
+    assert any("scene_incident_active" in step for step in plan), plan
+
+    finished = threading.Event()
+    with store._lock:
+        worker = threading.Thread(target=lambda: (store.settle_scene_incidents(now=2000), finished.set()))
+        worker.start()
+        settled = finished.wait(5)
+    worker.join(5)
+    assert settled
