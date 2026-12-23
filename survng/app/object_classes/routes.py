@@ -24,7 +24,7 @@ from .service import EDIT_REFRESH_DELAY_SECONDS, REFRESH_DELAY_SECONDS
 
 LOGGER = logging.getLogger(__name__)
 _KEY = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
-# Tag samples kept per object: its largest eligible crops.
+# Tag samples per object, preferring recorded main crops, then larger area.
 MAX_SAMPLES_PER_TAG = 8
 # Classifier page: objects per bulk tag, hits per visit lookup, visits per page.
 MAX_BULK_OBJECTS = 100
@@ -520,10 +520,10 @@ def tag_object_class(
     active: Any, incident_id: str, object_id: str, classifier_key: str, class_key: str | None,
     expected_revision: int | None, *, clear: bool, crop_pictures: int = MAX_SAMPLES_PER_TAG,
 ) -> int:
-    """Tag one object of an incident for one classifier; returns the new revision.
+    """Tag one object of an incident for one classifier and return the new revision.
 
-    ``class_key`` None (not clearing) is "Not any of these". The object's
-    largest eligible crops with stored vectors become the samples.
+    ``class_key`` None (not clearing) is "Not any of these". Among eligible
+    crops with vectors, take recorded main first, largest first within each group.
     """
     rows = {row["key"]: (row, classes) for row, classes in active.events.object_classifier_rows()}
     if classifier_key not in rows or not rows[classifier_key][0]["enabled"]:

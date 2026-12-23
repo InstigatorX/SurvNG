@@ -190,6 +190,47 @@ class ObjectClassStoreTest(unittest.TestCase):
         self.result(second_obs, OTHER)
         self.assertEqual(self.incident(event)["object_classes"], ["delivery_vehicle:fedex"])
 
+    def test_recorded_label_supersedes_live_until_cleared_and_manual_tag_wins(self):
+        event = self.add(objects=[car(frame_source="live_fast_path")])
+        refined = self.add(1, objects=[car(frame_source="recorded_main")])
+        live, main = self.observations(event)[0], self.observations(refined)[0]
+        self.result(live, "ups")
+        self.assertEqual(self.result(main, OTHER), [])
+        self.assertEqual(self.incident(event)["object_classes"], ["delivery_vehicle:ups"])
+
+        [change] = self.result(main, "fedex", now=BASE + 2)
+        self.assertTrue(change["live"])
+        self.assertEqual(change["before"]["delivery_vehicle"], ("ups", "automatic"))
+        self.assertEqual(change["after"]["delivery_vehicle"], ("fedex", "automatic"))
+        incident = self.incident(event)
+        self.assertEqual(incident["object_classes"], ["delivery_vehicle:fedex"])
+        self.assertEqual(self.store.count_scene_incidents(object_class="delivery_vehicle:fedex"), 1)
+        self.assertEqual(self.store.count_scene_incidents(object_class="delivery_vehicle:ups"), 0)
+        self.assertEqual(self.result(live, "amazon"), [])
+
+        object_id = incident["scene_objects"][0]["id"]
+        self.assertEqual(self.tag(incident, object_id, "ups", [live])[0], "ok")
+        self.assertEqual(self.incident(event)["object_classes"], ["delivery_vehicle:ups"])
+        self.assertEqual(self.store.count_scene_incidents(object_class="delivery_vehicle:ups"), 1)
+        self.assertEqual(self.store.count_scene_incidents(object_class="delivery_vehicle:fedex"), 0)
+        self.assertEqual(self.tag(self.incident(event), object_id, None, [])[0], "ok")
+        self.result(main, OTHER)
+        self.assertEqual(self.incident(event)["object_classes"], ["delivery_vehicle:amazon"])
+        self.assertEqual(self.store.count_scene_incidents(object_class="delivery_vehicle:amazon"), 1)
+
+    def test_disagreeing_main_labels_cannot_be_decided_by_live_or_legacy_crops(self):
+        event = self.add()
+        main = self.add(1, objects=[car(frame_source="recorded_main")])
+        other = self.add(2, objects=[car(frame_source="recorded_main")])
+        self.result(self.observations(event)[0], "ups")
+        self.result(self.observations(main)[0], "fedex")
+        self.assertEqual(self.incident(event)["object_classes"], ["delivery_vehicle:fedex"])
+        self.assertEqual(self.store.count_scene_incidents(object_class="delivery_vehicle:ups"), 0)
+        self.result(self.observations(other)[0], "ups")
+        self.assertEqual(self.incident(event)["object_classes"], [])
+        for key in ("ups", "fedex"):
+            self.assertEqual(self.store.count_scene_incidents(object_class=f"delivery_vehicle:{key}"), 0)
+
     def test_associate_and_separate_change_the_class_with_no_extra_writes(self):
         event = self.add(objects=[car(10), car(600)])
         incident = self.incident(event)
@@ -731,6 +772,48 @@ class ObjectClassStoreTest(unittest.TestCase):
         # An archived class is no longer offered.
         self.assertTrue(self.store.update_object_classifier_class("delivery_vehicle", "fedex", {}, archive=True))
         self.assertEqual(self.store.object_class_review("delivery_vehicle", 10, 0)["total"], 1)
+
+    def test_review_and_training_prefer_main_crops_and_rank_visits_by_preferred_hint(self):
+        event = self.add(objects=[car(frame_source="live_discovery")])
+        refined = self.add(1, objects=[car(frame_source="recorded_main")])
+        separate = self.add(3600)
+        live = self.index_crops(event, side=300)[0]
+        main = self.index_crops(refined, side=150)[0]
+        self.hinted(live, "ups", 0.9)
+        self.hinted(main, "fedex", 0.3)
+        self.hinted(self.index_crops(separate)[0], "amazon", 0.6)
+
+        first, second = self.store.object_class_review("delivery_vehicle", 10, 0)["visits"]
+        self.assertEqual(first["incident_id"], self.incident(separate)["id"])
+        self.assertEqual((second["hint"], second["hint_score"]), ("fedex", 0.3))
+        [obj] = second["objects"]
+        self.assertEqual([crop["observation_id"] for crop in obj["crops"]], [main, live])
+        crops = self.store.object_crops_for_tagging(obj["object_id"], ["car"], SIGLIP2_GENERATION)
+        self.assertEqual([crop["observation_id"] for crop in crops], [main, live])
+        self.result(main, OTHER)
+        self.assertEqual(self.store.object_class_review("delivery_vehicle", 1, 0)["visits"][0]["hint"], "ups")
+
+    def test_tiny_or_hidden_main_crop_does_not_displace_live_review_evidence(self):
+        event = self.add(objects=[car(frame_source="live_fast_path")])
+        refined = self.add(1, objects=[car(frame_source="recorded_main")])
+        live = self.index_crops(event)[0]
+        main = self.index_crops(refined, side=32)[0]
+        self.hinted(live, "ups", 0.7)
+        self.result(main, OTHER)
+        [visit] = self.store.object_class_review("delivery_vehicle", 10, 0)["visits"]
+        self.assertEqual(visit["objects"][0]["crops"][0]["observation_id"], live)
+
+        with sqlite3.connect(self.store.db_path) as conn:
+            conn.execute("update scene_observations set payload_json=json_set(payload_json,'$.confidence',0.3,"
+                         "'$.confidence_threshold',0.7,'$.confidence_eligible',0) where id=?", (main,))
+        self.hinted(main, "fedex", 0.9)
+        [visit] = self.store.object_class_review("delivery_vehicle", 10, 0)["visits"]
+        self.assertEqual(visit["hint"], "ups")
+        self.result(main, "fedex")
+        self.assertEqual(self.store.object_class_review("delivery_vehicle", 10, 0)["total"], 1)
+        self.result(live, "ups")
+        self.assertEqual(self.incident(event)["object_classes"], ["delivery_vehicle:ups"])
+        self.assertEqual(self.store.count_scene_incidents(object_class="delivery_vehicle:ups"), 1)
 
     def test_visits_group_hits_by_incident_and_report_tags(self):
         first, second = self.add(), self.add(3600, objects=[car(), car(400)])

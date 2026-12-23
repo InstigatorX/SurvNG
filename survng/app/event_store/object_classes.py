@@ -100,6 +100,11 @@ def _display_sql(alias: str) -> str:
     return _DISPLAY_CONFIDENCE_SQL.replace("o.payload_json", f"{alias}.payload_json")
 
 
+def _main_stream_sql(alias: str) -> str:
+    """Rank recorded main above live and legacy observations, including missing sources."""
+    return f"(json_extract({alias}.payload_json,'$.frame_source') is 'recorded_main')"
+
+
 def _effective_label_sql(objects_alias: str) -> str:
     """An object's label, lowercase: its override, else the label of its first
     shown observation (what the incident page calls it), else its first
@@ -134,9 +139,12 @@ def object_class_filter_sql(values: Sequence[str]) -> tuple[str, list[Any]]:
             "exists(select 1 from object_classifier_samples t join scene_observations x on x.id=t.observation_id "
             f"where x.object_id=o.object_id and +t.classifier_id={k} and {own})"
         )
+        # Only a named crop of equal or higher priority can veto this candidate.
+        # A matching main crop can drive the filter itself even when live crops disagree.
         conflicting = (
             "exists(select 1 from scene_observations x join object_crop_classes r on r.observation_id=x.id "
-            f"where x.object_id=o.object_id and +r.classifier_id={k} and r.class_key not in ('', ?) and {own})"
+            f"where x.object_id=o.object_id and +r.classifier_id={k} and r.class_key not in ('', ?) and {own} "
+            f"and {_main_stream_sql('x')} >= {_main_stream_sql('o')})"
         )
         # Incidents with any crop result or tag of the class: a short indexed
         # list, so the object rule below runs only on those.
@@ -420,10 +428,11 @@ class EventStoreObjectClassMixin:
         return result
 
     def object_crops_for_tagging(self, object_id: str, labels: Sequence[str], generation: tuple[str, str]) -> list[dict]:
-        """Displayable crops of an object with stored vectors, largest first."""
+        """Displayable crops with vectors, recorded main first, then largest by area."""
         with self._connect() as conn:
             rows = conn.execute(
-                "select o.id observation_id, o.camera_id, o.captured_epoch, e.embedding_blob, e.bbox_json, e.image_path, e.object_label "
+                "select o.id observation_id, o.camera_id, o.captured_epoch, e.embedding_blob, e.bbox_json, e.image_path, "
+                f"e.object_label, {_main_stream_sql('o')} is_main "
                 "from scene_observations o join semantic_embeddings e on e.observation_id=o.id "
                 "where o.object_id=? and e.source_kind='object_crop' and +e.model_fingerprint=? and +e.preprocessing_fingerprint=? "
                 f"and {_display_sql('o')}",
@@ -440,7 +449,7 @@ class EventStoreObjectClassMixin:
         # its others: the operator has said what it is.
         wanted = {str(label).lower() for label in labels}
         crops = [crop for crop in crops if str(crop["object_label"] or "").lower() in wanted] or crops
-        crops.sort(key=lambda item: -item["area"])
+        crops.sort(key=lambda item: (item["is_main"], item["area"]), reverse=True)
         return crops
 
     def tag_scene_object_class(
@@ -506,7 +515,8 @@ class EventStoreObjectClassMixin:
                 return None
             k = int(classifier["id"])
             pending = (
-                "with hinted as (select o.object_id, p.incident_id, max(r.hint_score) score "
+                "with hinted as (select o.object_id, p.incident_id, "
+                f"coalesce(max(r.hint_score) filter (where {_main_stream_sql('o')}), max(r.hint_score)) score "
                 "from object_crop_classes r join scene_observations o on o.id=r.observation_id "
                 "join scene_episodes p on p.id=o.episode_id "
                 "where r.classifier_id=? and r.hint_class!='' and r.hint_class in "
@@ -523,7 +533,7 @@ class EventStoreObjectClassMixin:
                 "and not exists(select 1 from scene_observations x join object_crop_classes n on n.observation_id=x.id "
                 # Unary + keeps these on the object's observations, not a walk of
                 # every result or sample of the classifier.
-                "where x.object_id=h.object_id and +n.classifier_id=? and n.class_key!='') "
+                f"where x.object_id=h.object_id and +n.classifier_id=? and n.class_key!='' and {_display_sql('x')}) "
                 "and not exists(select 1 from scene_observations x join object_classifier_samples t "
                 "on t.observation_id=x.id where x.object_id=h.object_id and +t.classifier_id=?) "
                 "and not exists(select 1 from object_classifier_ignored g where g.classifier_id=? and g.object_id=h.object_id)) ")
@@ -678,7 +688,7 @@ class EventStoreObjectClassMixin:
             classes = self._object_classes(conn, applicable)
             objects = []
             for object_id in applicable:
-                crops = self._largest_crops(conn, object_id, 4)
+                crops = self._preferred_crops(conn, classifier_id, object_id, 4)
                 if not crops:
                     continue
                 tag = conn.execute(
@@ -689,7 +699,8 @@ class EventStoreObjectClassMixin:
                     "select r.hint_class, r.hint_score from object_crop_classes r join scene_observations o "
                     "on o.id=r.observation_id where o.object_id=? and +r.classifier_id=? and r.hint_class!='' "
                     "and r.hint_class in (select key from object_classifier_classes where classifier_id=? and archived=0) "
-                    "order by r.hint_score desc limit 1", (object_id, classifier_id, classifier_id)).fetchone()
+                    f"and {_display_sql('o')} order by {_main_stream_sql('o')} desc, r.hint_score desc limit 1",
+                    (object_id, classifier_id, classifier_id)).fetchone()
                 class_key, status = classes.get(object_id, {}).get(classifier_key, (None, None))
                 ignored = conn.execute("select 1 from object_classifier_ignored where classifier_id=? and object_id=?",
                                        (classifier_id, object_id)).fetchone() is not None
@@ -725,19 +736,23 @@ class EventStoreObjectClassMixin:
         return visits
 
     @staticmethod
-    def _largest_crops(conn, object_id: str, count: int) -> list[dict]:
-        """The object's largest crops (displayable first), one per observation."""
+    def _preferred_crops(conn, classifier_id: int, object_id: str, count: int) -> list[dict]:
+        """Prefer shown, large enough main crops, then area, one per observation."""
         rows = conn.execute(
-            f"select o.id, o.camera_id, o.captured_epoch, e.bbox_json, ({_display_sql('o')}) shown "
+            f"select o.id, o.camera_id, o.captured_epoch, e.bbox_json, ({_display_sql('o')}) shown, "
+            f"{_main_stream_sql('o')} is_main, k.min_side "
             "from scene_observations o join semantic_embeddings e on e.observation_id=o.id "
-            "where o.object_id=? and e.source_kind='object_crop'", (object_id,)).fetchall()
+            "join object_classifiers k on k.id=? "
+            "where o.object_id=? and e.source_kind='object_crop'", (classifier_id, object_id)).fetchall()
         best: dict[str, tuple] = {}
         for row in rows:
             try:
                 x1, y1, x2, y2 = json.loads(row["bbox_json"])
             except (TypeError, ValueError):
                 continue
-            rank = (bool(row["shown"]), max(0, x2 - x1) * max(0, y2 - y1))
+            width, height = max(0, x2 - x1), max(0, y2 - y1)
+            large_enough = min(width, height) >= row["min_side"]
+            rank = (bool(row["shown"]), large_enough, large_enough and row["is_main"], width * height)
             if row["id"] not in best or rank > best[row["id"]][0]:
                 best[row["id"]] = (rank, row)
         chosen = sorted(best.values(), key=lambda item: item[0], reverse=True)[:count]
@@ -1173,14 +1188,16 @@ class EventStoreObjectClassMixin:
         active = {(int(row[0]), str(row[1])) for row in conn.execute(
             "select classifier_id, key from object_classifier_classes where archived=0")}
         ids = [str(row["id"]) for rows in observations_by_object.values() for row in rows]
-        crops: dict[str, list[tuple[int, str]]] = {}
+        crops: dict[str, list[tuple[int, str, bool]]] = {}
         tags: dict[str, list[tuple[int, str, str]]] = {}
         for start in range(0, len(ids), 500):
             chunk = ids[start:start + 500]
             marks = ",".join("?" * len(chunk))
-            for row in conn.execute(f"select observation_id, classifier_id, class_key from object_crop_classes "
-                                    f"where observation_id in ({marks})", chunk):
-                crops.setdefault(row[0], []).append((int(row[1]), str(row[2])))
+            for row in conn.execute(
+                    f"select r.observation_id, r.classifier_id, r.class_key, {_main_stream_sql('o')} "
+                    "from object_crop_classes r join scene_observations o on o.id=r.observation_id "
+                    f"where r.observation_id in ({marks}) and r.class_key!=''", chunk):
+                crops.setdefault(row[0], []).append((int(row[1]), str(row[2]), bool(row[3])))
             for row in conn.execute(f"select observation_id, classifier_id, class_key, created_at, id from object_classifier_samples "
                                     f"where observation_id in ({marks})", chunk):
                 tags.setdefault(row[0], []).append((int(row[1]), str(row[2]), f"{row[3]}#{int(row[4]):012d}"))
@@ -1192,8 +1209,14 @@ class EventStoreObjectClassMixin:
                     continue
                 cid = int(classifier["id"])
                 object_tags = [(created, key) for row in rows for c, key, created in tags.get(str(row["id"]), []) if c == cid]
-                object_crops = [key for row in rows for c, key in crops.get(str(row["id"]), []) if c == cid]
-                resolved = resolve_object_class(object_tags, object_crops)
+                # Retain all scores so a late main result, split or removal can
+                # change the choice without rescoring. Empty results never veto a name.
+                main, fallback = [], []
+                for row in rows:
+                    for c, key, is_main in crops.get(str(row["id"]), []):
+                        if c == cid:
+                            (main if is_main else fallback).append(key)
+                resolved = resolve_object_class(object_tags, main or fallback)
                 if resolved is not None and (cid, resolved[0]) in active:
                     result.setdefault(object_id, {})[str(classifier["key"])] = resolved
         return result

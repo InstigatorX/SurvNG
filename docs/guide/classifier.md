@@ -6,6 +6,10 @@ SurvNG comes with one classifier, **Delivery vehicle**, which names FedEx, UPS, 
 
 The classifier uses Smart Search's pictures, so [Smart Search](search.md) must be on.
 
+For each object, SurvNG prefers a name from the recorded main stream. If those
+pictures yield no name, it can use a live picture. If main-stream pictures
+give conflicting names, the object stays unnamed. Your tags always take priority.
+
 ## What you see
 
 ![The Classifier with the Delivery vehicle classifier open](images/classifier.png)

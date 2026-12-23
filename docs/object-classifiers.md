@@ -46,8 +46,17 @@ The class is worked out when an incident is read:
 
 1. If any of the object's crops is tagged, the newest tag decides. A class tag
    shows as confirmed ("FedEx"); "Not any of these" means no class.
-2. Otherwise, if the automatic results name exactly one class, it shows as
-   automatic ("FedEx · automatic"). Two different classes leave it unnamed.
+2. If any visible crop from the recorded main stream names a class, only
+   those main-stream names count. Otherwise the classifier uses names from
+   live or older crops. This choice is made separately for each tracked object
+   and classifier.
+3. If the selected crops agree on one name, it shows as automatic
+   ("FedEx · automatic"). Two different names leave the object unnamed.
+
+For review, SurvNG uses the strongest main-stream suggestion when available.
+The Classifier page shows main-stream pictures first among visible crops that
+meet the minimum size. Tags use the same source preference, with larger crops
+first within each group.
 
 The detector label stays `car`, so object filters are unchanged. Incident
 summaries use the class and the classifier's noun: "FedEx vehicle observed".

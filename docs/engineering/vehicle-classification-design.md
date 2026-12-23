@@ -140,9 +140,11 @@ worked out when an incident is read, from its displayable observations:
 1. **Tags win.** If any of the object's observations carries a sample for this
    classifier, the newest sample decides: a class means `confirmed`, and "Not
    any of these" means no class.
-2. **Otherwise, automatic results.** If the crop results on those observations
-   name exactly one class, the object gets that class as `automatic`. Two
-   different classes leave it unclassified.
+2. **Otherwise, automatic results.** Use named `recorded_main` crops for this
+   classifier when present, falling back to other named crops. An empty result
+   can mean an undersized crop, an infrared image or an uncertain prediction.
+   It never suppresses a name. One distinct class in the chosen group gives
+   the object that class as `automatic`. Two different classes leave it unclassified.
 
 Joins, splits and moves of observations change the answer automatically. Those
 paths already bump the incident revision through `_scene_changed`, so the
@@ -204,7 +206,8 @@ create table object_classifier_cursor (
 ```
 
 **Caps.**
-- **Per tag:** up to 8 crops of the object become samples.
+- **Per tag:** up to 8 crops of the object become samples. Among eligible
+  crops, recorded main comes first, then other sources, largest first within each group.
 - **Per class:** up to 400 samples; the oldest beyond that are dropped.
 
 **Retention.** Production code does not delete scene observations or objects.
@@ -318,14 +321,17 @@ Tagging one incident at a time took too many clicks. The user chose
 ("Car › Delivery vehicle") and a card per visit, like People.
 
 - **Visit.** One card per incident: the classifier's objects in it, each with
-  up to 4 of its largest crops. Tagging a card tags each selected object, the
-  same as the incident panel. The 2-visit rule still counts time gaps, so
+  up to 4 crops. Among visible crops that meet the minimum size, main-stream
+  pictures come first, then larger areas. Tagging a card tags each selected
+  object, as in the incident panel. The 2-visit rule still counts time gaps, so
   three cameras on one truck are one visit.
 - **To review.** Only "almost named" visits: objects that have no named crop
   and no tag, but at least one eligible crop with a hint. A hint is the class
   the text leans to (margin >= 0, below the bar), or, for an unprompted class,
   the class the probe picks with p >= 0.5. `hint_score` is how close the hint
-  came to the bar (margin / 0.02 or p / 0.8), so cards sort most likely first.
+  came to the bar (margin / 0.02 or p / 0.8). Each object uses its strongest
+  visible recorded-main hint if available, otherwise its strongest visible
+  hint. Cards sort by their best object's selected score.
   Each card offers the hinted class, the other classes, and "Not any of
   these"; any tag removes the visit from the queue.
 - **Find with Smart Search.** A text query runs the existing
@@ -384,7 +390,7 @@ overlay as Live and the Incidents gallery (`EventOverlay`, loaded through
 incident page.
 
 Bulk tags skip the incident revision check, refuse unconfirmed incidents, and
-keep a picture for only the 2 largest crops of each object. `crops` is
+keep a picture for only the first 2 selected crops of each object. `crops` is
 reserved as a classifier key. Like People, the page acts on
 current state and not on an incident the user is looking at. Each changed
 incident is still re-published.
