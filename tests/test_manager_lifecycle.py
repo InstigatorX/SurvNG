@@ -492,7 +492,7 @@ class ManagerLifecycleTest(unittest.TestCase):
         manager.config.integration_notifications.base_url = base_url
         manager.config.mqtt.enabled = True
         manager.config.mqtt.incident_events_enabled = True
-        payload = published_incident([person()])
+        payload = {**published_incident([person()]), "image_available": True}
         manager._publish_incident_notification(payload)
         native = manager.state_events.publish.call_args.args[1]
         mqtt = manager.mqtt.publish.call_args.args[1]
@@ -509,6 +509,24 @@ class ManagerLifecycleTest(unittest.TestCase):
         self.assertEqual(manager.incident_notification_payload({"representative_event_id": 41})["snapshot_url"],
                          f"{base_url}/api/events/41/snapshot.jpg")
         self.assertEqual(manager.incident_notification_payload({})["event_url"], f"{base_url}/incidents")
+
+    def test_notification_keeps_the_selected_observation_and_no_image_state(self):
+        manager = manager_with_mocks()
+        manager.config.mqtt.enabled = True
+        manager.config.mqtt.incident_events_enabled = True
+        path = "/api/incidents/observations/observation-123/snapshot"
+        payload = {**published_incident([person()]), "image_available": True,
+                   "snapshot_observation_id": "observation-123", "snapshot_url": path}
+        self.assertEqual(manager.incident_notification_payload(payload)["snapshot_url"], path)
+        base_url = "https://example.test/cameras"
+        manager.config.integration_notifications.base_url = base_url
+        manager._publish_incident_notification(payload)
+        native = manager.state_events.publish.call_args.args[1]
+        self.assertEqual(native, manager.mqtt.publish.call_args.args[1])
+        self.assertEqual(native["snapshot_url"], base_url + path)
+        self.assertEqual(manager.incident_notification_payload(native)["snapshot_url"], base_url + path)
+        self.assertEqual(payload["snapshot_url"], path)
+        self.assertIsNone(manager.incident_notification_payload({**payload, "image_available": False})["snapshot_url"])
 
     def test_shared_motion_filter_gates_mqtt_without_disabling_object_updates(self):
         manager = manager_with_mocks()

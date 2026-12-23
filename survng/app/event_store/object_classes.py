@@ -76,6 +76,9 @@ create table if not exists object_crop_classes (
   primary key (observation_id, classifier_id)
 );
 create index if not exists object_crop_classes_class on object_crop_classes(classifier_id, class_key);
+-- The incident rail checks for a name on each observation in the page.
+-- Keep the much more numerous abstentions out of that lookup.
+create index if not exists object_crop_classes_named on object_crop_classes(observation_id) where class_key!='';
 create table if not exists object_classifier_cursor (
   model_fingerprint text not null, preprocessing_fingerprint text not null,
   last_embedding_id integer not null,
@@ -1258,6 +1261,31 @@ class EventStoreObjectClassMixin:
                     "status": status, "value": f"{classifier_key}:{class_key}",
                 })
         return result
+
+    def incident_card_classifications(self, conn, summaries: Sequence) -> dict[str, list[dict]]:
+        """Use the detail view's naming rule without loading the page's detection histories."""
+        observations: dict[str, list[dict]] = {}
+        owner = {}
+        for row in summaries:
+            for object_id, observation_id in json.loads(row["classified"]):
+                owner[object_id] = row["incident_id"]
+                observations.setdefault(object_id, []).append({"id": observation_id})
+        if not observations:
+            return {}
+        labels = {}
+        ids = list(observations)
+        for start in range(0, len(ids), 500):
+            chunk = ids[start:start + 500]
+            labels.update(conn.execute(
+                f"select s.id, {_effective_label_sql('s')} from scene_objects s "
+                f"where s.id in ({','.join('?' * len(chunk))})", chunk))
+        by_incident: dict[str, dict[str, dict]] = {}
+        for object_id, names in self.scene_object_classifications(conn, observations, labels).items():
+            unique = by_incident.setdefault(owner[object_id], {})
+            for name in names:
+                if name["value"] not in unique or name["status"] == "confirmed":
+                    unique[name["value"]] = name
+        return {key: [names[value] for value in sorted(names)] for key, names in by_incident.items()}
 
     def object_class_facet_values(self, conn=None, scope: str = "", args: Sequence[Any] = ()) -> list[str]:
         """Classes with a crop result or tag, as classifier:class.

@@ -10,6 +10,11 @@ For each object, SurvNG prefers a name from the recorded main stream. If those
 pictures yield no name, it can use a live picture. If main-stream pictures
 give conflicting names, the object stays unnamed. Your tags always take priority.
 
+**Delivery vehicle** identifies carriers. A pickup without a recognizable
+carrier can still appear as **Car**. The Incidents gallery marks automatic
+names with **auto**. A name belongs to the incident, which can contain
+several vehicles even when its cover shows just one.
+
 ## What you see
 
 ![The Classifier with the Delivery vehicle classifier open](images/classifier.png)

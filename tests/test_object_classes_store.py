@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 
@@ -103,6 +104,10 @@ class ObjectClassStoreTest(unittest.TestCase):
         }])
         self.assertNotIn("score", json.dumps(subject["classifications"]))
         self.assertEqual(incident["object_classes"], ["delivery_vehicle:fedex"])
+        card = self.store.list_scene_incident_cards()[0]
+        self.assertEqual(card["incident_classifications"], subject["classifications"])
+        self.assertEqual(card["object_classes"], incident["object_classes"])
+        self.assertNotIn("scene_objects", card)
         self.assertEqual(incident["summary"], "FedEx vehicle observed")
         self.assertEqual(incident["labels"], ["car"])
         self.assertEqual(self.store.count_scene_incidents(object_class="delivery_vehicle:fedex"), 1)
@@ -112,6 +117,52 @@ class ObjectClassStoreTest(unittest.TestCase):
         self.assertEqual([i["id"] for i in self.store.list_scene_incident_cards(object_class="delivery_vehicle:fedex")],
                          [incident["id"]])
         self.assertEqual(self.store.scene_incident_facets()["object_classes"], ["delivery_vehicle:fedex"])
+
+    def test_card_names_are_scoped_to_the_incident_and_follow_corrections(self):
+        event = self.add(objects=[car(), car(400)])
+        later = self.add(3600)
+        first, second = self.observations(event)
+        self.result(first, "ups")
+        self.result(second, "ups")
+        self.result(self.observations(later)[0], "amazon")
+        incident = self.incident(event)
+        owner = {o["id"]: obj["id"] for obj in incident["scene_objects"] for o in obj["observations"]}
+        self.assertEqual(self.tag(incident, owner[second], "ups", [second])[0], "ok")
+        newest, older = self.store.list_scene_incident_cards()
+        self.assertEqual(newest["object_classes"], ["delivery_vehicle:amazon"])
+        self.assertEqual(older["object_classes"], ["delivery_vehicle:ups"])
+        [tag] = older["incident_classifications"]
+        self.assertEqual((tag["label"], tag["status"]), ("UPS", "confirmed"))
+        self.assertEqual(older["labels"], ["car"])
+        self.assertTrue(all("classifications" not in obj for obj in older["objects"]))
+        self.assertEqual(self.tag(self.incident(event), owner[second], OTHER, [second])[0], "ok")
+        [name] = self.store.list_scene_incident_cards()[1]["incident_classifications"]
+        self.assertEqual(name["status"], "automatic")
+        with sqlite3.connect(self.store.db_path) as conn:
+            conn.execute("update scene_observations set payload_json=json_set(payload_json,'$.confidence_eligible',0)"
+                         " where id=?", (first,))
+        self.assertEqual(self.store.list_scene_incident_cards()[1]["incident_classifications"], [])
+        self.assertTrue(self.store.update_object_classifier_class("delivery_vehicle", "amazon", {}, archive=True))
+        self.assertEqual(self.store.list_scene_incident_cards()[0]["incident_classifications"], [])
+
+    def test_card_filter_revision_and_name_share_one_read_snapshot(self):
+        event = self.add()
+        [oid] = self.observations(event)
+        self.result(oid, "ups")
+        original = self.incident(event)
+        name_cards = self.store.incident_card_classifications
+
+        def correct_during_read(conn, rows):
+            self.assertEqual(self.tag(original, original["scene_objects"][0]["id"], "fedex", [oid])[0], "ok")
+            return name_cards(conn, rows)
+
+        with patch.object(self.store, "incident_card_classifications", side_effect=correct_during_read):
+            [card] = self.store.list_scene_incident_cards(object_class="delivery_vehicle:ups")
+        self.assertEqual(card["revision"], original["revision"])
+        self.assertEqual(card["object_classes"], ["delivery_vehicle:ups"])
+        [current] = self.store.list_scene_incident_cards()
+        self.assertGreater(current["revision"], card["revision"])
+        self.assertEqual(current["object_classes"], ["delivery_vehicle:fedex"])
 
     def test_zones_and_people_offered_follow_a_chosen_class(self):
         from types import SimpleNamespace
