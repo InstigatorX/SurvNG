@@ -1,11 +1,13 @@
-// Activity dashboard model: incidents counted by period, camera, object, zone and
+// Activity dashboard model: object incidents counted by period, camera, object, zone and
 // hour, from the compact rows /api/incidents/activity returns. Pure functions so
 // that each number on the screen can be checked against the others in tests.
 //
 // Periods are local calendar days (hours for 24h) in the display time zone the
 // UI is set to (survng.timeZone; the browser's zone when unset). Each incident is
-// counted once, on its start time. The previous period is the same length, cut at the same elapsed time, so a day in
-// progress is compared with the same part of the day a period earlier.
+// counted once, on its start time. Motion, doorbell and speech incidents are not
+// counted, as on the Incidents page's Objects filter; they only show that a
+// camera is not silent. The previous period is the same length, cut at the same
+// time of day, so a day in progress is compared with the same part of the day a period earlier.
 
 export const ACTIVITY_RANGES = Object.freeze({
   "24h": { label: "24h", buckets: 24, hourly: true, fetchDays: 9, base: "yesterday", previous: "Previous 24h" },
@@ -13,7 +15,10 @@ export const ACTIVITY_RANGES = Object.freeze({
   "30d": { label: "30 days", buckets: 30, hourly: false, fetchDays: 61, base: "prev 30d", previous: "Previous 30 days" },
 });
 export const UNREVIEWED_TARGET = 20;
-export const VEHICLE_LABELS = new Set(["car", "truck", "bus", "motorcycle", "bicycle", "vehicle"]);
+export const VEHICLE_LABELS = new Set([
+  "vehicle", "car", "van", "suv", "pickup", "truck", "deliverytruck", "bus", "motorcycle", "motorbike", "bicycle", "bike", "boat",
+]);
+const isVehicle = (label) => VEHICLE_LABELS.has(label.toLowerCase().replace(/[\s_-]/g, ""));
 const NIGHT = (hour) => hour >= 22 || hour < 6;
 const HOUR = 3600;
 // Rows carry priority as 0 low, 1 normal, 2 high. The chart stacks High on the
@@ -23,9 +28,9 @@ export const PRIORITY_STACK = Object.freeze(["high", "normal", "low"]);
 const DAY = 86400;
 
 export const ACTIVITY_METRICS = Object.freeze([
-  { key: "all", name: "Incidents", match: () => true, help: "Incidents that started in the range, each counted once on its start time." },
+  { key: "all", name: "Incidents", match: () => true, help: "Incidents with an object that started in the range, each counted once on its start time. Motion alone is not counted." },
   { key: "person", name: "People", match: (row) => row.labels.includes("person"), help: "Incidents with a person." },
-  { key: "vehicle", name: "Vehicles", match: (row) => row.labels.some((label) => VEHICLE_LABELS.has(label)), help: "Incidents with a car, truck, bus, motorcycle or bicycle." },
+  { key: "vehicle", name: "Vehicles", match: (row) => row.labels.some(isVehicle), help: "Incidents with a car, van, truck, bus, motorcycle, bicycle or other vehicle. Parked ones in the background are not counted." },
   { key: "unreviewed", name: "Unreviewed", lowerIsBetter: true, match: (row) => !row.reviewed,
     help: `Incidents not yet marked Reviewed or Nothing here. Flagged above ${UNREVIEWED_TARGET}.` },
   { key: "night", name: "After hours", lowerIsBetter: true, match: (row, local) => row.labels.includes("person") && NIGHT(local.hour),
@@ -40,7 +45,7 @@ export function decodeActivity(payload) {
   const pick = (table, indexes) => (Array.isArray(indexes) ? indexes.map((index) => table[index]).filter(Boolean) : []);
   const incidents = (Array.isArray(payload?.rows) ? payload.rows : [])
     .filter((row) => Array.isArray(row) && typeof row[0] === "number" && Number.isFinite(row[0]))
-    .map((row) => ({ t: Number(row[0]), reviewed: Boolean(row[1]), cameras: pick(cameras, row[2]), labels: pick(labels, row[3]), zones: pick(zones, row[4]), priority: PRIORITY_RANKS[row[5]] || "normal" }));
+    .map((row) => ({ t: Number(row[0]), reviewed: Boolean(row[1]), cameras: pick(cameras, row[2]), labels: pick(labels, row[3]), zones: pick(zones, row[4]), priority: PRIORITY_RANKS[row[5]] || "normal", object: row[6] !== 0 }));
   return { now: Number(payload?.generated_at) || Date.now() / 1000, days: Number(payload?.days) || 0, truncated: Boolean(payload?.truncated), incidents };
 }
 
@@ -115,7 +120,7 @@ export function activityBuckets(now, range, clock) {
   // Anchor at local noon so stepping whole days never lands on a DST edge.
   const anchor = now - (clock(now).hour - 12) * HOUR;
   const current = Array.from({ length: n }, (_, index) => anchor - (n - 1 - index) * DAY);
-  return { spec, length: n * DAY, current, keys: current.map((t) => clock(t).date), previousKeys: current.map((t) => clock(t - n * DAY).date) };
+  return { spec, current, keys: current.map((t) => clock(t).date), previousKeys: current.map((t) => clock(t - n * DAY).date) };
 }
 
 function tally(map, key, field) {
@@ -174,7 +179,10 @@ export function activityModel({ incidents = [], now, timeZone = "", range = "7d"
     : clock(oldest).date < buckets.previousKeys[0]));
   const current = [];
   const previous = [];
+  // Clock changes make days 23 or 25 hours long: compare times of day, not elapsed time.
+  const timeOfDay = (t) => clock(t).hour * HOUR + clock(t).minute * 60 + (t % 900);
   for (const row of incidents) {
+    if (row.object === false) continue;
     if (camera && !row.cameras.includes(camera)) continue;
     if (label && !row.labels.includes(label)) continue;
     const local = clock(row.t);
@@ -188,7 +196,7 @@ export function activityModel({ incidents = [], now, timeZone = "", range = "7d"
     }
     const key = local.date;
     if (indexOf.has(key) && row.t <= now) current.push({ row, local, index: indexOf.get(key) });
-    else if (comparable && previousIndexOf.has(key) && row.t <= now - buckets.length) previous.push({ row, local, index: previousIndexOf.get(key) });
+    else if (comparable && previousIndexOf.has(key) && (key !== buckets.previousKeys.at(-1) || timeOfDay(row.t) <= timeOfDay(now))) previous.push({ row, local, index: previousIndexOf.get(key) });
   }
   const kpis = ACTIVITY_METRICS.map((item) => {
     const value = current.filter(({ row, local }) => item.match(row, local)).length;
@@ -234,7 +242,8 @@ export function activityModel({ incidents = [], now, timeZone = "", range = "7d"
     cameras: ranked(groups.cameras),
     labels: ranked(groups.labels).map((entry) => ({ ...entry, silentHours: 0 })),
     zones: ranked(groups.zones).map((entry) => ({ ...entry, silentHours: 0 })),
-    heat: { counts: heat, nightPeople },
+    // Hours with people are marked only while the After hours tile is flagged.
+    heat: { counts: heat, nightPeople, nightProblem: kpis.find((item) => item.key === "night").problem },
   };
 }
 

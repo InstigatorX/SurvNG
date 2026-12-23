@@ -680,12 +680,13 @@ class IncidentQueryService:
             return [table.setdefault(value, len(table)) for value in values]
 
         # One row per incident: [start_epoch, reviewed, cameras, labels, zones,
-        # priority]. Cameras, labels and zones are indexes into the name lists;
-        # priority is 0 low, 1 normal or 2 high.
+        # priority, object]. Cameras, labels and zones are indexes into the name
+        # lists; priority is 0 low, 1 normal or 2 high; object is 0 for a
+        # motion, doorbell or speech incident, which is not counted.
         rows = [
             [round(item["start_epoch"], 3), int(item["reviewed"]), indexes("cameras", item["cameras"]),
              indexes("labels", item["labels"]), indexes("zones", item["zones"]),
-             PRIORITY_LEVELS.index(item["priority"])]
+             PRIORITY_LEVELS.index(item["priority"]), int(item["object"])]
             for item in digest["incidents"]
         ]
         return {

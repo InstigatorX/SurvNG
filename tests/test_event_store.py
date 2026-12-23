@@ -2123,7 +2123,7 @@ class EventStoreTest(unittest.TestCase):
 
             self.assertEqual(len(summary["hourly"]), 24)
             self.assertEqual(summary["last_hour"]["events"], 1)
-            self.assertEqual(summary["last_hour"]["object_incidents"], 1)
+            self.assertEqual(summary["last_hour"]["object_events"], 1)
             self.assertEqual(summary["last_24h"]["events"], 2)
             self.assertEqual(summary["last_24h"]["objects"], 3)
             self.assertEqual(summary["last_24h"]["labels"], {"person": 2, "dog": 1})
@@ -2197,11 +2197,11 @@ class EventStoreTest(unittest.TestCase):
                 "person": 2, "7": 1, "True": 1, "['a']": 1, "cat": 3, "fox": 1,
             }
             self.assertEqual(summary["last_hour"], {
-                "events": 2, "object_incidents": 2, "objects": 9,
+                "events": 2, "object_events": 2, "object_incidents": 0, "objects": 9,
                 "labels": recent_labels,
             })
             self.assertEqual(summary["last_24h"], {
-                "events": 7, "object_incidents": 4, "objects": 50,
+                "events": 7, "object_events": 4, "object_incidents": 0, "objects": 50,
                 "labels": {**recent_labels, "car": 1, "bird": 40},
             })
             hourly = {item["started_at"]: item for item in summary["hourly"]}
@@ -2220,7 +2220,7 @@ class EventStoreTest(unittest.TestCase):
             )
             self.assertEqual(gate["last_hour"]["labels"], recent_labels)
             self.assertEqual(
-                (yard["last_24h"]["events"], yard["last_24h"]["object_incidents"]), (4, 2)
+                (yard["last_24h"]["events"], yard["last_24h"]["object_events"]), (4, 2)
             )
             self.assertEqual(yard["last_24h"]["labels"], {"car": 1, "bird": 40})
             self.assertEqual(yard["hourly"][21]["labels"], {"bird": 40})
@@ -2249,7 +2249,7 @@ class EventStoreTest(unittest.TestCase):
 
             # Both oddities count as events without objects, as before.
             self.assertEqual(summary["last_hour"], {
-                "events": 3, "object_incidents": 1, "objects": 1, "labels": {"car": 1},
+                "events": 3, "object_events": 1, "object_incidents": 0, "objects": 1, "labels": {"car": 1},
             })
 
     def test_motion_history_avoids_payload_reads_and_survives_restart(self) -> None:

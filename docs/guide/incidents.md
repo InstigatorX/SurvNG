@@ -49,8 +49,10 @@ Activity without a matching rule counts as Normal. A passing car and a newly
 arrived car can therefore share a High incident. A parked car that was only
 in the background contributes no priority.
 
-Under **Admin → Health → Activity**, the main chart splits each bar by priority,
-with High at the bottom. Hover over a bar for its numbers.
+**Admin → Health → Activity** counts the incidents you see under **Objects** in
+Incidents. Motion alone is not counted, and neither are cars parked in the
+background. The main chart splits each bar by priority, with High at the bottom.
+Hover over a bar for its numbers.
 
 ## Marking incidents as reviewed
 

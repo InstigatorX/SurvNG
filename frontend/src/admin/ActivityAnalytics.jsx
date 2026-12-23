@@ -115,10 +115,13 @@ function ActivityChart({ model, rangeKey, timeZone }) {
 }
 
 function RankedList({ rows, total, metric, base, nameOf = (key) => key, selected = "", onSelect = null, onOpen = null, empty }) {
-  const shown = rows.slice(0, 8);
+  const [all, setAll] = useState(false);
+  // A silent camera has few or no incidents, so it ranks last: always show it.
+  const listed = rows.filter((row, index) => index < 8 || row.silentHours || row.key === selected);
+  const shown = all ? rows : listed;
   const largest = Math.max(1, ...shown.map((row) => row.count));
   if (!shown.length) return <p className="activity-empty">{empty}</p>;
-  return (
+  return (<>
     <ul className="activity-rows">
       {shown.map((row) => {
         const share = total ? (row.count / total) * 100 : 0;
@@ -138,6 +141,8 @@ function RankedList({ rows, total, metric, base, nameOf = (key) => key, selected
         </li>;
       })}
     </ul>
+    {listed.length < rows.length ? <button type="button" className="activity-more" aria-expanded={all} onClick={() => setAll(!all)}>{all ? "Show fewer" : `Show all ${rows.length}`}</button> : null}
+  </>
   );
 }
 
@@ -154,7 +159,7 @@ function HourGrid({ heat, metric }) {
         <span className="day">{day}</span>
         {heat.counts[row].map((value, hour) => {
           const night = heat.nightPeople[row][hour];
-          const tone = night >= 2 ? "warn" : !value ? "" : value <= low ? "t1" : value <= high ? "t2" : "t3";
+          const tone = heat.nightProblem && night >= 2 ? "warn" : !value ? "" : value <= low ? "t1" : value <= high ? "t2" : "t3";
           return <span key={hour} role="gridcell" className={`cell ${tone}`} title={`${day} ${String(hour).padStart(2, "0")}:00 · ${value}${night >= 2 ? ` · ${night} with people after hours` : ""}`} />;
         })}
       </React.Fragment>)}
@@ -220,7 +225,7 @@ const ActivityDashboard = React.memo(function ActivityDashboard({ cameras, camer
         <span className="activity-updated">{loading ? <RefreshCcw size={13} className="spin" aria-hidden="true" /> : <i aria-hidden="true" />}{data ? `Updated ${updated}` : "Loading"}</span>
       </div>
       {error ? <div className="error-banner">{error}{model ? " Showing the last loaded activity." : ""}</div> : null}
-      {data?.truncated ? <div className="activity-note">Only the newest {data.incidents.length.toLocaleString()} incidents are counted in this range{model && !model.comparable ? ", so there is no comparison with the previous period" : ""}.</div> : null}
+      {data?.truncated ? <div className="activity-note">Only the newest {data.incidents.length.toLocaleString()} incidents, with motion included, could be read for this range{model && !model.comparable ? ", so there is no comparison with the previous period" : ""}.</div> : null}
       {!model ? (error ? null : <div className="activity-loading" aria-busy="true">Loading activity…</div>) : <>
         <section className="activity-kpis" aria-label="Metrics">
           {model.kpis.map((item) => {

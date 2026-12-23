@@ -44,6 +44,30 @@ try {
   await page.getByRole("button", { name: "7 days", exact: true }).focus();
   await page.keyboard.press("Enter");
   await page.waitForFunction(() => document.querySelectorAll('.activity-chart rect[fill="transparent"]').length === 7);
+
+  // With more than eight cameras the silent one ranks last, but is still listed.
+  const now = Math.floor(Date.now() / 1000);
+  const many = Array.from({ length: 11 }, (_, index) => `cam-${index}`);
+  const rows = [];
+  for (let day = 0; day < 9; day += 1) many.forEach((_, camera) => {
+    if (camera === 10 && day < 2) return;
+    for (let index = 0; index < 6 + (10 - camera); index += 1) rows.push([now - day * 86400 - index * 60 - 60, 0, [camera], [0], [], 1, 1]);
+  });
+  await page.route("**/api/incidents/activity*", (route) => route.fulfill({ json: { generated_at: now, days: 62, cameras: many, labels: ["person"], zones: [], rows } }));
+  await page.route("**/api/config", async (route) => {
+    const response = await route.fetch();
+    const config = await response.json();
+    await route.fulfill({ json: { ...config, cameras: many.map((id) => ({ ...config.cameras[0], id, name: id })) } });
+  });
+  await page.route("**/api/cameras", (route) => route.fulfill({ json: many.map((id) => ({ id, expected_enabled: true })) }));
+  await page.reload();
+  const cameras = page.locator(".activity-card").filter({ has: page.getByRole("heading", { name: "Cameras" }) });
+  await cameras.locator("li").filter({ hasText: "cam-10" }).locator(".activity-chip").waitFor();
+  assert.equal(await cameras.locator("li").count(), 9);
+  await cameras.getByRole("button", { name: "Show all 11" }).click();
+  assert.equal(await cameras.locator("li").count(), 11);
+  await cameras.getByRole("button", { name: "Show fewer" }).click();
+  assert.equal(await cameras.locator("li").count(), 9);
   console.log("activity dashboard ok");
 } finally {
   await browser.close();

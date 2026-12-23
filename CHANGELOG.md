@@ -61,6 +61,18 @@
 - **Activity shows incident priority.** Each bar in the main chart of **Admin →
   Health → Activity** is split into High, Normal and Low. The legend shows the
   totals, and hovering over a bar shows its numbers.
+- **Activity counts incidents with an object only.** Motion, doorbell and speech
+  incidents were counted in every number, so it disagreed with Incidents. They
+  now only show that a camera is not silent. Also on this page:
+  - A car parked in the background no longer adds to Vehicles, Objects or Zones.
+  - A silent camera is always listed. With more than eight cameras it could be
+    left out. **Show all** opens the full list.
+  - Vehicles includes vans, SUVs, pickups, motorbikes and boats.
+  - **Hour of day** marks hours with people only while After hours is flagged.
+  - After a clock change, the previous period ends at the same time of day.
+- **Overview and Health count incidents, not events.** One visit with six events
+  was shown as six incidents. In `/api/telemetry`, `object_incidents` is now the
+  number of incidents, and `object_events` the number of events with an object.
 - **Admin → Health shows object activity again.** Activity attribution,
   context prevented and object admission always read zero, because the server
   did not send the counters.

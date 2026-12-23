@@ -47,7 +47,7 @@ def populate(store: EventStore, count: int, width: int, seed: int, shape: str) -
             if rank < 3:
                 db.execute("insert into scene_episode_priorities(episode_id,priority_rank,priority_reason) "
                            "values(?,?,'')", (episode, rank))
-            labels, zones = set(), set()
+            labels, zones, seen = set(), set(), False
             for j in range(width if shape != "sparse" or i % 7 == 0 else 0):
                 key = f"obj-{i}-{j}"
                 facet = f"t-{i}-{j}" if shape == "unique" else ("car", "car", "face", "dog")[j % 4]
@@ -64,11 +64,12 @@ def populate(store: EventStore, count: int, width: int, seed: int, shape: str) -
                 db.execute("insert into scene_observation_zones(observation_id,episode_id,zone,displayable) "
                            "values(?,?,?,?)", (key, episode, zone, int(visible)))
                 if visible:
+                    seen = True  # Without decisions, a displayable detection makes an object incident.
                     zones.add(zone)
                     if label != "face":
                         labels.add(label)
             expected.append((-start, incident, int(reviewed), [camera], sorted(labels), sorted(zones),
-                             rank if rank < 3 else 1))
+                             rank if rank < 3 else 1, int(seen)))
     return sorted(expected)
 
 

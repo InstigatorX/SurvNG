@@ -179,6 +179,36 @@ assert.deepEqual([split.priority.high[6], split.priority.high[5], split.priority
 const splitPeople = activityModel({ ...ranked, timeZone: zone, range: "7d", metric: "person" }).chart.priority;
 assert.deepEqual([splitPeople.high, splitPeople.low].map((list) => list.reduce((sum, value) => sum + value, 0)), [2, 0]);
 
+// Motion, doorbell and speech incidents are not counted anywhere, but they show
+// that a camera is alive.
+const plain = { t: now - 3600, reviewed: false, cameras: ["garage"], labels: [], zones: [], object: false };
+const withMotion = activityModel({ ...data, incidents: [...data.incidents, plain], timeZone: zone, range: "7d" });
+assert.deepEqual(withMotion.kpis, model.kpis);
+assert.deepEqual(withMotion.chart, model.chart);
+assert.deepEqual(withMotion.heat, model.heat);
+assert.equal(withMotion.cameras.find((row) => row.key === "garage").count, 37);
+assert.equal(withMotion.cameras.find((row) => row.key === "garage").silentHours, 0);
+assert.deepEqual(decodeActivity({ rows: [[1, 0, [], [], [], 1, 0], [1, 0, [], [], [], 1, 1], [1, 0, [], [], []]] }).incidents.map((row) => row.object), [false, true, true]);
+
+// Every name the detector or a correction uses for a vehicle counts once.
+const named = (labels) => activityModel({ now, timeZone: zone, incidents: labels.map((label) => ({ t: now - 60, reviewed: true, cameras: [], labels: [label], zones: [] })) }).kpis[2].value;
+assert.equal(named(["van", "SUV", "pickup", "motorbike", "delivery truck", "car"]), 6);
+assert.equal(named(["person", "dog"]), 0);
+
+// Hours are flagged only while the After hours tile is.
+const weekly = activityModel({ now, timeZone: zone, range: "30d", incidents: [at(8, 2), at(1, 2)].map((t) => ({ t, reviewed: true, cameras: [], labels: ["person"], zones: [] })) });
+assert.deepEqual([weekly.heat.nightPeople[1][2], weekly.heat.nightProblem], [2, false]);
+assert.equal(model.heat.nightProblem, true);
+
+// The previous period ends at the same time of day across a clock change:
+// Tuesday Nov 3 10:00 EST against Tuesday Oct 27, 10:00 EDT.
+const afterChange = Date.UTC(2026, 10, 3, 15) / 1000;
+const before = [[13, 59], [14, 0], [14, 30]].map(([hour, minute]) => dstRow(Date.UTC(2026, 9, 27, hour, minute) / 1000));
+assert.equal(activityModel({ now: afterChange, timeZone: zone, range: "7d", incidents: before }).kpis[0].previous, 2);
+// and in spring: Tuesday Mar 10 10:00 EDT against Tuesday Mar 3, 10:00 EST.
+const spring = [[14, 30], [15, 0], [15, 30]].map(([hour, minute]) => dstRow(Date.UTC(2026, 2, 3, hour, minute) / 1000));
+assert.equal(activityModel({ now: Date.UTC(2026, 2, 10, 14) / 1000, timeZone: zone, range: "7d", incidents: spring }).kpis[0].previous, 2);
+
 // Stacked heights fill the bar exactly and keep a rare level visible.
 assert.deepEqual(stackHeights([0, 0, 0], 100), [0, 0, 0]);
 assert.deepEqual(stackHeights([1, 2, 1], 100), [25, 50, 25]);

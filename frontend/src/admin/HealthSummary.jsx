@@ -50,6 +50,7 @@ export function HealthSummary({ data, cameraId = "", onAction }) {
   const lastDay = activity.last_24h || {};
   const events = Number(lastDay.events || 0);
   const incidents = Number(lastDay.object_incidents || 0);
+  const objectEvents = Math.min(events, Number(lastDay.object_events || 0));
   const runtime = data.detector?.runtime || {};
   const semantic = data.semantic_search || {};
   const coverage = latestValue(history, "analysis_coverage_percent");
@@ -95,7 +96,7 @@ export function HealthSummary({ data, cameraId = "", onAction }) {
         <article>
           <span className="label">Events · 24 h</span>
           <strong>{incidents.toLocaleString()}<small> incidents</small></strong>
-          <span className="admin-overview-muted">from {events.toLocaleString()} motion events{events ? ` · ${Math.round(((events - Math.min(incidents, events)) / events) * 100)}% filtered` : ""}</span>
+          <span className="admin-overview-muted">from {events.toLocaleString()} motion events{events ? ` · ${Math.round(((events - objectEvents) / events) * 100)}% without an object` : ""}</span>
         </article>
         {cameraId ? null : <>
           <article title={detectorLabel}>

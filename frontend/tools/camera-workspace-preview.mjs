@@ -102,12 +102,13 @@ function activityRows(days) {
         let label = Math.floor(random() * labels.length) % (hour < 6 || hour >= 22 ? 3 : 6);
         if ((hour < 6 || hour >= 22) && label === 0 && random() < 0.8) label = 2;
         rows.push([start, Number(now - start > 2 * 86400 || random() < 0.4), [camera], [label], random() < 0.7 ? [Math.floor(random() * zones.length)] : [],
-          label === 0 ? 2 : label === 1 && random() < 0.6 ? 0 : 1]);
+          label === 0 ? 2 : label === 1 && random() < 0.6 ? 0 : 1, 1]);
+        if (random() < 0.4) rows.push([start, 0, [camera], [], [], 1, 0]); // motion only
       }
     });
   }
   const night = new Date((now - 2 * 86400) * 1000); night.setHours(2, 10, 0, 0);
-  for (const minutes of [0, 14, 31, 47, 66]) rows.push([Math.floor(night / 1000) + minutes * 60, 0, [Math.min(2, ids.length - 1)], [0], [0], 2]);
+  for (const minutes of [0, 14, 31, 47, 66]) rows.push([Math.floor(night / 1000) + minutes * 60, 0, [Math.min(2, ids.length - 1)], [0], [0], 2, 1]);
   return { generated_at: now, start_epoch: now - days * 86400, end_epoch: now, days, truncated: false,
     cameras: ids, labels, zones, rows: rows.sort((a, b) => b[0] - a[0]) };
 }
@@ -156,8 +157,8 @@ function telemetry() {
     process_memory_history: { short, long },
     semantic_search: { enabled: true, state: "ready", queue_depth: 0 },
     activity: {
-      last_24h: { events: counts.reduce((sum, value) => sum + value, 0) * 3, object_incidents: counts.reduce((sum, value) => sum + value, 0) },
-      hourly: hourStarts().map((started_at, index) => ({ started_at, events: counts[index] * 3, object_incidents: counts[index] })),
+      last_24h: { events: counts.reduce((sum, value) => sum + value, 0) * 3, object_events: counts.reduce((sum, value) => sum + value, 0) * 2, object_incidents: counts.reduce((sum, value) => sum + value, 0) },
+      hourly: hourStarts().map((started_at, index) => ({ started_at, events: counts[index] * 3, object_events: counts[index] * 2, object_incidents: counts[index] })),
     },
     interruption_summary: { hours: 24, controlled: 0, unexpected: 0, unknown: 0, total: 0 },
   };
