@@ -235,6 +235,7 @@ ANALYZED_FRAME_SOURCES = frozenset({"recorded_main", "live_discovery", "live_fas
 # scene_track_alias_object this scanned the whole table under the main write
 # lock.
 JOIN_SUBJECT_ALIASES_SQL = "update scene_track_aliases set object_id=? where object_id=?"
+MERGE_INCIDENT_ALIASES_SQL = "update scene_aliases set incident_id=? where incident_id=?"
 
 
 def filter_values(value):
@@ -683,6 +684,12 @@ class EventStoreSceneMixin:
                 conn, "scene_incident_active",
                 "create index if not exists scene_incident_active on scene_incidents(id) where state='active'",
             )
+            # Merges redirect every alias of the source incident. The primary
+            # key only supports resolving an alias in the opposite direction.
+            create_index_logged(
+                conn, "scene_aliases_incident",
+                "create index if not exists scene_aliases_incident on scene_aliases(incident_id)",
+            )
             # Review verdicts' evidence mark counts an incident's corrections
             # for every reviewed incident in the queue.
             create_index_logged(
@@ -936,10 +943,11 @@ class EventStoreSceneMixin:
         alerts = [{**json.loads(payload), "object_id":subject, "observation_id":observation}
                   for observation, subject, payload in rows]
         alert_payload = _json({"event_id":event_id,"objects":alerts,"eligible":any(o["eligible"] for o in alerts)})
-        old_alert = conn.execute("select payload_json from scene_alert_decisions where event_id=?",(event_id,)).fetchone()
-        conn.execute("insert into scene_alert_decisions values(?,?) on conflict(event_id) do update set payload_json=excluded.payload_json",
-                     (event_id,alert_payload))
-        return old_alert is None or old_alert[0] != alert_payload
+        return bool(conn.execute(
+            "insert into scene_alert_decisions values(?,?) on conflict(event_id) do update "
+            "set payload_json=excluded.payload_json where scene_alert_decisions.payload_json is not excluded.payload_json",
+            (event_id, alert_payload),
+        ).rowcount)
 
     @staticmethod
     def _scene_rebuild_alert_entries(conn, event_id):
@@ -1973,6 +1981,25 @@ class EventStoreSceneMixin:
                               "zones":sorted(item["zones"])} for item in incidents.values()],
                 "truncated":truncated}
 
+    def scene_incident_memberships(self, *, limit, offset, **filters):
+        """Page incidents for face matching using only the membership index."""
+        where, args = self._scene_query_where(**filters)
+        with self._connect() as conn:
+            rows = conn.execute(
+                "with page as materialized (select i.id, i.start_epoch from scene_incidents i where " + where +
+                " order by i.start_epoch desc, i.id limit ? offset ?) "
+                "select i.id, i.start_epoch, m.event_id from page i "
+                "cross join scene_episodes p on p.incident_id=i.id "
+                "cross join scene_event_membership m on m.episode_id=p.id "
+                "order by i.start_epoch desc, i.id",
+                (*args, limit, offset),
+            )
+            incidents = {}
+            for row in rows:
+                incident = incidents.setdefault(row[0], {"id": row[0], "start_epoch": row[1], "events": []})
+                incident["events"].append({"id": row[2]})
+        return list(incidents.values())
+
     def list_scene_incidents(self,*,start_epoch=None,end_epoch=None,start_at=None,end_at=None,camera_id="",limit=200,offset=0,
                              event_type="all",object_label="",zone="",summary_only=False,min_confidence=0.0,review="",object_class="",priority=""):
         if start_at is not None:
@@ -2330,7 +2357,7 @@ class EventStoreSceneMixin:
     def _connect_scene_incidents(self, conn, incident_id, source):
         conn.execute("update scene_episodes set incident_id=? where incident_id=?",(incident_id,source))
         conn.execute("insert or replace into scene_aliases values(?,?)",(source,incident_id))
-        conn.execute("update scene_aliases set incident_id=? where incident_id=?",(incident_id,source))
+        conn.execute(MERGE_INCIDENT_ALIASES_SQL, (incident_id, source))
         conn.execute("update scene_incidents set state='merged' where id=?",(source,))
         self._carry_incident_review(conn,source,incident_id)
         conn.execute("delete from scene_notification_outbox where incident_id=?",(source,))
@@ -2533,7 +2560,7 @@ class EventStoreSceneMixin:
                         raise SceneConflict("merge incident changed; refresh before correcting")
                     conn.execute("update scene_episodes set incident_id=?,boundary_locked=1 where incident_id=?",(incident_id,source))
                     conn.execute("insert or replace into scene_aliases values(?,?)",(source,incident_id))
-                    conn.execute("update scene_aliases set incident_id=? where incident_id=?",(incident_id,source))
+                    conn.execute(MERGE_INCIDENT_ALIASES_SQL, (incident_id, source))
                     conn.execute("update scene_incidents set state='merged' where id=?",(source,))
                     self._carry_incident_review(conn,source,incident_id)
                     conn.execute("delete from scene_notification_outbox where incident_id=?",(source,))

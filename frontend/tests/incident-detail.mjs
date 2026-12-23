@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createServer } from "node:http";
 import { readFile } from "node:fs/promises";
 import { chromium } from "playwright";
@@ -949,11 +950,58 @@ async function checkHudGeometry(frame) {
   }
 }
 
+async function checkLensPan(page, canvas) {
+  await canvas.scrollIntoViewIfNeeded();
+  const box = await canvas.boundingBox();
+  const x = box.x + box.width / 2, y = box.y + box.height / 2;
+  // Check what the renderer drew, including whether a drag changed the zoom.
+  const view = () => canvas.evaluate((element) => {
+    const gl = element.getContext("webgl");
+    const program = gl.getParameter(gl.CURRENT_PROGRAM);
+    const uniform = (name) => gl.getUniform(program, gl.getUniformLocation(program, name));
+    return { turn: uniform("uRotation")[6], scale: uniform("uScale")[0] };
+  });
+  const before = await view();
+  await page.mouse.move(x, y);
+  await page.mouse.wheel(70, -5);
+  await settledFrames(page);
+  const scrolled = await view();
+  assert.notEqual(scrolled.turn, before.turn, "a sideways trackpad scroll pans");
+  assert.equal(scrolled.scale, before.scale);
+
+  // Another element takes capture and the mouse is released off the picture.
+  // The next finger must not pinch against a pointer that is no longer down.
+  await canvas.evaluate((element) => element.addEventListener("gotpointercapture",
+    (event) => element.releasePointerCapture(event.pointerId), { once: true }));
+  await page.mouse.down();
+  await page.mouse.move(x + 1, y);
+  await page.mouse.move(2, 2);
+  await page.mouse.up();
+  const session = await page.context().newCDPSession(page);
+  const touch = (type, touchPoints) => session.send("Input.dispatchTouchEvent", { type, touchPoints });
+  await touch("touchStart", [{ x, y }]);
+  await touch("touchMove", [{ x: x + 60, y }]);
+  await touch("touchEnd", []);
+  await session.detach();
+  await settledFrames(page);
+  const dragged = await view();
+  assert.notEqual(dragged.turn, scrolled.turn, "one finger pans after lost capture");
+  assert.equal(dragged.scale, before.scale);
+}
+
+async function settledFrames(page) {
+  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+}
+
 // Moved from the old incident viewer: replay analysis, related incidents, zones and zoom.
 // Each control shows when its data exists, and is off with a reason (or absent) when it does not.
 async function viewerToolsChecks(width) {
+  const segment = execFileSync(process.env.FFMPEG_PATH || "ffmpeg", [
+    "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=2:duration=60",
+    "-c:v", "libx264", "-threads", "1", "-movflags", "frag_keyframe+empty_moov", "-f", "mp4", "pipe:1",
+  ]);
   for (const withData of [false, true]) {
-    const page = await browser.newPage({ viewport: { width, height: 900 } });
+    const page = await browser.newPage({ viewport: { width, height: 900 }, hasTouch: true });
     page.setDefaultTimeout(10000);
     const errors = [], posts = [], relatedRequests = [], traceRequests = [], visualSearches = [], chats = [];
     page.on("pageerror", (error) => errors.push(error.message));
@@ -961,7 +1009,8 @@ async function viewerToolsChecks(width) {
     // With data: a saved snapshot and searchable sightings. Without: neither, and a viewer's session.
     if (withData) incident.snapshot_path = "available";
     else for (const object of incident.scene_objects) object.source_event_id = null;
-    const config = withData ? { detector: { depth: { enabled: true, model_path: "/models/depth.xml" } }, cameras: [{ id: "front-driveway", live_view: { lens: { projection: "fisheye" } }, zones: [
+    const lens = width === 390 ? { projection: "panorama", fov_degrees: 150, vertical_fov_degrees: 48 } : { projection: "fisheye" };
+    const config = withData ? { detector: { depth: { enabled: true, model_path: "/models/depth.xml" } }, cameras: [{ id: "front-driveway", live_view: { lens }, zones: [
       { name: "Driveway", points: [{ x: .05, y: .55 }, { x: .6, y: .5 }, { x: .7, y: .95 }] },
       { name: "Street", behavior: "ignore", points: [{ x: .6, y: .2 }, { x: .98, y: .2 }, { x: .98, y: .45 }] }] }] } : { detector: {}, cameras: [] };
     await page.route("**/api/**", async (route) => {
@@ -997,13 +1046,15 @@ async function viewerToolsChecks(width) {
         objects: [{ label: "bicycle", confidence: .94, snapshot_detection_confidence: .73 },
           { label: "bus", confidence: .82, snapshot_visible: false }] } });
       if (path.includes("/incidents/by-event/")) return route.fulfill({ json: { ...incident, id: "incident-related", incident_id: "incident-related", representative_event_id: 931 } });
+      if (path.endsWith("/segment.mp4")) return route.fulfill({ contentType: "video/mp4", body: segment });
       if (path.includes("/recordings/window")) {
         const start = Number(url.searchParams.get("start_epoch")), end = Number(url.searchParams.get("end_epoch"));
-        return route.fulfill({ json: { camera_id: "front-driveway", source: "main", start_epoch: start, end_epoch: end, recordings: [{ start_epoch: start, end_epoch: end, duration_seconds: end - start, name: "segment" }] } });
+        return route.fulfill({ json: { camera_id: "front-driveway", source: "main", start_epoch: start, end_epoch: end, recordings: [{ start_epoch: BASE - 10, end_epoch: BASE + 50, duration_seconds: 60, name: "segment" }] } });
       }
       if (path.includes("/incidents/observations/") || path.endsWith(".jpg")) return route.fulfill({ contentType: "image/svg+xml", body: svg });
       return route.fulfill({ json: {} });
     });
+    await page.addInitScript(() => localStorage.setItem("survng.recordingTransport", "original"));
     await page.goto(`${origin}/survng/incidents/${incident.incident_id}`);
     const picture = page.locator(".story-frame-image");
     await picture.waitFor();
@@ -1041,6 +1092,9 @@ async function viewerToolsChecks(width) {
       await checkHudGeometry(frame);
       await modes.getByRole("button", { name: "Clean" }).click();
       await frame.locator('.incident-recording-player[data-analysis-mode="clean"]').waitFor();
+      const videoCanvas = frame.locator(".incident-recording-player .fisheye-view.drawn.interactive");
+      await videoCanvas.waitFor();
+      await checkLensPan(page, videoCanvas);
       await checkHudGeometry(frame);
       if (phone) assert.equal(await mediaTop(), stillTop, "the video does not move when playback starts on a phone");
       await frame.getByRole("button", { name: "Close playback" }).click();
@@ -1058,10 +1112,18 @@ async function viewerToolsChecks(width) {
     const zones = page.getByRole("button", { name: "Show zones" });
     if (!withData) assert.equal(await zones.count(), 0, "no zones, no toggle");
     else {
+      const canvas = frame.locator(".fisheye-view.drawn.interactive");
+      await canvas.waitFor();
+      assert.equal(await picture.locator(".story-box:visible").count(), 0, "camera-frame boxes stay off a flattened still");
+      await checkLensPan(page, canvas);
       await zones.click();
+      assert.equal(await canvas.count(), 0);
       assert.equal(await picture.locator(".snapshot-zone-layer polygon").count(), 2);
       await page.getByRole("button", { name: "Hide zones" }).click();
       assert.equal(await picture.locator(".snapshot-zone-layer").count(), 0);
+      await canvas.waitFor();
+      await frame.getByRole("button", { name: "Flat", exact: true }).click();
+      await picture.locator(".story-box:visible").first().waitFor();
     }
 
     // Zoom: the wheel zooms the picture, not the page; a double-click resets it.
@@ -1147,6 +1209,7 @@ async function viewerToolsChecks(width) {
     const boxButtons = picture.locator(".story-box-hit");
     if (!withData) assert.equal(await boxButtons.count(), 0, "no searchable sighting, no box button");
     else {
+      await frame.getByRole("button", { name: "Flat", exact: true }).click();
       await picture.getByRole("button", { name: "Find similar to Car" }).click();
       const aside = page.getByRole("complementary", { name: "Selected sighting" });
       // With no Smart Search status, the default 30-day window is searched first.

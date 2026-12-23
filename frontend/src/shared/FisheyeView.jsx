@@ -193,11 +193,22 @@ function FisheyeCanvas({ cameraId, lens, interactive, sources }) {
     const wheel = (event) => {
       event.preventDefault();
       event.stopPropagation();
-      if (!fit) applyView(zoomFisheyeView(viewRef.current, lens, Math.exp(-event.deltaY * 0.0015)));
+      if (fit) return;
+      // A sideways trackpad swipe often includes a little vertical drift.
+      // Keep vertical scrolling and browser pinch (Ctrl+wheel) for zoom.
+      if (!event.ctrlKey && Math.abs(event.deltaX) > Math.abs(event.deltaY)) {
+        applyView(panFisheyeView(viewRef.current, lens, -event.deltaX, 0, canvas.clientWidth, canvas.clientHeight));
+      } else if (event.deltaY) {
+        applyView(zoomFisheyeView(viewRef.current, lens, Math.exp(-event.deltaY * 0.0015)));
+      }
     };
     canvas.addEventListener("wheel", wheel, { passive: false });
-    return () => canvas.removeEventListener("wheel", wheel);
-  }, [interactive, fit, flat, failed, lens]);
+    return () => {
+      canvas.removeEventListener("wheel", wheel);
+      // Changing layout or removing the canvas can bypass pointerup altogether.
+      gestureRef.current.pointers.clear();
+    };
+  }, [interactive, fit, flat, failed, lens, cameraId]);
 
   if (failed) return null;
 
@@ -253,6 +264,8 @@ function FisheyeCanvas({ cameraId, lens, interactive, sources }) {
       gestureRef.current.pointers.delete(event.pointerId);
     },
     onPointerCancel: (event) => gestureRef.current.pointers.delete(event.pointerId),
+    // Capture can end before pointerup, leaving the next drag looking like a pinch.
+    onLostPointerCapture: (event) => gestureRef.current.pointers.delete(event.pointerId),
     // A drag must not also count as a click on the player underneath.
     onClickCapture: (event) => {
       if (gestureRef.current.moved) {

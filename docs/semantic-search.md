@@ -41,6 +41,8 @@ Model files and preprocessing settings produce separate fingerprints. A changed 
 
 An embedding is searchable while its source evidence (the incident snapshot, or a separately retained scene observation) is kept by storage retention. When retention removes the source, the embedding leaves search. Ranking applies no extra age decay.
 
+If a retained observation image is missing or unreadable, Smart Search still indexes the other available observations. After three failures, it waits 15 minutes before retrying. Repeated failures for unchanged evidence double that delay up to 24 hours, even across restarts. A new evidence revision or a changed event snapshot path can be indexed immediately. Restoring the original file at the same path lets the next scheduled retry pick it up.
+
 Search is available on the **Search** page, through `POST /api/semantic-search`, and to the SurvNG Assistant. `GET /api/semantic-search/status` reports indexing progress, the active generation, the memory cache (`search_cache`) and person attributes. All Smart Search endpoints are read-only and need the `read` scope.
 
 ## Search speed and memory

@@ -277,7 +277,7 @@ def test_context_projection_preserves_acquired_observation_timestamp(tmp_path):
         assert conn.execute('pragma foreign_key_check').fetchall()==[]
 
 
-def test_context_projection_is_paged_by_a_durable_obligation(tmp_path):
+def test_context_projection_is_paged_by_a_durable_obligation(tmp_path, monkeypatch):
     store = EventStore(tmp_path)
     for index in range(205):
         store.acquire_scene_sample(
@@ -300,12 +300,45 @@ def test_context_projection_is_paged_by_a_durable_obligation(tmp_path):
     assert self_count == 200
     assert jobs == 1
 
-    assert store.project_pending_scene_context() > 0
+    statements = []
+    conn = store._connect()
+    conn.set_trace_callback(statements.append)
+    with monkeypatch.context() as trace:
+        trace.setattr(store, "_connect", lambda: conn)
+        assert store.project_pending_scene_context() > 0
+    assert sum("into acquired_sample_episodes" in sql for sql in statements) == 1
+    assert sum("into acquired_sample_events" in sql for sql in statements) == 1
     with store._connect() as connection:
         assert connection.execute(
             "select count(*) from acquired_sample_episodes where episode_id=?", (episode_id,),
         ).fetchone()[0] == 206
         assert connection.execute("select count(*) from scene_context_projection_jobs").fetchone()[0] == 0
+        assert connection.execute("select count(*) from acquired_sample_events where event_id=?",
+                                  (event["id"],)).fetchone()[0] == 206
+
+
+def test_context_batch_projects_only_new_links_once_in_input_order(tmp_path, monkeypatch):
+    store = EventStore(tmp_path)
+    event = store.add_event("gate", "motion", created_at=datetime.fromtimestamp(1000, timezone.utc).isoformat())
+    samples = [
+        store.acquire_scene_sample(sample_id=key, camera_id="gate", captured_epoch=at,
+                                   source="live_discovery", status="complete", observations=[detection(x=x)])
+        for key, at, x in [("old", 1001, 10), ("z", 1002, 50), ("a", 1003, 90)]
+    ]
+    store.associate_scene_samples(["old"])
+    projected = []
+
+    def capture(conn, row, **kwargs):
+        projected.extend(item["box"]["x1"] for item in kwargs["objects"][0]["observations"])
+
+    monkeypatch.setattr(store, "_scene_project", capture)
+    with store._connect() as conn:
+        episode = conn.execute("select * from scene_episodes").fetchone()
+        page = [samples[1], samples[0], samples[1], samples[2]]
+        assert store._project_acquired_context(conn, episode, event, page)
+        assert not store._project_acquired_context(conn, episode, event, page)
+        assert projected == [50, 90]
+        assert not conn.execute("pragma foreign_key_check").fetchall()
 
 
 def test_failed_reanalysis_preserves_original_successful_observations(tmp_path):
@@ -657,6 +690,22 @@ def test_context_lookup_preserves_matches_and_bounds_work_across_history(tmp_pat
             assert instructions < 3000  # A historical prefix or future suffix scan exceeds this.
 
 
+def test_association_reads_samples_in_bounded_pages(tmp_path, monkeypatch):
+    store = EventStore(tmp_path)
+    for key in ("first", "last"):
+        store.acquire_scene_sample(sample_id=key, camera_id="gate", captured_epoch=1000,
+                                   source="live_discovery", status="complete", observations=[])
+    statements = []
+    conn = store._connect()
+    conn.set_trace_callback(statements.append)
+    monkeypatch.setattr(store, "_connect", lambda: conn)
+    ids = ["first", "first", *(f"missing-{i}" for i in range(198)), "last"]
+    assert store.associate_scene_samples(iter(ids)) == []
+    reads = [sql for sql in statements if "from acquired_samples where id" in sql.lower()]
+    assert len(reads) == 2
+    assert "'first'" in reads[0] and "'last'" in reads[1]
+
+
 def test_association_preserves_overlap_owner_and_rechecks_bounds_for_each_sample(tmp_path):
     store = EventStore(tmp_path)
     anchors = [store.add_event("gate", "motion", created_at=datetime.fromtimestamp(at, timezone.utc).isoformat())
@@ -674,7 +723,9 @@ def test_association_preserves_overlap_owner_and_rechecks_bounds_for_each_sample
                                        source="live_discovery", status="complete", observations=[observation])
     store.acquire_scene_sample(sample_id="second", camera_id="gate", captured_epoch=2995,
                                source="live_discovery", status="complete", observations=[])
-    updates = store.associate_scene_samples(["first", "second"])
+    # An earlier attempt to attach "second" only reaches the older episode.
+    # Keep the duplicate in input order, but fetch its payload just once.
+    updates = store.associate_scene_samples(iter(["second", "missing", "first", "second"]))
     assert [(u["incident_id"], u["event_id"], u["camera_id"]) for u in updates] == [
         (incident["incident_id"], event["id"], "gate") for incident, event in zip(incidents, anchors)
     ]

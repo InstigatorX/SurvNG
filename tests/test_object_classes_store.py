@@ -144,6 +144,29 @@ class ObjectClassStoreTest(unittest.TestCase):
         self.assertEqual(self.store.scene_incident_facets()["object_classes"],
                          ["delivery_vehicle:fedex", "delivery_vehicle:ups"])
 
+    def test_bounded_class_facets_use_indexes_for_both_tags_and_crops(self):
+        event = self.add()
+        observation = self.observations(event)[0]
+        self.result(observation, "fedex")
+        incident = self.incident(event)
+        self.tag(incident, incident["scene_objects"][0]["id"], "ups", [observation])
+        # Facets offer both hints, even when the manual tag wins on the object.
+        self.assertEqual(self.store.scene_incident_facets(start_epoch=BASE - 1)["object_classes"],
+                         ["delivery_vehicle:fedex", "delivery_vehicle:ups"])
+
+        with sqlite3.connect(self.store.db_path) as conn:
+            class Explain:
+                def execute(self, query, args):
+                    self.plan = " | ".join(row[3] for row in conn.execute("explain query plan " + query, args))
+                    return []
+
+            explain = Explain()
+            self.store.object_class_facet_values(explain, "with episodes as materialized (select id from scene_episodes) ")
+            # Loading the observation table here reads the payload of every sighting in the window.
+            self.assertIn("COVERING INDEX scene_observation_episode", explain.plan)
+            self.assertIn("object_crop_classes_class (classifier_id=? AND class_key=?)", explain.plan)
+            self.assertIn("object_classifier_samples_class (classifier_id=? AND class_key=?)", explain.plan)
+
     def test_unclassified_objects_read_as_before(self):
         incident = self.incident(self.add())
         self.assertNotIn("classifications", incident["scene_objects"][0])

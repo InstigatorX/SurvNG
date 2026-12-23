@@ -16,7 +16,7 @@ import pytest
 from survng.app.event_store import EventStore
 from survng.app.event_store.incident_priority import _supporting_subjects
 from survng.app.event_store.scene_acquisition import REFRESH_SAMPLE_OBSERVATION_SNAPSHOTS_SQL
-from survng.app.event_store.scenes import JOIN_SUBJECT_ALIASES_SQL
+from survng.app.event_store.scenes import JOIN_SUBJECT_ALIASES_SQL, MERGE_INCIDENT_ALIASES_SQL
 from survng.app.main_database import MainDatabaseConnection
 
 
@@ -76,6 +76,18 @@ def test_scene_write_statements_search_indexes(tmp_path: Path) -> None:
     steps = _plan(store.db_path, JOIN_SUBJECT_ALIASES_SQL)
     assert not any(step.startswith("SCAN ") for step in steps), steps
     assert any("scene_track_alias_object" in step for step in steps), steps
+
+
+@pytest.mark.parametrize("upgrade", [False, True])
+def test_incident_merge_seeks_aliases_by_destination(tmp_path: Path, upgrade: bool) -> None:
+    store = EventStore(tmp_path)
+    if upgrade:
+        with store._connect() as conn:
+            conn.execute("drop index if exists scene_aliases_incident")
+            conn.executemany("insert into scene_aliases values(?,?)", [("old", "b"), ("older", "b")])
+        store = EventStore(tmp_path)
+    steps = _plan(store.db_path, MERGE_INCIDENT_ALIASES_SQL)
+    assert any(step.startswith("SEARCH scene_aliases USING INDEX scene_aliases_incident") for step in steps), steps
 
 
 def test_acquisition_refresh_still_fills_only_missing_snapshots(tmp_path: Path) -> None:
