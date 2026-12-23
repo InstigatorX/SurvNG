@@ -52,7 +52,18 @@ in the background contributes no priority.
 **Admin → Health → Activity** counts the incidents you see under **Objects** in
 Incidents. Motion alone is not counted, and neither are cars parked in the
 background. The main chart splits each bar by priority, with High at the bottom.
-Hover over a bar for its numbers.
+Hover over a bar for its numbers. To work with priority there:
+
+- Select **High**, **Normal** or **Low** above the chart to count only that
+  priority on the whole page. Select it again to count all of them.
+- Select a bar to open that day in Incidents, or one colour of it to open only
+  that priority. On a touch screen, tap twice.
+- **Unreviewed** is flagged when a High incident is waiting for review.
+- The line under each camera, object and zone shows its share of each priority.
+- **High only** beside **Hour of day** shows when High incidents happen.
+- **Priority rules to consider** lists objects seen at least five times in a
+  camera zone that are nearly always Normal and have no rule. **Set priority**
+  opens a new rule for that object and zone.
 
 ## Marking incidents as reviewed
 

@@ -6,6 +6,7 @@ import {
   activityModel,
   decodeActivity,
   localClock,
+  ruleCandidates,
   silentCameras,
   stackHeights,
   zonedFormat,
@@ -208,6 +209,35 @@ assert.equal(activityModel({ now: afterChange, timeZone: zone, range: "7d", inci
 // and in spring: Tuesday Mar 10 10:00 EDT against Tuesday Mar 3, 10:00 EST.
 const spring = [[14, 30], [15, 0], [15, 30]].map(([hour, minute]) => dstRow(Date.UTC(2026, 2, 3, hour, minute) / 1000));
 assert.equal(activityModel({ now: Date.UTC(2026, 2, 10, 14) / 1000, timeZone: zone, range: "7d", incidents: spring }).kpis[0].previous, 2);
+
+// Unreviewed is flagged by High priority, however few or many there are.
+const unreviewed = (priorities, reviewed = false) => activityModel({ now, timeZone: zone,
+  incidents: priorities.map((priority) => ({ t: now - 60, reviewed, priority, cameras: ["drive"], labels: ["car"], zones: [] })) }).kpis.find((item) => item.key === "unreviewed");
+assert.deepEqual([unreviewed(Array(40).fill("normal")).problem, unreviewed(["high", "low"]).problem, unreviewed(["high", "low"]).high], [false, true, 1]);
+assert.equal(unreviewed(["high"], true).problem, false);
+
+// One priority narrows every number; the legend's totals stay.
+const everyLevel = activityModel({ ...ranked, timeZone: zone, range: "7d" });
+const onlyHigh = activityModel({ ...ranked, timeZone: zone, range: "7d", priority: "high" });
+assert.deepEqual(onlyHigh.priorityTotals, everyLevel.priorityTotals);
+assert.equal(onlyHigh.total, everyLevel.priorityTotals.high);
+assert.ok(onlyHigh.kpis.every((item) => item.value === item.high));
+assert.equal(onlyHigh.heat.counts.flat().reduce((sum, value) => sum + value, 0), onlyHigh.total);
+assert.deepEqual(onlyHigh.heat.counts, everyLevel.heat.high);
+assert.deepEqual(everyLevel.chart.days, week.keys);
+for (const row of [...everyLevel.cameras, ...everyLevel.labels, ...everyLevel.zones]) assert.equal(row.levels.high + row.levels.normal + row.levels.low, row.count);
+
+// Rules are suggested for busy, nearly always Normal objects in a zone without one.
+const seen = (count, label, zoneName, priority = "normal", cameras = ["drive"]) => Array.from({ length: count }, () => ({ cameras, labels: [label], zones: [zoneName], priority }));
+const targets = [{ camera_id: "drive", zone: "Porch", object_classes: [] }, { camera_id: "drive", zone: "Road", object_classes: ["car"] }];
+const suggested = (rows, rules = []) => ruleCandidates(rows, rules, targets).map((item) => [item.label, item.zone, item.count]);
+assert.deepEqual(suggested([...seen(6, "person", "Porch"), ...seen(9, "car", "Road")]), [["car", "Road", 9], ["person", "Porch", 6]]);
+assert.deepEqual(suggested(seen(4, "person", "Porch")), []); // too few
+assert.deepEqual(suggested([...seen(6, "person", "Porch"), ...seen(2, "person", "Porch", "high")]), []); // already told apart
+assert.deepEqual(suggested(seen(9, "person", "Road")), []); // the zone does not take people
+assert.deepEqual(suggested(seen(9, "person", "Gone")), []); // no such zone now
+assert.deepEqual(suggested(seen(9, "person", "Porch", "normal", ["drive", "gate"])), []); // which camera is unknown
+assert.deepEqual(suggested(seen(9, "Person", "Porch"), [{ label: "person", priority: "normal", targets: [targets[0]] }]), []); // decided
 
 // Stacked heights fill the bar exactly and keep a rare level visible.
 assert.deepEqual(stackHeights([0, 0, 0], 100), [0, 0, 0]);

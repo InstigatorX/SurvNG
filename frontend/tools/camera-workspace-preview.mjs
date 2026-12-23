@@ -273,6 +273,9 @@ server = await createServer({
           live: { width: cameraWidth(index), height: 720, fps: 15, measured: "decoder" },
         });
       }
+      if (path === "/api/incident-priority-rules") return json(res, {
+        rules: [{ id: 1, label: "person", priority: "high", targets: ids.map((id) => ({ camera_id: id, zone: "Entrance" })) }],
+        targets: ids.flatMap((id) => ["Entrance", "Driveway", "Street", "Lawn"].map((zone) => ({ camera_id: id, camera_name: id, zone, object_classes: [] }))) });
       if (path === "/api/incidents/feed") return json(res, { items: [], facets: { camera_ids: [], labels: [], zones: [] }, has_more: false });
       if (path === "/api/faces/people") return json(res, []);
       if (path === "/api/incidents/search") {

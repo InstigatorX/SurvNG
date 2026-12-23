@@ -1,6 +1,13 @@
 import assert from "node:assert/strict";
-import { incidentClassOptions, pruneIncidentClassFilter } from "../src/incidentNavigation.mjs";
+import { incidentClassOptions, incidentFilterValues, incidentListHref, linkedIncidentList, pruneIncidentClassFilter } from "../src/incidentNavigation.mjs";
 import { PICTURE_ZOOM_RESET, clampPictureZoom, pinchPictureZoom, zoomPictureAt, zoomPictureBy, adjacentIncident, createIncidentPageCache, incidentArrowNavigationAllowed, incidentDetectionFrameSize, incidentDetailQuery, incidentEvidenceFrames, incidentGalleryFrames, incidentImageRenderRect, incidentIndexForEvent, incidentObjectFocusCropRect, incidentObjectFocusMaxScale, incidentObjectFocusStyle, incidentObjectIconName, incidentOpenedFromHref, incidentProgressiveImageWidth, incidentReturnPath, incidentThumbnailPageSize, incidentZoomLayout, incidentsNewestFirst, incidentTriggerLabel, linkedIncidentEventFilter, normalizeIncidentThumbnailObjectFocus, normalizeIncidentThumbnailObjectFocusZoom, retainFocusedIncident } from "../src/incidentNavigation.mjs";
+
+// A list address gives back the filters it was made from.
+const listHref = incidentListHref({ day: "2026-12-08", cameras: "drive", objects: ["car", "van, white"], priority: "high" });
+const list = linkedIncidentList(new URL(listHref, "http://x").search);
+assert.deepEqual({ ...list, object: incidentFilterValues(list.object) }, { day: "2026-12-08", camera: "drive", object: ["car", "van, white"], priority: "high", review: "all" });
+assert.deepEqual(linkedIncidentList("?day=2026-12-08&priority=urgent&review=unreviewed"), { day: "2026-12-08", camera: "all", object: "all", priority: "all", review: "unreviewed" });
+for (const other of ["", "?day=2026-02-31", "?priority=high", "?day=2026-12-08&person_id=7", "?day=2026-12-08&incident_id=a"]) assert.equal(linkedIncidentList(other), null);
 
 const incidents = [
   { id: 100, events: [{ id: 101 }, { id: 102 }] },

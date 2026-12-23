@@ -15,7 +15,7 @@ try {
     : { status: 503, json: {} }));
 
   await page.goto(new URL("/admin?section=telemetry&subsection=activity", base).href);
-  const workshop = page.locator(".activity-row").filter({ hasText: "Workshop" });
+  const workshop = page.locator("button.activity-row").filter({ hasText: "Workshop" });
   const silent = workshop.locator(".activity-chip");
   await workshop.waitFor();
   assert.equal(await silent.count(), 0, "unavailable camera status cannot establish silence");
@@ -41,6 +41,59 @@ try {
   const count = (text) => Number(text.replace(/,/g, ""));
   assert.equal(numbers.reduce((sum, match) => sum + count(match[2]), 0), count(await tip.locator("b").textContent()));
   assert.equal(await page.locator(".activity-chart .bar").nth(29).locator("rect").count(), numbers.filter((match) => count(match[2])).length);
+
+  // A legend entry narrows the page to its level and keeps the others' totals.
+  const legend = page.getByRole("group", { name: "Priority", exact: true });
+  const legendText = await legend.getByRole("button").allTextContents();
+  const highLegend = legend.getByRole("button", { name: /^High/ });
+  await highLegend.click();
+  await page.getByRole("button", { name: "Remove priority filter High" }).waitFor();
+  assert.deepEqual(await legend.getByRole("button").allTextContents(), legendText);
+  assert.equal(await page.locator(".activity-chart .bar rect.priority-normal, .activity-chart .bar rect.priority-low").count(), 0);
+  assert.equal(await page.getByRole("button", { name: "High only" }).count(), 0);
+  await highLegend.click();
+  await page.locator(".activity-chart .bar rect.priority-normal").first().waitFor();
+
+  // Hour of day can show High alone.
+  await page.getByRole("button", { name: "High only" }).click();
+  await page.getByRole("grid", { name: /^High priority: .* by weekday and hour$/ }).waitFor();
+
+  // A suggestion opens the rule editor on that object and zone; nothing is saved yet.
+  await page.getByRole("button", { name: /^Set priority for / }).first().click();
+  const editor = page.getByRole("dialog");
+  await editor.getByText("Camera zones (1 selected)").waitFor();
+  assert.notEqual(await editor.getByLabel("Object").inputValue(), "");
+  await editor.getByRole("button", { name: "Close" }).click();
+
+  // A bar opens its day in Incidents, and a colour opens only that level.
+  const address = async (link) => new URL(await link.getAttribute("href"), base).searchParams;
+  const dayLinks = page.getByRole("link", { name: /^Open the incidents of / });
+  const lastBar = page.locator(".activity-chart .bar").last().locator("a");
+  const day = (await address(dayLinks.last())).get("day");
+  assert.match(day, /^\d{4}-\d\d-\d\d$/);
+  const listed = page.waitForRequest((request) => request.url().includes("/api/incidents/search") && request.url().includes("priority="));
+  await lastBar.first().click();
+  const search = new URL((await listed).url()).searchParams;
+  assert.deepEqual([search.get("day"), search.get("event_type")], [day, "object"]);
+  assert.ok(["high", "normal", "low"].includes(search.get("priority")));
+  assert.equal(new URL(page.url()).pathname, "/incidents");
+  await page.goBack();
+  await workshop.waitFor();
+
+  // On a touch screen the first tap shows the numbers and the second opens the day.
+  const phone = await browser.newContext({ hasTouch: true, viewport: { width: 390, height: 844 } });
+  const touch = await phone.newPage();
+  await touch.goto(new URL("/admin?section=telemetry&subsection=activity", base).href);
+  const slot = touch.getByRole("link", { name: /^Open the incidents of / }).last();
+  await slot.waitFor();
+  await slot.scrollIntoViewIfNeeded();
+  await slot.tap({ position: { x: 4, y: 4 } });
+  await touch.locator(".activity-tip").waitFor();
+  assert.equal(new URL(touch.url()).pathname, "/admin");
+  await slot.tap({ position: { x: 4, y: 4 } });
+  await touch.waitForURL("**/incidents?*");
+  await phone.close();
+
   await page.getByRole("button", { name: "7 days", exact: true }).focus();
   await page.keyboard.press("Enter");
   await page.waitForFunction(() => document.querySelectorAll('.activity-chart rect[fill="transparent"]').length === 7);
