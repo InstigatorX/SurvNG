@@ -4,9 +4,12 @@ import random
 from datetime import datetime, timezone
 from unittest.mock import Mock
 
+import pytest
+
 from survng.app.event_store import EventStore
 from survng.app.event_store.scenes import MAX_SCENE_EPISODE_SECONDS
 from survng.app.main_database import forget_startup_recovery
+from survng.app.schema_migrations import MIGRATIONS
 from tests.scene_activity_helpers import add_recorded_looks
 
 
@@ -43,9 +46,10 @@ def test_historical_decisions_backfill_once_per_event(tmp_path):
     with store._connect() as conn:
         assert conn.execute(decisions, (event["id"],)).fetchone()[0] == len(observations)
 
-    store._scene_record_decision = Mock(wraps=store._scene_record_decision)
+    store._scene_record_decisions = Mock(wraps=store._scene_record_decisions)
     add_recorded_looks(store, event["id"], [{**person(), **eligible, "captured_at_epoch":1010}])
-    recorded = {call.args[1] for call in store._scene_record_decision.call_args_list}
+    recorded = {row[1] for call in store._scene_record_decisions.call_args_list for row in call.args[1] if row}
+    assert recorded
     assert not recorded & {row[0] for row in observations}
     with store._connect() as conn:
         assert conn.execute(decisions, (event["id"],)).fetchone()[0] == len(observations) + 1
@@ -124,7 +128,10 @@ def test_alert_decisions_keep_first_position_and_latest_observation(tmp_path):
                            sort_keys=True, separators=(",", ":"))))
         conn.commit()
         conn.execute("begin immediate")
-        store._scene_refresh_alerts(conn, event["id"])
+        assert store._scene_refresh_alerts(conn, event["id"])
+        changes = conn.total_changes
+        assert not store._scene_refresh_alerts(conn, event["id"])
+        assert conn.total_changes == changes
         stored = json.loads(conn.execute("select payload_json from scene_alert_decisions where event_id=?",
                                          (event["id"],)).fetchone()[0])
         reference = _reference_alerts(conn, event["id"])
@@ -210,8 +217,15 @@ def test_looked_at_footage_reads_as_sampled_unless_an_older_version_stored_gaps(
     assert coverage()["gaps"] == [gap]
 
 
-def test_database_used_by_the_object_tracker_opens_and_keeps_its_incidents(tmp_path):
-    store = EventStore(tmp_path)
+@pytest.fixture
+def legacy_store(tmp_path, monkeypatch):
+    with monkeypatch.context() as previous:
+        previous.setitem(MIGRATIONS, "main", MIGRATIONS["main"][:6])
+        return EventStore(tmp_path)
+
+
+def test_database_used_by_the_object_tracker_opens_and_keeps_its_incidents(tmp_path, legacy_store):
+    store = legacy_store
     event = create_event(store, 1000)
     add_recorded_looks(store, event["id"], [{**person(), "captured_at_epoch": 1001}])
     before = store.list_scene_incidents()[0]
@@ -231,10 +245,69 @@ def test_database_used_by_the_object_tracker_opens_and_keeps_its_incidents(tmp_p
     reopened = EventStore(tmp_path)
     with reopened._connect() as conn:
         tables = {row[0] for row in conn.execute("select name from sqlite_master where type='table'")}
-    assert not tables & {"appearance_embeddings", "appearance_backfill_jobs"}
+    assert not tables & {"appearance_embeddings", "appearance_backfill_jobs", "scene_analysis_jobs"}
     after = reopened.list_scene_incidents()[0]
     assert after["id"] == before["id"]
+    assert after["episodes"] == before["episodes"]
     assert [item["id"] for item in after["scene_objects"]] == [item["id"] for item in before["scene_objects"]]
     assert reopened.next_camera_work_delay_seconds("gate") is None
     add_recorded_looks(reopened, event["id"], [{**person(), "captured_at_epoch": 1003}])
     assert reopened.list_scene_incidents()[0]["id"] == before["id"]
+
+
+@pytest.mark.parametrize("state,reason", [
+    ("queued", "recorded analysis queued"),
+    ("deferred", "recorded analysis deferred until viewed"),
+    ("running", "active"),
+    (None, "analysis pending"),
+    ("complete", "recording missing"),
+])
+def test_retired_analysis_clears_pending_reasons_without_losing_evidence(tmp_path, legacy_store, state, reason):
+    store = legacy_store
+    event = create_event(store, 1000)
+    add_recorded_looks(store, event["id"], [{**person(), "captured_at_epoch": 1001}])
+    incident = store.list_scene_incidents()[0]
+    episode = incident["episodes"][0]
+    gap = {"start_epoch": 1002, "end_epoch": 1004, "reason": "recording missing"}
+    coverage = dict(episode["coverage"], state="incomplete", reason=reason, gaps=[gap])
+    with store._connect() as conn:
+        conn.execute("update scene_episodes set coverage_json=? where id=?", (json.dumps(coverage), episode["id"]))
+        # A pre-upgrade episode can survive deletion of the job's event.
+        if state is not None:
+            conn.execute("insert into scene_analysis_jobs(episode_id,event_id,camera_id,event_epoch,start_epoch,end_epoch,state) "
+                         "values(?,?,'gate',1000,1000,1010,?)", (episode["id"], event["id"], state))
+
+    if state != "complete":
+        coverage["reason"] = "recorded analysis discontinued"
+    for _ in range(2):
+        forget_startup_recovery()
+        reopened = EventStore(tmp_path)
+        after = reopened.scene_incident(incident["id"])
+        assert after["episodes"][0]["coverage"] == coverage
+        assert after["revision"] == incident["revision"] + int(state != "complete")
+        with reopened._connect() as conn:
+            assert not conn.execute("select 1 from sqlite_schema where name='scene_analysis_jobs'").fetchone()
+
+
+def test_retiring_analysis_skips_damaged_coverage_and_revises_an_incident_once(tmp_path, legacy_store):
+    store = legacy_store
+    event = create_event(store, 1000)
+    add_recorded_looks(store, event["id"], [{**person(), "captured_at_epoch": 1001}])
+    incident = store.list_scene_incidents()[0]
+    pending = json.dumps({"state": "incomplete", "reason": "analysis pending", "gaps": []})
+    with store._connect() as conn:
+        conn.executemany(
+            "insert into scene_episodes(id,incident_id,camera_id,start_epoch,end_epoch,last_activity_epoch,coverage_json) "
+            "values(?,?,'gate',1000,1001,1001,?)",
+            [("damaged", incident["id"], "{"), ("pending-1", incident["id"], pending),
+             ("pending-2", incident["id"], pending)],
+        )
+    forget_startup_recovery()
+    reopened = EventStore(tmp_path)
+    with reopened._connect() as conn:
+        rows = dict(conn.execute("select id,coverage_json from scene_episodes"))
+        assert rows["damaged"] == "{"
+        for key in ("pending-1", "pending-2"):
+            assert json.loads(rows[key])["reason"] == "recorded analysis discontinued"
+        revision = conn.execute("select revision from scene_incidents where id=?", (incident["id"],)).fetchone()[0]
+        assert revision == incident["revision"] + 1

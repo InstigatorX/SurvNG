@@ -493,9 +493,9 @@ class DockerPackagingTest(unittest.TestCase):
 
     def test_lxc_installer_defaults_to_current_release(self) -> None:
         text = self._lxc_installer_text()
-        self.assertIn('SURVNG_GIT_BRANCH="${SURVNG_GIT_BRANCH:-v3.0}"', text)
-        self.assertIn("raw.githubusercontent.com/InstigatorX/SurvNG/v3.0/scripts/install-ubuntu-lxc.sh", text)
-        self.assertIn("(default: v3.0)", text)
+        self.assertIn('SURVNG_GIT_BRANCH="${SURVNG_GIT_BRANCH:-v3.1}"', text)
+        self.assertIn("raw.githubusercontent.com/InstigatorX/SurvNG/v3.1/scripts/install-ubuntu-lxc.sh", text)
+        self.assertIn("(default: v3.1)", text)
         self.assertNotRegex(text, r"\bv[12]\.\d")
         self.assertIn('remote set-branches --add origin "$SURVNG_GIT_BRANCH"', text)
 

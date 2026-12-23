@@ -376,6 +376,11 @@ class MotionQualificationService:
             telemetry=telemetry,
         )
 
+    def reset_qualification_runtime(self) -> None:
+        """Forget learned image state without resetting observation or fusion."""
+        with self.analysis_lock:
+            self.qualification_pipeline.runtime.reset()
+
     def reset_runtime(
         self,
         *,
@@ -388,8 +393,7 @@ class MotionQualificationService:
             if clear_observation_evidence is not None:
                 clear_observation_evidence()
             self.observation_pipeline.runtime.reset()
-        with self.analysis_lock:
-            self.qualification_pipeline.runtime.reset()
+        self.reset_qualification_runtime()
         with self._fusion_lock:
             self.fusion_pipeline.runtime.reset()
             self._fusion_last_at = 0.0

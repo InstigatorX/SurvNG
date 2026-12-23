@@ -77,6 +77,9 @@ class RecordingLinks:
             return path
         return None
 
+    def within_storage(self, value: str) -> bool:
+        return self._key(value) is not None
+
     @contextmanager
     def reserve(self, gate: VolumeGate, offered: str, objects: Any) -> Iterator[dict[str, str]]:
         refs = {self.portable(raw) for raw in (offered, *_recording_values(objects)) if raw}
@@ -163,6 +166,17 @@ class RecordingLinks:
             self.record_issue(conn, owner, row_id, path, "")
             return True
         return False
+
+    @staticmethod
+    def retryable(conn: sqlite3.Connection, owner: str, row_ids: list[str]) -> set[str]:
+        """Owners with a temporary refusal, so replays call ``retry`` only for those."""
+        if not row_ids:
+            return set()
+        return {row[0] for row in conn.execute(
+            f"SELECT {owner} FROM recording_attachment_issues "
+            f"WHERE {owner} IN (SELECT value FROM json_each(?)) "
+            "AND reason IN ('busy','unavailable','unknown')", (json.dumps(row_ids),),
+        )}
 
     @staticmethod
     def restorable(conn: sqlite3.Connection, owner: str, row_ids: list[str], path: str) -> list[str]:

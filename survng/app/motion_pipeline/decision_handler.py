@@ -9,6 +9,7 @@ from typing import Any, Callable, Protocol
 
 from ..detector import detection_failure
 from ..domain_events import IncidentCreated, ObjectDetected
+from ..event_store.evidence import EventSnapshotChangedError
 from ..evidence_work import check_evidence_cancellation
 from ..object_activity import AttributionMode, ObjectActivityAttributor
 from ..motion_correlation import assess_motion_objects
@@ -846,6 +847,12 @@ class MotionDecisionHandler:
                         if cover_promoted
                         else str(diagnostics.get("reason") or "refinement_cover_not_eligible")
                     )
+                except EventSnapshotChangedError as changed:
+                    # Newer evidence, another claim or the deadline settled
+                    # this cover first. The event keeps the picture it has.
+                    cover_promotion_reason = "refinement_cover_superseded"
+                    LOGGER.info("refinement cover for %s event %d not used: %s",
+                                self.camera_id, int(existing_event_id), changed)
                 except Exception:
                     # Presentation enrichment is never allowed to make a
                     # completed security decision retry or fail terminally.

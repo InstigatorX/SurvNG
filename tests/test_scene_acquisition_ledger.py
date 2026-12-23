@@ -105,6 +105,24 @@ def test_supported_decision_admits_atomically_and_only_once(tmp_path):
         ledger._admit_scene_activity(conn,decision_id="u",event_id=9,episode_id="episode")
 
 
+def test_decision_links_validate_and_insert_as_a_batch(tmp_path):
+    ledger = Ledger(tmp_path)
+    keys = ["s", "second", "third"]
+    for key in keys:
+        sample(ledger, key, observations=[])
+    decision(ledger, samples=keys)
+    with ledger._connect() as conn:
+        statements = []
+        conn.set_trace_callback(statements.append)
+        ledger._admit_scene_activity(conn, decision_id="d", event_id=9, episode_id="episode")
+        conn.set_trace_callback(None)
+        assert {row[0] for row in conn.execute("select sample_id from acquired_sample_events where event_id=9")} == set(keys)
+        assert sum("into acquired_sample_events" in sql for sql in statements) == 1
+        with pytest.raises(LookupError, match="sample not found"):
+            ledger._link_scene_acquisitions(conn, sample_ids=[*keys, "missing"], event_id=10)
+        assert not conn.execute("select 1 from acquired_sample_events where event_id=10").fetchone()
+
+
 def test_coalesced_candidate_lease_fences_old_worker_and_preserves_new_samples(tmp_path):
     ledger=Ledger(tmp_path)
     sample(ledger)

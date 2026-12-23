@@ -181,8 +181,8 @@ untouched, so you can switch back.
    Compose uses it:
 
    ```bash
-   docker pull ghcr.io/instigatorx/survng:v3.0-intel
-   docker tag ghcr.io/instigatorx/survng:v3.0-intel survng:local
+   docker pull ghcr.io/instigatorx/survng:v3.1-intel
+   docker tag ghcr.io/instigatorx/survng:v3.1-intel survng:local
    ```
 
 3. Stop the native service, then copy its configuration (all three files) and

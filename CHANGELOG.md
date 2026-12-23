@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- **Incident writes hold the main database much less.** Refining a busy
+  incident ran about 1,300 SQL statements under the shared write lock, and
+  every statement could wait for detector threads. It now runs about 90. Reads
+  and writes also no longer call back into Python while SQLite prepares them.
+  Stored incidents are unchanged. An incident's revision advances once per
+  batch of added context instead of once per frame.
+- **Slow verification and cover work keeps its claim.** Work that ran longer
+  than its 60-second claim was refused when it finished ("lease expired").
+  Claims are now renewed while the work is active.
+- **Docker images for v3.1.** `ghcr.io/instigatorx/survng:v3.1-intel` and
+  `v3.1-model-installer` are published when the `v3.1` branch changes. The
+  Docker guide installs them; `v3.0-` tags still follow the `v3.0` branch.
+- **The version is 3.1.0,** and the scripted and manual systemd installs check
+  out the `v3.1` branch. Startup migrates the main database to schema 7, which
+  3.0 cannot open: going back needs a backup from before the upgrade.
 - **Object tracking and appearance matching (ReID) are removed.** SurvNG no
   longer follows objects through a recording after an incident is confirmed,
   and no longer compares people or vehicles by overall appearance.
@@ -33,11 +48,16 @@
 - **Incident footage now expires like any other recording.** Every segment in
   which object tracking saw something used to be kept forever. With a
   parked car in view that was nearly all footage, so storage never shrank.
-  Cleanup now keeps only the one recording each incident links as its own.
+  Cleanup now keeps only the one recording each incident links as its own. An
+  incident without such a link keeps none.
   **If automatic cleanup is on, the first runs after this update delete the
   footage kept this way that is past its age or space limit.** Incidents keep
   their sightings and images. To keep more, raise the retention days
-  before updating.
+  before updating. In the incident API and MQTT, a sighting whose footage was
+  deleted now has `recording_available: false`.
+- **Open pages follow every saved correction and class tag.** When reading the
+  incident back failed, the change was reported as not saved, open pages did
+  not update and saving again was refused.
 - **Activity shows incident priority.** Each bar in the main chart of **Admin →
   Health → Activity** is split into High, Normal and Low. The legend shows the
   totals, and hovering over a bar shows its numbers.

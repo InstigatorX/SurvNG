@@ -193,6 +193,28 @@ class IncidentQueryRouterTest(unittest.TestCase):
             self.assertEqual(facet(start_day="2026-01-01", end_day="2026-01-02", object_label="vehicle")["person_ids"], [])
             self.assertTrue(facet(day="2026-01-01")["complete"])
 
+    def test_people_filter_reads_memberships_without_loading_event_records(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = EventStore(Path(tmp))
+            first, second, later = [
+                store.add_event("gate", "motion", created_at=f"2026-01-01T{at}+00:00")
+                for at in ("12:00:00", "12:00:05", "14:00:00")
+            ]
+            seen = []
+            manager = SimpleNamespace(events=store, face_identity_observations=lambda ids: seen.extend(ids) or [])
+            queries = []
+            connect = store._connect
+
+            def traced():
+                conn = connect()
+                conn.set_trace_callback(queries.append)
+                return conn
+
+            store._connect = traced
+            IncidentQueryService.people_facet(manager, day="2026-01-01", time_zone="UTC")
+            self.assertCountEqual(seen, [first["id"], second["id"], later["id"]])
+            self.assertNotIn("from events ", " ".join(queries).lower())
+
     def test_confirmed_identity_wins_over_automatic_duplicate(self) -> None:
         identities = identity_summaries([
             {

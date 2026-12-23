@@ -204,6 +204,7 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
   const warmedImagesRef = useRef([]);
   // Whether the next refresh must re-read everything shown, or only the newest incidents.
   const galleryFullRefreshRef = useRef(true);
+  const galleryRequestRef = useRef(null);
   const refreshPollCountRef = useRef(0);
   const [viewportWidth, setViewportWidth] = useState(() => (typeof window !== "undefined" ? window.innerWidth : 1440));
   const mobileView = isMobileViewport();
@@ -539,10 +540,18 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
   }
 
   function refreshIncidentEvidence(full = true) {
-    if (full !== false) galleryFullRefreshRef.current = true;
+    // Background updates can arrive faster than a search completes. Let it
+    // display its results, then reconcile once with the strongest request.
+    const active = galleryRequestRef.current;
+    if (active) {
+      active.refresh = true;
+      if (full) active.full = true;
+    } else {
+      if (full) galleryFullRefreshRef.current = true;
+      setIncidentRefreshToken((value) => value + 1);
+    }
     const sequence = ++incidentEvidenceRefreshSequence.current;
     incidentDetailCacheRef.current.clear();
-    setIncidentRefreshToken((value) => value + 1);
     // Keep visible evidence until its replacement arrives, including on failure.
     // Drop only inactive details so future selections fetch fresh evidence.
     const selections = [
@@ -850,14 +859,19 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
 
   useEffect(() => {
     let cancelled = false;
-    // A search that has been superseded is dropped, so it neither holds the
-    // server nor arrives after its replacement.
+    // A change of filters still supersedes a pending search immediately.
+    const request = { refresh: false, full: false };
+    galleryRequestRef.current = request;
     const superseded = new AbortController();
     async function searchPage(filters, limit, offset, signal = superseded.signal) {
       const query = new URLSearchParams(filters);
       query.set("limit", String(limit));
       query.set("offset", String(offset));
-      const response = await fetch(`/api/incidents/search?${query}`, signal ? { signal } : undefined);
+      // A stalled request must eventually release any queued refresh.
+      const timeout = AbortSignal.timeout(45_000);
+      const response = await fetch(`/api/incidents/search?${query}`, {
+        signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+      });
       if (!response.ok) throw new Error("Unable to load incidents");
       return response.json();
     }
@@ -893,6 +907,15 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
       }
       const previous = loaded.key === baseKey ? loaded.items : [];
       const foregroundLoad = loaded.key !== baseKey;
+      function showResults(items, payload, dayCounts, partial = false) {
+        galleryLoadedRef.current = { key: baseKey, token: incidentRefreshToken, items, partial };
+        setIncidents(items);
+        setIncidentTotal(Math.max(Number(payload.total || 0), items.length));
+        setIncidentFacets(payload.facets || { camera_ids: [], labels: [], zones: [] });
+        if (dayCounts) setIncidentDayCounts(dayCounts);
+        else if (!sameList) setIncidentDayCounts(null);
+        setIncidentLoadError("");
+      }
       if (foregroundLoad) {
         setIncidentLoading(true);
         setIncidentLoadError("");
@@ -936,7 +959,10 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
           }
           if (waited) offset = Math.min(offset, items.length - departed(items));
           if (payload && offset >= Number(payload.total || 0)) break;
-          const limit = Math.min(100, galleryWanted - items.length);
+          // On opening, show the first few rows while the rest of the
+          // chunk loads. Keep the usual page size for scrolling and refresh.
+          const opening = !loaded.key && items.length === 0;
+          const limit = Math.min(opening ? (mobileView ? 8 : 16) : 100, galleryWanted - items.length);
           const ahead = galleryAheadRef.current;
           const prepared = ahead && ahead.key === baseKey && ahead.token === incidentRefreshToken && ahead.offset === offset && ahead.limit === limit
             ? await ahead.promise : null;
@@ -948,28 +974,27 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
           items = [...items, ...page.filter((item) => !seen.has(String(item.id)))];
           offset += page.length;
           if (page.length < limit || offset >= Number(payload.total || 0)) break;
+          if (opening) {
+            showResults(items, payload, dayCounts, true);
+            setIncidentLoading(false);
+          }
         }
         if (!payload) return;
         if (!sameList) {
           items = keepIncidentIdentity(previous, items);
           galleryFullRefreshRef.current = false;
         }
-        galleryLoadedRef.current = { key: baseKey, token: incidentRefreshToken, items };
-        setIncidents(items);
-        setIncidentTotal(Math.max(Number(payload.total || 0), items.length));
-        setIncidentFacets(payload.facets || { camera_ids: [], labels: [], zones: [] });
-        if (dayCounts) setIncidentDayCounts(dayCounts);
-        else if (!sameList) setIncidentDayCounts(null);
-        setIncidentLoadError("");
-        if (offset < Number(payload.total || 0)) fetchAhead(filters, baseKey, offset);
+        showResults(items, payload, dayCounts);
+        if (!request.refresh && offset < Number(payload.total || 0)) fetchAhead(filters, baseKey, offset);
       } catch (error) {
         if (cancelled) return;
-        if (foregroundLoad) {
+        const partial = galleryLoadedRef.current.key === baseKey && galleryLoadedRef.current.partial;
+        if (foregroundLoad && !partial) {
           galleryLoadedRef.current = { key: "", token: -1, items: [] };
           setIncidents([]);
           setIncidentTotal(0);
           setIncidentLoadError(error.message || "Unable to load incidents");
-        } else if (sameList) {
+        } else if (sameList || partial) {
           // Keep what is shown; say that the rest did not arrive.
           setGalleryMoreError("Could not load more incidents.");
         }
@@ -998,9 +1023,17 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
       filters.set("compact", "true");
       return loadGallery(filters);
     }
-    loadIncidentPage();
+    loadIncidentPage().finally(() => {
+      if (cancelled) return;
+      galleryRequestRef.current = null;
+      if (request.refresh) {
+        if (request.full) galleryFullRefreshRef.current = true;
+        setIncidentRefreshToken((value) => value + 1);
+      }
+    });
     return () => {
       cancelled = true;
+      galleryRequestRef.current = null;
       superseded.abort();
     };
   }, [incidentDay, incidentRangeStart, today, timeZone, eventFilter, incidentCameraFilter, incidentObjectFilter, incidentClassFilter, incidentZoneFilter, priorityFilter, incidentPersonFilter, incidentMinConfidence, confidenceApplies, reviewFilter, galleryWanted, incidentRefreshToken]);

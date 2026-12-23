@@ -44,6 +44,8 @@ try {
   const searches = [], requests = [], images = [], reviews = [];
   let failReview = false, honorReview = false;
   let failMore = false;
+  let continueOpening;
+  const opening = new Promise((resolve) => { continueOpening = resolve; });
   const days = [], reviewParams = [], bulkReviews = [];
   await page.route("**/api/**", async (route) => {
     const url = new URL(route.request().url());
@@ -75,6 +77,7 @@ try {
       days.push(url.searchParams.get("day"));
       reviewParams.push(url.searchParams.get("review"));
       searches.push({ limit, offset, floor, label, type: url.searchParams.get("event_type"), camera, zone: url.searchParams.get("zone"), person: url.searchParams.get("person_id") });
+      if (offset === 16) await opening;
       if (failMore && offset > 0) return route.fulfill({ status: 500, json: {} });
       const wanted = label ? label.split(",") : [];
       const cameras = camera ? camera.split(",") : [];
@@ -97,11 +100,13 @@ try {
   await page.goto(`${origin}/survng/incidents`);
   await tiles.first().waitFor();
   assert.equal(await page.locator(".gallery-expanded").count(), 1);
-  assert.equal(await tiles.count(), INCIDENT_GALLERY_CHUNK);
+  assert.equal(await tiles.count(), 16, "first rows are usable before the rest of the chunk arrives");
+  continueOpening();
+  await page.waitForFunction((count) => document.querySelectorAll("#incident-results .live-activity-item").length === count, INCIDENT_GALLERY_CHUNK);
   // The next incidents are fetched ahead of need, but not shown yet.
   await page.waitForFunction(() => true);
   await page.waitForTimeout(300);
-  assert.deepEqual(searches.map(({ limit, offset }) => [limit, offset]), [[INCIDENT_GALLERY_CHUNK, 0], [INCIDENT_GALLERY_CHUNK, INCIDENT_GALLERY_CHUNK]]);
+  assert.deepEqual(searches.map(({ limit, offset }) => [limit, offset]), [[16, 0], [INCIDENT_GALLERY_CHUNK - 16, 16], [INCIDENT_GALLERY_CHUNK, INCIDENT_GALLERY_CHUNK]]);
   assert.equal(await tiles.count(), INCIDENT_GALLERY_CHUNK);
   assert.ok(!requests.some((path) => path.includes("face-captures")), "the desktop gallery does not look up names it never shows");
   // Pictures are requested near the size they are shown at: four per row at 1440 wide is about 280 px.
@@ -447,7 +452,8 @@ try {
   await phone.goto(`${origin}/survng/incidents`);
   const phoneTiles = phone.locator("#incident-results .live-activity-item");
   await phoneTiles.first().waitFor();
-  assert.equal(await phoneTiles.count(), INCIDENT_GALLERY_CHUNK);
+  assert.equal(phoneSearches[0].limit, 8);
+  await phone.waitForFunction((count) => document.querySelectorAll("#incident-results .live-activity-item").length === count, INCIDENT_GALLERY_CHUNK);
   assert.equal(await phone.locator(".incident-pager").count(), 0, "no pages on the phone either");
   assert.equal(await phoneTiles.first().locator(".incident-hud-where b").innerText(), "Front Door");
   assert.equal(await phoneTiles.first().locator(".live-activity-copy").count(), 0);

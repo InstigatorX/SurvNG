@@ -1227,13 +1227,26 @@ class EventStoreObjectClassMixin:
         those episodes count. A facet is a crop-level hint: an object whose
         crops disagree is not counted by the filter, so a value can match none.
         """
-        active = ("join object_classifiers k on k.id=x.classifier_id join object_classifier_classes c "
-                  "on c.classifier_id=k.id and c.key=x.class_key where x.class_key!='' and k.enabled=1 and c.archived=0")
         if scope:
-            sql = (scope + "select distinct k.key||':'||x.class_key from (select r.classifier_id, r.class_key from episodes p "
-                   "cross join scene_observations o on o.episode_id=p.id join object_crop_classes r on r.observation_id=o.id "
-                   "union select t.classifier_id, t.class_key from episodes p cross join scene_observations o on o.episode_id=p.id "
-                   "join object_classifier_samples t on t.observation_id=o.id) x " + active + " order by 1")
+            # Probe each active class, skipping the many unclassified crops.
+            # Match on rowid within this statement so both observation lookups
+            # use covering indexes. Reading id by episode from the table would
+            # fetch the large observation rows twice for the entire window.
+            sql = (scope + """
+                select distinct k.key||':'||c.key
+                from object_classifier_classes c join object_classifiers k on k.id=c.classifier_id
+                where k.enabled=1 and c.archived=0 and c.key!='' and exists(select 1 from episodes)
+                and exists (
+                    select 1 from (
+                        select observation_id from object_crop_classes where classifier_id=k.id and class_key=c.key
+                        union all
+                        select observation_id from object_classifier_samples where classifier_id=k.id and class_key=c.key
+                    ) x cross join scene_observations o on o.id=x.observation_id
+                    where o.rowid in (
+                        select w.rowid from episodes p cross join scene_observations w on w.episode_id=p.id
+                    )
+                ) order by 1
+            """)
             return [row[0] for row in conn.execute(sql, list(args))]
         with self._connect() as own:
             # One indexed probe per class instead of a walk over every result.

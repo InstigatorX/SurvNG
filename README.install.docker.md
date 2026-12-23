@@ -24,7 +24,7 @@ SURVNG_UID=1500
 SURVNG_GID=1500
 SURVNG_TZ=America/New_York
 SURVNG_MEDIA_DIR=/srv/survng/media
-SURVNG_RELEASE=v3.0
+SURVNG_RELEASE=v3.1
 SURVNG_IMAGE=ghcr.io/instigatorx/survng:${SURVNG_RELEASE}-intel
 
 getent passwd "$SURVNG_UID" || true
@@ -279,12 +279,13 @@ location is online and writable.
 
 ## 10. Upgrade
 
-Before switching to v3.0, stop all SurvNG writers and verify a consistent
+Before switching to v3.1, stop all SurvNG writers and verify a consistent
 backup including the matching media (step 11). Startup migrates the main
-database and recording index. Rolling back requires the pre-upgrade state.
+database and recording index, and deletes the appearance signatures stored by
+earlier versions. Rolling back requires the pre-upgrade state.
 
-Set the runtime image to `ghcr.io/instigatorx/survng:v3.0-intel`. This tag
-follows the v3.0 branch. To keep one build, use its registry digest in
+Set the runtime image to `ghcr.io/instigatorx/survng:v3.1-intel`. This tag
+follows the v3.1 branch. To keep one build, use its registry digest in
 `compose.yaml`, for example `ghcr.io/instigatorx/survng@sha256:<digest>`.
 
 ```bash

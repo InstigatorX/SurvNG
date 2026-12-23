@@ -26,6 +26,8 @@ class Table:
     rowid: bool = False
 
 
+MAIN_ANALYSIS_RETIRED_VERSION = 7
+
 _METADATA = Table("key", "key value")
 _HISTORY = Table("version", "database_name name checksum applied_at", "version", "duration_ms", rowid=True)
 _TABLES = {
@@ -363,7 +365,6 @@ class Index:
 _REVIEW = {
     "object_crop_classes_hint": Index("object_crop_classes", ("classifier_id",), "hint_class != ''"),
     "scene_review_decisions": Index("scene_activity_decisions", ("created_at", "reason")),
-    "scene_review_reclaims": Index("scene_analysis_jobs", ("end_epoch",), "attempts > 1"),
 }
 _UNIQUE = {
     "main": {
@@ -409,6 +410,8 @@ def missing_indexes(conn: sqlite3.Connection, database: str, version: int) -> li
     indexes = dict(_UNIQUE.get(database, {}))
     if database == "main":
         indexes.update(_REVIEW)
+        if version < MAIN_ANALYSIS_RETIRED_VERSION:
+            indexes["scene_review_reclaims"] = Index("scene_analysis_jobs", ("end_epoch",), "attempts > 1")
     missing = []
     for name, spec in indexes.items():
         obj = conn.execute("select type,tbl_name,sql from main.sqlite_schema where name=? collate nocase "

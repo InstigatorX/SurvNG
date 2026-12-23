@@ -73,6 +73,13 @@ def test_equivalent_unique_key_supports_real_upsert(tmp_path):
     assert store.get(tmp_path).token == "replaced"
 
 
+@pytest.fixture
+def main_v6(tmp_path, monkeypatch):
+    # Both review indexes were required until the queue was retired in v7.
+    monkeypatch.setitem(MIGRATIONS, "main", MIGRATIONS["main"][:6])
+    return EventStore(tmp_path)
+
+
 @pytest.mark.parametrize("bad", [
     "create index scene_review_decisions on scene_activity_decisions(reason,created_at)",
     "create index scene_review_decisions on scene_activity_decisions(created_at desc,reason)",
@@ -87,8 +94,8 @@ def test_equivalent_unique_key_supports_real_upsert(tmp_path):
     "create index scene_review_reclaims on scene_analysis_jobs(end_epoch) where 'attempts'>1",
     "create index scene_review_reclaims on scene_analysis_jobs(end_epoch) where attempts>0 /* where attempts>1 */",
 ])
-def test_misleading_review_index_blocks_recovery_before_writes(tmp_path, bad):
-    owner = EventStore(tmp_path)
+def test_misleading_review_index_blocks_recovery_before_writes(tmp_path, bad, main_v6):
+    owner = main_v6
     with owner._connect() as conn:
         for index in ("decisions", "reclaims"):
             conn.execute(f"drop index scene_review_{index}")
@@ -103,14 +110,16 @@ def test_misleading_review_index_blocks_recovery_before_writes(tmp_path, bad):
         assert conn.execute("select count(*) from sqlite_schema where name glob 'scene_review_*'").fetchone()[0] == 1
 
 
-def test_only_owner_restores_review_indexes_atomically(tmp_path):
-    owner = EventStore(tmp_path)
+def test_only_owner_restores_review_indexes_atomically(tmp_path, main_v6):
+    owner = main_v6
     with owner._connect() as conn:
         before = history(conn)
         conn.execute("drop index scene_review_decisions")
         conn.execute("drop index scene_review_reclaims")
         with pytest.raises(SchemaMigrationError, match="scene_review_"):
             preflight_schema(conn, "main")
+        # The writer normally runs without an authorizer. Keep this one through it.
+        conn._authorize_statements = lambda _enabled: None
         conn.set_authorizer(lambda action, name, *_: sqlite3.SQLITE_DENY
                             if action == sqlite3.SQLITE_CREATE_INDEX and name == "scene_review_reclaims"
                             else sqlite3.SQLITE_OK)
@@ -131,8 +140,8 @@ def test_only_owner_restores_review_indexes_atomically(tmp_path):
                          "where attempts > 1 and end_epoch >= 5").fetchall()
 
 
-def test_equivalent_quoted_review_index_survives_reopen(tmp_path):
-    owner = EventStore(tmp_path)
+def test_equivalent_quoted_review_index_survives_reopen(tmp_path, main_v6):
+    owner = main_v6
     with owner._connect() as conn:
         conn.execute("drop index scene_review_reclaims")
         conn.execute('create index "scene_review_reclaims" on "scene_analysis_jobs" ("end_epoch" ASC) '
@@ -148,6 +157,7 @@ def test_wrong_index_cannot_certify_a_new_step(tmp_path, monkeypatch):
         owner = EventStore(tmp_path)
         with owner._connect() as conn:
             before = history(conn)
+            conn.execute("create table scene_analysis_jobs(episode_id text primary key, attempts integer, end_epoch real)")
             conn.execute("create index scene_review_reclaims on scene_analysis_jobs(end_epoch) where attempts>9")
     with owner._connect() as conn:
         with pytest.raises(SchemaMigrationError, match="scene_review_reclaims"):

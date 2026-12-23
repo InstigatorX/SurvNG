@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import time
 from datetime import datetime, timezone
 from unittest.mock import Mock
 
@@ -246,3 +247,68 @@ def test_cover_recovery_does_not_extend_security_inference_freshness(tmp_path):
     store, event, *_ = make_pipeline(tmp_path)
     requirement = store.cover_requirement(event["id"])
     assert requirement["deadline_epoch"] - requirement["created_at"] == 300.0
+
+
+def outlasting(store, monkeypatch, *, table, checks):
+    """A provider whose work crosses its claim, with ``checks`` cancellation checks on the way."""
+    from survng.app.evidence_work import check_evidence_cancellation
+
+    monkeypatch.setattr("survng.app.motion_incidents.LEASE_RENEWAL_SECONDS", 0.0)
+
+    def work(result):
+        with store._connect() as conn:
+            conn.execute(f"update {table} set lease_expires_at_epoch=1")
+        for _ in range(checks):
+            check_evidence_cancellation()
+        return result
+
+    return work
+
+
+def test_cover_work_longer_than_its_claim_is_kept(tmp_path, monkeypatch):
+    store, event, service, provider, _ = make_pipeline(tmp_path)
+    work, found = outlasting(store, monkeypatch, table="event_cover_requirements", checks=1), provider.return_value
+    provider.side_effect = lambda *_: work(found)
+    due(store)
+    assert service._run_cover_requirement()
+    assert store.cover_requirement(event["id"])["state"] == "satisfied"
+    assert store.get(event["id"])["snapshot_path"] == "main.webp"
+
+
+def test_superseded_cover_is_reported_without_an_error(tmp_path, caplog):
+    store, event, service, provider, _ = make_pipeline(tmp_path)
+    found = provider.return_value
+
+    def settled_meanwhile(*_):
+        store.settle_cover_requirement(event["id"], state="exhausted", reason="deadline_expired")
+        return found
+
+    provider.side_effect = settled_meanwhile
+    due(store)
+    with caplog.at_level("INFO"):
+        assert service._run_cover_requirement()
+    assert store.get(event["id"])["snapshot_path"] == "live.webp"
+    assert "refinement cover for gate event" in caplog.text
+    assert not [record for record in caplog.records if record.levelname == "ERROR"]
+
+
+def test_renewal_never_takes_back_a_claim_or_passes_the_deadline(tmp_path):
+    store, event, _, _, _ = make_pipeline(tmp_path)
+    due(store)
+    assert store.claim_cover_requirement("gate", lease_owner="new")
+    assert not store.renew_cover_requirement(event["id"], lease_owner="old")
+    assert store.renew_cover_requirement(event["id"], lease_owner="new")
+
+    store.acquire_scene_sample(sample_id="seed", camera_id="gate", captured_epoch=1000, source="live_discovery",
+                               status="complete", observations=[])
+    now = time.time()
+    store.enqueue_scene_candidate("gate", seed_sample_id="seed", start_epoch=990, end_epoch=1005,
+                                  deadline_epoch=now + 30)
+    first = store.claim_scene_candidate("gate", lease_owner="worker", lease_seconds=1)
+    claim = {"lease_owner": "worker", "lease_token": first["lease_token"]}
+    assert store.renew_scene_candidate(first["id"], **claim)
+    with store._connect() as conn:
+        assert conn.execute("select lease_expires_at_epoch from scene_candidate_jobs").fetchone()[0] == now + 30
+        conn.execute("update scene_candidate_jobs set lease_expires_at_epoch=1")
+    assert store.claim_scene_candidate("gate", lease_owner="worker")["lease_token"] > first["lease_token"]
+    assert not store.renew_scene_candidate(first["id"], **claim)
