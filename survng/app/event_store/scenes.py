@@ -2510,14 +2510,17 @@ class EventStoreSceneMixin:
             return conn.execute(
                 "select 1 from scene_observations where event_id=? and snapshot_path!='' limit 1",
                 (int(event_id),),
-            ).fetchone() is not None
+            ).fetchone() is not None or bool(self._classifier_gallery_rows(conn, event_id, media_only=True))
 
     def scene_observation_media(self, event_id):
+        """Direct and classifier-only sources for the semantic projection."""
         with self._connect() as conn:
-            return [dict(row) for row in conn.execute(
+            conn.execute("begin")
+            direct = [dict(row) for row in conn.execute(
                 "select id, snapshot_path from scene_observations where event_id=? and snapshot_path!=''",
                 (int(event_id),),
             )]
+            return direct + self._classifier_gallery_rows(conn, event_id, media_only=True)
 
     def scene_observation_payloads(self, observation_ids):
         identifiers = [str(item) for item in observation_ids if item]

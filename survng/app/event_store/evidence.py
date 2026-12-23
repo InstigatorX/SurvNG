@@ -59,6 +59,11 @@ class EventStoreEvidenceMixin:
                 create unique index if not exists idx_event_gallery_outbox_revision
                     on event_evidence_outbox(event_id,evidence_revision,kind)
                     where kind='gallery_updated';
+                create unique index if not exists idx_event_classifier_gallery_revision
+                    on event_evidence_outbox(event_id,evidence_revision,kind)
+                    where kind='classifier_gallery_updated';
+                create index if not exists idx_event_evidence_unpaused on event_evidence_outbox(id)
+                    where kind!='classifier_gallery_updated' or publication_done=0;
                 create table if not exists event_evidence_attempts (
                     id integer primary key autoincrement,
                     event_id integer not null references events(id) on delete cascade,
@@ -84,7 +89,7 @@ class EventStoreEvidenceMixin:
             "(event_id,evidence_revision,kind,payload_json,created_at) values(?,?,?,?,?)",
             (row["id"], row["evidence_revision"], kind, json.dumps(payload), time.time()),
         )
-        if not inserted.rowcount and kind in {"evidence_updated", "gallery_updated"}:
+        if not inserted.rowcount and kind in {"evidence_updated", "gallery_updated", "classifier_gallery_updated"}:
             # Scene media can advance without changing the event evidence
             # revision. Refresh the coalesced obligation instead of losing the
             # newer wake-up behind its still-pending predecessor.
@@ -269,9 +274,12 @@ class EventStoreEvidenceMixin:
                 self._requirement_outbox(conn, event_id)
             return changed
 
-    def pending_evidence_updates(self, *, limit: int = 100, after_id: int = 0):
+    def pending_evidence_updates(self, *, limit: int = 100, after_id: int = 0, defer_classifier_gallery: bool = False):
+        # The gallery still appears immediately. When indexing is disabled
+        # keep only its unfinished crop work without polling it every second.
+        visible = "and (kind!='classifier_gallery_updated' or publication_done=0) " if defer_classifier_gallery else ""
         with self._connect() as conn:
-            rows = conn.execute("select * from event_evidence_outbox where id>? order by id limit ?",
+            rows = conn.execute(f"select * from event_evidence_outbox where id>? {visible}order by id limit ?",
                                 (max(0, int(after_id)), max(1, min(limit, 1000)))).fetchall()
         result = []
         for row in rows:
