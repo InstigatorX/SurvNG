@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **Incident writes hold the main database much less.** Refining a busy
+  incident ran about 1,300 SQL statements under the shared write lock, and
+  every statement could wait for detector threads. It now runs about 90. Reads
+  and writes also no longer call back into Python while SQLite prepares them.
+  Stored incidents are unchanged. An incident's revision advances once per
+  batch of added context instead of once per frame.
+- **Slow verification and cover work keeps its claim.** Work that ran longer
+  than its 60-second claim was refused when it finished ("lease expired").
+  Claims are now renewed while the work is active.
 - **Docker images for v3.1.** `ghcr.io/instigatorx/survng:v3.1-intel` and
   `v3.1-model-installer` are published when the `v3.1` branch changes. The
   Docker guide installs them; `v3.0-` tags still follow the `v3.0` branch.

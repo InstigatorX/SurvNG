@@ -168,6 +168,17 @@ class RecordingLinks:
         return False
 
     @staticmethod
+    def retryable(conn: sqlite3.Connection, owner: str, row_ids: list[str]) -> set[str]:
+        """Owners with a temporary refusal, so replays call ``retry`` only for those."""
+        if not row_ids:
+            return set()
+        return {row[0] for row in conn.execute(
+            f"SELECT {owner} FROM recording_attachment_issues "
+            f"WHERE {owner} IN (SELECT value FROM json_each(?)) "
+            "AND reason IN ('busy','unavailable','unknown')", (json.dumps(row_ids),),
+        )}
+
+    @staticmethod
     def restorable(conn: sqlite3.Connection, owner: str, row_ids: list[str], path: str) -> list[str]:
         """Owners whose only recorded refusal is this path as unverified.
 

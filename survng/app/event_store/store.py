@@ -1456,6 +1456,8 @@ class EventStore(
         portable_snapshot = portable_media_path(self.storage_dir, snapshot_path)
         snapshot_size_bytes = self._snapshot_file_size(portable_snapshot)
         portable_recording = self._portable_recording(recording_path)
+        # Encoded before the shared writer is taken; a kept cover changes it.
+        merged_json = json.dumps(replacement, separators=(",", ":"))
         replaced_snapshot = ""
         kept_cover = False
         with self._recording_write(portable_recording, replacement) as conn:
@@ -1502,7 +1504,8 @@ class EventStore(
                 # The kept picture keeps the detections drawn on it.
                 if isinstance(item, dict) and item.get("label") and item.get("snapshot_visible") is not False
             ] if kept_cover and isinstance(existing, list) else []
-            merged_json = json.dumps([*replacement, *preserved], separators=(",", ":"))
+            if kept_cover:
+                merged_json = json.dumps([*replacement, *preserved], separators=(",", ":"))
             reason = self._recordings.reason(conn, portable_recording)
             self._recordings.record_issue(conn, "event_id", event_id, portable_recording, reason)
             if reason:
@@ -1523,6 +1526,8 @@ class EventStore(
             )
             updated = self._finish_evidence_commit(
                 conn, event_id, row, reason="evidence_refined", zone_alert_objects=replacement,
+                before_objects=[item for item in existing if isinstance(item, dict)] if isinstance(existing, list) else [],
+                after_objects=[*replacement, *preserved],
                 cover_satisfied=bool(portable_snapshot and not kept_cover and any(item.get("label") and item.get("frame_source") == "recorded_main" and item.get("snapshot_visible") is not False and item.get("incident_eligible") is not False for item in replacement)),
             )
         if kept_cover:

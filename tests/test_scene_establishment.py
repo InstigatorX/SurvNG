@@ -329,7 +329,7 @@ def test_context_batch_projects_only_new_links_once_in_input_order(tmp_path, mon
     projected = []
 
     def capture(conn, row, **kwargs):
-        projected.extend(item["box"]["x1"] for item in json.loads(row["objects_json"])[0]["observations"])
+        projected.extend(item["box"]["x1"] for item in kwargs["objects"][0]["observations"])
 
     monkeypatch.setattr(store, "_scene_project", capture)
     with store._connect() as conn:
