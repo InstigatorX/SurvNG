@@ -3580,6 +3580,28 @@ class EventStoreTest(unittest.TestCase):
             self.assertEqual(summary["visual_backup_attempts"], 0)
             self.assertEqual(summary["visual_backup_incomplete"], 0)
 
+    def test_motion_already_covered_by_an_incident_is_no_detector_attempt(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = EventStore(Path(tmpdir))
+            for reason in ("no_eligible_object", "route_target_already_admitted"):
+                for category in ("visual_backup", "active_followup", "qualification"):
+                    store.add_motion_audit(
+                        camera_id="gate", snapshot_path="",
+                        created_at=datetime.now(timezone.utc).isoformat(),
+                        mode="camera_rescue", sensitivity="balanced", score=0.8, threshold=0.48,
+                        reason=reason, object_detected=False if reason == "no_eligible_object" else None,
+                        trigger_count=1, features={"entry": f"{reason}:{category}"}, category=category,
+                    )
+
+            summary = store.motion_effectiveness(days=1)["by_camera"]["gate"]["camera_rescue"]
+
+            self.assertEqual(summary["visual_backup_attempts"], 1)
+            self.assertEqual(summary["active_followup_attempts"], 1)
+            self.assertEqual(summary["visual_filtered"], 1)
+            self.assertEqual(summary["visual_backup_incomplete"], 0)
+            self.assertEqual(summary["active_followup_incomplete"], 0)
+            self.assertEqual(summary["unreviewed_visual_filters"], 0)
+
     def test_visual_backup_below_threshold_is_not_counted_as_detector_attempt(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             store = EventStore(Path(tmpdir))

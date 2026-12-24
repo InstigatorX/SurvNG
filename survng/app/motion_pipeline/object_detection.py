@@ -84,6 +84,15 @@ FAST_LIVE_FRAME_MAX_AGE_SECONDS = 1.0
 FAST_LIVE_FRAME_MAX_CAPTURE_AGE_SECONDS = 3.0
 FAST_LIVE_FRAME_FUTURE_TOLERANCE_SECONDS = 0.5
 RECORDED_LIVE_FALLBACK_EVENT_TOLERANCE_SECONDS = 1.5
+# Samples no further apart than this count as one unbroken look. Later, isolated
+# samples of a plan confirm a subject; they do not cover the gap before them.
+RECORDED_LOOK_MAXIMUM_GAP_SECONDS = 1.0
+# Motion this close to the last sample is hardly followed: a subject needs more
+# than one frame to be confirmed.
+RECORDED_LOOK_FOLLOW_SECONDS = 2.0
+# A look counts for at least this long, or a short plan would give a busy route
+# watch a recorded check for nearly every motion sample.
+RECORDED_LOOK_MINIMUM_SECONDS = 5.0
 # One decoder process may not outlive this, whatever the stage deadline allows.
 RECORDED_DECODE_TIMEOUT_SECONDS = 8.0
 
@@ -168,7 +177,10 @@ def resolve_recorded_refinement_plan(
             source_event_id = int(watch.get("source_event_id") or 0)
             eligible_at = float(watch.get("eligible_at"))
             expires_at = float(watch.get("expires_at"))
-            event_epoch = float(event_at.timestamp())
+            # A shared batch may begin before the watch did.
+            event_epoch = float(
+                (qualification or {}).get("route_trigger_at_epoch") or event_at.timestamp()
+            )
             path = tuple(str(item).strip() for item in (watch.get("route_path") or ()))
             valid_route_watch = bool(
                 target
@@ -236,6 +248,10 @@ class RecordedDetectionResult:
     # indexed; the caller re-runs from ``resume_stage`` at ``resume_at``.
     resume_stage: int | None = None
     resume_at: float | None = None
+    # Set when sampling ended before the whole plan was sampled, because
+    # everything in view was confirmed or its time was up: the last offset, and
+    # when the recording of that is readable.
+    stopped_before: tuple[float, float] | None = None
 
     def __iter__(self):
         # Preserve the historical three-value provider contract for callers
@@ -625,6 +641,40 @@ class RecordedMotionObjectDetector:
         )
         return self._predicted_index_epoch(event_at.timestamp() + newest, settle_seconds)
 
+    def recorded_look_covers(
+        self,
+        event_at: datetime,
+        qualification: dict[str, Any],
+    ) -> tuple[float, float]:
+        """The moments this trigger's recorded check answers.
+
+        They run from the start of its unbroken samples to shortly before the
+        end, so that what happens after each of them is sampled as well.
+        """
+        stages, retry_seconds, *_ = resolve_recorded_refinement_plan(
+            self.detector.config, qualification=qualification, event_at=event_at,
+            camera_id=self.camera.id,
+        )
+        if retry_seconds == 0:
+            # Without retries only the first stage is read.
+            stages = stages[:1]
+        offsets = sorted({0.0, *_flatten_refinement_stages(stages)})
+        first = last = offsets.index(0.0)
+        while first > 0 and offsets[first] - offsets[first - 1] <= RECORDED_LOOK_MAXIMUM_GAP_SECONDS:
+            first -= 1
+        while (
+            last + 1 < len(offsets)
+            and offsets[last + 1] - offsets[last] <= RECORDED_LOOK_MAXIMUM_GAP_SECONDS
+        ):
+            last += 1
+        event_epoch = event_at.timestamp()
+        return (
+            event_epoch + offsets[first],
+            event_epoch + max(
+                offsets[last] - RECORDED_LOOK_FOLLOW_SECONDS, RECORDED_LOOK_MINIMUM_SECONDS,
+            ),
+        )
+
     def _index_refresh_ticket(self) -> int | None:
         """Newest discovery request for this camera, where the recorder issues them."""
         ticket = getattr(self.recorder, "recording_edge_refresh_ticket", None)
@@ -748,6 +798,7 @@ class RecordedMotionObjectDetector:
             scene_confirmation=confirming_scene,
             start_stage=start_stage,
             split_allowed=resumable,
+            skip_missing_samples=bool(isinstance(sampling, dict) and sampling.get("second_look")),
             gallery_request=(qualification or {}).get("evidence_gallery"),
         )
         if confirming_scene and not any(item.get("samples") is not None for item in result.objects if item.get("status")=="scene_observations"):
@@ -1001,6 +1052,7 @@ class RecordedMotionObjectDetector:
         scene_confirmation: bool = False,
         start_stage: int = 0,
         split_allowed: bool = False,
+        skip_missing_samples: bool = False,
         gallery_request: dict | None = None,
     ) -> RecordedDetectionResult:
         workflow_started = time.monotonic()
@@ -1123,6 +1175,7 @@ class RecordedMotionObjectDetector:
                 scene_confirmation=scene_confirmation,
                 start_stage=start_stage,
                 split_allowed=split_allowed,
+                skip_missing_samples=skip_missing_samples,
                 gallery_request=gallery_request,
             )
         finally:
@@ -1195,6 +1248,7 @@ class RecordedMotionObjectDetector:
         scene_confirmation: bool = False,
         start_stage: int = 0,
         split_allowed: bool = False,
+        skip_missing_samples: bool = False,
         gallery_request: dict | None = None,
     ) -> RecordedDetectionResult:
         refinement_deadline: float | None = None
@@ -1217,6 +1271,15 @@ class RecordedMotionObjectDetector:
                 if sample is not None:
                     unique.setdefault(id(sample), sample)
             return list(unique.values())
+
+        def stopped_before() -> tuple[float, float] | None:
+            """The end of the plan, if part of it was not sampled."""
+            if single_pass or all(
+                offset in samples_by_offset for stage in stages[start_stage:] for offset in stage
+            ):
+                return None
+            last = max(planned_offsets)
+            return last, self._predicted_index_epoch(event_epoch + last, settle_seconds)
 
         samples: list[_RecordedDetectionSample] = []
         confirmation_limit = 5 if preserve_confirmation_counts else len(planned_offsets)
@@ -1343,6 +1406,7 @@ class RecordedMotionObjectDetector:
             attempted: set[float] = set()
             index_refresh_wait_available = True
             reread_after_discovery = False
+            missing_retried = False
             while True:
                 if self.stop_requested():
                     return self._result(
@@ -1598,19 +1662,22 @@ class RecordedMotionObjectDetector:
                                 self.camera.id,
                                 max(stage_offsets),
                             )
-                        return self._recorded_result(
-                            selected,
-                            objects,
-                            samples,
-                            timing,
-                            workflow_started,
-                            refinement_pending=bool(
-                                refinement_pending and representative_needs_refinement
+                        return replace(
+                            self._recorded_result(
+                                selected,
+                                objects,
+                                samples,
+                                timing,
+                                workflow_started,
+                                refinement_pending=bool(
+                                    refinement_pending and representative_needs_refinement
+                                ),
+                                event_epoch=event_epoch,
+                                analysis=analysis,
+                                confirmation_offsets=missing_confirmation_offsets(),
+                                gallery_request=gallery_request,
                             ),
-                            event_epoch=event_epoch,
-                            analysis=analysis,
-                            confirmation_offsets=missing_confirmation_offsets(),
-                            gallery_request=gallery_request,
+                            stopped_before=stopped_before(),
                         )
                 if (
                     adaptive_stage
@@ -1621,6 +1688,12 @@ class RecordedMotionObjectDetector:
                     continue
                 if single_pass or stage_consensus or stage_complete:
                     break
+                if skip_missing_samples and not future_sample:
+                    # The whole plan was due before this look began. One more
+                    # try, then the later stages matter more than a gap.
+                    if missing_retried:
+                        break
+                    missing_retried = True
                 remaining = deadline - time.monotonic()
                 if refinement_deadline is not None:
                     remaining = min(
@@ -1681,17 +1754,20 @@ class RecordedMotionObjectDetector:
         if samples:
             analysis = evidence_cache.analyze(samples)
             selected, objects = analysis.consensus
-            return self._recorded_result(
-                selected,
-                objects,
-                samples,
-                timing,
-                workflow_started,
-                refinement_pending=refinement_pending,
-                event_epoch=event_epoch,
-                analysis=analysis,
-                confirmation_offsets=missing_confirmation_offsets(),
-                gallery_request=gallery_request,
+            return replace(
+                self._recorded_result(
+                    selected,
+                    objects,
+                    samples,
+                    timing,
+                    workflow_started,
+                    refinement_pending=refinement_pending,
+                    event_epoch=event_epoch,
+                    analysis=analysis,
+                    confirmation_offsets=missing_confirmation_offsets(),
+                    gallery_request=gallery_request,
+                ),
+                stopped_before=stopped_before(),
             )
 
         if scene_confirmation:

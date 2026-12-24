@@ -6,6 +6,7 @@ import sqlite3
 import tempfile
 import threading
 import time
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -461,6 +462,8 @@ def test_admitted_route_event_owns_distinct_refinement_after_no_object_probe() -
             "probe",
             event_at,
             {"detection_intent_id": route_intent},
+            require_eligible_object=True,
+            require_motion_correlation=True,
         )
         service.process(
             "adaptive/visual_backup",
@@ -1192,6 +1195,171 @@ def _age_recovery_job(store, job_id, age, *, expired_lease=False):
             ))
             if expired_lease:
                 conn.execute("update detection_jobs set lease_expires_at = 0 where id = ?", (job_id,))
+
+
+def test_checks_of_one_route_watch_are_claimed_in_the_order_asked(recovery_store) -> None:
+    def enqueue(source_event_id, look=""):
+        job = replace(_recovery_job(f"route:gate:garage:{source_event_id}"), look=look)
+        return _enqueue_recovery(recovery_store, job)
+
+    first = enqueue(1)
+    # A watch whose number merely starts the same is a different watch.
+    other = enqueue(12)
+    later = enqueue(1, ":look:1")
+    notice = enqueue(1, ":look:1:rules:00:topic:tns1:Rule/Motion")
+    for position, job_id in enumerate((first, other, later, notice)):
+        _age_recovery_job(recovery_store, job_id, 10 - position)
+
+    claimed = []
+    while (job := recovery_store.claim_detection_job("gate", lease_owner="worker")) is not None:
+        claimed.append(job["id"])
+        recovery_store.complete_detection_job(job["id"], None, lease_owner="worker")
+
+    order = {name: claimed.index(job_id) for name, job_id in (
+        ("first", first), ("later", later), ("notice", notice), ("other", other),
+    )}
+    assert len(claimed) == 4
+    assert order["first"] < order["later"] < order["notice"]
+
+
+@pytest.mark.parametrize("looks", [
+    ("", ":look:1", ":look:2"),
+    # A camera notice came first; SurvNG's own motion then has the plain key.
+    (":rules:00:topic:tns1:Rule/Motion", ":look:1:rules:00:topic:tns1:Rule/Motion", ""),
+])
+def test_later_checks_of_a_watch_wait_for_one_that_retries(recovery_store, looks) -> None:
+    def enqueue(source_event_id, look=""):
+        job = replace(_recovery_job(f"route:gate:garage:{source_event_id}"), look=look)
+        return _enqueue_recovery(recovery_store, job)
+
+    def claimed():
+        job = recovery_store.claim_detection_job("gate", lease_owner="worker")
+        return job["id"] if job is not None else None
+
+    first = enqueue(1, looks[0])
+    assert claimed() == first
+    queued_before = enqueue(1, looks[1])
+    # Its frame is not readable yet.
+    assert recovery_store.retry_detection_job(
+        first, "no frame", retry_delay_seconds=0.6, lease_owner="worker",
+    )
+    assert claimed() is None
+    queued_after = enqueue(1, looks[2])
+    other_watch = enqueue(2)
+
+    assert claimed() == other_watch
+    recovery_store.complete_detection_job(other_watch, None, lease_owner="worker")
+    assert claimed() is None
+    time.sleep(0.7)
+    order = []
+    while (job_id := claimed()) is not None:
+        order.append(job_id)
+        recovery_store.complete_detection_job(job_id, None, lease_owner="worker")
+    assert order == [first, queued_before, queued_after]
+
+
+@pytest.mark.parametrize("retry_delay", [0.0, 5.0])
+def test_a_check_that_only_has_to_store_its_result_holds_nothing_back(recovery_store, retry_delay) -> None:
+    job = _recovery_job("route:gate:garage:1")
+    first = _enqueue_recovery(recovery_store, job)
+    later = _enqueue_recovery(recovery_store, replace(job, look=":look:1"))
+    claimed = recovery_store.claim_detection_job("gate", lease_owner="worker")
+    assert claimed["id"] == first
+    decided = replace(job, refined_outcome=MotionDecisionOutcome(None, "", False))
+    assert recovery_store.checkpoint_detection_job(first, decided.payload(), lease_owner="worker")
+    _age_recovery_job(recovery_store, first, 10)
+
+    # Storing it fails every 2 s, for as long as the database is locked.
+    assert recovery_store.retry_detection_job(
+        first, "locked", retry_delay_seconds=retry_delay, lease_owner="worker",
+    )
+    assert recovery_store.claim_detection_job("gate", lease_owner="worker")["id"] == later
+
+
+def test_a_later_check_waits_for_one_that_looks_again_and_stays_fresh(recovery_store) -> None:
+    job = _recovery_job("route:gate:garage:1")
+    first = _enqueue_recovery(recovery_store, job)
+    later = _enqueue_recovery(recovery_store, replace(job, look=":look:1"))
+
+    def claimed():
+        found = recovery_store.claim_detection_job("gate", lease_owner="worker", maximum_age_seconds=0.9)
+        return found["id"] if found is not None else None
+
+    def pause(**qualification):
+        paused = replace(job, qualification={**job.qualification, **qualification})
+        ready_at = time.time() + 1.0
+        assert recovery_store.reschedule_detection_job(
+            first, replace(paused, evidence_ready_epoch=ready_at).payload(),
+            available_at=ready_at, lease_owner="worker",
+        )
+
+    assert claimed() == first
+    pause(evidence_sampling={"minimum_last_offset_seconds": 12.5})
+    # Asked for long enough ago to be dropped, were it not kept waiting.
+    _age_recovery_job(recovery_store, later, 5.0)
+    _age_recovery_job(recovery_store, first, 6.0)
+    assert claimed() is None
+    time.sleep(1.1)
+    assert claimed() == first
+
+    # One that only waits for later footage has seen nobody so far.
+    pause(refinement_resume_stage=2)
+    assert claimed() == later
+
+
+@pytest.mark.parametrize("ends", ["completed", "failed", "paused", "not stored"])
+def test_a_check_that_waited_for_a_long_one_is_still_fresh(recovery_store, ends) -> None:
+    job = _recovery_job("route:gate:garage:1")
+    first = _enqueue_recovery(recovery_store, job)
+
+    def claimed():
+        found = recovery_store.claim_detection_job("gate", lease_owner="worker")
+        return found["id"] if found is not None else None
+
+    assert claimed() == first
+    later = _enqueue_recovery(recovery_store, replace(job, look=":look:1"))
+    other_watch = _enqueue_recovery(recovery_store, _recovery_job("route:gate:garage:2"))
+    # The first one sampled its whole plan on a busy system.
+    for waiting in (later, other_watch):
+        _age_recovery_job(recovery_store, waiting, 40)
+    if ends == "completed":
+        assert recovery_store.complete_detection_job(first, None, lease_owner="worker")
+    elif ends == "paused":
+        assert recovery_store.reschedule_detection_job(
+            first, job.payload(), available_at=time.time() + 5.0, lease_owner="worker",
+        )
+    elif ends == "not stored":
+        decided = replace(job, refined_outcome=MotionDecisionOutcome(None, "", False))
+        assert recovery_store.checkpoint_detection_job(first, decided.payload(), lease_owner="worker")
+        assert recovery_store.retry_detection_job(first, "locked", lease_owner="worker")
+    else:
+        assert recovery_store.retry_detection_job(
+            first, "no frame", maximum_attempts=1, lease_owner="worker",
+        ) is False
+
+    assert claimed() == later
+    assert _recovery_row(recovery_store, other_watch)["last_error"] == "stale_refinement"
+
+
+@pytest.mark.parametrize("second_look", [True, False])
+def test_a_second_look_that_failed_slowly_is_retried_before_it_expires(recovery_store, second_look) -> None:
+    job = _recovery_job("route:gate:garage:1")
+    if second_look:
+        job = replace(job, qualification={**job.qualification, "evidence_sampling": {"second_look": True}})
+    job_id = _enqueue_recovery(recovery_store, job)
+
+    def claimed():
+        found = recovery_store.claim_detection_job("gate", lease_owner="worker")
+        return found["id"] if found is not None else None
+
+    assert claimed() == job_id
+    # It waited its whole 24 s for a free decoder.
+    _age_recovery_job(recovery_store, job_id, 40)
+    assert recovery_store.retry_detection_job(
+        job_id, "decode_budget_timeout", retry_delay_seconds=0.0, lease_owner="worker",
+    )
+
+    assert claimed() == (job_id if second_look else None)
 
 
 def _run_recovery_to_completion(store, *, before_start=None):

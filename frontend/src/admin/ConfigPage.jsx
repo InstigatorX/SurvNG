@@ -3036,6 +3036,7 @@ export function motionAuditOutcome(item) {
   if (item.interpretation?.category === "visual_backup_scene_learning") return { label: "Visual backup · scene learning", className: "not-run" };
   if (item.interpretation?.category === "visual_backup_below_threshold") return { label: "Credible EMA motion · below backup threshold", className: "not-run" };
   if (item.interpretation?.category === "object_not_motion_correlated") return { label: "Motion confirmed · detected object outside motion area", className: "clear" };
+  if (item.interpretation?.category === "route_target_already_admitted") return { label: "Already covered by an incident", className: "not-run" };
   if (item.interpretation?.category === "filtered_before_object_detection") return { label: "Filtered before detection", className: "not-run" };
   if (item.object_detected === true) return { label: visualBackup ? "Visual backup · object found" : activeFollowup ? "Active follow-up · object found" : "Object found", className: "object" };
   if (item.object_detected === false) return { label: visualBackup ? "Visual backup · no object" : activeFollowup ? "Active follow-up · no object" : "No object", className: "clear" };

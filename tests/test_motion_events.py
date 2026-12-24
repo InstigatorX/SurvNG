@@ -3,7 +3,7 @@ from __future__ import annotations
 import queue
 import tempfile
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -12,6 +12,7 @@ import pytest
 from survng.app.ema_v2 import CameraNotice
 from survng.app.events import EventStore
 from survng.app.motion import MotionQualificationResult
+from survng.app.motion_decisions import MotionDecisionOrchestrator
 from survng.app.motion_events import (
     MotionEventCoordinator,
     MotionTrigger,
@@ -450,6 +451,71 @@ def test_coalesce_closes_at_first_route_and_preserves_remaining_fifo(
     assert events.next_trigger(0.1) is None
     if store is not None:
         assert store.motion_trigger_status("gate") == {}
+
+
+@pytest.mark.parametrize("durable", [False, True])
+@pytest.mark.parametrize("seconds, expected", [
+    (-1, [["old", "route"], ["next"]]),
+    (5, [["old", "route"], ["next"]]),
+    (6, [["old"], ["route"], ["next"]]),
+    # A watch that opened late asks about motion from before the burst.
+    (-12, [["old"], ["route"], ["next"]]),
+])
+def test_a_route_trigger_only_shares_a_decision_with_recent_triggers(
+    tmp_path: Path, durable: bool, seconds: int, expected: list[list[str]],
+) -> None:
+    store = EventStore(tmp_path) if durable else None
+    events = MotionEventCoordinator(
+        queue_size=8, retry_limit=2, camera_id="gate", durable_store=store,
+    )
+    old, route, following = _trigger(1), _trigger(2), _trigger(3)
+    old.message, route.message, following.message = "old", "route", "next"
+    route.event_at = old.event_at + timedelta(seconds=seconds)
+    following.event_at = route.event_at + timedelta(seconds=1)
+    route.prequalified = MotionQualificationResult(
+        True, 0.9, 0.5, "route_watch", 1, {"route_detection_watch": {"source_event_id": 2}},
+    )
+    for trigger in (old, route, following):
+        assert events.enqueue(trigger)
+
+    batches = []
+    for _ in expected:
+        first = events.next_trigger(1.0)
+        assert first is not None
+        batch = events.coalesce(first, quiet_seconds=0.1, stop_event=threading.Event())
+        assert batch is not None
+        batches.append([trigger.message for trigger in batch])
+        assert all(trigger.retry_count == 0 for trigger in batch)
+        events.complete_deliveries(batch)
+    assert batches == expected
+    if store is not None:
+        assert store.motion_trigger_status("gate") == {}
+
+
+def test_a_postponed_route_trigger_goes_back_to_the_store_on_stop(tmp_path: Path) -> None:
+    store = EventStore(tmp_path)
+    events = MotionEventCoordinator(
+        queue_size=8, retry_limit=2, camera_id="gate", durable_store=store,
+    )
+    old, route = _trigger(1), _trigger(2)
+    route.event_at = old.event_at + timedelta(seconds=30)
+    route.prequalified = MotionQualificationResult(
+        True, 0.9, 0.5, "route_watch", 1, {"route_detection_watch": {"source_event_id": 2}},
+    )
+    for trigger in (old, route):
+        assert events.enqueue(trigger)
+    stop = threading.Event()
+    batch = events.coalesce(events.next_trigger(1.0), quiet_seconds=0.1, stop_event=stop)
+    assert [trigger.message for trigger in batch] == ["1"]
+    events.complete_deliveries(batch)
+    assert store.motion_trigger_status("gate")["running"] == 1
+
+    stop.set()
+    decisions = object.__new__(MotionDecisionOrchestrator)
+    decisions._events = events
+    decisions.run(stop)
+    assert store.motion_trigger_status("gate")["queued"] == 1
+    assert store.claim_motion_trigger("gate", lease_owner="after-restart") is not None
 
 
 def test_retry_batch_is_prioritized_and_bounded() -> None:

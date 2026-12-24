@@ -153,7 +153,8 @@ def _audit_contribution(row: sqlite3.Row) -> _Contribution | None:
     detected = row["object_detected"]
     depth = _depth_counts(attribution, detected) if isinstance(attribution, dict) else {}
     counts: dict[str, int] = {}
-    if linked:
+    if linked or str(row["reason"] or "") == "route_target_already_admitted":
+        # Either way an incident accounts for this motion.
         if not depth:
             return None
     elif category == "visual_backup" and str(row["reason"] or "") == "startup_not_ready":
@@ -551,6 +552,9 @@ class EventStoreMotionIntelligenceMixin:
             clauses.append("snapshot_path != ''")
         if exclude_confirmed_objects:
             clauses.append("object_detected is not 1")
+            # This check may well have found its object; the route watch had
+            # already produced the incident, so the result was not kept.
+            clauses.append("reason != 'route_target_already_admitted'")
         parameters.append(bounded_limit)
         with self._connect() as conn:
             rows = conn.execute(

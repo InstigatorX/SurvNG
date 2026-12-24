@@ -20,6 +20,7 @@ import numpy as np
 from tests.detector_config_fake import detector_config
 from survng.app.config import CameraConfig
 from survng.app.ffmpeg_hw import ffmpeg_hwaccels, render_device_available
+from survng.app.motion_events import ROUTE_TRIGGER_SHARED_EARLIER_SECONDS, ROUTE_TRIGGER_SHARED_SECONDS
 from survng.app.motion_pipeline import recorded_evidence
 from survng.app.motion_pipeline.decision_handler import MotionDecisionHandler
 from survng.app.motion_pipeline.object_detection import (
@@ -28,6 +29,7 @@ from survng.app.motion_pipeline.object_detection import (
     _RecordedDetectionSample,
     RecordedMotionObjectDetector,
     RECORDED_EVENT_FRAME_STAGES,
+    RECORDED_LOOK_MINIMUM_SECONDS,
     RECORDED_ROUTE_DENSE_EVENT_FRAME_STAGES,
     resolve_recorded_refinement_plan,
     TimestampedLiveFrame,
@@ -3255,6 +3257,37 @@ class RecordedEvidenceReadinessTest(unittest.TestCase):
             detector, recorder, lambda: None,
         )
 
+    def test_a_look_covers_only_its_unbroken_samples(self) -> None:
+        backend = self.backend([])
+        config = backend.detector.config
+        event_at = datetime.fromtimestamp(1000.0, timezone.utc)
+        route = {"features": {
+            "security_verification_reason": "route_watch",
+            "route_detection_watch": {
+                "target_camera_id": "gate", "source_event_id": 7, "route_path": ["garage", "gate"],
+                "eligible_at": 999.0, "expires_at": 1030.0,
+            },
+        }}
+        # The route plan samples every half second to 8.5 s, then 12 to 12.5 s.
+        # Motion in the last 2 s of that would hardly be followed.
+        self.assertEqual(backend.recorded_look_covers(event_at, route), (999.0, 1006.5))
+        self.assertLessEqual(ROUTE_TRIGGER_SHARED_EARLIER_SECONDS, 1.0)
+        # A batch that began before its watch opened is sampled just as closely.
+        before = datetime.fromtimestamp(997.0, timezone.utc)
+        self.assertEqual(
+            backend.recorded_look_covers(before, {**route, "route_trigger_at_epoch": 1000.0}), (996.0, 1003.5),
+        )
+        # The ordinary plan leaves 4.5 to 8 s out; a look still counts for 5 s.
+        self.assertEqual(backend.recorded_look_covers(event_at, {}), (999.0, 1005.0))
+        config.event_route_refinement_stages = [[-3.0, 0.5, 1.0], [2.0], [6.5]]
+        self.assertEqual(backend.recorded_look_covers(event_at, route), (1000.0, 1005.0))
+        # Without retries a check reads its first stage and nothing else.
+        config.event_route_refinement_stages = None
+        config.event_refinement_retry_seconds = 0.0
+        self.assertEqual(backend.recorded_look_covers(event_at, route), (999.0, 1005.0))
+        # So the check of a shared decision always answers for its route trigger.
+        self.assertLessEqual(ROUTE_TRIGGER_SHARED_SECONDS, RECORDED_LOOK_MINIMUM_SECONDS)
+
     def test_ready_time_follows_predicted_segment_closure(self) -> None:
         event_at = datetime.fromtimestamp(1000.0, timezone.utc)
         _stages, _retry, settle, *_ = resolve_recorded_refinement_plan(
@@ -3294,6 +3327,80 @@ class RecordedEvidenceReadinessTest(unittest.TestCase):
         from survng.app.motion_pipeline.object_detection import _DecodedRecordedFrame
         frame = np.zeros((20, 30, 3), dtype=np.uint8)
         return {offset: _DecodedRecordedFrame(frame, offset, True) for offset in offsets}, 1, 0
+
+    def test_an_early_stop_says_how_far_the_plan_would_have_run(self) -> None:
+        # A parked car is confirmed at once; a person passes 4.5 to 5.5 s later.
+        event_epoch = 1_800_000_000.0
+        backend = self.split_backend(event_epoch, event_epoch + 15, [])
+        config = backend.detector.config
+        config.event_refinement_stages = [[-0.5, 0.0, 0.5], [2.0, 2.5, 3.0], [3.5, 4.5, 5.0, 5.5], [6.0, 6.5]]
+        event_at = datetime.fromtimestamp(event_epoch, timezone.utc)
+        read = []
+        unreadable = set()
+
+        def decoded(sampler, path, offsets, **kwargs):
+            offsets = [offset for offset in offsets if round(offset - 5.0, 3) not in unreadable]
+            read.extend(round(offset - 5.0, 3) for offset in offsets)
+            return self.decoded(sampler, path, offsets, **kwargs)
+
+        def detected(*_args, **_kwargs):
+            car = {"label": "car", "confidence": 0.9, "box": {"x1": 2, "y1": 2, "x2": 12, "y2": 12},
+                   "incident_eligible": True, "confidence_eligible": True}
+            person = {**car, "label": "person", "box": {"x1": 16, "y1": 4, "x2": 24, "y2": 18}}
+            return [car, person] if 4.5 <= read[-1] <= 5.5 else [car]
+
+        backend._detect_objects = Mock(side_effect=detected)
+
+        def look(qualification):
+            read.clear()
+            result = backend.detect(event_at, qualification)
+            labels = {item["label"] for item in result.objects if item.get("temporal_consensus")}
+            return result.stopped_before, labels
+
+        with (
+            patch("survng.app.motion_pipeline.object_detection.time.time", return_value=event_epoch + 20),
+            patch.object(_EventRecordedSampler, "frames_at", decoded),
+        ):
+            stopped_before, labels = look({})
+            settle = config.event_refinement_settle_seconds
+            left_out = (6.5, event_epoch + 6.5 + settle)
+            self.assertEqual((stopped_before, labels), (left_out, {"car"}))
+            self.assertLess(max(read), 6.0)
+            whole = {"evidence_sampling": {
+                "minimum_last_offset_seconds": stopped_before[0], "second_look": True,
+            }}
+            self.assertEqual(look(whole), (None, {"car", "person"}))
+            self.assertEqual(sorted(set(read)), [-0.5, 0.0, 0.5, 2.0, 2.5, 3.0, 3.5, 4.5, 5.0, 5.5, 6.0, 6.5])
+            # An unreadable frame does not keep it from what comes after.
+            unreadable.add(-0.5)
+            self.assertEqual(look(whole)[1], {"car", "person"})
+            self.assertEqual(sorted(set(read)), [0.0, 0.5, 2.0, 2.5, 3.0, 3.5, 4.5, 5.0, 5.5, 6.0, 6.5])
+            unreadable.clear()
+            # A cover that could be better, but may take no extra time.
+            config.event_representative_refinement_timeout_seconds = 0.0
+            self.assertEqual(look({}), (left_out, {"car"}))
+            self.assertEqual(max(read), 0.5)
+            # So does recording that is not there when its time is up. It will be
+            # once its 10 s segment, open since +1 s, has closed and is indexed.
+            row = backend.recorder.recording_rows_between.return_value[0]
+            row["end_epoch"] = event_epoch + 1.0
+            backend._detect_objects.side_effect = lambda *_args, **_kwargs: []
+            self.assertEqual(look({}), ((6.5, event_epoch + 12.0), set()))
+            backend._detect_objects.side_effect = detected
+            row["end_epoch"] = event_epoch + 15
+            good_cover = patch(
+                "survng.app.motion_pipeline.object_detection._representative_needs_refinement",
+                return_value=False,
+            )
+            with good_cover:
+                self.assertEqual(look({})[0], left_out)
+                # Without retries one stage is all that is asked for.
+                config.event_refinement_retry_seconds = 0.0
+                self.assertIsNone(look({})[0])
+                # A plan that has run to its end left nothing out.
+                config.event_refinement_retry_seconds = 0.5
+                config.event_refinement_stages = [[-0.5, 0.0, 0.5]]
+                self.assertIsNone(look({})[0])
 
     def test_empty_job_scores_each_frame_once_and_reuses_unchanged_associations(self) -> None:
         for adaptive in (True, False):

@@ -344,6 +344,8 @@ class MotionDecisionOutcome:
     # or persisted; the durable job resumes from this stage.
     refinement_resume_stage: int | None = None
     refinement_resume_at: float | None = None
+    # ``evidence_sampling`` for the pass that follows, if it needs its own.
+    refinement_resume_sampling: dict[str, Any] | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -446,6 +448,23 @@ class MotionDecisionHandler:
         require_motion_correlation: bool = False,
     ) -> MotionDecisionOutcome:
         """Run delayed evidence and atomically enrich or create the incident."""
+        if existing_event_id is None:
+            origin = _route_origin(qualification)
+            admitted = getattr(self.events, "route_target_admitted", None)
+            if (
+                origin is not None
+                and callable(admitted)
+                and admitted(*origin, self.camera_id) is True
+            ):
+                # The watch has its one incident, so whatever this check found
+                # would be discarded. Settle it without reading the recording.
+                self._close_route_watch(origin)
+                return MotionDecisionOutcome(
+                    event_id=None,
+                    snapshot_path="",
+                    object_detected=False,
+                    rejection_reason="route_target_already_admitted",
+                )
         return self._handle_with_provider(
             self.detection_provider,
             topic,
@@ -456,6 +475,19 @@ class MotionDecisionHandler:
             require_eligible_object=require_eligible_object,
             require_motion_correlation=require_motion_correlation,
         )
+
+    def _close_route_watch(self, origin: tuple[str, int]) -> None:
+        if self.route_admission_callback is None:
+            return
+        try:
+            self.route_admission_callback(self.camera_id, *origin)
+        except Exception:
+            # The durable event-store admission is authoritative. Runtime
+            # watch cleanup can be recovered after restart and must never
+            # turn a completed security decision into a retry.
+            LOGGER.exception(
+                "route target cleanup failed for %s origin=%s/%d", self.camera_id, *origin,
+            )
 
     def _handle_with_provider(
         self,
@@ -607,6 +639,10 @@ class MotionDecisionHandler:
             max(0.0, (processed_at - normalized_event_at).total_seconds()),
             3,
         )
+        recording_missing = frame is None and any(
+            # A reason names a passing cause, such as a full decode budget.
+            item.get("status") == "no_recorded_frame" and not item.get("reason") for item in objects
+        )
         if frame is None:
             objects = [{"status": "no_recorded_frame"}, *[item for item in objects if item.get("status") == "scene_observations"]]
         processing_timing = {
@@ -616,6 +652,23 @@ class MotionDecisionHandler:
         }
 
         detection_completed = frame is not None and not detection_failure(objects)
+        sampling = qualification.get("evidence_sampling")
+        if (
+            recording_missing
+            and existing_event_id is None
+            and isinstance(sampling, dict)
+            and sampling.get("second_look")
+        ):
+            # Another try would not find the footage either, and the first look
+            # already found nothing that opens an incident.
+            release_gallery_reservation()
+            return MotionDecisionOutcome(
+                event_id=None,
+                snapshot_path="",
+                object_detected=False,
+                rejection_reason="no_eligible_object",
+                processing_timing=processing_timing,
+            )
         scene_look = bool(
             (qualification.get("scene_discovery") or qualification.get("scene_confirmation"))
             and not qualification.get("historical")
@@ -821,6 +874,34 @@ class MotionDecisionHandler:
             qualification["suppression_verification_rescued"] = bool(eligible_objects)
             qualification["effective_accepted"] = bool(eligible_objects)
             qualification["would_suppress"] = not bool(eligible_objects)
+
+        stopped_before = getattr(provider_result, "stopped_before", None)
+        if (
+            stopped_before is not None
+            and qualification.get("refinement_split_allowed")
+            and "evidence_sampling" not in qualification
+            and existing_event_id is None
+            and require_eligible_object
+            and not requirement_evidence
+            and _route_origin(qualification) is not None
+        ):
+            # Sampling stopped at something that opens no incident, such as a
+            # parked car, or ran out of time. Later motion of this watch relies
+            # on the whole check, so look again once all of it can be read.
+            last_offset, ready_at = stopped_before
+            release_gallery_reservation()
+            return MotionDecisionOutcome(
+                event_id=None,
+                snapshot_path="",
+                object_detected=None,
+                rejection_reason="refinement_resume_scheduled",
+                # Never in the past: freshness counts from here.
+                refinement_resume_at=max(time.time(), float(ready_at)),
+                refinement_resume_sampling={
+                    "minimum_last_offset_seconds": float(last_offset),
+                    "second_look": True,
+                },
+            )
 
         check_evidence_cancellation()
         snapshot_path = acquisition["snapshot_path"] if acquisition else ""
@@ -1043,23 +1124,8 @@ class MotionDecisionHandler:
                     refinement_pending=False,
                     processing_timing=processing_timing,
                 )
-        if route_origin is not None and self.route_admission_callback is not None:
-            try:
-                self.route_admission_callback(
-                    self.camera_id,
-                    route_origin[0],
-                    route_origin[1],
-                )
-            except Exception:
-                # The durable event-store admission is authoritative. Runtime
-                # watch cleanup can be recovered after restart and must never
-                # turn a completed security decision into a retry.
-                LOGGER.exception(
-                    "route target cleanup failed for %s origin=%s/%d",
-                    self.camera_id,
-                    route_origin[0],
-                    route_origin[1],
-                )
+        if route_origin is not None:
+            self._close_route_watch(route_origin)
         if route_admission_duplicate:
             release_gallery_reservation()
             return MotionDecisionOutcome(

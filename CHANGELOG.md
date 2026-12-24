@@ -33,6 +33,18 @@
   When the first trigger shared its batch with a follow-up, the second was
   taken for a different sighting, failed three times and was lost, with
   "detection job identity collision" in the log. It now joins the first one.
+- **Later motion during that watch gets its own recorded check.** One recorded
+  check answers for about the first 7 seconds of a 30-second watch. Motion
+  after that was counted as already checked. A watch still produces one
+  incident, and it starts at the first check that finds something.
+- **A parked car no longer ends such a check early.** The check stopped once
+  everything in view was confirmed, even if that could not open an incident.
+  It now looks through its whole recording first.
+- **A watch that already has its incident no longer has recordings searched.**
+  Those checks ran to the end, their result was thrown away, and Motion Audit
+  called them "no object". They now end at once, read "Already covered by an
+  incident", and are no longer reviewed as possible misses or offered as
+  training pictures without objects.
 - **Adding an event no longer reads a camera's whole incident history.** With
   no incident open, the search for one read every past episode of that camera
   while other writers waited, and took longer as history grew.

@@ -23,6 +23,7 @@ from .event_store.jobs import (
 )
 from .event_store.scene_acquisition import SceneCandidateLeaseLost
 from .motion_pipeline.decision_handler import MotionDecisionOutcome
+from .motion_topics import motion_trigger_kind
 from .perf_samples import RollingLatencySamples
 from .security import redact_secret_text
 
@@ -78,6 +79,7 @@ class DetectionJobStore(Protocol):
         event_maximum_age_seconds: float | None = None,
     ) -> int: ...
     def detection_job_status(self, camera_id: str) -> dict[str, int | float]: ...
+    def route_watch_checks(self, camera_id: str, watch_key: str) -> list[dict[str, Any]]: ...
     def pending_detection_job_ids(self, camera_id: str) -> set[str]: ...
 
     def refine(
@@ -156,6 +158,20 @@ def _outcome_from_payload(payload: dict[str, Any]) -> MotionDecisionOutcome:
     )
 
 
+def _route_rules(topic: str, require_eligible_object: bool, require_motion_correlation: bool) -> str:
+    """The admission rules of a route watch's recorded check, as a key suffix.
+
+    SurvNG's own motion is the usual case and has none. A camera notice in the
+    same batch is checked by other rules, so it cannot share that check.
+    """
+    rules = ""
+    if not (require_eligible_object and require_motion_correlation):
+        rules += f":rules:{int(require_eligible_object)}{int(require_motion_correlation)}"
+    if not motion_trigger_kind(topic).is_ema:
+        rules += f":topic:{topic}"
+    return rules
+
+
 @dataclass(frozen=True, slots=True)
 class _RefinementJob:
     topic: str
@@ -172,6 +188,10 @@ class _RefinementJob:
     # measured from here, not from admission, so segment closure is not
     # charged against the job's age.
     evidence_ready_epoch: float | None = None
+    # Which recorded check of its route watch this is, as a key suffix, and the
+    # stretch of footage it samples; see ``_as_route_check``.
+    look: str = ""
+    covers: tuple[float, float] | None = None
 
     def key(self) -> tuple[str, str | int | float]:
         # Once the fast path persists an incident, that canonical event—not the
@@ -182,7 +202,7 @@ class _RefinementJob:
             return ("event", self.existing_event_id)
         intent_id = str(self.qualification.get("detection_intent_id") or "").strip()
         if intent_id:
-            return ("intent", intent_id)
+            return ("intent", f"{intent_id}{self.look}")
         # Legacy/manual callers without a durable intent may still refine, but
         # a runtime-local episode sequence is never a safe durable identity.
         return ("time", round(self.event_at.timestamp(), 3))
@@ -216,6 +236,8 @@ class _RefinementJob:
                 if self.evidence_ready_epoch is not None
                 else {}
             ),
+            **({"look": self.look} if self.look else {}),
+            **({"covers": list(self.covers)} if self.covers is not None else {}),
         }
 
     @classmethod
@@ -247,6 +269,12 @@ class _RefinementJob:
                 if payload.get("evidence_ready_epoch") is not None
                 else None
             ),
+            look=str(payload.get("look") or ""),
+            covers=(
+                (float(payload["covers"][0]), float(payload["covers"][1]))
+                if payload.get("covers") is not None
+                else None
+            ),
         )
 
 
@@ -264,11 +292,13 @@ class MotionIncidentService:
         refinement_store: DetectionJobStore,
         evidence_ready_at: Callable[[datetime, dict[str, Any]], float | None] | None = None,
         best_cover_pass: Callable[[Callable[[], bool]], bool] | None = None,
+        recorded_look_covers: Callable[[datetime, dict[str, Any]], tuple[float, float]] | None = None,
     ) -> None:
         self.best_cover_pass = best_cover_pass
         self.camera_id = camera_id
         self.decision_processor = decision_processor
         self.evidence_ready_at = evidence_ready_at
+        self.recorded_look_covers = recorded_look_covers
         self.refinement_store = refinement_store
         self._status_lock = threading.Lock()
         self._refinement_queue: queue.Queue[bool] = queue.Queue(maxsize=1)
@@ -626,6 +656,51 @@ class MotionIncidentService:
             )
         return outcome
 
+    def _as_route_check(self, job: _RefinementJob) -> _RefinementJob:
+        """Give a route watch's job the key of the recorded check that answers it.
+
+        A watch stays open until something is confirmed on its target, so it can
+        ask more than once. A request joins an earlier check that sampled all
+        its motion under the same admission rules. Otherwise it is a check of
+        its own. The watch still admits one incident, whichever check finds it.
+
+        What a check answers for follows from its sampling plan. One that could
+        not sample all of that looks again; footage it still cannot read would
+        be missing for another check as well.
+        """
+        intent_id = str(job.qualification.get("detection_intent_id") or "").strip()
+        if job.existing_event_id is not None or not intent_id.startswith("route:"):
+            return job
+        rules = _route_rules(
+            job.topic, job.require_eligible_object, job.require_motion_correlation,
+        )
+        # The batch starts at its earliest trigger; the watch asked at its own.
+        began_at = job.event_at.timestamp()
+        asked_at = float(job.qualification.get("route_trigger_at_epoch") or began_at)
+        covers = None
+        if self.recorded_look_covers is not None:
+            covers = self.recorded_look_covers(job.event_at, job.qualification)
+        number = 0
+        for check in self.refinement_store.route_watch_checks(
+            self.camera_id, f"intent:{intent_id}",
+        ):
+            if rules != _route_rules(
+                check["topic"], check["require_eligible_object"],
+                check["require_motion_correlation"],
+            ):
+                continue
+            number += 1
+            sampled = check["covers"]
+            if covers is None or sampled is None or (
+                check["state"] != "failed"
+                and sampled[0] <= min(began_at, asked_at)
+                and max(began_at, asked_at) <= sampled[1]
+            ):
+                return replace(job, look=check["look"], covers=covers)
+        return replace(
+            job, look=(f":look:{number}" if number else "") + rules, covers=covers,
+        )
+
     def _queue_refinement(self, job: _RefinementJob) -> str:
         if self.evidence_ready_at is not None and job.evidence_ready_epoch is None:
             try:
@@ -636,6 +711,8 @@ class MotionIncidentService:
             if ready is not None and math.isfinite(ready):
                 job = replace(job, evidence_ready_epoch=float(ready))
         with self._status_lock:
+            # Under the lock: a check is named after the ones already queued.
+            job = self._as_route_check(job)
             stop = self._refinement_stop
             worker_available = bool(
                 self._refinement_accepting
@@ -1141,13 +1218,18 @@ class MotionIncidentService:
                     continue
 
                 if outcome.refinement_resume_at is not None and callable(reschedule):
-                    # Earlier stages were empty and the next recording is not
-                    # indexed yet: free the worker instead of sleeping on it.
+                    # The recording it needs next is not indexed yet: free the
+                    # worker instead of sleeping on it.
                     resumed = replace(
                         job,
                         qualification={
                             **job.qualification,
                             "refinement_resume_stage": outcome.refinement_resume_stage,
+                            **(
+                                {"evidence_sampling": outcome.refinement_resume_sampling}
+                                if outcome.refinement_resume_sampling
+                                else {}
+                            ),
                         },
                         evidence_ready_epoch=outcome.refinement_resume_at,
                     )
