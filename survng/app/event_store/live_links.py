@@ -40,9 +40,10 @@ def live_links(looks: Iterable[Look], movable: set[str], overlap: Overlap) -> tu
     """Return ``{live-only object: the recorded object it is}`` and the pairs that are not one.
 
     ``movable`` names the live-only objects to place. ``looks`` holds all of
-    theirs and every other look near those. Whatever is unclear stays apart.
-    A pair in neither result was not seen at one moment, or overlaps too little
-    there to tell.
+    theirs and every other look near those. A pair is not one when the two were
+    in different places at a moment they were both seen. A pair in neither
+    result is unclear: more than one fits, the overlap is poor, or no look of
+    the one is near a look of the other.
     """
     looks = list(looks)
     recorded = [look for look in looks if look.payload.get("frame_source") == RECORDED_SOURCE]
@@ -53,18 +54,23 @@ def live_links(looks: Iterable[Look], movable: set[str], overlap: Overlap) -> tu
             placed[look.object_id].append((look, _places(look, recorded, overlap)))
     links, apart = {}, set()
     for object_id, seen in placed.items():
-        targets = {target for _, places in seen for target in places}
-        fits = {target for _, places in seen for target, (score, _) in places.items() if score >= RIVAL_OVERLAP}
-        if len(fits) == 1:
-            (target,) = fits
-            shared = [(look, *places[target]) for look, places in seen if target in places]
-            scores = [score for _, score, _ in shared]
-            if min(scores) >= RIVAL_OVERLAP and not any(_rival(look, match, live, overlap) for look, _, match in shared):
-                targets.discard(target)
-                if max(scores) >= LINK_OVERLAP:
-                    links[object_id] = target
-        apart.update((object_id, target) for target in targets)
+        shared = defaultdict(list)
+        for look, places in seen:
+            for target, (score, match) in places.items():
+                shared[target].append((score, look, match))
+        fits = [target for target, moments in shared.items() if max(moments, key=_score)[0] >= RIVAL_OVERLAP]
+        for target, moments in shared.items():
+            if min(moments, key=_score)[0] < RIVAL_OVERLAP:
+                apart.add((object_id, target))
+            elif len(fits) == 1 and max(moments, key=_score)[0] >= LINK_OVERLAP and not any(
+                _rival(look, match, live, overlap) for _, look, match in moments
+            ):
+                links[object_id] = target
     return links, apart
+
+
+def _score(moment: tuple[float, Look, Look]) -> float:
+    return moment[0]
 
 
 def _places(look: Look, recorded: list[Look], overlap: Overlap) -> dict[str, tuple[float, Look]]:

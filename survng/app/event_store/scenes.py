@@ -903,9 +903,11 @@ class EventStoreSceneMixin:
             return False
         conn.execute("update scene_observations set object_id=? where object_id=?",(retained,duplicate))
         conn.execute(JOIN_SUBJECT_ALIASES_SQL,(retained,duplicate))
-        # "Ignore this object" is kept per object, unlike tags.
+        # "Ignore this object" is kept per object, unlike tags. A tag ends it.
         conn.execute("insert or ignore into object_classifier_ignored(classifier_id,object_id,created_at) "
-                     "select classifier_id,?,created_at from object_classifier_ignored where object_id=?",(retained,duplicate))
+                     "select g.classifier_id,?,g.created_at from object_classifier_ignored g where g.object_id=? and not exists("
+                     "select 1 from scene_observations o join object_classifier_samples t on t.observation_id=o.id "
+                     "where o.object_id=? and t.classifier_id=g.classifier_id)",(retained,duplicate,retained))
         conn.execute("delete from object_classifier_ignored where object_id=?",(duplicate,))
         return True
 
@@ -1261,24 +1263,25 @@ class EventStoreSceneMixin:
                 subject = merged[subject]
             return subject
 
-        def not_one(subject, recorded, object_id):
-            """Whether the moment two were both seen says that they are not one.
-
-            It says more than a track's first or last look. A live look that is
-            waiting for its recorded object is not for another track either.
-            """
-            return recorded and object_id in promised or any(
-                settled(target) == object_id if live == subject else target == subject and settled(live) == object_id
-                for live, target in apart)
-
         # Live-only objects whose recorded object is known but not stored yet.
-        waiting, promised = {}, set()
+        waiting, promised = {}, {}
         for live, target in links.items():
             if not (settled(live) and settled(target)):
                 waiting.setdefault(target, []).append(live)
-                promised.add(settled(live))
+                promised[settled(live)] = target
             elif join(target, live):
                 changed = True
+
+        def not_one(subject, recorded, object_id):
+            """Whether the moment two were both seen says that they are not one.
+
+            It says more than a track's first or last look. An object that is
+            waiting for its track is not for another track either.
+            """
+            if object_id in promised and (recorded or (subject, promised[object_id]) in apart):
+                return True
+            return any(settled(target) == object_id if live == subject else target == subject and settled(live) == object_id
+                       for live, target in apart)
 
         def recorded_place_fits(item, o):
             """Whether a live look is not all that ties a track to a recorded object."""
@@ -1354,7 +1357,7 @@ class EventStoreSceneMixin:
                     previous = matches[0]["object_id"]
             for live in waiting.pop(subject, ()):
                 live_object = settled(live)
-                promised.discard(live_object)
+                promised.pop(live_object, None)
                 if live_object and previous is None:
                     previous = live_object
                 elif live_object:
@@ -1363,7 +1366,7 @@ class EventStoreSceneMixin:
             if subject in unsettled:
                 unsettled[subject] = object_id
                 if previous is None and subject in links:
-                    promised.add(object_id)
+                    promised[object_id] = links[subject]
             if previous is None:
                 label = str(item.get("label") or "")
                 conn.execute("insert into scene_objects(id,episode_id,facet_label) values(?,?,?)",

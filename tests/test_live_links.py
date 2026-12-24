@@ -189,6 +189,42 @@ def test_a_live_look_does_not_tie_two_tracks_together(scene, order):
     assert sorted(scene.objects()) == [["R", "R", "R", "live"], ["S", "S"]]
 
 
+def test_two_parked_cars_that_overlap_do_not_multiply(scene):
+    # Each covers over half of the other, so every live look fits both.
+    scene.add([look(0, 100), look(0, 130)])
+    for index in range(8):
+        now = index * 20
+        cars = [look(now, 100), look(now, 130)] if index else []
+        seen = [now - .5, now + .02, now + .5]
+        scene.store.record_scene_observations(scene.event, cars, activity=False)
+        scene.store.record_scene_observations(
+            scene.event, track(f"A{index}", dict.fromkeys(seen, 100)) + track(f"B{index}", dict.fromkeys(seen, 130)), activity=False)
+    assert len(scene.objects()) == 2
+
+
+@pytest.mark.parametrize("live_first", [True, False])
+def test_a_parked_car_whose_track_breaks_within_one_batch_is_one_object(scene, live_first):
+    live = [look(0, 100)], [look(2, 100)]
+    recorded = track("R", {.05: 100, .5: 100}) + track("S", {1.5: 101, 2.05: 101})
+    scene.add(*((*live, recorded) if live_first else (recorded, *live)))
+    assert len(scene.objects()) == 1
+
+
+@pytest.mark.parametrize("live_first", [True, False])
+def test_a_track_that_only_comes_to_the_place_later_is_not_linked(scene, live_first):
+    live, recorded = [look(0, 100)], track("R", {.02: 300, 1: 100})
+    scene.add(*((live, recorded) if live_first else (recorded, live)))
+    assert sorted(scene.objects()) == [["R", "R"], ["live"]]
+
+
+@pytest.mark.parametrize("together", [True, False])
+def test_a_live_look_does_not_follow_another_into_a_track_that_was_elsewhere(scene, together):
+    # The second look is near the first, but the first one's car had left by then.
+    first, second, recorded = look(0, 100), look(1, 110), track("R", {.02: 100, 1.02: 300})
+    scene.add(*([[first, second] + recorded] if together else [[first], [second] + recorded]))
+    assert scene.objects() == [["live"], ["live", "R", "R"]]
+
+
 @pytest.mark.parametrize("live_first", [True, False])
 @pytest.mark.parametrize("geometry", [{"frame_geometry_trusted": False}, {"frame_geometry_trusted": None}])
 def test_nearby_looks_still_match_while_the_live_picture_is_not_trusted(scene, geometry, live_first):
@@ -294,12 +330,13 @@ def test_a_live_object_that_was_elsewhere_at_another_moment_is_not_the_recorded_
 
 
 def test_what_was_judged_is_told_from_what_was_not():
-    # Seen elsewhere, or more than one fits: not the same one.
+    # Seen elsewhere at one moment is enough.
     assert judged(("L", look(0, 100)), ("R", look(.02, 300, "r"))) == ({}, {("L", "R")})
+    assert judged(("L", look(0, 100)), ("L", look(3, 100)), ("R", look(.02, 100, "r")), ("R", look(3.02, 300, "r"))) == ({}, {("L", "R")})
     both = ("R", look(.02, 100, "r")), ("S", look(.1, 115, "s"))
-    assert judged(("L", look(0, 100)), *both) == ({}, {("L", "R"), ("L", "S")})
     assert judged(("L", look(0, 100)), both[0], ("S", look(.02, 300, "s"))) == ({"L": "R"}, {("L", "S")})
-    # A poor overlap, another moment, or a live picture that is not trusted say nothing.
+    # Two that fit, a poor overlap, another moment, or a live picture that is not trusted say nothing.
+    assert judged(("L", look(0, 100)), *both) == ({}, set())
     assert judged(("L", look(0, 125)), both[0]) == ({}, set())
     assert judged(("L", look(0, 100)), ("R", look(.26, 300, "r"))) == ({}, set())
     assert judged(("L", look(0, 100, frame_geometry_trusted=False)), ("R", look(.02, 300, "r"))) == ({}, set())
