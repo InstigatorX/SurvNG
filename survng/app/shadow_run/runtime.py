@@ -117,6 +117,45 @@ class _Job:
         self.started = time.monotonic()
 
 
+def zoned_detections(objects, settings, width, height, policy, trusted, ox, oy, full_w, full_h,
+                     found_by: str = "full") -> list[Detection]:
+    """Detector boxes as shadow detections: kinds only, normalised, with the zone rule table's outcome.
+
+    Shared by the live runtime and the recording replay, so both apply the same zones.
+    """
+    result: list[Detection] = []
+    for item in objects:
+        label = str(item.get("label") or "")
+        if settings.kind_of(label) is None:
+            continue
+        box = item.get("box") or {}
+        try:
+            x1, y1, x2, y2 = (float(box[k]) for k in ("x1", "y1", "x2", "y2"))
+        except (KeyError, TypeError, ValueError):
+            continue
+        full = {"x1": x1 + ox, "y1": y1 + oy, "x2": x2 + ox, "y2": y2 + oy}
+        normal = clamp_box((full["x1"] / full_w, full["y1"] / full_h, full["x2"] / full_w, full["y2"] / full_h))
+        if normal is None:
+            continue
+        zone, reporting, checked = None, True, True
+        if policy is not None:
+            outcome = interpret_establishment_observation(
+                {"label": label, "box": full, "confidence": float(item.get("confidence") or 0.0),
+                 "frame_geometry_trusted": trusted},
+                policy, frame_width=full_w, frame_height=full_h,
+            )
+            if not trusted and outcome.get("reason") == "insufficient_spatial_evidence":
+                # Untrusted geometry on a zoned camera: never zoned silently.
+                checked = False
+            else:
+                reporting = bool(outcome.get("establishment_eligible"))
+                names = outcome.get("zones") or []
+                zone = str(names[0])[:64] if names else None
+        result.append(Detection(label=label, confidence=float(item.get("confidence") or 0.0), box=normal,
+                                zone=zone, reporting=reporting, zone_checked=checked, found_by=found_by))
+    return result
+
+
 def _flag(value: Any) -> bool | None:
     return value if isinstance(value, bool) else None
 
@@ -688,37 +727,8 @@ class ShadowRuntime:
         return bool(alignment.get("reliable")) if isinstance(alignment, dict) else False
 
     def _zoned(self, objects, width, height, policy, trusted, ox, oy, full_w, full_h, found_by: str = "full") -> list[Detection]:
-        result: list[Detection] = []
-        for item in objects:
-            label = str(item.get("label") or "")
-            if self.settings.kind_of(label) is None:
-                continue
-            box = item.get("box") or {}
-            try:
-                x1, y1, x2, y2 = (float(box[k]) for k in ("x1", "y1", "x2", "y2"))
-            except (KeyError, TypeError, ValueError):
-                continue
-            full = {"x1": x1 + ox, "y1": y1 + oy, "x2": x2 + ox, "y2": y2 + oy}
-            normal = clamp_box((full["x1"] / full_w, full["y1"] / full_h, full["x2"] / full_w, full["y2"] / full_h))
-            if normal is None:
-                continue
-            zone, reporting, checked = None, True, True
-            if policy is not None:
-                outcome = interpret_establishment_observation(
-                    {"label": label, "box": full, "confidence": float(item.get("confidence") or 0.0),
-                     "frame_geometry_trusted": trusted},
-                    policy, frame_width=full_w, frame_height=full_h,
-                )
-                if not trusted and outcome.get("reason") == "insufficient_spatial_evidence":
-                    # Untrusted geometry on a zoned camera: never zoned silently.
-                    checked = False
-                else:
-                    reporting = bool(outcome.get("establishment_eligible"))
-                    names = outcome.get("zones") or []
-                    zone = str(names[0])[:64] if names else None
-            result.append(Detection(label=label, confidence=float(item.get("confidence") or 0.0), box=normal,
-                                    zone=zone, reporting=reporting, zone_checked=checked, found_by=found_by))
-        return result
+        return zoned_detections(objects, self.settings, width, height, policy, trusted, ox, oy, full_w, full_h,
+                                found_by)
 
     def _motion(self, worker: Any, t: float, policy: dict[str, Any] | None) -> tuple[bool, tuple[float, float, float, float] | None]:
         analysis = getattr(worker, "motion_analysis", None)

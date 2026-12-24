@@ -105,9 +105,13 @@ jobs:
       - name: Run local observability regression tests
         if: matrix.group == 'motion-and-checks'
         run: scripts/run-tests.sh tests/test_local_observability.py tests/test_camera_status.py tests/test_local_observability_metrics.py tests/test_production_soak.py
+      # The recording replay's tests decode a short synthetic recording.
+      - name: Install FFmpeg for the shadow run's recording replay tests
+        if: matrix.group == 'motion-and-checks'
+        run: command -v ffmpeg || (sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg)
       - name: Run shadow run and incident records tests
         if: matrix.group == 'motion-and-checks'
-        run: scripts/run-tests.sh tests/test_shadow_run_rules.py tests/test_shadow_run_runtime.py tests/test_shadow_run_pictures.py tests/test_shadow_run_routes.py tests/test_incident_records.py
+        run: scripts/run-tests.sh tests/test_shadow_run_rules.py tests/test_shadow_run_runtime.py tests/test_shadow_run_pictures.py tests/test_shadow_run_routes.py tests/test_incident_records.py tests/test_shadow_run_from_recordings.py
       - name: Run speech detection regression tests
         if: matrix.group == 'scene'
         run: scripts/run-tests.sh tests/test_speech.py tests/test_speech_conversation.py tests/test_speech_conversation_store.py tests/test_speech_incidents.py tests/test_mqtt.py
