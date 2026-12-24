@@ -145,7 +145,7 @@ paths.
 | --- | --- | --- |
 | Camera tiles | `live` | Faster startup and lower browser/network cost |
 | Full-screen live view | `main` | Highest available detail |
-| Motion qualification | `live` | Low-cost temporal analysis |
+| Motion qualification | `live`, or `main` with `detect_main_stream` | Low-cost temporal analysis; `main` gives live frames their recorded time |
 | Object detection | Recorded `main` | High-resolution evidence near event time |
 | Main recording | `main` | Archival quality |
 | Optional sub recording | `live` | Fast mobile playback and alternate view |

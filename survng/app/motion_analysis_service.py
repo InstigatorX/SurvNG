@@ -212,6 +212,8 @@ class MotionAnalysisService:
         self.media = media
         self.state = state
         self.frames: deque[tuple[float, np.ndarray]] = deque(maxlen=ring_size)
+        # Capture and receipt time of the same frames.
+        self._receipts: deque[tuple[float, float]] = deque(maxlen=ring_size)
         # A short color window: continuous analysis passes only frames newer
         # than its anchor, and replays this window after a runtime reset.
         self.color_frames: deque[tuple[float, np.ndarray]] = deque(maxlen=4)
@@ -241,6 +243,7 @@ class MotionAnalysisService:
         self.last_processed_sequence = 0
         self._submission_sequence = 0
         self._last_frame_epoch = 0.0
+        self._last_capture_generation = 0
         self.primary_last_processed_at = 0.0
         # Newest frame timestamp, and the qualification runtime generation,
         # already handed to the stateful pipeline (see analyze_continuous).
@@ -278,6 +281,7 @@ class MotionAnalysisService:
             "mailbox_replacements": 0,
             "analysis_slot_deferrals": 0,
             "clock_discontinuity_resets": 0,
+            "stream_switch_resets": 0,
             "raw_frames_submitted": 0,
             "frames_sampled": 0,
             "preprocess_count": 0,
@@ -411,6 +415,7 @@ class MotionAnalysisService:
         self.limiter.cancel(self.camera_id)
         with self.frame_lock:
             self.frames.clear()
+            self._receipts.clear()
             self.color_frames.clear()
             self.evidence_frames.clear()
             self.processed_frames.clear()
@@ -424,6 +429,7 @@ class MotionAnalysisService:
             self.last_processed_at = 0.0
             self.last_processed_sequence = 0
             self._last_frame_epoch = 0.0
+            self._last_capture_generation = 0
             self.primary_last_processed_at = 0.0
             self._pipeline_anchor_at = 0.0
             self._pending_analysis_at = 0.0
@@ -555,7 +561,7 @@ class MotionAnalysisService:
         capture_generation: int = 0,
         lifecycle_generation: int = 0,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None] | None:
-        self._reset_for_clock_discontinuity(frame_epoch)
+        self._reset_for_discontinuity(frame_epoch, capture_generation)
         preprocess_started = time.monotonic()
         try:
             height, width = frame.shape[:2]
@@ -597,6 +603,11 @@ class MotionAnalysisService:
         if processed is not None:
             processed.setflags(write=False)
         preprocess_ms = max(0.0, (time.monotonic() - preprocess_started) * 1000.0)
+        received_epoch = (
+            time.time() - (time.monotonic() - captured_at_monotonic)
+            if captured_at_monotonic > 0.0
+            else frame_epoch
+        )
         with self._telemetry_lock:
             self._record_timing_locked("preprocess", preprocess_ms)
             self._telemetry["frames_sampled"] += 1
@@ -624,6 +635,7 @@ class MotionAnalysisService:
                 self.last_continuous_result = None
                 self._continuous_failure = None
             self.frames.append((frame_epoch, gray))
+            self._receipts.append((frame_epoch, received_epoch))
             self.color_frames.append((frame_epoch, resized))
             self.evidence_frames.append(MotionEvidenceFrame(
                 image=resized,
@@ -669,15 +681,24 @@ class MotionAnalysisService:
             if retained > EVIDENCE_SOURCE_FRAME_BUDGET_BYTES and index < len(self.evidence_frames) - 1:
                 self.evidence_frames[index] = replace(item, source_image=None)
 
-    def _reset_for_clock_discontinuity(self, frame_epoch: float) -> None:
+    def _reset_for_discontinuity(self, frame_epoch: float, capture_generation: int = 0) -> None:
+        """Start over when frames stop being comparable with earlier ones.
+
+        That is after the clock went back, and when detection moved to the
+        camera's other stream, which capture marks with a new generation.
+        """
         with self.frame_lock:
             previous_epoch = self._last_frame_epoch
             self._last_frame_epoch = frame_epoch
+            previous_generation = self._last_capture_generation
+            self._last_capture_generation = capture_generation
+            switched = 0 < previous_generation != capture_generation > 0
             # Only a backward step is a discontinuity. An equal timestamp is a
             # duplicate sample that the stateful stages skip as stale.
-            if previous_epoch <= 0.0 or frame_epoch >= previous_epoch:
+            if not switched and (previous_epoch <= 0.0 or frame_epoch >= previous_epoch):
                 return
             self.frames.clear()
+            self._receipts.clear()
             self.color_frames.clear()
             self.evidence_frames.clear()
             self.processed_frames.clear()
@@ -698,7 +719,7 @@ class MotionAnalysisService:
             self.ema_verification.reset()
         self.events.reset_timebase()
         with self._telemetry_lock:
-            self._telemetry["clock_discontinuity_resets"] += 1
+            self._telemetry["stream_switch_resets" if switched else "clock_discontinuity_resets"] += 1
         self.qualification.reset_runtime(
             clear_observation_evidence=self.evidence.clear,
         )
@@ -816,6 +837,20 @@ class MotionAnalysisService:
                 for timestamp, frame in self.frames
                 if timestamp >= captured_at
             ]
+
+    def first_captured_since_receipt(self, received_at: float) -> float:
+        """Capture time of the first frame received at or after ``received_at``.
+
+        Infinite while newer frames are still to come. Frames reach this process 0.3 to 1 s
+        after their video arrived, so the two times are not interchangeable.
+        """
+        with self.frame_lock:
+            if not self._receipts:
+                return received_at
+            return min(
+                (captured for captured, received in self._receipts if received >= received_at),
+                default=math.inf,
+            )
 
     def qualification_results_since(
         self,

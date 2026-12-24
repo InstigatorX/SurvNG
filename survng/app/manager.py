@@ -340,6 +340,9 @@ class AppManager:
                 # substream. hardware_acceleration still applies to those
                 # recorded frames.
                 hardware_acceleration="off",
+                # Detection on a camera's main stream is opt-in and has no
+                # software path. It does share the render node.
+                main_hardware_acceleration=lambda: self.config.hardware_acceleration,
                 frame_rate=lambda: self.config.motion_qualification.sample_fps,
             ),
         )

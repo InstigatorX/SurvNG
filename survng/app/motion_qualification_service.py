@@ -498,10 +498,14 @@ class MotionQualificationService:
         # graphs without continuous analysis need isolated replay.
         continuous = callable(result_source) and self.continuous_primary_required()
         continuous_initially_pending = False
+        # Frames carry the time their video arrived. A notice is compared by
+        # when both reached this process, so find where its first frame starts.
+        first_captured = getattr(sample_source, "first_captured_since_receipt", None)
         while not self.stop_event.is_set():
+            first_at = first_captured(received_at) if callable(first_captured) else received_at
             if continuous:
                 try:
-                    computed = result_source(received_at)
+                    computed = result_source(first_at)
                 except Exception as error:
                     return self.validation_fail_open_result(
                         "continuous motion results", error
@@ -525,11 +529,11 @@ class MotionQualificationService:
                         )
             else:
                 samples = sample_source.samples_since(
-                    anchor - self.config.window_seconds
+                    min(anchor, first_at) - self.config.window_seconds
                 )
             for end_index in range(3, len(samples)):
                 window_end = samples[end_index][0]
-                if window_end < received_at:
+                if window_end < first_at:
                     continue
                 window_start = window_end - self.config.window_seconds
                 window = [

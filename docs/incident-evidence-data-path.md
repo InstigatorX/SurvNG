@@ -158,6 +158,10 @@ The event database owns:
   presentation only and never schedules security work.
 
 Object association uses unambiguous nearby geometry.
+A live-only object joins the recorded object that covers the same place in the
+recorded frame nearest to it, at most 0.25 s away, when exactly one fits.
+A live frame may be checked twice. The same box found by both checks is one
+object.
 Ambiguous associations remain separate possible objects. Operator corrections
 can label objects, associate/separate observations, and merge/split incidents.
 Corrections require the expected revision and execute atomically. Splitting an
