@@ -1,0 +1,157 @@
+"""The multi-day replay batch: day discovery, calibration against the live store, variants, results, resume."""
+
+from __future__ import annotations
+
+import gc
+import gzip
+import hashlib
+import json
+import sqlite3
+import subprocess
+import tarfile
+from contextlib import closing
+from datetime import date, datetime
+
+import numpy as np
+import pytest
+
+from survng.app.config import AppConfig
+from survng.app.shadow_run import from_recordings as fr
+from survng.app.shadow_run import replay_days as rd
+from survng.app.shadow_run.engine import replay as replay_engine
+from survng.app.shadow_run.settings import ShadowSettings
+from survng.app.shadow_run.store import ShadowStore
+
+DAY = date(2026, 12, 20)
+T0 = datetime(2026, 12, 20, 12, 0).timestamp()
+
+
+def _bright_person(image):
+    """A detector stand-in: the bright box, as a person."""
+    gray = image.mean(axis=2) if image.ndim == 3 else image
+    ys, xs = np.nonzero(gray > 150)
+    if len(xs) < 50:
+        return []
+    return [{"label": "person", "confidence": 0.9,
+             "box": {"x1": float(xs.min()), "y1": float(ys.min()), "x2": float(xs.max()), "y2": float(ys.max())}}]
+
+
+def _recording(tmp_path, camera, enter=None, seconds=60):
+    path = tmp_path / "recordings" / f"{camera}.mp4"
+    path.parent.mkdir(exist_ok=True)
+    overlay = (f"[0][1]overlay=x='if(between(t,{enter},{enter + 6}),40+(t-{enter})*90,-200)':y=80"
+               if enter is not None else "[0][1]overlay=x=-200:y=80")
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"color=c=0x3c3c3c:s=640x360:r=10:d={seconds}",
+                    "-f", "lavfi", "-i", f"color=c=0xdcdcdc:s=70x220:r=10:d={seconds}", "-filter_complex", overlay,
+                    "-c:v", "libx264", "-g", "20", "-pix_fmt", "yuv420p", str(path)], check=True)
+    return path
+
+
+@pytest.fixture()
+def host(tmp_path, monkeypatch):
+    data = tmp_path / "data"
+    (data / "database").mkdir(parents=True)
+    index = data / "recordings.sqlite3"
+    paths = {"door": _recording(tmp_path, "door", enter=20), "gate": _recording(tmp_path, "gate")}
+    with closing(sqlite3.connect(index)) as conn:
+        conn.execute("create table recordings (path text, camera_id text, source text, start_epoch real, "
+                     "duration_seconds real, end_epoch real)")
+        for camera, path in paths.items():
+            conn.execute("insert into recordings values (?,?,?,?,?,?)", (str(path), camera, "live", T0, 60.0, T0 + 60))
+        conn.commit()
+    config = AppConfig.model_validate({"shadow_run": {"enabled": True}, "cameras": [
+        {"id": "door", "name": "Door", "stream_url": "rtsp://user:secret@example.invalid/a"},
+        {"id": "gate", "name": "Gate", "stream_url": "rtsp://user:secret@example.invalid/b"}]})
+    config_path = tmp_path / "config.json"
+    config_path.write_text(json.dumps(config.model_dump(mode="json")))
+    monkeypatch.setattr(rd.Runner, "_detector", lambda self: _bright_person)
+    # The "live" store for the calibration day: the same recordings looked at by the live planner.
+    frames = fr.RecordingFrames(index, "ffmpeg", {}, fr.ReplaySettings())
+    inputs = []
+    for camera in ("door", "gate"):
+        sim = fr.CameraReplay(camera, ShadowSettings(), fr.ReplaySettings(looks_per_minute=10**6),
+                              [fr.Input(T0 + 21, "trigger", "onvif:motion")] if camera == "door" else [],
+                              fr.CameraFacts(), frames.frame_at, _bright_person, lambda: True, inputs.append,
+                              sleep=lambda s: None)
+        sim.run(T0, T0 + 60)
+    inputs = sorted((r for r in inputs if r["type"] in ("look", "trigger")), key=lambda r: r["t"])
+    store = ShadowStore(data / "database")
+    store.write(replay_engine(inputs, ShadowSettings()).records)
+    del store
+    gc.collect()  # the writer's connections close now, not during the read-only run
+    return {"data": data, "index": index, "config": config_path, "out": tmp_path / "out"}
+
+
+def _argv(host, *extra):
+    return ["--days", "all", "--config", str(host["config"]), "--database-dir", str(host["data"] / "database"),
+            "--recording-index", str(host["index"]), "--recordings-dir", str(host["data"]),
+            "--out-dir", str(host["out"]), "--window", "12:00-12:01", "--calibration-day", DAY.isoformat(),
+            "--socket", str(host["data"] / "missing.sock"), "--gate-camera", "gate", "--no-hw-decode", *extra]
+
+
+def _digests(root):
+    # SQLite's -wal/-shm side files come and go with any reader of a WAL database
+    # (read-only ones too); the databases and recordings themselves must not change.
+    return {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in root.rglob("*")
+            if p.is_file() and not p.name.endswith(("-wal", "-shm"))}
+
+
+def test_the_batch_calibrates_replays_every_variant_and_packs_one_tgz(host, capsys):
+    before = _digests(host["data"])
+    assert rd.main(_argv(host)) == 0
+    assert _digests(host["data"]) == before  # read-only on the databases and recordings
+    out = host["out"]
+    log = (out / "progress.log").read_text()
+    assert "timing:" in log and "calibration:" in log and "live status not readable" in log
+    calibration = json.loads((out / "results" / "calibration.json").read_text())
+    assert calibration["live"]["parts"] >= 1
+    assert calibration["stored_sweeps"]["matched_share"] == 1.0 and calibration["calibrated"] is True
+    assert "replayed_sweeps" in calibration and calibration["motion_flag_agreement"] is not None
+    day = out / "results" / DAY.isoformat()
+    tables = json.loads((day / "tables.json").read_text())
+    assert set(tables["variants"]) == {v.name for v in rd.VARIANTS}
+    current = tables["variants"]["current"]
+    assert current["parts"] >= 1 and current["sounds"] >= 1 and current["detector_passes"] > 0
+    assert tables["variants"]["followups_1_2_4"]["extra_passes"] >= 0
+    for variant in rd.VARIANTS:
+        with gzip.open(day / f"looks-{variant.name}.jsonl.gz", "rt") as handle:
+            looks = [json.loads(line) for line in handle if '"look"' in line]
+        assert looks and all("found_by" in d for r in looks for d in r["detections"])
+    assert "triggers from shadow store" in tables["note"]
+    with tarfile.open(out / "replay-results.tgz") as archive:
+        names = archive.getnames()
+        assert "shadow-replays/tables.txt" in names and "shadow-replays/calibration.json" in names
+        packed = b"".join(archive.extractfile(m).read() for m in archive.getmembers() if m.isfile())
+    assert b"secret" not in packed and b"rtsp://" not in packed
+    # Resume: a second run finds the day done and does not redo it.
+    first = (day / "tables.json").stat().st_mtime_ns
+    assert rd.main(_argv(host)) == 0
+    assert (day / "tables.json").stat().st_mtime_ns == first
+
+
+def test_it_refuses_to_start_when_free_space_is_low(host):
+    assert rd.main(_argv(host, "--min-free-share", "0.9999")) == 2
+    assert "refusing to start" in (host["out"] / "progress.log").read_text()
+
+
+def test_days_are_planned_calibration_first_then_the_tuning_days_then_the_rest():
+    found = {date(2026, 12, d): {"door": 86400.0} for d in range(14, 24)}
+    found[date(2026, 12, 16)] = {"door": 3600.0}
+    days, notes = rd.plan_days(found, "all", date(2026, 12, 24), media_free=0.5)
+    assert days[:4] == [date(2026, 12, 23), date(2026, 12, 22), date(2026, 12, 21), date(2026, 12, 20)]
+    assert days[4:] == [date(2026, 12, d) for d in (19, 18, 17, 16, 15, 14)]  # newest first
+    assert any("2026-12-16: partly recorded" in note for note in notes)
+    days, notes = rd.plan_days(found, "all", date(2026, 12, 24), media_free=0.06)
+    assert days[4:] == [date(2026, 12, d) for d in (14, 15, 16, 17, 18, 19)]  # oldest first: they expire next
+    assert any("oldest days go first" in note for note in notes)
+    days, notes = rd.plan_days(found, "2026-12-15..2026-12-16,2026-12-01", date(2026, 12, 24), media_free=None)
+    assert days == [date(2026, 12, 16), date(2026, 12, 15)]
+    assert any("no recordings for: 2026-12-01" in n for n in notes) and any("not calibrated" in n for n in notes)
+
+
+def test_parts_are_matched_one_to_one_on_camera_and_time():
+    live = [{"camera": "door", "opened_t": T0, "closed_t": T0 + 30}, {"camera": "gate", "opened_t": T0, "closed_t": T0 + 5}]
+    replayed = [{"camera": "door", "opened_t": T0 + 10, "closed_t": T0 + 50},
+                {"camera": "door", "opened_t": T0 + 20, "closed_t": T0 + 25}]
+    result = rd.match_parts(live, replayed, T0 + 3600)
+    assert (result["matched"], result["only_live"], result["only_replay"], result["matched_share"]) == (1, 1, 1, 0.5)
