@@ -168,6 +168,7 @@ def test_wrong_index_cannot_certify_a_new_step(tmp_path, monkeypatch):
     ("ema", "ema_route_candidates"),
     ("volume_identity", "volume_identity"),
     ("shadow", "shadow_stretches"),
+    ("shadow", "shadow_pictures"),
 ])
 def test_restoring_columns_without_keys_cannot_reuse_receipts(tmp_path, domain, table):
     from tests.test_schema_migrations import _open_stores

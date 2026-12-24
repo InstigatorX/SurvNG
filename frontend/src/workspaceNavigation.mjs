@@ -9,6 +9,8 @@ export const WORKSPACES = Object.freeze([
   Object.freeze({ id: "people", label: "People", path: "/people", paths: ["/people"], legacyRoutes: { "/faces": "/people" } }),
   Object.freeze({ id: "classifier", label: "Classifier", path: "/classifier", paths: ["/classifier"], legacyRoutes: {} }),
   Object.freeze({ id: "admin", label: "Admin", path: "/admin", paths: ["/admin"], legacyRoutes: { "/config": "/admin" } }),
+  // The shadow run comparison: linked only while shadow_run.enabled is on.
+  Object.freeze({ id: "shadow", label: "Shadow run", path: "/shadow-run", paths: ["/shadow-run"], legacyRoutes: {} }),
 ]);
 
 // Property is hidden from the navigation for now; /property still opens it.
@@ -23,11 +25,14 @@ export const DESKTOP_PRIMARY_WORKSPACES = Object.freeze([
 ]);
 
 // Workspaces only an administrator can use: a viewer gets no link to them.
-export const ADMIN_WORKSPACES = Object.freeze(["classifier", "admin"]);
+export const ADMIN_WORKSPACES = Object.freeze(["classifier", "shadow", "admin"]);
 
-/** The top bar's workspace ids for a role: a viewer's leave out the administrators' workspaces. */
-export function desktopWorkspacesFor(role) {
-  const ids = [...DESKTOP_PRIMARY_WORKSPACES, "admin"];
+/**
+ * The top bar's workspace ids for a role: a viewer's leave out the administrators' workspaces.
+ * ``shadowRun`` adds the shadow run comparison, which exists only while the shadow run is on.
+ */
+export function desktopWorkspacesFor(role, { shadowRun = false } = {}) {
+  const ids = [...DESKTOP_PRIMARY_WORKSPACES, ...(shadowRun ? ["shadow"] : []), "admin"];
   return role === "viewer" ? ids.filter((id) => !ADMIN_WORKSPACES.includes(id)) : ids;
 }
 

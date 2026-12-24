@@ -27,6 +27,7 @@ from typing import Any, Iterable
 from .geometry import Box, merge_same_kind, track_anchors
 from .grouping import REJOIN, Incident, choose_incident, incident_can_close
 from .model import LOOK_FAILED, LOOK_OK, LOOK_SHED, Detection, Look
+from .pictures import StretchPictures
 from .settings import DEFAULT_SETTINGS, ShadowSettings
 from .sounds import DoorbellFilter, offer_cause, release_pending
 from .spots import STANDING, SpotMemory
@@ -46,6 +47,7 @@ class _Box:
     zone: str | None
     reporting: bool
     zone_checked: bool
+    sharpness: float = 1.0
     found_by: str = "full"
 
 
@@ -55,6 +57,10 @@ class KindLook:
 
     best_free: float = 0.0  # qualifying and not touching an established spot
     best_any: float = 0.0  # qualifying, touching allowed (never masked)
+    best_score: float = 0.0  # picture score: confidence x capped area x sharpness
+    # The same over normal-pass (full-frame) boxes only: a picture ranks a
+    # normal-pass sighting of a kind above a crop-pass one.
+    best_score_full: float = 0.0
     # The same, leaving out boxes at a place that has never had a strong
     # detection: the weak opening rules use these.
     best_free_open: float = 0.0
@@ -78,9 +84,16 @@ class LookSummary:
     motion: bool
     kinds: dict[str, KindLook]
     present: set[str] = field(default_factory=set)
+    width: int = 0
+    height: int = 0
+    frame_dets: list[dict[str, Any]] = field(default_factory=list)
+    payload: Any = None
     # Kinds whose boxes moved at least movement_min_heights from their
     # anchor on this look.
     moved: set[str] = field(default_factory=set)
+    # Kinds active in the stretch on this look (opening, or moving); pictures
+    # rank only these. None until the look is observed in a stretch.
+    active: set[str] | None = None
 
     def best_any(self, kind: str) -> float:
         item = self.kinds.get(kind)
@@ -158,6 +171,8 @@ class Stretch:
     # What started the look window this stretch opened in ("onvif:motion",
     # "sweep", ...); empty when it opened outside a window.
     trigger_source: str = ""
+    open_rule: str = ""
+    opening_looks: list[list[float]] = field(default_factory=list)
     # For display only: when the kind that opened it was first seen at or
     # above floor_confidence in the opening window (ring looks included).
     # Rules, sounds and grouping use opened_t and presence times, never this.
@@ -228,6 +243,8 @@ class Stretch:
             "promoted_t": self.promoted_t,
             "joined_by": self.joined_by,
             "trigger_source": self.trigger_source,
+            "open_rule": self.open_rule,
+            "opening_looks": [list(item) for item in self.opening_looks],
             "seen_t": self.seen_t if self.seen_t is not None else self.opened_t,
         }
 
@@ -293,6 +310,13 @@ class ShadowEngine:
         self.incidents: list[Incident] = []
         self.records: list[dict[str, Any]] = []
         self.counters: Counter[str] = Counter()
+        self.pictures: dict[str, StretchPictures] = {}
+        self._role = ""
+        self._role_stretch: str | None = None
+        self._role_present: set[str] = set()
+        self._role_at_spot = 0
+        self._role_spot_boxes: list[list[float]] = []
+        self._role_refused = False
 
     # ------------------------------------------------------------------ api
     def camera(self, camera: str) -> CameraState:
@@ -341,9 +365,20 @@ class ShadowEngine:
         stretch = cam.stretch
         if stretch is None:
             stretch = self._open(cam, t, doorbell=True)
+            if self.settings.pictures_enabled:
+                chooser = StretchPictures(self.settings, stretch.id, camera, t)
+                self.pictures[stretch.id] = chooser
+                latest = cam.history[-1] if cam.history else None
+                at_press = latest if latest is not None and abs(t - latest.t) <= 2.0 else None
+                self.records.extend(chooser.doorbell_first(at_press))
         elif stretch.movement:
             self._promote(cam, stretch, t, kinds=())
             stretch.doorbell = True
+            promoted = self.pictures.get(stretch.id)
+            if promoted is not None:
+                promoted.movement = False
+                promoted.windows = []
+                promoted._plan_windows(t)
         else:
             stretch.doorbell = True
         if verdict != "copy":
@@ -370,6 +405,7 @@ class ShadowEngine:
         """Feed one look. Returns its outcome: counted, repeat, shed or failed."""
         self.tick(look.t)
         cam = self.camera(look.camera)
+        self._role = ""
         if look.status in (LOOK_SHED, LOOK_FAILED):
             outcome = look.status
             self._pause(cam, look.t)
@@ -394,7 +430,22 @@ class ShadowEngine:
                 record["detections"][index]["ignored"] = "crop_unbacked"  # only the zoomed pass saw it
         self._crop_unbacked = []
         stretch = cam.stretch
-        record["stretch_id"] = stretch.id if stretch else None
+        record["stretch_id"] = self._role_stretch if self._role in ("close",) else (stretch.id if stretch else None)
+        if not self._role:
+            self._role = "paused" if outcome != "counted" and stretch is not None else ("skipped" if outcome != "counted" else "window")
+        record["role"] = self._role
+        record["present"] = sorted(self._role_present)
+        record["at_spot"] = self._role_at_spot
+        # This look would have opened under a weak rule but its faint box was
+        # at a never-strong place (for the comparison page's explanation).
+        record["weak_refused"] = self._role_refused
+        # A present kind on this look was ignored because it did not move.
+        record["still"] = bool(self._still_look) and outcome == "counted"
+        record["spot_boxes"] = self._role_spot_boxes
+        self._role_present = set()
+        self._role_at_spot = 0
+        self._role_spot_boxes = []
+        self._role_refused = False
         self.records.append(record)
         return outcome
 
@@ -416,6 +467,14 @@ class ShadowEngine:
                     else:
                         self.counters["windows_empty"] += 1
                         self._emit("window", camera=cam.camera, t=window.end, start=window.start, outcome="nothing")
+        for chooser in list(self.pictures.values()):
+            self.records.extend(chooser.resolve(now))
+        for cam in self.cameras.values():
+            # Frames held for a Before/After pick are released by age even on a
+            # camera that has gone quiet (no new look would release them).
+            for old in cam.history:
+                if old.payload is not None and now - old.t > s.picture_frame_memory_s:
+                    old.payload = None
         for incident in list(self.incidents):
             sound = release_pending(incident, now=now, settings=s)
             if sound is not None:
@@ -500,11 +559,29 @@ class ShadowEngine:
             detections=[(item.kind, item.box) for item in boxes],
             confidences=[item.confidence for item in boxes],
         )
-        summary = LookSummary(t=look.t, seq=look.seq, source=look.source, light=look.light, motion=look.motion, kinds={})
+        summary = LookSummary(
+            t=look.t, seq=look.seq, source=look.source, light=look.light, motion=look.motion, kinds={},
+            width=look.width, height=look.height, payload=look.payload,
+        )
         for item, match in zip(boxes, matches):
+            summary.frame_dets.append({
+                "kind": item.kind,
+                "confidence": round(item.confidence, 3),
+                "box": [round(v, 4) for v in item.box],
+                "in_zone": bool(item.reporting),
+                "zone": item.zone,
+                "at_spot": bool(match.masked),
+                "light": look.light,
+                "found_by": item.found_by,
+            })
             if match.masked or not item.reporting or item.confidence < s.floor_confidence:
                 continue
             kl = summary.kinds.setdefault(item.kind, KindLook())
+            area = max(0.0, item.box[2] - item.box[0]) * max(0.0, item.box[3] - item.box[1])
+            score = item.confidence * min(area, s.picture_area_cap) * item.sharpness
+            kl.best_score = max(kl.best_score, score)
+            if item.found_by != "crop":
+                kl.best_score_full = max(kl.best_score_full, score)
             kl.count += 1
             kl.boxes.append(item.box)
             if match.spot_id is not None:
@@ -526,6 +603,15 @@ class ShadowEngine:
                 kl.best_any_open = max(kl.best_any_open, item.confidence)
                 if not match.touching:
                     kl.best_free_open = max(kl.best_free_open, item.confidence)
+
+        for index in ignored:
+            # Stored with the picture for the overlay, never counted by anything.
+            det = look.detections[index]
+            summary.frame_dets.append({
+                "kind": s.kind_of(det.label), "confidence": round(det.confidence, 3),
+                "box": [round(v, 4) for v in det.box], "in_zone": bool(det.reporting), "zone": det.zone,
+                "at_spot": False, "light": look.light, "found_by": "crop", "ignored": "crop_unbacked",
+            })
 
         # Presence: strong on this look, or weak here within
         # presence_pair_window_s of a look where the same kind was strong.
@@ -567,6 +653,17 @@ class ShadowEngine:
         cam.history.append(summary)
         while cam.history and look.t - cam.history[0].t > HISTORY_S:
             cam.history.popleft()
+        self._role_at_spot = sum(1 for det in summary.frame_dets if det["at_spot"])
+        self._role_spot_boxes = [det["box"] for det in summary.frame_dets if det["at_spot"]]
+        # Bound the frames held: keep them for the last picture_frame_memory_s
+        # (enough for a Before at least 2 s ahead of the open window), and
+        # never more than picture_frame_memory looks.
+        for index, old in enumerate(cam.history):
+            if old.payload is None:
+                continue
+            if look.t - old.t > s.picture_frame_memory_s or len(cam.history) - index > s.picture_frame_memory:
+                old.payload = None
+        self._role_present = set(summary.present)
 
         for event in events:
             self._spot_event(cam, event)
@@ -580,21 +677,38 @@ class ShadowEngine:
         if stretch is None:
             if cam.window is not None and look.motion:
                 cam.window.motion_looks += 1
-            opening = self._open_kinds(cam)
+            rules = self._open_rules(cam)
+            opening = set(rules)
             if opening:
-                stretch = self._open(cam, look.t, kinds=opening)
+                stretch = self._open(cam, look.t, kinds=opening, rules=rules)
                 if cam.window is not None:
                     cam.window.opened = True
+                self._role = "open"
+                summary.active = set(opening)
+                self._open_pictures(cam, stretch, summary, opening)
                 self._observe(cam, stretch, summary, look, force=opening)
                 self._note_seen(stretch, opening)
+            else:
+                self._role = "window"
         elif stretch.movement:
-            opening = self._open_kinds(cam)
+            rules = self._open_rules(cam)
+            opening = set(rules)
             if opening:
-                self._promote(cam, stretch, look.t, kinds=opening)
+                self._promote(cam, stretch, look.t, kinds=opening, rules=rules)
+                self._role = "open"
+                chooser = self.pictures.get(stretch.id)
+                summary.active = set(opening)
+                if chooser is not None:
+                    self.records.extend(chooser.promote(summary))
                 self._observe(cam, stretch, summary, look, force=opening)
                 self._note_seen(stretch, opening)
             else:
                 stretch.looks += 1
+                self._role = "watch"
+                summary.active = set()
+                chooser = self.pictures.get(stretch.id)
+                if chooser is not None:
+                    self.records.extend(chooser.look(summary))
         else:
             self._observe(cam, stretch, summary, look, force=set())
         if self._still_look:
@@ -637,15 +751,16 @@ class ShadowEngine:
             if kind is None:
                 continue
             items.append(_Box(kind, float(det.confidence), det.box, det.zone, det.reporting, det.zone_checked,
-                              det.found_by))
+                              float(det.sharpness), det.found_by))
         return merge_same_kind(items, s.merge_iou)
 
-    def _open_kinds(self, cam: CameraState) -> set[str]:
+    def _open_rules(self, cam: CameraState) -> dict[str, tuple[str, list[LookSummary]]]:
+        """Kinds that qualify to open now, each with the rule and the looks it used."""
         s = self.settings
         if not cam.recent:
-            return set()
+            return {}
         current = cam.recent[-1]
-        result: set[str] = set()
+        result: dict[str, tuple[str, list[LookSummary]]] = {}
         refused = False
         still = False
         for kind in current.kinds:
@@ -656,24 +771,25 @@ class ShadowEngine:
             strong = [look for look in cam.recent if look.best_free(kind) >= s.strong_confidence]
             if len(strong) >= s.open_strong_min_looks and strong[-1].t - strong[0].t >= s.open_strong_min_gap_s:
                 if self._moved_among(strong, kind):
-                    result.add(kind)
+                    result[kind] = ("two strong frames", strong)
                     continue
-                if kind == "person" and self._clear_person(cam):
+                clear = self._clear_person(cam) if kind == "person" else []
+                if clear:
                     # A clearly seen, large person that appeared in this window
                     # opens without having moved yet.
-                    result.add(kind)
+                    result[kind] = ("two clear frames", clear)
                     self.counters["clear_person_opened"] += 1
                     continue
                 still = True
             # The weak rules never count a faint box sitting at a place that has
             # never had a strong detection (a bush read as a faint person).
-            qualifying = self._weak_rule_looks(cam, kind, open_only=True)
-            if qualifying is not None:
-                if self._moved_among(qualifying, kind):
-                    result.add(kind)
+            rule = self._weak_rule(cam, kind, open_only=True)
+            if rule is not None:
+                if self._moved_among(rule[1], kind):
+                    result[kind] = rule
                 else:
                     still = True
-            elif self._weak_rule_looks(cam, kind, open_only=False) is not None:
+            elif self._weak_rule(cam, kind, open_only=False) is not None:
                 refused = True
         if refused and not result:
             self._count_refusal(cam)
@@ -681,8 +797,8 @@ class ShadowEngine:
             self._still_look = True
         return result
 
-    def _clear_person(self, cam: CameraState) -> bool:
-        """The two-strong rule met by clear person boxes at a place new in this window."""
+    def _clear_person(self, cam: CameraState) -> list[LookSummary]:
+        """The two-strong rule met by clear person boxes at a place new in this window: those looks, or []."""
         s = self.settings
         since = cam.window.first_look_t if cam.window is not None else None
         clear = []
@@ -698,7 +814,9 @@ class ShadowEngine:
             )
             if any(place is None or place >= start - 1e-6 for place in kl.clear_places):
                 clear.append(look)
-        return len(clear) >= s.open_strong_min_looks and clear[-1].t - clear[0].t >= s.open_strong_min_gap_s
+        if len(clear) >= s.open_strong_min_looks and clear[-1].t - clear[0].t >= s.open_strong_min_gap_s:
+            return clear
+        return []
 
     def _note_seen(self, stretch: Stretch, opening: Iterable[str]) -> None:
         """First sight of the opening kinds (display only), written with the stretch at once."""
@@ -725,26 +843,50 @@ class ShadowEngine:
                                   min_size_change=s.movement_min_size_change) or moved
         return moved
 
-    def _weak_rule_looks(self, cam: CameraState, kind: str, *, open_only: bool) -> list[LookSummary] | None:
-        """3 of 5 weak, or 4 of 5 over 5 s beside a spot: the qualifying looks, or None."""
+    def _weak_rule(self, cam: CameraState, kind: str, *, open_only: bool) -> tuple[str, list[LookSummary]] | None:
+        """3 of 5 weak, or 4 of 5 over 5 s beside a spot: the rule and its looks, or None."""
         s = self.settings
         free = (lambda look: look.best_free_open(kind)) if open_only else (lambda look: look.best_free(kind))
         anywhere = (lambda look: look.best_any_open(kind)) if open_only else (lambda look: look.best_any(kind))
         weak = [look for look in cam.recent if free(look) >= s.floor_confidence]
         if len(weak) >= s.open_weak_min_looks:
-            return weak
+            return ("3 of 5 weak", weak)
         touching = [look for look in cam.recent if anywhere(look) >= s.floor_confidence]
         if len(touching) >= s.open_touch_min_looks and touching[-1].t - touching[0].t >= s.open_touch_min_span_s:
-            return touching
+            return ("4 of 5 beside a spot", touching)
         return None
 
     def _count_refusal(self, cam: CameraState) -> None:
         """A weak opening refused at a never-strong place: once per look window."""
+        self._role_refused = True
         if cam.window is not None:
             if cam.window.refused:
                 return
             cam.window.refused = True
         self.counters["weak_open_refused"] += 1
+
+    def _open_kinds(self, cam: CameraState) -> set[str]:
+        return set(self._open_rules(cam))
+
+    @staticmethod
+    def _note_rule(stretch: Stretch, rules: dict[str, tuple[str, list[LookSummary]]], *, promoted: bool = False) -> None:
+        kind = sorted(rules, key=lambda k: ("person", "animal", "vehicle").index(k) if k in ("person", "animal", "vehicle") else 9)[0]
+        rule, looks = rules[kind]
+        stretch.open_rule = f"Movement promotion ({rule}, {kind})" if promoted else f"{rule} ({kind})"
+        stretch.opening_looks = [[look.t, look.seq] for look in looks]
+
+    def _open_pictures(self, cam: CameraState, stretch: Stretch, summary: LookSummary, kinds: set[str]) -> None:
+        if not self.settings.pictures_enabled:
+            return
+        chooser = StretchPictures(self.settings, stretch.id, cam.camera, stretch.opened_t)
+        self.pictures[stretch.id] = chooser
+        first_t = min(self._first_subject(cam, kind, summary.t)[0] for kind in kinds)
+        before = None
+        for look in reversed(cam.history):
+            if look.t <= first_t - 2.0 and all(look.best_any(kind) < self.settings.floor_confidence for kind in kinds):
+                before = look
+                break
+        self.records.extend(chooser.open(summary, before))
 
     def _first_subject(self, cam: CameraState, kind: str, now_t: float) -> tuple[float, str | None]:
         first = now_t
@@ -789,11 +931,14 @@ class ShadowEngine:
         active = {kind for kind in present if kind in force or kind in summary.moved}
         if present - active:
             self._still_look = True
+        chooser = self.pictures.get(stretch.id)
         for kind in present:
             kl = summary.kinds.get(kind)
             if kl is None:
                 continue
             facts = stretch.kinds.get(kind)
+            if facts is not None and chooser is not None and kl.count > facts.top_counts[0]:
+                chooser.reserve(look.t, f"count rise ({kind})")
             if facts is None:
                 first_t, first_zone = self._first_subject(cam, kind, look.t)
                 facts = KindFacts(
@@ -817,16 +962,26 @@ class ShadowEngine:
         for kind, facts in stretch.kinds.items():
             if kind not in present:
                 facts.present_now = False
+        self._role_present = set(active)
+        if self._role != "open":
+            # "still": a kind in view that has stopped moving; it counts as quiet.
+            self._role = "extend" if active else ("still" if present else ("late" if look.late else "quiet"))
         if active:
-            stretch.quiet_s = 0.0
-            stretch.last_presence_t = look.t
             for kind in sorted(active):
                 if kind in summary.kinds:
                     self._sound_check(cam, stretch, kind, summary, look)
+        summary.active = set(active)
+        if chooser is not None:
+            self.records.extend(chooser.look(summary))
+        if active:
+            stretch.quiet_s = 0.0
+            stretch.last_presence_t = look.t
         elif not look.late:
             stretch.quiet_s += cam.last_credit
             if stretch.quiet_s >= s.close_quiet_s:
-                self._close(cam, stretch, look.t, "quiet")
+                self._role = "close"
+                self._role_stretch = stretch.id
+                self._close(cam, stretch, look.t, "quiet", after=summary)
         else:
             stretch.paused_looks += 1
 
@@ -856,6 +1011,12 @@ class ShadowEngine:
     def _sound(self, sound: dict[str, Any]) -> None:
         self.counters["sounds"] += 1
         self._emit("sound", **sound)
+        for cause in sound.get("causes") or ():
+            cam = self.cameras.get(str(cause.get("camera")))
+            stretch = cam.stretch if cam is not None else None
+            chooser = self.pictures.get(stretch.id) if stretch is not None else None
+            if chooser is not None:
+                chooser.reserve(float(sound["t"]), "sound")
 
     def _incident(self, incident_id: str | None) -> Incident | None:
         for incident in self.incidents:
@@ -884,11 +1045,18 @@ class ShadowEngine:
         stretch.incident_id = incident.id
         self._emit("incident", **incident.to_record())
 
-    def _open(self, cam: CameraState, t: float, *, kinds: Iterable[str] = (), doorbell: bool = False) -> Stretch:
+    def _open(self, cam: CameraState, t: float, *, kinds: Iterable[str] = (), doorbell: bool = False,
+              rules: dict[str, tuple[str, list[LookSummary]]] | None = None) -> Stretch:
         stretch = self._new_stretch(cam, t)
         stretch.doorbell = doorbell
         if cam.window is not None:
             stretch.trigger_source = cam.window.source
+        if rules:
+            # Before the first record is written, so an open stretch already
+            # says which rule and which looks opened it.
+            self._note_rule(stretch, rules)
+        elif doorbell:
+            stretch.open_rule = "doorbell"
         cam.stretch = stretch
         self.counters["stretches_opened"] += 1
         self._group(stretch, t)
@@ -910,21 +1078,36 @@ class ShadowEngine:
             self.counters["movement_unrecorded"] += 1
             self._emit("window", camera=cam.camera, t=t, start=t, outcome="movement_unrecorded")
         cam.stretch = stretch
+        stretch.open_rule = "Movement"
         if stretch.recorded:
             self._emit("stretch", **stretch.to_record())
+            if self.settings.pictures_enabled:
+                chooser = StretchPictures(self.settings, stretch.id, cam.camera, t, movement=True)
+                self.pictures[stretch.id] = chooser
+                self.records.extend(chooser.open(None, None))
 
-    def _promote(self, cam: CameraState, stretch: Stretch, t: float, *, kinds: Iterable[str]) -> None:
+    def _promote(self, cam: CameraState, stretch: Stretch, t: float, *, kinds: Iterable[str],
+                 rules: dict[str, tuple[str, list[LookSummary]]] | None = None) -> None:
         """A kind qualified on a Movement stretch: it becomes a normal stretch."""
+        if rules:
+            self._note_rule(stretch, rules, promoted=True)
+        else:
+            stretch.open_rule = "Movement promotion (doorbell)"
         stretch.movement = False
         stretch.recorded = True
         stretch.promoted_t = t
         stretch.grouped_t = t
         self.counters["movement_promoted"] += 1
         self.counters["stretches_opened"] += 1
+        if stretch.id not in self.pictures and self.settings.pictures_enabled:
+            # An unrecorded Movement stretch had no pictures; start them now.
+            chooser = StretchPictures(self.settings, stretch.id, cam.camera, t, movement=True)
+            self.pictures[stretch.id] = chooser
+            self.records.extend(chooser.open(None, None))
         self._group(stretch, t)
         self._emit("stretch", **stretch.to_record())
 
-    def _close(self, cam: CameraState, stretch: Stretch, t: float, reason: str) -> None:
+    def _close(self, cam: CameraState, stretch: Stretch, t: float, reason: str, *, after: LookSummary | None = None) -> None:
         if reason == "bound" and (
             stretch.last_presence_t is None or t - stretch.last_presence_t > self.settings.close_quiet_s
         ):
@@ -934,6 +1117,13 @@ class ShadowEngine:
             reason = "bound_unseen"
         stretch.closed_t = t
         stretch.end_reason = reason
+        chooser = self.pictures.pop(stretch.id, None)
+        if chooser is not None:
+            if after is None and cam.history and cam.history[-1].t >= stretch.opened_t:
+                after = cam.history[-1]
+            self.records.extend(chooser.close(after, t))
+            if chooser.dropped:
+                self.counters["pictures_dropped"] += chooser.dropped
         parked = stretch.parked or any(
             cam.spots.status_of(spot_id) == STANDING for spot_id in stretch.vehicle_spot_ids
         )
@@ -982,7 +1172,12 @@ class ShadowEngine:
         follow.chain_id = previous.chain_id
         follow.chain_index = previous.chain_index + 1
         follow.incident_id = previous.incident_id
+        follow.open_rule = "follow-on"
         cam.stretch = follow
+        if self.settings.pictures_enabled:
+            chooser = StretchPictures(self.settings, follow.id, cam.camera, t)
+            self.pictures[follow.id] = chooser
+            self.records.extend(chooser.open(None, None))
         self.counters["follow_ons"] += 1
         incident = self._incident(previous.incident_id)
         if incident is not None:

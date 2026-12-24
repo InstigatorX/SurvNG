@@ -210,6 +210,17 @@ SHADOW_RUN_REQUIRED = (
     ("shadow_reports", "day written_t report_json"),
 )
 
+SHADOW_RUN_COMPARE_SCHEMA = (
+    "create table if not exists shadow_pictures (id integer primary key, stretch_id text not null, "
+    "camera text not null, slot text not null, key text not null, reason text not null, t real not null, "
+    "seq integer not null, source text not null, width integer not null, height integer not null, "
+    "light text not null, detections_json text not null, path text, bytes integer not null default 0, "
+    "written_t real not null, unique (stretch_id, key))",
+    "create index if not exists shadow_pictures_time on shadow_pictures(t)",
+    "create table if not exists shadow_verdicts (pair_key text primary key, verdict text not null, "
+    "note text not null default '', updated_t real not null)",
+)
+
 _SPEECH_FTS = Migration("rebuild and verify transcript search", sql=speech_fts.REPAIR)
 
 MIGRATIONS: dict[str, tuple[Migration, ...]] = {
@@ -294,7 +305,21 @@ MIGRATIONS: dict[str, tuple[Migration, ...]] = {
          "conversation_id chunk_index conversation_final conversation_interrupted transcript_in_conversation"),
     ), _SPEECH_FTS),
     # The shadow run's own file (clean-slate incident design, step 1).
-    "shadow": (Migration("shadow run step 1", sql=SHADOW_RUN_SCHEMA),),
+    "shadow": (
+        Migration("shadow run step 1", sql=SHADOW_RUN_SCHEMA),
+        Migration(
+            "shadow run pictures, verdicts and look roles",
+            additions=(
+                ("shadow_looks", "role", "text not null default ''"),
+                ("shadow_looks", "present_json", "text not null default '[]'"),
+            ),
+            sql=SHADOW_RUN_COMPARE_SCHEMA,
+        ),
+        Migration(
+            "shadow run verdict members",
+            additions=(("shadow_verdicts", "members_json", "text not null default '[]'"),),
+        ),
+    ),
     "telemetry": (_baseline(
         ("camera_metric_buckets", "camera_id sampled_at resolution_minutes expected available live_fps "
          "main_fps capture_interruptions ema_frames_sampled ema_frames_superseded ema_credible_episodes "
@@ -432,6 +457,11 @@ _ADOPTED_REQUIREMENTS = {
     ("telemetry", 1): (("telemetry_metadata", "key value"),),
     ("telemetry", 2): (("database_file_sizes", "hour domain size_bytes"),),
     ("shadow", 1): SHADOW_RUN_REQUIRED,
+    ("shadow", 2): (
+        ("shadow_pictures", "id stretch_id camera slot key reason t seq source width height light detections_json "
+         "path bytes written_t"),
+        ("shadow_verdicts", "pair_key verdict note updated_t"),
+    ),
 }
 
 # Two supported independent restores can lose optional, additive fields.

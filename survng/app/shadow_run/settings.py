@@ -194,6 +194,37 @@ class ShadowSettings:
     # Optional audit: re-check 1 in N rejected look windows.
     audit_one_in: int = 20
 
+    # --- Pictures (the design's picture rule, a step early) -------------------
+    pictures_enabled: bool = True
+    picture_long_edge: int = 1280
+    picture_jpeg_quality: int = 82
+    picture_middle_windows_s: tuple[float, ...] = (10.0, 60.0)
+    picture_spare_window_s: float = 240.0
+    picture_reserve_s: float = 3.0
+    picture_last_window_s: float = 5.0
+    # The rolling Last picture is rewritten at most this often (and at close).
+    picture_last_every_s: float = 2.0
+    movement_picture_middle_s: float = 30.0
+    # Score = confidence x min(box area, cap) x sharpness (0..1).
+    picture_area_cap: float = 0.1
+    # Laplacian variance of a box crop at which sharpness reaches 1.0.
+    sharpness_ref: float = 200.0
+    picture_keep_days: int = 21
+    picture_max_bytes: int = 3_000_000_000
+    # Frames kept in memory for a Before/After pick: the last this many
+    # seconds of looks, and never more than this many looks per camera.
+    picture_frame_memory_s: float = 25.0
+    picture_frame_memory: int = 30
+
+    # --- Comparison page pairing ---------------------------------------------
+    # Today's incident and a shadow incident pair when one of their cameras
+    # agrees and the windows overlap (with this slack).
+    pair_slack_s: float = 10.0
+    # A one-to-one pair is "different shape" when one lasts this many times
+    # as long as the other and at least pair_duration_min_diff_s longer.
+    pair_duration_ratio: float = 2.0
+    pair_duration_min_diff_s: float = 60.0
+
     # --- Ledger and storage --------------------------------------------------
     ledger_flush_s: float = 60.0
     store_keep_days: int = 30

@@ -900,6 +900,7 @@ _RETENTION_FILE_FAILURE_REASONS = (
 _SHADOW_RUN_STAGES = (
     "trigger", "doorbell", "look", "crop_pass", "ring_missing", "frame_missing",
     "engine", "health", "gap", "report", "store_lock_wait", "store_write", "loop_error",
+    "picture", "picture_bytes", "picture_prune",
     "trigger_lost", "trigger_queue_full", "weak_ignored", "weak_open_refused",
     "sweep", "sweep_window", "still_ignored", "clear_person", "same_camera_rejoin", "crop_unbacked",
 )
