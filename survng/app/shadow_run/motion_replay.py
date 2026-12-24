@@ -189,6 +189,13 @@ class MotionTrack:
         index = bisect.bisect_right(self._change_times, t)
         return index < len(self._change_times) and self._change_times[index] <= now
 
+    def next_change_after(self, t: float) -> float | None:
+        """When the first localized change after t was analysed (t itself without continuous analysis)."""
+        if not self.continuous:
+            return t
+        index = bisect.bisect_right(self._change_times, t)
+        return self._change_times[index] if index < len(self._change_times) else None
+
     def to_lines(self) -> Iterator[str]:
         yield json.dumps({"camera": self.camera, "continuous": self.continuous, "gaps": self.gaps,
                           "covered": self.covered})
