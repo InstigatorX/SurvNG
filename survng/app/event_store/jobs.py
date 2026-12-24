@@ -18,6 +18,7 @@ from ..main_database import (
     startup_recovery_guard,
     startup_recovery_pending,
 )
+from ..motion_topics import motion_trigger_kind
 from ..schema_migrations import migrate_schema, preflight_owner_schema, preflight_schema
 from . import motion_history
 
@@ -130,9 +131,14 @@ def detection_job_occurrence_equivalent(
     """Whether two refinement payloads represent one durable occurrence.
 
     Route-watch delivery is keyed by its stable ``route:...`` intent.  The
-    same watch can qualify more than once while runtime cleanup catches up,
-    so its later capture timestamp is enrichment rather than a new physical
-    occurrence.  All non-route occurrence fields must still agree.
+    same watch can qualify more than once while runtime cleanup catches up.
+    A decision batch takes its topic and time from its earliest trigger
+    (for example an active follow-up that coalesced with the route trigger),
+    while route provenance supplies the durable identity.  A later
+    qualification of the same watch therefore can carry a different
+    adaptive (EMA) topic and capture time without being a new physical
+    occurrence.  Camera, manual, speech and doorbell topics, and the
+    admission requirements, must still agree.
     """
     existing = _detection_job_occurrence(existing_payload)
     candidate = _detection_job_occurrence(payload)
@@ -145,10 +151,16 @@ def detection_job_occurrence_equivalent(
         or existing_intent != candidate_intent
     ):
         return False
+    if existing["topic"] != candidate["topic"] and not (
+        motion_trigger_kind(existing["topic"]).is_ema
+        and motion_trigger_kind(candidate["topic"]).is_ema
+    ):
+        return False
+    presentation = {"event_at", "topic"}
     return {
-        key: value for key, value in existing.items() if key != "event_at"
+        key: value for key, value in existing.items() if key not in presentation
     } == {
-        key: value for key, value in candidate.items() if key != "event_at"
+        key: value for key, value in candidate.items() if key not in presentation
     }
 
 

@@ -16,7 +16,7 @@ from survng.app.motion import MotionQualificationResult
 from survng.app.motion_decisions import MotionDecisionOrchestrator
 from survng.app.motion_events import MotionEventCoordinator, MotionTrigger, RetryDisposition
 from survng.app.motion_incidents import MotionIncidentService
-from survng.app.motion_pipeline.decision_handler import MotionDecisionHandler
+from survng.app.motion_pipeline.decision_handler import MotionDecisionHandler, MotionDecisionOutcome
 from survng.app.motion_pipeline.object_detection import RecordedDetectionResult
 
 
@@ -149,3 +149,88 @@ def test_route_occurrences_have_independent_delivery_and_incident_outcomes(
         watch = persisted["features"]["route_detection_watch"]
         assert watch["source_event_id"] == int(row["detection_intent_id"].rsplit(":", 1)[1])
     assert store.motion_trigger_status("gate") == ({"failed": 1} if fail_first else {})
+
+
+def test_second_qualification_of_a_route_watch_joins_its_first_job(tmp_path: Path) -> None:
+    # Downstairs 2026-12-24 13:35:51. An active follow-up opened the batch that
+    # also held the route trigger, so the job was stored under the follow-up's
+    # topic. Nothing had been admitted yet, so the watch was still open and the
+    # next motion sample qualified it again, this time alone in its batch.
+    store = EventStore(tmp_path)
+    events = MotionEventCoordinator(
+        queue_size=4, retry_limit=2, camera_id="downstairs", durable_store=store,
+    )
+    watches = RouteDetectionWatch([
+        CameraTransitionRoute(from_camera="foyer", to_camera="downstairs"),
+    ])
+    now = datetime.now(timezone.utc)
+    watches.observe_incident(
+        camera_id="foyer", event_id=222271, event_at=now.timestamp(),
+        objects=[{"label": "person"}],
+    )
+    route_id = "route:downstairs:foyer:222271"
+    decision = Mock()
+    decision.handle.return_value = MotionDecisionOutcome(
+        event_id=None, snapshot_path="", object_detected=False, refinement_pending=True,
+    )
+    qualification = Mock()
+    qualification.settings.return_value = ("camera_rescue", "balanced", 320)
+    qualification.rescue_settings.return_value = (False, 0.0)
+    qualification.suppression_verification_rate.return_value = 0.0
+    qualification.with_pipeline_telemetry.side_effect = lambda result: result
+    incidents = MotionIncidentService(
+        camera_id="downstairs", decision_processor=decision, refinement_store=store,
+    )
+    orchestrator = MotionDecisionOrchestrator(
+        camera_id="downstairs", events=events, audit_recorder=Mock(),
+        config=MotionQualificationConfig(burst_quiet_seconds=0.1),
+        qualification=qualification, incidents=incidents,
+        media=Mock(), analysis=Mock(), state=Mock(),
+    )
+
+    def trigger(topic, at, intent_id, watch=None):
+        features = {"ema_v2": True, "motion_regions": [[0, 0, 1, 1]]}
+        if watch is not None:
+            features["route_detection_watch"] = watch.as_dict()
+        return MotionTrigger(
+            topic=topic, message="motion", event_at=at, received_at=at.timestamp(),
+            episode_id=intent_id, detection_intent_id=intent_id,
+            prequalified=MotionQualificationResult(
+                True, 0.9, 0.4, "ema_v2_qualified", 4, features,
+            ),
+        )
+
+    def route_trigger(at):
+        watch = watches.match("downstairs", at.timestamp())
+        assert watch is not None
+        return trigger("adaptive/visual_backup", at, route_id, watch)
+
+    def decide(*expected_topics):
+        first = events.next_trigger(0.1)
+        assert first is not None
+        stop = threading.Event()
+        batch = events.coalesce(first, quiet_seconds=0.1, stop_event=stop)
+        assert batch is not None
+        assert [item.topic for item in batch] == list(expected_topics)
+        events.set_active(batch)
+        orchestrator._process_batch(batch, stop)
+
+    followup_at = now + timedelta(seconds=1)
+    assert events.enqueue(trigger("adaptive/active_followup", followup_at, "episode:request:2"))
+    assert events.enqueue(route_trigger(followup_at + timedelta(milliseconds=200)))
+    decide("adaptive/active_followup", "adaptive/visual_backup")
+
+    assert events.enqueue(route_trigger(followup_at + timedelta(milliseconds=663)))
+    decide("adaptive/visual_backup")
+
+    # The second qualification still gets its own live look, joins the recorded
+    # check already queued for this watch, and leaves no failed delivery behind.
+    assert decision.handle.call_count == 2
+    assert incidents.status()["refinements_coalesced"] == 1
+    assert store.motion_trigger_status("downstairs") == {}
+    with store._connect_jobs() as connection:
+        jobs = list(connection.execute("select dedupe_key, payload_json from detection_jobs"))
+    assert [row["dedupe_key"] for row in jobs] == [f"intent:{route_id}"]
+    payload = json.loads(jobs[0]["payload_json"])
+    assert payload["topic"] == "adaptive/active_followup"
+    assert payload["event_at"] == followup_at.isoformat()

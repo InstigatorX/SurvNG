@@ -28,6 +28,11 @@
   live one now decides, within a quarter second. A live frame that was checked
   twice no longer shows everything in it twice. Unclear matches and corrected
   objects stay as they are, and stored incidents are not changed.
+- **Motion on the next camera of a route is no longer dropped.** The short
+  watch a sighting opens on the next camera can be triggered more than once.
+  When the first trigger shared its batch with a follow-up, the second was
+  taken for a different sighting, failed three times and was lost, with
+  "detection job identity collision" in the log. It now joins the first one.
 - **Adding an event no longer reads a camera's whole incident history.** With
   no incident open, the search for one read every past episode of that camera
   while other writers waited, and took longer as history grew.
