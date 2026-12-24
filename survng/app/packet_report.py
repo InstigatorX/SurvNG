@@ -50,7 +50,11 @@ CLOCK_LAG_SECONDS = 0.25
 CLOCK_SLOW_BUCKETS = 4
 CLOCK_SLOW_RISE_SECONDS = 0.1
 CLOCK_HELD_PACKETS = 5
+CLOCK_HELD_SECONDS = 0.5
 CLOCK_TICK_MICROS = 1500
+# A packet can be used before its line is read. One further ahead than this has
+# no line: FFmpeg strips the times of a stream that jumped by 10 s, for good.
+UNLISTED_SECONDS = 1.0
 # How far apart two connections can place the same packet. A connection that
 # is still starting is seconds off; that only matters if a packet occurs twice.
 MATCH_SECONDS = 6.0
@@ -150,6 +154,7 @@ class ArrivalClock:
         self._buckets: deque[tuple[float, float]] = deque()
         self._last_micros: int | None = None
         self._held = 0
+        self._held_since = self._held_until = 0.0
 
     def observe(self, arrival: float, micros: int) -> None:
         previous, self._last_micros = self._last_micros, micros
@@ -157,9 +162,12 @@ class ArrivalClock:
             # Two frames may share a time. More than that is a stream whose
             # times stepped back: FFmpeg adds one tick (1 ms at most) to the
             # last one, over and over, until the stream has passed it.
+            if not self._held:
+                self._held_since = arrival
+            self._held_until = arrival
             self._held += 1
             return
-        if self._held >= CLOCK_HELD_PACKETS:
+        if self._held >= CLOCK_HELD_PACKETS and self._held_until - self._held_since >= CLOCK_HELD_SECONDS:
             self._buckets.clear()
         self._held = 0
         zero = arrival - micros / 1e6
@@ -361,6 +369,13 @@ class PacketReport:
             if timeout > 0 and self._thread is not None:
                 self._ready.wait_for(lambda: self.clock.zero is not None, timeout)
             return self.clock.zero
+
+    def arrival(self, micros: int, timeout: float = 0.0) -> float | None:
+        """When what has this presentation time arrived. ``None`` once the list has ended before it."""
+        zero = self.zero(timeout)
+        if zero is None or self.last_micros is None or micros - self.last_micros > UNLISTED_SECONDS * 1e6:
+            return None
+        return zero + micros / 1e6
 
     def packet_at(self, micros: int, timeout: float = 0.0) -> Packet | None:
         """The packet behind a decoded frame. Its line can trail the frame briefly."""

@@ -69,9 +69,6 @@ CAPTURE_MAIN_PIPE_BYTES = 1024 * 1024
 CAPTURE_PACKETS_FLOWING_SECONDS = 2.0
 # The first frame waits this long for the first line of the packet report.
 CAPTURE_REPORT_WAIT_SECONDS = 0.5
-# A frame can be read before its packet's line. One further ahead than this has
-# no line: FFmpeg strips the times of a stream that jumped, and then guesses.
-CAPTURE_REPORT_BEHIND_SECONDS = 1.0
 # Main-stream detection connects anew when it has been without times this long.
 CAPTURE_UNTIMED_SECONDS = 5.0
 # Capture times only step back while the packet clock is still settling. Longer
@@ -359,10 +356,8 @@ class FfmpegCaptureHandle:
         if self._report is None or self._frame_micros is None:
             return None
         wait, self._report_wait = self._report_wait, 0.0
-        zero, listed = self._report.zero(wait), self._report.last_micros
-        if zero is None or listed is None or self._frame_micros - listed > CAPTURE_REPORT_BEHIND_SECONDS * 1e6:
-            return None
-        return zero + self._frame_micros / 1e6
+        # A frame whose packet had no time still has one. The decoder guesses.
+        return self._report.arrival(self._frame_micros, wait)
 
     def recording_clock(self, recorded_time: RecordedTime) -> RecordingClock | None:
         return RecordingClock(self._report, recorded_time) if self._report is not None else None

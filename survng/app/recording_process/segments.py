@@ -455,11 +455,12 @@ class SegmentPublisher:
         if self.sequence == self.calibrated:
             return  # a retry after link must derive exactly the same name
         elapsed = time.monotonic() - self.started
-        zero = self.report.zero() if self.report is not None and self.media_zero is not None else None
-        if zero is None:
+        measured = self.report is not None and self.media_zero is not None
+        arrival = self.report.arrival(round(offset * 1e6)) if measured else None
+        if arrival is None:
             shift = self.clock.observe(offset, elapsed)
         else:
-            shift = self.clock.follow(zero - self.started, elapsed)
+            shift = self.clock.follow(arrival - offset - self.started, elapsed)
         if shift == (self.adjustments[-1][1] if self.adjustments else 0.0):
             self.calibrated = self.sequence
             return

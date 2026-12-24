@@ -162,6 +162,15 @@ def test_times_that_step_back_are_followed_as_soon_as_they_pass_the_last_one():
         assert clock.zero == pytest.approx(3.0 if tick >= 1030 else 0.0, abs=1e-6)
 
 
+def test_frames_that_share_one_time_do_not_restart_the_clock():
+    clock = ArrivalClock()
+    for tick in range(600):
+        # Eight frames at a time, all with one timestamp, every other batch late.
+        late = 0.3 if tick // 8 % 2 else 0.0
+        clock.observe(tick // 8 * 0.8 + late, tick // 8 * 800_000)
+        assert clock.zero == pytest.approx(0.0, abs=1e-6)
+
+
 def test_a_stream_that_falls_behind_for_good_is_followed_before_the_window_ends():
     clock = ArrivalClock()
     for tick in range(6000):
@@ -248,7 +257,7 @@ def _published(publisher: SegmentPublisher) -> list[float]:
 def test_only_the_first_name_carries_the_wait_for_a_keyframe(tmp_path):
     publisher = SegmentPublisher.start(tmp_path)
     publisher.report = Mock()
-    publisher.report.zero.return_value = 50.0
+    publisher.report.arrival.side_effect = lambda micros: 50.0 + micros / 1e6
     publisher.report.recording_start.return_value = None
     names = []
     try:
@@ -287,7 +296,7 @@ def test_later_packets_improve_every_cut_but_the_first(tmp_path):
             publisher.publish()
         # An earlier packet by the first cut, a still earlier one by the second.
         for sequence, zero in ((1, 49.94), (2, 49.92), (3, 49.92)):
-            publisher.report.zero.return_value = zero
+            publisher.report.arrival.side_effect = lambda micros, zero=zero: zero + micros / 1e6
             with publisher.journal.open("a") as journal:
                 journal.write(f"{sequence - 1:09d}.mp4,{(sequence - 1) * 10},{sequence * 10}\n")
             (publisher.directory / f"{sequence:09d}.mp4").write_bytes(b"cut")
@@ -305,6 +314,31 @@ def test_later_packets_improve_every_cut_but_the_first(tmp_path):
         assert [replay._destination(i, i * 10).name for i in range(4)] == names
     finally:
         replay.close()
+
+
+def test_names_stay_bounded_when_the_packet_list_ends(tmp_path):
+    """FFmpeg lists nothing more after a camera's clock jumped. The files go on."""
+    publisher, now, errors = SegmentPublisher.start(tmp_path), 0.0, []
+    publisher.report = report = _report()
+    try:
+        with patch("time.time", lambda: 1_800_000_000.0 + now), patch("time.monotonic", lambda: now):
+            for sequence in range(900):
+                offset = sequence * 10
+                # A clock 0.05% slow, and 4 s that are missing at ten minutes.
+                now = offset * 1.0005 + (4.0 if sequence >= 60 else 0.0)
+                if sequence < 60:
+                    _feed(report, HEADER + _line(offset * 90000, key=True), now)
+                now += 1.5 if not sequence else 0.0
+                if sequence:
+                    with publisher.journal.open("a") as journal:
+                        journal.write(f"{sequence - 1:09d}.mp4,{offset - 10},{offset}\n")
+                (publisher.directory / f"{sequence:09d}.mp4").write_bytes(b"cut")
+                publisher.publish()
+                errors.append(publisher._epoch(sequence, offset) - 1_800_000_000.0 - now)
+    finally:
+        publisher.close()
+    assert max(map(abs, errors[1:60])) < 0.2
+    assert -4.5 < min(errors) and errors[-1] > -2.1  # on the way back to one second
 
 
 @pytest.mark.parametrize("written", [0, 90, 130])
