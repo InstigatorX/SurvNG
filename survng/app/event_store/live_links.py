@@ -5,9 +5,9 @@ the same thing is in the same place in both. The frames closest in time settle
 it. Everything one frame holds is stored together: whatever else could claim
 the place is known when a pair is judged.
 
-Only an object that was never seen in the recording is moved. Two recorded
-histories are never joined here, so a wrong link misplaces live looks and
-nothing more.
+Only an object that was never seen in the recording is moved, and only by
+looks whose place in the recorded picture is known. What cannot be judged here
+is left to the rule for nearby looks.
 """
 
 from __future__ import annotations
@@ -36,34 +36,35 @@ class Look(NamedTuple):
     payload: dict[str, Any]
 
 
-def live_links(looks: Iterable[Look], movable: set[str], overlap: Overlap) -> dict[str, str]:
-    """Return ``{live-only object: the recorded object it is}``.
+def live_links(looks: Iterable[Look], movable: set[str], overlap: Overlap) -> tuple[dict[str, str], set[tuple[str, str]]]:
+    """Return ``{live-only object: the recorded object it is}`` and the pairs that are not one.
 
     ``movable`` names the live-only objects to place. ``looks`` holds all of
     theirs and every other look near those. Whatever is unclear stays apart.
+    A pair in neither result was not seen at one moment, or overlaps too little
+    there to tell.
     """
     looks = list(looks)
     recorded = [look for look in looks if look.payload.get("frame_source") == RECORDED_SOURCE]
     live = [look for look in looks if look.payload.get("frame_source") in LIVE_SOURCES]
     placed = defaultdict(list)
     for look in live:
-        if look.object_id in movable:
-            placed[look.object_id].append(_places(look, recorded, overlap))
-    links = {}
-    for object_id, places in placed.items():
-        fits = {target for place in places for target, (score, _) in place.items() if score >= RIVAL_OVERLAP}
-        if len(fits) != 1:
-            continue
-        target = fits.pop()
-        seen = [place[target] for place in places if target in place]
-        if min(score for score, _ in seen) < RIVAL_OVERLAP or max(score for score, _ in seen) < LINK_OVERLAP:
-            continue  # Somewhere else at one of the moments, or a poor match.
-        own = [look for look in live if look.object_id == object_id]
-        if all(look.payload.get("frame_geometry_trusted") is True for look in own) and not any(
-            _rival(look, place[target][1], live, overlap) for look, place in zip(own, places, strict=True) if target in place
-        ):
-            links[object_id] = target
-    return links
+        if look.object_id in movable and look.payload.get("frame_geometry_trusted") is True:
+            placed[look.object_id].append((look, _places(look, recorded, overlap)))
+    links, apart = {}, set()
+    for object_id, seen in placed.items():
+        targets = {target for _, places in seen for target in places}
+        fits = {target for _, places in seen for target, (score, _) in places.items() if score >= RIVAL_OVERLAP}
+        if len(fits) == 1:
+            (target,) = fits
+            shared = [(look, *places[target]) for look, places in seen if target in places]
+            scores = [score for _, score, _ in shared]
+            if min(scores) >= RIVAL_OVERLAP and not any(_rival(look, match, live, overlap) for look, _, match in shared):
+                targets.discard(target)
+                if max(scores) >= LINK_OVERLAP:
+                    links[object_id] = target
+        apart.update((object_id, target) for target in targets)
+    return links, apart
 
 
 def _places(look: Look, recorded: list[Look], overlap: Overlap) -> dict[str, tuple[float, Look]]:

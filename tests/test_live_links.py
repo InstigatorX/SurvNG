@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 import pytest
 
 from survng.app.event_store.live_links import Look, live_links
-from survng.app.event_store.scenes import _overlap
+from survng.app.event_store.scenes import _overlap, _ProjectedObservations
 from survng.app.events import EventStore
 
 BASE = 1800000000
@@ -16,7 +16,7 @@ def look(second, x, key="", *, y=100, label="car", **extra):
     return {"label": label, "confidence": .9, "captured_at_epoch": BASE + second, "frame_source": source,
             "detection_frame_width": 1000, "detection_frame_height": 500,
             "box": {"x1": x, "y1": y, "x2": x + 100, "y2": y + 60},
-            **({"scene_track_key": key, "frame_timestamp_exact": True, "recording_path": "recordings/gate.mp4"} if key
+            **({"scene_track_key": key, "frame_timestamp_exact": True, "recording_path": "recordings/yard.mp4"} if key
                else {"frame_geometry_trusted": True}), **extra}
 
 
@@ -41,12 +41,17 @@ class Scene:
         return self
 
     def event_with(self, observations):
-        return self.store.add_event("gate", "motion", created_at=datetime.fromtimestamp(BASE, timezone.utc).isoformat(),
+        return self.store.add_event("yard", "motion", created_at=datetime.fromtimestamp(BASE, timezone.utc).isoformat(),
                                     objects_json=json.dumps([{"status": "scene_observations", "observations": observations}]))["id"]
 
     @property
     def incident(self):
         return self.store.scene_incident(event_id=self.event)
+
+    @property
+    def episode(self):
+        with self.store._connect() as conn:
+            return conn.execute("select episode_id from scene_observations where event_id=? limit 1", (self.event,)).fetchone()[0]
 
     def objects(self):
         """What each object was seen as, in time order."""
@@ -135,6 +140,29 @@ def test_a_corrected_object_is_left_alone(scene, corrected_first):
     assert len(scene.objects()) == 2
 
 
+@pytest.mark.parametrize("live_first", [True, False])
+def test_a_corrected_track_takes_no_live_look_of_its_own_batch(scene, live_first):
+    recorded = track("R", PASSING)
+    scene.add(recorded[:2])
+    incident = scene.incident
+    scene.store.correct_scene_incident(incident["id"], incident["revision"], {
+        "operation": "label", "object_id": incident["scene_objects"][0]["id"], "label": "van"})
+    live = [look(0, 100)]
+    scene.add(live + recorded[2:] if live_first else recorded[2:] + live)
+    assert sorted(scene.objects()) == [["R"] * 5, ["live"]]
+
+
+def test_an_ignored_object_stays_ignored(scene):
+    recorded = track("R", PASSING)
+    scene.add([look(0, 100)], recorded[:2])
+    live = next(item["id"] for item in scene.incident["scene_objects"] if item["observations"][0]["frame_source"] == "live_discovery")
+    assert scene.store.set_object_class_ignored("delivery_vehicle", live, True)
+    scene.add(recorded[2:])
+    (subject,) = scene.incident["scene_objects"]
+    with scene.store._connect() as conn:
+        assert [row[0] for row in conn.execute("select object_id from object_classifier_ignored")] == [subject["id"]]
+
+
 def test_a_separated_sighting_stays_separate(scene):
     recorded = track("R", PASSING)
     scene.add([look(0, 100)], recorded[:3])
@@ -150,6 +178,73 @@ def test_an_object_with_recorded_sightings_is_never_moved(scene):
     # them, but it must not make them one.
     scene.add(track("R", {-.8: 100, -.3: 100}), [look(0, 100)], track("S", {-.5: 200, .02: 102}))
     assert [sorted(set(seen) - {"live"}) for seen in scene.objects()] == [["R"], ["S"]]
+
+
+@pytest.mark.parametrize("order", ["LRS", "RLS", "RSL"])
+def test_a_live_look_does_not_tie_two_tracks_together(scene, order):
+    # The next car comes to where the live look was, not to where the first
+    # track ended.
+    batches = {"L": [look(.2, 117)], "R": track("R", {-1: 0, -.5: 50, 0: 100}), "S": track("S", {.7: 134, 1.2: 150})}
+    scene.add(*(batches[name] for name in order))
+    assert sorted(scene.objects()) == [["R", "R", "R", "live"], ["S", "S"]]
+
+
+@pytest.mark.parametrize("live_first", [True, False])
+@pytest.mark.parametrize("geometry", [{"frame_geometry_trusted": False}, {"frame_geometry_trusted": None}])
+def test_nearby_looks_still_match_while_the_live_picture_is_not_trusted(scene, geometry, live_first):
+    live, recorded = [look(0, 100, **geometry)], track("R", {-.5: 100, .02: 100, .5: 100})
+    scene.add(*((live, recorded) if live_first else (recorded, live)))
+    assert scene.objects() == [["R", "live", "R", "R"]]
+
+
+def test_live_looks_still_match_each_other_while_one_waits_for_its_track(scene):
+    first, second, recorded = look(0, 100), look(1, 112), track("R", {.02: 100, 1.02: 88})
+    scene.add([first], [second] + recorded)
+    assert scene.objects() == [["live", "R", "live", "R"]]
+
+
+def test_a_live_look_follows_the_track_it_waits_for_into_an_older_object(scene):
+    # Z continues where P ended. The live look was stored before both.
+    scene.add([look(0, 100)], track("P", {-1: 0, -.6: 60}), track("Z", {-.4: 60, .02: 102, .5: 150}))
+    assert scene.objects() == [["P", "P", "Z", "live", "Z", "Z"]]
+
+
+@pytest.mark.parametrize("live_first", [True, False])
+def test_a_live_look_follows_an_object_that_is_joined_halfway_through_its_batch(scene, live_first):
+    # The second event saw the same frame, so its object B turns out to be A.
+    scene.add(track("A", {0: 100}))
+    first = scene.event
+    scene.event = scene.event_with(track("B", {2: 300}))
+    scene.event = first
+    live, shared = [look(.01, 100)], track("A", {2: 300})
+    scene.add(live + shared if live_first else shared + live)
+    assert scene.objects() == [["A", "live", "B"]]
+
+
+def test_another_camera_is_left_alone(scene):
+    scene.add([look(0, 100)])
+    live = {item["id"] for item in scene.incident["scene_objects"]}
+    other = scene.store.add_event("drive", "motion", created_at=datetime.fromtimestamp(BASE, timezone.utc).isoformat(), objects_json=json.dumps(
+        [{"status": "scene_observations", "observations": track("R", PASSING)}]))["id"]
+    (subject,) = scene.store.scene_incident(event_id=other)["scene_objects"]
+    assert len(subject["observations"]) == 5 and subject["id"] not in live
+
+
+def test_a_long_live_object_costs_no_more_per_look(scene):
+    """The lookup reads each object's looks once, not once for each of them."""
+    steps = {}
+    for looks in (100, 400):
+        scene.event = scene.event_with([look(100 + index * .5, 100, label=f"thing {looks}") for index in range(looks)])
+        with scene.store._connect() as conn:
+            count = [0]
+            conn.set_progress_handler(lambda: count.__setitem__(0, count[0] + 1), 100)
+            known = _ProjectedObservations(conn, scene.episode, [])
+            recorded = [(0, item, item["captured_at_epoch"], "R", f"new-{index}") for index, item in enumerate(track("R", {120: 100, 120.5: 100}))]
+            count[0] = 0
+            EventStore._scene_live_links(conn, scene.episode, recorded, known)
+            conn.set_progress_handler(None, 0)
+        steps[looks] = count[0]
+    assert steps[400] < steps[100] * 8
 
 
 def test_alerts_of_both_events_name_the_one_object(scene):
@@ -168,6 +263,10 @@ def test_alerts_of_both_events_name_the_one_object(scene):
 
 
 def links(*looks, movable=("L",)):
+    return judged(*looks, movable=movable)[0]
+
+
+def judged(*looks, movable=("L",)):
     return live_links([Look(object_id, payload["captured_at_epoch"], payload) for object_id, payload in looks], set(movable), _overlap)
 
 
@@ -192,6 +291,18 @@ def test_a_live_object_that_was_elsewhere_at_another_moment_is_not_the_recorded_
     assert links(*pair, ("L", look(3, 100)), ("R", look(3.02, 400, "r"))) == {}
     # Two recorded objects at two moments are not made one through it.
     assert links(*pair, ("L", look(3, 100)), ("S", look(3.02, 100, "s"))) == {}
+
+
+def test_what_was_judged_is_told_from_what_was_not():
+    # Seen elsewhere, or more than one fits: not the same one.
+    assert judged(("L", look(0, 100)), ("R", look(.02, 300, "r"))) == ({}, {("L", "R")})
+    both = ("R", look(.02, 100, "r")), ("S", look(.1, 115, "s"))
+    assert judged(("L", look(0, 100)), *both) == ({}, {("L", "R"), ("L", "S")})
+    assert judged(("L", look(0, 100)), both[0], ("S", look(.02, 300, "s"))) == ({"L": "R"}, {("L", "S")})
+    # A poor overlap, another moment, or a live picture that is not trusted say nothing.
+    assert judged(("L", look(0, 125)), both[0]) == ({}, set())
+    assert judged(("L", look(0, 100)), ("R", look(.26, 300, "r"))) == ({}, set())
+    assert judged(("L", look(0, 100, frame_geometry_trusted=False)), ("R", look(.02, 300, "r"))) == ({}, set())
 
 
 def test_label_overlap_and_picture_must_agree():
