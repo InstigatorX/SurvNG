@@ -84,7 +84,7 @@ def host(tmp_path, monkeypatch):
 
 def _argv(host, *extra):
     return ["--days", "all", "--config", str(host["config"]), "--database-dir", str(host["data"] / "database"),
-            "--recording-index", str(host["index"]), "--recordings-dir", str(host["data"]),
+            "--recording-index", str(host["index"]),
             "--out-dir", str(host["out"]), "--window", "12:00-12:01", "--calibration-day", DAY.isoformat(),
             "--socket", str(host["data"] / "missing.sock"), "--gate-camera", "gate", "--no-hw-decode", *extra]
 
@@ -103,11 +103,13 @@ def test_the_batch_calibrates_replays_every_variant_and_packs_one_tgz(host, caps
     out = host["out"]
     log = (out / "progress.log").read_text()
     assert "timing:" in log and "calibration:" in log and "live status not readable" in log
-    calibration = json.loads((out / "results" / "calibration.json").read_text())
+    (results,) = (out / "results").iterdir()  # one run, named by its key
+    calibration = json.loads((results / "calibration.json").read_text())
     assert calibration["live"]["parts"] >= 1
     assert calibration["stored_sweeps"]["matched_share"] == 1.0 and calibration["calibrated"] is True
+    assert calibration["stored_sweeps"]["replay_matched_share"] == 1.0
     assert "replayed_sweeps" in calibration and calibration["motion_flag_agreement"] is not None
-    day = out / "results" / DAY.isoformat()
+    day = results / DAY.isoformat()
     tables = json.loads((day / "tables.json").read_text())
     assert set(tables["variants"]) == {v.name for v in rd.VARIANTS}
     current = tables["variants"]["current"]
@@ -118,8 +120,9 @@ def test_the_batch_calibrates_replays_every_variant_and_packs_one_tgz(host, caps
             looks = [json.loads(line) for line in handle if '"look"' in line]
         assert looks and all("found_by" in d for r in looks for d in r["detections"])
     assert "triggers from shadow store" in tables["note"]
-    assert (out / "results" / "closeups.txt").is_file() and "close-ups done" in log
-    assert not (out / "results" / "pictures").exists()  # pictures stay out of the .tgz
+    assert (results / "closeups.txt").is_file() and "close-ups done" in log
+    assert not (results / "pictures").exists()  # pictures stay out of the .tgz
+    assert tables["run"] == results.name
     with tarfile.open(out / "replay-results.tgz") as archive:
         names = archive.getnames()
         assert "shadow-replays/tables.txt" in names and "shadow-replays/calibration.json" in names
@@ -157,6 +160,22 @@ def test_parts_are_matched_one_to_one_on_camera_and_time():
                 {"camera": "door", "opened_t": T0 + 20, "closed_t": T0 + 25}]
     result = rd.match_parts(live, replayed, T0 + 3600)
     assert (result["matched"], result["only_live"], result["only_replay"], result["matched_share"]) == (1, 1, 1, 0.5)
+    assert result["replay_matched_share"] == 0.5
+
+
+def test_calibration_counts_both_ways_and_each_day_takes_its_own_verdict():
+    live = [{"camera": "door", "opened_t": T0 + 100 * i, "closed_t": T0 + 100 * i + 20} for i in range(10)]
+    invented = [{"camera": "door", "opened_t": T0 + 100 * i + 50, "closed_t": T0 + 100 * i + 55} for i in range(10)]
+    result = rd.match_parts(live, live + invented, T0 + 3600)
+    assert result["matched_share"] == 1.0 and result["replay_matched_share"] == 0.5  # invented parts count against it
+    near = [{"camera": "door", "opened_t": T0 + 25, "closed_t": T0 + 30}]
+    slack = rd.match_parts(live[:1], near, T0 + 3600)
+    assert slack["matched_by_slack_only"] == 1 and slack["opened_difference_median_s"] == 25.0
+    calibration = {"stored_sweeps": {"calibrated": True, "why": ""},
+                   "replayed_sweeps": {"calibrated": False, "why": "80% of live parts matched"}}
+    assert rd.verdict(calibration, stored=True) == (True, "")
+    assert rd.verdict(calibration, stored=False) == (False, "replayed sweeps: 80% of live parts matched")
+    assert rd.verdict(None, stored=True)[0] is False
 
 
 # ------------------------------------------------------------------ close-ups (main stream versus zoom)
@@ -221,3 +240,59 @@ def test_the_close_up_groups_say_plainly_when_recordings_are_gone(tmp_path):
     parts = result["2_zoom_only_parts"]["parts"]
     assert len(parts) == 15 and not any(p["on_disk"] for p in parts)
     assert "not on disk" in render(result) and "live_extra_delay_s_estimated" in result["measurements"]
+
+
+def test_a_rule_change_is_a_new_run_that_redoes_the_day_and_reuses_the_detections(host):
+    assert rd.main(_argv(host, "--skip-closeups")) == 0
+    first = {p.name for p in (host["out"] / "results").iterdir()}
+    config = json.loads(host["config"].read_text())
+    config["shadow_run"]["thresholds"] = {"crop_backup_s": 0}
+    host["config"].write_text(json.dumps(config))
+    assert rd.main(_argv(host, "--skip-closeups")) == 0
+    runs = {p.name for p in (host["out"] / "results").iterdir()}
+    assert len(runs) == 2 and first < runs  # the old results are kept, the new run has its own
+    (new,) = runs - first
+    assert (host["out"] / "results" / new / DAY.isoformat() / "tables.json").is_file()
+    log = (host["out"] / "progress.log").read_text()
+    assert "detections reused" in log
+    assert list((host["out"] / "detections-cache").glob("*.jsonl.gz"))
+    # A shorter --window is a different run too.
+    assert rd.run_key("12:00-12:01", ShadowSettings(), AppConfig(), rd.VARIANTS) != \
+        rd.run_key("12:00-13:00", ShadowSettings(), AppConfig(), rd.VARIANTS)
+
+
+def test_the_recordings_volumes_come_from_the_media_storage_config(tmp_path):
+    logs = []
+    config = AppConfig.model_validate({"media_storage": {"locations": [
+        {"id": "media", "path": str(tmp_path), "roles": ["recordings", "snapshots"]},
+        {"id": "exports", "path": str(tmp_path / "missing"), "roles": ["exports"]}]}})
+    share = rd.recordings_free_share(config, None, logs.append)
+    assert share is not None and 0 < share <= 1 and str(tmp_path) in logs[-1]
+    gone = AppConfig.model_validate({"media_storage": {"locations": [
+        {"id": "media", "path": str(tmp_path / "missing"), "roles": ["recordings"]}]}})
+    logs.clear()
+    assert rd.recordings_free_share(gone, None, logs.append) is None
+    assert any("cannot be read" in line for line in logs) and "newest first" in logs[-1]
+
+
+def test_which_build_made_todays_incidents():
+    at = datetime(2026, 12, 22, 14, 5).timestamp()
+    v30 = [{"start": at, "end": at + 60}]
+    assert rd.today_build(date(2026, 12, 23), v30) == "v3.1"  # the owner switched before 23 Dec
+    assert rd.today_build(date(2026, 12, 21), v30).startswith("v3.0")
+    assert rd.today_build(date(2026, 12, 22), v30 + [{"start": at + 600, "end": at + 600}]) == \
+        "mixed (v3.1-style parts from 14:15:00, v3.0 before)"
+
+
+def test_waiting_for_live_work_has_an_overall_budget(monkeypatch):
+    now = [0.0]
+    logs = []
+    admission = rd.BriefAdmission(None, 15.0, logs.append, sleep=lambda s: now.__setitem__(0, now[0] + s),
+                                  budget_share=0.10, clock=lambda: now[0])
+    monkeypatch.setattr(admission, "_busy", lambda: True)  # a gate that is always busy
+    for _ in range(200):
+        admission()
+        now[0] += 1.0  # each look then takes a second
+    assert admission.waited_s <= 0.10 * now[0] + 0.5  # never more than about a tenth of the time
+    assert admission.day_waited_s == admission.waited_s
+    assert any("10% of the elapsed time" in line for line in logs)

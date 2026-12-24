@@ -561,3 +561,25 @@ def test_look_back_only_when_a_sweep_finds_something():
     sim.run(T0, T0 + 20)
     times = [round(r["t"] - T0, 2) for r in _looks(out)]
     assert times[:4] == [5, 13, 14, 14.5] and times[4] == 15  # nothing before the empty sweep at +5
+
+
+def test_change_driven_sweeps_are_checked_from_the_interval_on_a_continuous_camera():
+    # One quiet hour with a localized change analysed all the time: live sweeps every
+    # sweep_interval_s (about 360), not at the heartbeat (30), on a continuous camera.
+    from survng.app.shadow_run.motion_replay import MotionSample, MotionTrack
+
+    track = MotionTrack("door", True, [MotionSample(T0 - 10 + i * 0.5, "low_score", False, None, True)
+                                       for i in range(2 * 3700)])
+    out = []
+    sim = fr.CameraReplay("door", ShadowSettings(), fr.ReplaySettings(), [], fr.CameraFacts(continuous=True),
+                          Frames(), lambda image: [], lambda: True, out.append, sleep=lambda s: None,
+                          clock=lambda: 0.0, motion=track)
+    sim.run(T0, T0 + 3600)
+    assert 340 <= len(_sweeps(sim)) <= 361
+    # No change at all: the heartbeat only.
+    quiet = MotionTrack("door", True, [MotionSample(T0, "no_motion_blobs", False, None, False)])
+    sim = fr.CameraReplay("door", ShadowSettings(), fr.ReplaySettings(), [], fr.CameraFacts(continuous=True),
+                          Frames(), lambda image: [], lambda: True, out.append, sleep=lambda s: None,
+                          clock=lambda: 0.0, motion=quiet)
+    sim.run(T0, T0 + 3600)
+    assert len(_sweeps(sim)) == 30
