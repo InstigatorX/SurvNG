@@ -10,13 +10,14 @@ import json
 import sqlite3
 import threading
 from pathlib import Path
+from random import Random
 
 import pytest
 
 from survng.app.event_store import EventStore
 from survng.app.event_store.incident_priority import _supporting_subjects
 from survng.app.event_store.scene_acquisition import REFRESH_SAMPLE_OBSERVATION_SNAPSHOTS_SQL
-from survng.app.event_store.scenes import JOIN_SUBJECT_ALIASES_SQL, MERGE_INCIDENT_ALIASES_SQL
+from survng.app.event_store.scenes import JOIN_SUBJECT_ALIASES_SQL, MERGE_INCIDENT_ALIASES_SQL, OPEN_EPISODE_SQL
 from survng.app.main_database import MainDatabaseConnection
 
 
@@ -181,3 +182,45 @@ def test_settling_with_nothing_due_does_not_wait_for_the_event_writer(tmp_path: 
         settled = finished.wait(5)
     worker.join(5)
     assert settled
+
+
+def test_open_episode_lookup_matches_the_full_scan_without_reading_history(tmp_path: Path) -> None:
+    store = EventStore(tmp_path)
+    random = Random(7)
+    with store._connect() as conn:
+        for index in range(3000):
+            start = float(random.randrange(0, 400_000))
+            # Lengths straddle the 900-second bound of the long-episode index.
+            length = random.choice([0, 20, 899.5, 900, 900.5, 4000, 90_000 if index % 40 == 0 else 60])
+            state = random.choice(["active", "complete", "complete", "unconfirmed"])
+            conn.execute("insert into scene_incidents(id,start_epoch,end_epoch,state) values(?,?,?,?)",
+                         (f"i{index}", start, start + length, state))
+            conn.execute(
+                "insert into scene_episodes(id,incident_id,camera_id,start_epoch,end_epoch,last_activity_epoch,"
+                "coverage_json,boundary_locked) values(?,?,?,?,?,?,'{}',?)",
+                (f"e{index}", f"i{index}", random.choice(["gate", "yard"]), start, start + length, start + length,
+                 int(random.random() < .2)))
+
+    def lookup(conn, at):
+        return conn.execute(OPEN_EPISODE_SQL, {
+            "camera": "gate", "latest": at + 45, "active_after": at - 45, "earliest": at - 946}).fetchone()
+
+    with store._connect() as conn:
+        matched = 0
+        for _ in range(400):
+            at = float(random.randrange(0, 500_000))
+            expected = conn.execute(
+                "select p.* from scene_episodes p join scene_incidents i on i.id=p.incident_id "
+                "where i.state!='unconfirmed' and p.camera_id='gate' and p.boundary_locked=0 "
+                "and p.start_epoch<=? and p.last_activity_epoch>=? "
+                "order by p.start_epoch desc,p.end_epoch desc,p.rowid desc limit 1", (at + 45, at - 45)).fetchone()
+            found = lookup(conn, at)
+            assert (tuple(found) if found else None) == (tuple(expected) if expected else None)
+            matched += expected is not None
+        assert 0 < matched < 400
+
+        conn.execute("delete from scene_episodes where last_activity_epoch-start_epoch>900")
+        steps = [0]
+        conn.set_progress_handler(lambda: steps.__setitem__(0, steps[0] + 1) or 0, 100)
+        assert lookup(conn, 10_000_000.0) is None
+        assert steps[0] < 5
