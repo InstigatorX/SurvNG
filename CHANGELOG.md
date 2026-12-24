@@ -22,6 +22,12 @@
 - **Slow verification and cover work keeps its claim.** Work that ran longer
   than its 60-second claim was refused when it finished ("lease expired").
   Claims are now renewed while the work is active.
+- **Faces are found while the cameras are busy.** Incident detection goes before
+  the face search, and one frame turned away made the search drop the whole
+  event and start it over. With people in view for hours, hardly any event
+  finished, and events older than the look-back (24 hours by default) were
+  never searched. The search now waits a moment and offers the same frame
+  again. Incident detection still goes first.
 - **Docker images for v3.1.** `ghcr.io/instigatorx/survng:v3.1-intel` and
   `v3.1-model-installer` are published when the `v3.1` branch changes. The
   Docker guide installs them; `v3.0-` tags still follow the `v3.0` branch.

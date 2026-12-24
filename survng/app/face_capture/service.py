@@ -3,8 +3,9 @@
 Runs only while ``detector.face_capture_enabled`` is on. It picks recent
 recorded person events that have not been captured (newest first), waits until
 their recordings have settled, and runs the two-pass capture with the isolated
-inference workers at enrichment priority, so incident inference sheds it. A
-failed event is retried a few times, then left. Faces of events that retention
+inference workers at enrichment priority, so incident inference goes first: a
+frame it turns away is offered again until there is room. A failed event is
+retried a few times, then left. Faces of events that retention
 has removed are forgotten periodically.
 """
 from __future__ import annotations
@@ -41,6 +42,13 @@ COVER_TOLERANCE_SECONDS = 0.25
 
 IDLE_SECONDS = 30.0
 BETWEEN_EVENTS_SECONDS = 1.0
+# Incident inference turns a frame away whenever it is running or waiting,
+# which passes in a moment. The frame is offered again this often; an event
+# needs a hundred or so frames, so starting it over instead never finished one
+# while the cameras were busy. A frame refused for the limit sets the event
+# aside, so it does not hold a decoder through a long stretch of incident work.
+REFUSED_FRAME_RETRY_SECONDS = 0.1
+REFUSED_FRAME_LIMIT_SECONDS = 60.0
 # Recordings of the event window are finalised and indexed by then.
 SETTLE_SECONDS = 90.0
 # A recording segment is indexed only once it closes: the event window (up to
@@ -541,11 +549,11 @@ class FaceCaptureService:
                     plan_offsets=plan,
                     main_frames=main_stream_source(window_rows, epoch, ffmpeg, ffprobe, hardware),
                     sub_frames=sub_stream_source(window_rows, epoch, ffmpeg),
-                    find_faces=lambda crop: inference.capture_faces(crop, embed=False),
+                    find_faces=lambda crop: self._when_admitted(lambda: inference.capture_faces(crop, embed=False)),
                     main_size=main_size,
                     stored_people=stored,
-                    detect_people=lambda frame: _people(inference, config, frame),
-                    capture_faces=lambda crop: inference.capture_faces(crop),
+                    detect_people=lambda frame: self._when_admitted(lambda: _people(inference, config, frame)),
+                    capture_faces=lambda crop: self._when_admitted(lambda: inference.capture_faces(crop)),
                     settings=settings,
                     cancelled=self._stop.is_set,
                     covered=covered,
@@ -553,7 +561,7 @@ class FaceCaptureService:
         except CaptureCancelled:
             return None
         except (EvidenceWorkPreempted, InferenceShed):
-            # Incident work came first: retried soon, never counted.
+            # Incident work kept coming first: retried soon, never counted.
             if not self._stop.is_set():
                 self._defer(event_id, counted=False)
             return None
@@ -594,6 +602,26 @@ class FaceCaptureService:
             # Even with no faces: a recapture can take names away.
             self._hand_off([event_id])
         return kept
+
+    def _when_admitted(self, infer: Callable[[], list[Any]]) -> list[Any]:
+        """``infer()``, offered again while incident inference turns it away.
+
+        Only a refusal is offered again; any other failure is the caller's.
+        """
+        from ..inference_runtime.types import InferenceShed
+
+        give_up: float | None = None
+        while True:
+            try:
+                return infer()
+            except InferenceShed:
+                now = time.monotonic()
+                if give_up is None:
+                    give_up = now + REFUSED_FRAME_LIMIT_SECONDS
+                elif now >= give_up:
+                    raise
+            if self._stop.wait(REFUSED_FRAME_RETRY_SECONDS):
+                raise CaptureCancelled()
 
     def _fail(self, event_id: int, camera_id: str, epoch: float, error: str) -> int:
         self._hold(event_id, 0, FAILURE_RETRY_SECONDS)
