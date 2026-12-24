@@ -140,6 +140,20 @@ def inputs_from_shadow(path: Path, start: float, end: float, cameras: Iterable[s
     return {camera: sorted(items) for camera, items in out.items()}
 
 
+def sweeps_from_shadow(path: Path, start: float, end: float, cameras: Iterable[str]) -> dict[str, list[float]]:
+    """When the live shadow run swept each camera (its store's sweep windows), read-only."""
+    wanted = set(cameras)
+    out: dict[str, list[float]] = {camera: [] for camera in wanted}
+    if not path.is_file():
+        return out
+    with closing(_ro(path)) as conn:
+        for row in conn.execute("select camera, t from shadow_windows where outcome='sweep' and t >= ? and t < ? "
+                                "order by t", (start, end)):
+            if row["camera"] in wanted:
+                out[row["camera"]].append(float(row["t"]))
+    return out
+
+
 def inputs_from_events(path: Path, start: float, end: float, cameras: Iterable[str]) -> dict[str, list[Input]]:
     """Today's stored motion decisions and motion events as triggers (within 1 s of another: one)."""
     wanted = set(cameras)
@@ -381,6 +395,10 @@ class RecordingFrames:
 
 
 # ------------------------------------------------------------- simulation
+# How late a live sweep time may still be run by the replay (its step is 0.25 s).
+SWEEP_TIME_TOLERANCE_S = 1.0
+
+
 @dataclass
 class CameraFacts:
     policy: dict[str, Any] | None = None
@@ -399,7 +417,7 @@ class CameraReplay:
                  facts: CameraFacts, frames: Callable[[str, float], tuple[float, np.ndarray] | None],
                  detect: Callable[[np.ndarray], list[dict[str, Any]]], admission: Callable[[], bool],
                  emit: Callable[[dict[str, Any]], None], *, sleep: Callable[[float], None] = time.sleep,
-                 clock: Callable[[], float] = time.monotonic) -> None:
+                 clock: Callable[[], float] = time.monotonic, sweep_times: list[float] | None = None) -> None:
         self.camera = camera
         self.settings = settings
         self.replay = replay
@@ -419,10 +437,22 @@ class CameraReplay:
         self.looks = 0
         self.paused_s = 0.0
         self.now = 0.0  # the simulated time (the order records were produced in)
+        # With sweep_times, sweeps happen exactly when the live run swept
+        # (from its store) instead of by the replay's own sweep rule.
+        self.sweep_times = sorted(sweep_times) if sweep_times is not None else None
+        self.sweep_index = 0
 
     # The live sweep rule, with the change signal replaced by facts.continuous.
     def _sweep_due(self, now: float) -> bool:
         s = self.settings
+        if self.sweep_times is not None:
+            # A live sweep time passed while this replay was busy watching is
+            # dropped, not run late.
+            due = False
+            while self.sweep_index < len(self.sweep_times) and self.sweep_times[self.sweep_index] <= now:
+                due = self.sweep_times[self.sweep_index] > now - SWEEP_TIME_TOLERANCE_S
+                self.sweep_index += 1
+            return due
         if not s.sweep_enabled or self.last_sweep is None:
             return s.sweep_enabled
         since = now - self.last_sweep
@@ -470,13 +500,17 @@ class CameraReplay:
         record["type"] = "look"
         self.emit(record)
         self.engine.look(look)
-        if plan.reason == "sweep":
-            self.engine.record_sweep(self.camera, look.t)
+        if plan.reason in ("sweep", "sweep_followup"):
+            if plan.reason == "sweep":
+                self.engine.record_sweep(self.camera, look.t)
             if look.status == LOOK_OK and self.engine.stretch_open(self.camera) is None \
                     and not self.engine.window_active(self.camera):
                 s = self.settings
                 if any(s.kind_of(d.label) and d.reporting and d.confidence >= s.floor_confidence for d in look.detections):
+                    # As live: a kind at or above the floor starts a look window.
                     self._trigger(look.t, "sweep", ring=False)
+                elif plan.reason == "sweep":
+                    self.planner.on_empty_sweep(self.camera, look.t)
 
     def run(self, start: float, end: float) -> None:
         camera = self.camera
@@ -497,6 +531,7 @@ class CameraReplay:
             busy = stretch is not None or self.engine.window_active(camera)
             if not busy and not self.queued and not self.planner.has_pending(camera) and self._sweep_due(now):
                 self.last_sweep = now
+                self.queued.extend(self.planner.sweep_lookback(camera, now))  # earlier frames first
                 self.queued.append(PlannedLook(now, now, camera, LIVE, "sweep"))
             due = self.planner.due(camera, now, stretch_opened_t=stretch.opened_t if stretch else None, cpu=False)
             if due:
@@ -517,7 +552,10 @@ class CameraReplay:
                 upcoming = [end]
                 if index < len(self.inputs):
                     upcoming.append(self.inputs[index].t)
-                if self.settings.sweep_enabled and self.last_sweep is not None:
+                if self.sweep_times is not None:
+                    if self.sweep_index < len(self.sweep_times):
+                        upcoming.append(self.sweep_times[self.sweep_index])
+                elif self.settings.sweep_enabled and self.last_sweep is not None:
                     upcoming.append(self.last_sweep + (self.settings.sweep_heartbeat_s if self.facts.continuous
                                                        else self.settings.sweep_interval_s))
                 now = max(now + self.replay.step_s, min(upcoming))
@@ -597,7 +635,8 @@ def _done(part: Path) -> bool:
 def run_day(cameras: list[str], inputs: dict[str, list[Input]], facts: dict[str, CameraFacts], start: float,
             end: float, settings: ShadowSettings, replay: ReplaySettings, frames, detect, admission, out: Path,
             *, resume: bool = False, sleep=time.sleep, clock=time.monotonic, log=print,
-            ends: dict[str, float] | None = None) -> dict[str, Any]:
+            ends: dict[str, float] | None = None,
+            sweep_times: dict[str, list[float]] | None = None) -> dict[str, Any]:
     """Every camera's day into ``out`` (via per-camera part files, so a stop loses no finished camera)."""
     parts_dir = out.with_name(out.name + ".parts")
     parts_dir.mkdir(parents=True, exist_ok=True)
@@ -614,7 +653,8 @@ def run_day(cameras: list[str], inputs: dict[str, list[Input]], facts: dict[str,
                 h.write(f"{holder[0].now:.3f}\t" + json.dumps(record, separators=(",", ":")) + "\n")
 
             sim = CameraReplay(camera, settings, replay, inputs.get(camera, []), facts[camera], frames, detect,
-                               admission, emit, sleep=sleep, clock=clock)
+                               admission, emit, sleep=sleep, clock=clock,
+                               sweep_times=None if sweep_times is None else sweep_times.get(camera, []))
             holder.append(sim)
             sim.run(start, (ends or {}).get(camera, end))
             handle.write(f"{end:.3f}\t" + json.dumps({"type": DONE, "camera": camera, "looks": sim.looks},
@@ -665,6 +705,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", type=Path, help="the JSONL to write (replay.py reads it)")
     parser.add_argument("--dry-run", action="store_true", help="print the planned looks and estimated time; decode nothing")
     parser.add_argument("--resume", action="store_true", help="keep cameras an earlier stopped run finished")
+    parser.add_argument("--sweeps-from-store", action="store_true",
+                        help="sweep exactly when the live shadow run swept (its store), not by the sweep rule")
     parser.add_argument("--continuous", default="", help="cameras with continuous analysis (heartbeat sweeps only)")
     parser.add_argument("--not-continuous", default="", help="cameras without it (sweep every sweep_interval_s)")
     parser.add_argument("--set", action="append", default=[], metavar="NAME=VALUE", help="a shadow run threshold")
@@ -731,7 +773,9 @@ def main(argv: list[str] | None = None) -> int:
     args.out.parent.mkdir(parents=True, exist_ok=True)
     try:
         result = run_day(cameras, inputs, facts, start, end, settings, replay, frames.frame_at, detect, admission,
-                         args.out, resume=args.resume, ends=ends)
+                         args.out, resume=args.resume, ends=ends,
+                         sweep_times=sweeps_from_shadow(shadow_path, start, end, cameras) if args.sweeps_from_store
+                         else None)
     except ReplayPaused as stopped:
         print(f"stopped: {stopped}; finished cameras are kept, run again with --resume", file=sys.stderr)
         return 3

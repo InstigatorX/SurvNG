@@ -313,3 +313,140 @@ def test_today_on_a_camera_without_fragmented_recording_stops_at_the_last_closed
                     "--day", today, "--dry-run"]) == 0
     plan = json.loads(capsys.readouterr().out)
     assert "stops at the last closed segment" in plan["cameras"]["door"]["recording"]
+
+
+# ------------------------------------------- live sweep times and follow-up looks
+class StampedFrames:
+    """A frame per time whose first pixel says when it was taken (quarter seconds after T0)."""
+
+    def __call__(self, camera, t):
+        image = BLANK.copy()
+        image[0, 0, 0] = int(round((t - T0) * 4)) % 256
+        return t, image
+
+
+def _visit_at(first, last):
+    """A detector that sees a person walking across only on frames taken from ``first`` to ``last`` s after T0."""
+    def detect(image):
+        quarter = int(image[0, 0, 0])
+        if not first * 4 <= quarter <= last * 4:
+            return []
+        x = 40 * (quarter - first * 4)  # more than a quarter of its height per second
+        return [{"label": "person", "confidence": 0.9, "box": {"x1": 100 + x, "y1": 60, "x2": 160 + x, "y2": 300}}]
+    return detect
+
+
+def _sweeps(sim):
+    return [r["t"] for r in sim.engine.records if r["type"] == "window" and r.get("outcome") == "sweep"]
+
+
+def _looks(out):
+    return [r for r in out if r["type"] == "look"]
+
+
+def test_the_follow_up_setting_empty_changes_nothing_in_the_shared_planner():
+    planner = LookPlanner(ShadowSettings())
+    assert ShadowSettings().sweep_followups_s == ()
+    assert planner.sweep_lookback("door", T0) == []
+    assert planner.on_empty_sweep("door", T0) == 0
+    assert planner.pending == {}
+    # And a whole replayed day sweeps exactly as before (no extra looks anywhere).
+    _sim, before = _run([], ShadowSettings(), start=T0, end=T0 + 600)
+    _sim, explicit = _run([], ShadowSettings(sweep_followups_s=()), start=T0, end=T0 + 600)
+    assert [r["t"] for r in _looks(before)] == [r["t"] for r in _looks(explicit)]
+
+
+def test_the_replay_sweeps_exactly_when_the_live_run_swept():
+    times = [T0 + 3, T0 + 17.5, T0 + 40]
+    out = []
+    sim = fr.CameraReplay("door", ShadowSettings(), fr.ReplaySettings(), [], fr.CameraFacts(), Frames(),
+                          lambda image: [], lambda: True, out.append, sleep=lambda s: None, clock=lambda: 0.0,
+                          sweep_times=times)
+    sim.run(T0, T0 + 60)
+    assert _sweeps(sim) == pytest.approx(times, abs=0.25)
+
+
+def test_a_live_sweep_time_passed_while_busy_is_dropped_not_run_late():
+    out = []
+    sim = fr.CameraReplay("door", ShadowSettings(), fr.ReplaySettings(), [fr.Input(T0, "trigger", "onvif:motion")],
+                          fr.CameraFacts(), Frames(), lambda image: [], lambda: True, out.append,
+                          sleep=lambda s: None, clock=lambda: 0.0, sweep_times=[T0 + 2, T0 + 50])
+    sim.run(T0 - 1, T0 + 60)
+    assert _sweeps(sim) == pytest.approx([T0 + 50], abs=0.25)  # T0 + 2 fell inside the trigger's look window
+
+
+def test_follow_ups_look_after_an_empty_sweep_and_earlier_frames_first():
+    settings = ShadowSettings(sweep_followups_s=(-2.0, -1.0, 1.0, 2.0, 4.0))
+    out = []
+    sim = fr.CameraReplay("door", settings, fr.ReplaySettings(), [], fr.CameraFacts(), StampedFrames(),
+                          lambda image: [], lambda: True, out.append, sleep=lambda s: None, clock=lambda: 0.0,
+                          sweep_times=[T0 + 10])
+    sim.run(T0, T0 + 30)
+    # The two earlier frames (sweep time -2 and -1 s) take a replay step each,
+    # so the sweep's own frame is at +10.5; follow-ups count from it.
+    assert [round(r["t"] - T0, 2) for r in _looks(out)] == [8, 9, 10.5, 11.5, 12.5, 14.5]
+    assert [r["source"] for r in _looks(out)] == ["ring", "ring", "live", "live", "live", "live"]
+
+
+def test_a_brief_visit_between_sweeps_is_caught_only_with_follow_ups():
+    def run(followups):
+        out = []
+        sim = fr.CameraReplay("door", ShadowSettings(sweep_followups_s=followups), fr.ReplaySettings(), [],
+                              fr.CameraFacts(), StampedFrames(), _visit_at(11, 13), lambda: True, out.append,
+                              sleep=lambda s: None, clock=lambda: 0.0, sweep_times=[T0 + 10, T0 + 20])
+        sim.run(T0, T0 + 90)
+        return out, sim.engine.records
+
+    _out, without = run(())
+    assert not [r for r in without if r["type"] in ("stretch", "incident")]
+    out, caught = run((1.0, 2.0, 4.0))
+    assert [r["t"] for r in out if r["type"] == "trigger" and r["source"] == "sweep"] == pytest.approx([T0 + 11])
+    assert [r for r in caught if r["type"] == "incident"] and [r for r in caught if r["type"] == "sound"]
+
+
+def test_sweep_times_are_read_from_the_shadow_store(tmp_path):
+    path = tmp_path / "shadow-run.sqlite3"
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute("create table shadow_windows (camera text, t real, outcome text)")
+        conn.executemany("insert into shadow_windows values (?,?,?)",
+                         [("door", T0 + 5, "sweep"), ("door", T0 + 6, "nothing"), ("gate", T0 + 7, "sweep"),
+                          ("door", T0 + 99, "sweep")])
+        conn.commit()
+    assert fr.sweeps_from_shadow(path, T0, T0 + 60, ["door", "gate", "yard"]) == {
+        "door": [T0 + 5], "gate": [T0 + 7], "yard": []}
+
+
+def test_the_case_runner_finds_the_brief_visit_only_with_follow_ups_and_prints_one_table(tmp_path):
+    from survng.app.shadow_run import sweep_cases as sc
+
+    case = sc.Case("door", T0 + 11, "Door brief visit")
+    result = sc.run_case(case, ShadowSettings(), fr.ReplaySettings(looks_per_minute=100000), fr.CameraFacts(), [],
+                         [T0 + 10, T0 + 20], StampedFrames(), _visit_at(11, 13), lambda: True)
+    assert [result[label]["opens"] for label, _ in sc.VARIANTS] == [False, True, True]
+    assert result["none"]["seen"] == "nothing" and result["+1,+2,+4 s"]["seen"].startswith("person 0.90")
+    # The cost, from a day's live sweeps: one empty and one busy sweep on the door.
+    path = tmp_path / "shadow-run.sqlite3"
+    day = datetime.fromtimestamp(T0).date()
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute("create table shadow_windows (camera text, t real, outcome text)")
+        conn.execute("create table shadow_looks (camera text, t real, detections_json text)")
+        conn.executemany("insert into shadow_windows values (?,?,?)", [("door", T0 + 1, "sweep"), ("door", T0 + 2, "sweep")])
+        conn.executemany("insert into shadow_looks values (?,?,?)", [
+            ("door", T0 + 1, "[]"),
+            ("door", T0 + 2, json.dumps([{"label": "person", "confidence": 0.8, "reporting": True}]))])
+        conn.commit()
+    cost = sc.sweep_cost(path, day, ["door", "gate"], ShadowSettings())
+    assert cost["door"]["sweeps"] == 2 and cost["door"]["empty_sweeps"] == 1
+    assert cost["door"]["busiest_hour_extra_after"] == 3 and cost["gate"]["sweeps"] == 0
+    table = sc.render([case], [result], cost, day)
+    assert "Door brief visit" in table and "opens (person 0.90)" in table and "no (nothing)" in table
+
+
+def test_the_default_cases_are_the_owners_five():
+    from survng.app.shadow_run import sweep_cases as sc
+
+    cases = sc.parse_cases([])
+    assert [(c.camera, datetime.fromtimestamp(c.at).strftime("%d %H:%M:%S")) for c in cases] == [
+        ("new-camera", "21 09:51:29"), ("gate", "21 11:32:16"), ("new-camera", "22 10:21:50"),
+        ("new-camera", "22 10:25:22"), ("new-camera", "22 10:27:04")]
+    assert sc.parse_cases(["gate@2026-12-23 15:28:22"])[0].camera == "gate"
