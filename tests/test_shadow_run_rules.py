@@ -1427,3 +1427,53 @@ def test_an_old_stored_look_without_the_pass_replays_as_crop_pass():
     assert [d.found_by for d in Look.from_record(new).detections] == ["full", "crop"]
     engine = replay([{**old, "seq": i + 1, "t": T0 + i} for i in range(6)])
     assert engine.counters["crop_unbacked"] == 12 and not [r for r in engine.records if r["type"] == "stretch"]
+
+
+# ------------------------------------------------ a looser size limit for opening
+# Gate, 23 Dec 15:28: a car leaving through the gate, seen twice on the normal
+# pass. Its box shrank from 0.19 to 0.09 high as it went, more than 2x, so the
+# strict size limit took the two boxes for different subjects and nothing moved.
+GATE_CAR = [(T0 + 1, 0.98, (0.50, 0.51, 0.74, 0.70)), (T0 + 3, 0.96, (0.78, 0.56, 0.89, 0.65))]
+
+
+def _gate_car(feed, start=T0, quiet_until=None):
+    feed.engine.trigger("gate", start)
+    t = start + 1
+    for at, conf, box in GATE_CAR:
+        while t < at:
+            feed.look("gate", t)
+            t += 1
+        feed.look("gate", at - T0 + start, ("car", conf, box, "Drive"))
+        t = at - T0 + start + 1
+    while t < (quiet_until or start + 60):
+        feed.look("gate", t)
+        t += 1
+
+
+def test_a_car_shrinking_as_it_leaves_opens_one_vehicle_stretch():
+    feed = Feed()
+    _gate_car(feed)
+    stretches = feed.stretches()
+    assert len(stretches) == 1 and set(stretches[0]["kinds"]) == {"vehicle"}
+    assert len(feed.sounds()) == 1
+
+
+def test_the_opening_size_limit_at_the_strict_value_restores_todays_behaviour():
+    feed = Feed(ShadowEngine(ShadowSettings(movement_open_size_ratio_max=2.0)))
+    _gate_car(feed)
+    assert feed.stretches() == [] and feed.sounds() == []
+
+
+def test_the_looser_limit_does_not_extend_an_open_stretch():
+    # An already open vehicle stretch, then the same two size-jumping boxes:
+    # joining and extending keep the strict limit, so the part ends exactly
+    # as it does today.
+    def run(ratio):
+        feed = Feed(ShadowEngine(ShadowSettings(movement_open_size_ratio_max=ratio)))
+        feed.engine.trigger("gate", T0 - 10)
+        for i in range(4):  # a car driving in, opening the part
+            feed.look("gate", T0 - 9 + i, ("car", 0.95, shifted(CAR, STEP * i), "Drive"))
+        _gate_car(feed, start=T0, quiet_until=T0 + 90)
+        return [(r["opened_t"], r["closed_t"], r["end_reason"]) for r in feed.stretches(closed=True)]
+
+    assert run(3.0) == run(2.0) and run(3.0)
