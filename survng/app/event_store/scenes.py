@@ -980,7 +980,7 @@ class EventStoreSceneMixin:
                           for o in known.simultaneous(captured))
                 first = next((other for other in (*stored, *batch) if same_live_look(look, other, _overlap)), None)
                 if first:
-                    look = first
+                    look = Look(first.object_id, captured, item)
                 else:
                     movable.add(subject)
             batch.append(look)

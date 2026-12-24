@@ -228,6 +228,13 @@ def test_two_people_who_overlap_and_were_checked_twice_stay_two(scene, order):
     assert sorted(sorted(seen) for seen in scene.objects()) == [["R"] * 3 + ["live"] * 2, ["S"] * 3 + ["live"] * 2]
 
 
+@pytest.mark.parametrize("order", [["LMR"], ["MLR"], ["R", "LM"], ["L", "MR"], ["M", "LR"]], ids="-".join)
+def test_one_check_that_trusts_the_live_picture_is_enough(scene, order):
+    parts = {"L": [look(0, 100, frame_geometry_trusted=False)], "M": [again(look(0, 100))], "R": track("R", PASSING)}
+    scene.add(*(sum((parts[name] for name in batch), []) for batch in order))
+    assert [sorted(seen) for seen in scene.objects()] == [["R"] * 5 + ["live"] * 2]
+
+
 @pytest.mark.parametrize("together", [True, False])
 def test_a_live_frame_that_was_checked_twice_shows_each_thing_once(scene, together):
     first = [look(0, 100), look(0, 105)]  # 90 % overlap: not the same box
@@ -406,6 +413,7 @@ def test_two_checks_of_one_live_frame_are_told_by_time_label_and_place():
 
     live = look(0, 100)
     assert same(live, again(live)) and same(again(live), live)
+    assert same(live, again(look(0, 101)))  # 98 % overlap
     assert not same(live, again(look(.002, 100)))
     assert not same(live, again(live, label="truck"))
     assert not same(live, again(look(0, 103)))  # 94 % overlap
