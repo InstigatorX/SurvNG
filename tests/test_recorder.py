@@ -22,6 +22,13 @@ from survng.app.recorder import AudioStreamInfo, Recorder
 
 
 class RecorderTest(unittest.TestCase):
+    def setUp(self) -> None:
+        # Asking FFmpeg for its muxers would go through the fake launchers
+        # below. test_packet_report.py covers recorders that use the report.
+        reports = patch("survng.app.recording_process.recorder.packet_reports_supported", return_value=False)
+        reports.start()
+        self.addCleanup(reports.stop)
+
     def test_cleanup_replay_rechecks_identities_and_allows_independent_ingest(self) -> None:
         script = Path(__file__).resolve().parents[1] / "scripts/replay-recording-cleanup.py"
         result = runpy.run_path(str(script))["replay"](latency_ms=0)

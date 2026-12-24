@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Recordings start at the right time.** A new recording was named after the
+  moment FFmpeg opened its first file, which is 1 to 5 seconds after the video
+  arrived. The recorder worked that off at 50 ms a minute, so times were wrong
+  for up to an hour and a half after every restart. FFmpeg now reports when the
+  first packets arrived, and the first file is named after those.
 - **Saving an event no longer stops to tidy the main database file.** About
   every 1,000 logged pages, one commit copied the write-ahead log back into
   the database file while every other writer waited. A background thread now

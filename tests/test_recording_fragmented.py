@@ -61,6 +61,7 @@ def test_the_recorder_command_carries_the_layout_per_camera(tmp_path):
         process.wait.return_value = 0
     with (
         patch("survng.app.recording_process.recorder.subprocess.Popen", side_effect=processes) as popen,
+        patch("survng.app.recording_process.recorder.packet_reports_supported", return_value=False),
         patch.object(recorder, "_audio_output_args", return_value=[]),
         patch.object(recorder, "_owned_ffmpeg_recorders", return_value={}),
         patch.object(recorder, "_kill_pid"),
@@ -383,9 +384,13 @@ def test_recorder_recognizes_its_own_generation_template_only(tmp_path):
         f"102 ffmpeg -f segment {camera}/.survng-other/%09d.mp4\n"
         f"103 ffmpeg -f segment {camera}/{template} extra\n"
         f"104 ffmpeg -f segment {camera.parent}/live/{template}\n"
+        f"105 ffmpeg -f segment {camera}/{template} {' '.join(Recorder._report_args(23))}\n"
+        f"108 ffmpeg -f segment {camera}/{template} {' '.join(Recorder._report_args(23, 24))}\n"
+        f"106 ffmpeg -f segment {camera}/{template} {' '.join(Recorder._report_args(23))} extra\n"
+        f"107 ffmpeg -f segment {camera}/{template} -f null pipe:23\n"
     )
     with patch("subprocess.check_output", return_value=ps):
-        assert recorder._owned_ffmpeg_recorders({("gate", "main")}) == {("gate", "main"): [101]}
+        assert recorder._owned_ffmpeg_recorders({("gate", "main")}) == {("gate", "main"): [101, 105, 108]}
 
 
 def test_startup_recovers_a_disabled_stream_on_the_previous_disk_only_after_verification(tmp_path):

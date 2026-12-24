@@ -21,9 +21,13 @@ from datetime import datetime
 from itertools import islice
 from pathlib import Path
 
+from ..packet_report import PacketReport
+
 LOGGER = logging.getLogger("survng.app.recorder")
 STAGE = r"\.survng-[0-9a-f]{32}"
 OUTPUT = "%09d.mp4"
+# The packet report ends after 12 s. Its later packets still improve the start.
+START_REFINE_SECONDS = 60.0
 
 
 # Keep the original v1 anchor readable in the first 128 bytes. Sparse
@@ -98,7 +102,12 @@ class SegmentPublisher:
         self.checkpoint = directory / "tail-queued"
         self.last_closed: tuple[int, float, float, float] | None = None
         self.clock = SegmentClock()
+        # Monotonic time at which the stream's own clock read zero.
         self.started: float | None = None
+        # When each packet arrived.
+        self.report: PacketReport | None = None
+        self.report_zero: float | None = None
+        self.first_seen: tuple[float, float] | None = None
         self.adjustments: deque[tuple[int, float]] = deque(maxlen=66)
         self.last_offset: float | None = None
         self.calibrated = -1
@@ -125,7 +134,7 @@ class SegmentPublisher:
                     raise ValueError("unknown recorder lease")
                 anchor = contents[len(self.header):].strip()
                 self.anchor = float(anchor) if anchor else None
-                # One record at most per cut. Only the last 64 published
+                # One record per cut, two for cut one. Only the last 64 published
                 # names can be pending. A partial write preceded any link.
                 size = max(0, os.fstat(self.fd).st_size - 128)
                 end = size - size % _ADJUSTMENT.size
@@ -134,7 +143,7 @@ class SegmentPublisher:
                 if len(data) != end - begin:
                     raise OSError("incomplete recording clock")
                 for seq, shift in _ADJUSTMENT.iter_unpack(data):
-                    if not math.isfinite(shift) or (self.adjustments and seq <= self.adjustments[-1][0]):
+                    if not math.isfinite(shift) or (self.adjustments and seq < self.adjustments[-1][0]):
                         raise ValueError("invalid recording clock")
                     self.adjustments.append((seq, shift))
         except BaseException:
@@ -424,6 +433,13 @@ class SegmentPublisher:
             return
         if self.sequence == self.calibrated:
             return  # a retry after link must derive exactly the same name
+        if self.report is not None and self.report_zero is not None and offset < START_REFINE_SECONDS:
+            # Cut zero was named after one second of packets, up to 80 ms late.
+            # The few seconds since then nearly always hold an earlier one.
+            zero = self.report.zero()
+            if zero is not None and zero < self.report_zero:
+                self.clock.shift -= self.report_zero - zero
+                self.report_zero = zero
         shift = self.clock.observe(offset, time.monotonic() - self.started)
         if shift == (self.adjustments[-1][1] if self.adjustments else 0.0):
             self.calibrated = self.sequence
@@ -508,7 +524,36 @@ class SegmentPublisher:
                 if self.recovering and name == f"{self.sequence - 2:09d}.mp4".encode():
                     self.last_offset = float(end)
 
-    def publish(self) -> None:
+    def _first_start(self, info: os.stat_result, final: bool) -> tuple[float, float] | None:
+        """Epoch of the stream's zero, and the first file's start after it.
+
+        FFmpeg examines the stream for seconds before it opens the first file,
+        so that moment is late by a different amount after every start. The
+        packet report shows when the video really arrived. ``None`` while that
+        is still settling. Without a report the file's appearance has to do.
+        """
+        if self.recovering:
+            # A crash before the anchor was written. The recorder and a remote
+            # filesystem may have different clocks, so stay with file times.
+            # The lease was last written just before the recorder started; the
+            # file itself may have been growing for a whole segment since.
+            return min(info.st_mtime, os.fstat(self.fd).st_mtime), 0.0
+        if self.first_seen is None:
+            self.first_seen = time.monotonic(), time.time()
+        seen, seen_epoch = self.first_seen
+        if self.report is not None:
+            start = self.report.recording_start(seen=seen, final=final)
+            if start is None:
+                return None
+            if start:
+                self.started, origin = start
+                self.report_zero = self.started
+                return self.started + time.time() - time.monotonic(), origin
+            LOGGER.warning("No packet times for a new recording; its start is approximate")
+        self.started = seen
+        return seen_epoch, 0.0
+
+    def publish(self, *, final: bool = False) -> None:
         while True:
             staged = self.directory / f"{self.sequence:09d}.mp4"
             try:
@@ -518,17 +563,26 @@ class SegmentPublisher:
             if not stat.S_ISREG(info.st_mode) or not os.path.samestat(os.fstat(self.fd), self.owner.lstat()):
                 raise OSError("recording staging identity changed")
             if self.anchor is None:
-                # Capture the first file's observed open time once. Later
-                # clock changes and disk stalls cannot reset this timeline.
-                # The recorder and a remote filesystem may have different
-                # clocks. Only use mtime after an unobserved startup crash.
-                anchor = info.st_mtime if self.recovering else time.time()
-                if not self.recovering:
-                    self.started = time.monotonic()
+                # Settle the first file's start once. Later clock changes and
+                # disk stalls cannot reset this timeline.
+                start = self._first_start(info, final)
+                if start is None:
+                    return
+                anchor, origin = start
+                # Only cut zero is named after its first packet: its name is
+                # also the origin for seeking inside it. One write, so that a
+                # crash leaves either all of this or no start at all.
+                adjustments = ((0, origin), (1, 0.0)) if origin >= 0.001 else ()
                 data = str(anchor).encode().ljust(128 - len(self.header))
-                if os.pwrite(self.fd, data, len(self.header)) != len(data):
-                    raise OSError("incomplete recording anchor")
-                os.fsync(self.fd)
+                data += b"".join(_ADJUSTMENT.pack(*adjustment) for adjustment in adjustments)
+                try:
+                    if os.pwrite(self.fd, data, len(self.header)) != len(data):
+                        raise OSError("incomplete recording anchor")
+                    os.fsync(self.fd)
+                except OSError:
+                    os.ftruncate(self.fd, len(self.header))
+                    raise
+                self.adjustments.extend(adjustments)
                 self.anchor = anchor
             cursor = self.cursor
             offset = self._read_offset()
@@ -579,7 +633,7 @@ class SegmentPublisher:
             while True:
                 exited = process.poll() is not None
                 try:
-                    self.publish()
+                    self.publish(final=exited)
                     if exited:
                         if not self._checkpoint_and_cleanup(queue):
                             defer()
@@ -609,7 +663,7 @@ class SegmentPublisher:
                         defer()
                         LOGGER.error("Recorder still running at publisher shutdown")
                         return
-                    self.publish()
+                    self.publish(final=True)
                     if not self._checkpoint_and_cleanup(queue):
                         defer()
                     return
