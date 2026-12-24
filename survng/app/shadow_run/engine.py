@@ -826,7 +826,11 @@ class ShadowEngine:
             self._emit("stretch", **stretch.to_record())
 
     def _moved_among(self, looks: list[LookSummary], kind: str) -> bool:
-        """Did this kind's boxes move at least movement_min_heights across these looks?"""
+        """Did this kind's boxes move at least movement_min_heights across these looks?
+
+        Opening rules only: boxes up to movement_open_size_ratio_max apart in
+        height may be one subject (the running anchors keep the stricter limit).
+        """
         s = self.settings
         anchors: list[list] = []
         moved = False
@@ -835,7 +839,7 @@ class ShadowEngine:
             if kl is None:
                 continue
             moved = track_anchors(anchors, kl.boxes, look.t, min_heights=s.movement_min_heights,
-                                  forget_s=s.movement_recent_s, size_ratio_max=s.movement_size_ratio_max,
+                                  forget_s=s.movement_recent_s, size_ratio_max=s.movement_open_size_ratio_max,
                                   min_size_change=s.movement_min_size_change) or moved
         return moved
 

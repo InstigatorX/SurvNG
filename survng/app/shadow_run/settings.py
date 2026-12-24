@@ -103,6 +103,12 @@ class ShadowSettings:
     # Boxes whose heights differ by more than this are different subjects,
     # never one subject moving.
     movement_size_ratio_max: float = 2.0
+    # The same limit for the opening rules only (_moved_among): a subject
+    # whose box changes size quickly as it crosses the view (a car leaving
+    # through the gate) still shows it moved. Joining and extending keep
+    # movement_size_ratio_max, so people who barely move are not counted as
+    # moving for long. Set it to movement_size_ratio_max to turn this off.
+    movement_open_size_ratio_max: float = 3.0
     # A change of box height by at least this share of the larger height is
     # movement too (walking toward or away from the camera), exactly like a
     # centre shift of movement_min_heights.
