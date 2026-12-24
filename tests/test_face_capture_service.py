@@ -1,4 +1,5 @@
 import json
+import threading
 import time
 import sqlite3
 from datetime import datetime, timedelta, timezone
@@ -14,7 +15,7 @@ from survng.app.face_capture import service as service_module
 from survng.app.face_capture.pipeline import CapturedFace, CaptureResult
 from survng.app.face_capture.service import MAX_ATTEMPTS, FaceCaptureService
 from survng.app.face_capture.store import FaceCaptureStore
-from survng.app.inference_runtime.types import InferenceUnavailable
+from survng.app.inference_runtime.types import InferenceShed, InferenceUnavailable
 
 NOW = datetime(2026, 11, 25, 12, 0, tzinfo=timezone.utc)
 
@@ -379,8 +380,6 @@ def test_an_event_deferred_again_and_again_becomes_a_failed_attempt(tmp_path, mo
 
 
 def test_shedding_for_incident_work_never_counts_toward_failure(tmp_path, monkeypatch):
-    from survng.app.inference_runtime.types import InferenceShed
-
     service = _service(tmp_path, [(1, "gate", _person_event(), _at(30))])
 
     def shed(**kwargs):
@@ -391,6 +390,103 @@ def test_shedding_for_incident_work_never_counts_toward_failure(tmp_path, monkey
         assert service.capture(*service.next_event(NOW)) is None
         service._deferred[1] = (service._deferred[1][0], 0.0)  # the hold has passed
     assert service.store.attempts([1]) == {}
+
+
+def _searchable_service(tmp_path, monkeypatch, inference):
+    """A service whose one event has ten sub-stream and main-stream frames of a person."""
+    service = _service(tmp_path, [(1, "gate", _person_event(), _at(30))])
+    service._inference = lambda: inference
+    monkeypatch.setattr(service_module, "REFUSED_FRAME_RETRY_SECONDS", 0.001)
+
+    def frames(*args, **kwargs):
+        return lambda start, end: ((start + step * (end - start) / 10, np.zeros((200, 200, 3), np.uint8))
+                                   for step in range(10))
+
+    monkeypatch.setattr(service_module, "sub_stream_source", frames)
+    monkeypatch.setattr(service_module, "main_stream_source", frames)
+    return service
+
+
+class _BusyInference:
+    """Answers every frame; incident work turns ``refusals`` calls away before each answer."""
+
+    def __init__(self, refusals=0):
+        self.refusals = refusals
+        self.refused = self.answered = self._turned_away = 0
+
+    def _admitted(self):
+        if self._turned_away < self.refusals:
+            self._turned_away += 1
+            self.refused += 1
+            return False
+        self._turned_away = 0
+        self.answered += 1
+        return True
+
+    def detect_enrichment(self, frame, **kwargs):
+        if not self._admitted():
+            return [{"status": "inference_deferred", "error": "deferred for device capacity"}]
+        return [{"label": "person", "box": {"x1": 20, "y1": 10, "x2": 180, "y2": 190}}]
+
+    def capture_faces(self, crop, embed=True):
+        if not self._admitted():
+            raise InferenceShed("face capture shed for incident inference")
+        return [{"box": (10.0, 10.0, 70.0, 80.0), "landmarks": [[20.0, 20.0]] * 5, "confidence": 0.9,
+                 "norm": 17.0, "embedding": np.ones(512, np.float32)}]
+
+
+def test_frames_refused_for_incident_work_are_offered_again_not_the_whole_event(tmp_path, monkeypatch):
+    kept, answered = {}, {}
+    for name, inference in (("idle", _BusyInference()), ("busy", _BusyInference(refusals=2))):
+        (tmp_path / name).mkdir()
+        service = _searchable_service(tmp_path / name, monkeypatch, inference)
+        assert service.capture(*service.next_event(NOW)) > 0
+        assert service.store.attempts([1])[1][:2] == ("done", 1)
+        kept[name] = [(face["track"], face["offset_seconds"], face["norm"]) for face in service.store.faces(1)]
+        answered[name] = inference.answered
+    assert kept["busy"] == kept["idle"]
+    # Every frame was searched once: nothing already answered was thrown away.
+    assert answered["busy"] == answered["idle"]
+    assert inference.refused == 2 * answered["busy"]
+
+
+def test_a_frame_refused_for_too_long_sets_the_event_aside_without_an_attempt(tmp_path, monkeypatch):
+    inference = _BusyInference(refusals=10**9)
+    service = _searchable_service(tmp_path, monkeypatch, inference)
+    monkeypatch.setattr(service_module, "REFUSED_FRAME_LIMIT_SECONDS", 0.05)
+    assert service.capture(*service.next_event(NOW)) is None
+    assert inference.refused > 1
+    assert service.store.attempts([1]) == {}
+    assert service._deferred[1][0] == 0  # held for later, not counted toward failure
+
+
+def test_stopping_does_not_wait_for_a_refused_frame(tmp_path, monkeypatch):
+    service = _searchable_service(tmp_path, monkeypatch, None)
+    monkeypatch.setattr(service_module, "REFUSED_FRAME_RETRY_SECONDS", 30.0)
+    waiting = threading.Event()
+
+    def refuse(*args, **kwargs):
+        waiting.set()
+        return [{"status": "inference_deferred"}]
+
+    service._inference = lambda: SimpleNamespace(detect_enrichment=refuse, capture_faces=None)
+    outcome = []
+    thread = threading.Thread(target=lambda: outcome.append(service.capture(*service.next_event(NOW))))
+    thread.start()
+    assert waiting.wait(10.0)
+    service._stop.set()
+    thread.join(10.0)
+    assert not thread.is_alive() and outcome == [None]
+    assert service.store.attempts([1]) == {}
+
+
+def test_a_detector_failure_is_not_retried_like_a_refusal(tmp_path, monkeypatch):
+    service = _searchable_service(tmp_path, monkeypatch, None)
+    failing = Mock(return_value=[{"status": "detector_unavailable", "error": "worker died"}])
+    service._inference = lambda: SimpleNamespace(detect_enrichment=failing, capture_faces=None)
+    assert service.capture(*service.next_event(NOW)) is None
+    assert failing.call_count == 1
+    assert service._deferred[1][0] == 1  # counted toward failure, as before
 
 
 def test_moments_another_event_of_the_visit_captured_are_skipped(tmp_path, monkeypatch):

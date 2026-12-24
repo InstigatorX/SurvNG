@@ -52,7 +52,9 @@ priority under the existing recorded-decode budget. It uses the existing leased
 detection-job queue (`event_store/jobs.py`: enqueue, claim, checkpoint, retry)
 with a new job kind, so it inherits leases, retries and restart recovery.
 Inference and decoding run inside `evidence_work.cancellable_evidence_work`, so
-incident work can preempt it.
+incident work can preempt it. A frame that incident inference turns away is offered
+again every 0.1 s, with the decoder paused; an event is set aside and started
+over later only when one frame is refused for 60 s.
 
 `_refine_face_evidence` and the face part of `_detect_objects` are removed from
 refinement once the job is live; refinement then spends nothing on faces.
