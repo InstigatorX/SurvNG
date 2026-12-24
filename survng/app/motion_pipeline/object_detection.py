@@ -79,6 +79,9 @@ RECORDED_BATCH_SEEK_MARGIN_SECONDS = 0.25
 # Shorter waits are cheaper to sleep through than to reschedule.
 RECORDED_SPLIT_MINIMUM_WAIT_SECONDS = 1.0
 FAST_LIVE_FRAME_MAX_AGE_SECONDS = 1.0
+# The video itself is older than its receipt: 0.3 to 1 s in steady state, and
+# several seconds for the frames FFmpeg releases right after it connects.
+FAST_LIVE_FRAME_MAX_CAPTURE_AGE_SECONDS = 3.0
 FAST_LIVE_FRAME_FUTURE_TOLERANCE_SECONDS = 0.5
 RECORDED_LIVE_FALLBACK_EVENT_TOLERANCE_SECONDS = 1.5
 # One decoder process may not outlive this, whatever the stage deadline allows.
@@ -808,6 +811,13 @@ class RecordedMotionObjectDetector:
                 for key in ("zone_point", "depth_zone_matched", "depth_zone_filtered"):
                     detected.pop(key, None)
 
+    @staticmethod
+    def _live_frame_is_fresh(sample: TimestampedLiveFrame, capture_age: float) -> bool:
+        return (
+            time.monotonic() - sample.captured_at_monotonic <= FAST_LIVE_FRAME_MAX_AGE_SECONDS
+            and capture_age <= FAST_LIVE_FRAME_MAX_CAPTURE_AGE_SECONDS
+        )
+
     def _live_discovery_result(self, event_at: datetime) -> RecordedDetectionResult | None:
         """Sample fresh capture through shared inference without waiting for segment closure.
 
@@ -831,7 +841,7 @@ class RecordedMotionObjectDetector:
             and sample.camera_generation > 0 and sample.capture_generation > 0
             and math.isfinite(captured) and math.isfinite(sample.captured_at_monotonic)
             and age >= -FAST_LIVE_FRAME_FUTURE_TOLERANCE_SECONDS
-            and (retained or age <= FAST_LIVE_FRAME_MAX_AGE_SECONDS)
+            and (retained or self._live_frame_is_fresh(sample, age))
             and abs(captured - event_at.timestamp()) <= RECORDED_LIVE_FALLBACK_EVENT_TOLERANCE_SECONDS
         ):
             return None
@@ -939,7 +949,7 @@ class RecordedMotionObjectDetector:
             )
         frame_age = time.time() - float(captured_at)
         if (
-            frame_age > FAST_LIVE_FRAME_MAX_AGE_SECONDS
+            not self._live_frame_is_fresh(sample, frame_age)
             or frame_age < -FAST_LIVE_FRAME_FUTURE_TOLERANCE_SECONDS
         ):
             return self._result(
@@ -969,8 +979,7 @@ class RecordedMotionObjectDetector:
             refinement_pending=True,
             frame_captured_at_epoch=float(captured_at),
             frame_source="live_fast_path",
-            # Capture receipt time is bounded and fresh, but it is not a
-            # source-PTS timestamp from the camera stream.
+            # When the video arrived here, not a time from the camera.
             frame_timestamp_exact=False,
         )
 

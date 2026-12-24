@@ -203,7 +203,7 @@ def test_discovery_does_not_relax_configured_alert_confirmation_count():
 
 def discovery_backend(objects):
     frame = np.zeros((100, 100, 3), dtype=np.uint8)
-    sample = TimestampedLiveFrame(frame, 1000.1, 50.0, 4, 2, 3)
+    sample = TimestampedLiveFrame(frame, 1000.1, time.monotonic(), 4, 2, 3)
     detector = SimpleNamespace(
         config=detector_config(confidence_threshold=.45, event_confirmation_frames=2,
                                event_class_confirmation_frames={'dog': 3}, require_incident_zone=False),

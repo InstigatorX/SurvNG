@@ -7,6 +7,10 @@
   arrived. The recorder worked that off at 50 ms a minute, so times were wrong
   for up to an hour and a half after every restart. FFmpeg now reports when the
   first packets arrived, and the first file is named after those.
+- **Live frames carry the time their video arrived.** They were stamped when
+  the decoded picture reached SurvNG, 0.3 to 1 second later and by a varying
+  amount. Live and recorded sightings of the same moment now carry nearly the
+  same time.
 - **Saving an event no longer stops to tidy the main database file.** About
   every 1,000 logged pages, one commit copied the write-ahead log back into
   the database file while every other writer waited. A background thread now
