@@ -71,7 +71,7 @@ import numpy as np
 from .engine import ShadowEngine
 from .model import LOOK_FAILED, LOOK_OK, Look
 from .report import day_bounds
-from .runtime import frame_light, zoned_detections
+from .runtime import _crop_region, frame_light, zoned_detections
 from .schedule import LIVE, RING, LookPlanner, PlannedLook
 from .settings import ShadowSettings
 
@@ -296,8 +296,12 @@ class RecordingFrames:
     """
 
     def __init__(self, index_path: Path, ffmpeg: str, widths: dict[str, int], settings: ReplaySettings,
-                 hardware: str | None = None, open_until: dict[str, float] | None = None) -> None:
+                 hardware: str | None = None, open_until: dict[str, float] | None = None,
+                 sources: tuple[str, ...] = ("live", "main")) -> None:
         self.index_path = index_path
+        # Recording sources in order of preference: the sub-stream ("live")
+        # first, else the main one; ("main",) for main-stream close-ups.
+        self.sources = sources
         # Fragmented cameras only: read the open segment up to this time (its
         # last completed fragment, by today's readiness rule).
         self.open_until = open_until or {}
@@ -312,7 +316,7 @@ class RecordingFrames:
     def _rows(self, camera: str, start: float, end: float) -> list[dict[str, Any]]:
         conn = _ro(self.index_path)
         try:
-            for source in ("live", "main"):
+            for source in self.sources:
                 rows = [dict(r) for r in conn.execute(
                     "select path, source, start_epoch, duration_seconds, end_epoch from recordings where camera_id=? "
                     "and source=? and start_epoch < ? and start_epoch > ? and end_epoch > ? order by start_epoch",
@@ -417,7 +421,11 @@ class CameraReplay:
                  facts: CameraFacts, frames: Callable[[str, float], tuple[float, np.ndarray] | None],
                  detect: Callable[[np.ndarray], list[dict[str, Any]]], admission: Callable[[], bool],
                  emit: Callable[[dict[str, Any]], None], *, sleep: Callable[[float], None] = time.sleep,
-                 clock: Callable[[], float] = time.monotonic, sweep_times: list[float] | None = None) -> None:
+                 clock: Callable[[], float] = time.monotonic, sweep_times: list[float] | None = None,
+                 motion: Any | None = None, crop_source: str = "zoom",
+                 main_frames: Callable[[str, float], tuple[float, np.ndarray] | None] | None = None,
+                 lookback_on_hit: tuple[float, ...] = (),
+                 detections_cache: dict[tuple, list[dict[str, Any]] | None] | None = None) -> None:
         self.camera = camera
         self.settings = settings
         self.replay = replay
@@ -441,6 +449,21 @@ class CameraReplay:
         # (from its store) instead of by the replay's own sweep rule.
         self.sweep_times = sorted(sweep_times) if sweep_times is not None else None
         self.sweep_index = 0
+        # The replayed live motion (motion_replay.MotionTrack): the motion box
+        # for the second pass, the motion flag, and the change signal for sweeps.
+        self.motion = motion
+        # The second pass on a look that found no kind: "zoom" (live: a crop of
+        # the sub-stream frame), "main" (the same region from the main stream)
+        # or "none".
+        self.crop_source = crop_source
+        self.main_frames = main_frames
+        # Frames before a sweep, looked at only when the sweep finds something.
+        self.lookback_on_hit = tuple(sorted(o for o in lookback_on_hit if o < 0))
+        # Detections per picture, shared by every variant of the same day.
+        self.detections_cache = detections_cache
+        self.crop_left = 0
+        self.passes = 0  # detector passes actually run (cache hits excluded)
+        self.crop_passes = 0
 
     # The live sweep rule, with the change signal replaced by facts.continuous.
     def _sweep_due(self, now: float) -> bool:
@@ -456,6 +479,13 @@ class CameraReplay:
         if not s.sweep_enabled or self.last_sweep is None:
             return s.sweep_enabled
         since = now - self.last_sweep
+        if self.motion is not None:
+            # The live rule (runtime._sweep_due) on the replayed change signal.
+            if since >= max(s.sweep_interval_s, s.sweep_heartbeat_s):
+                return True
+            if since < s.sweep_interval_s:
+                return False
+            return self.motion.change_since(self.last_sweep, now)
         return since >= (s.sweep_heartbeat_s if self.facts.continuous else s.sweep_interval_s)
 
     def _admit(self) -> None:
@@ -478,6 +508,80 @@ class CameraReplay:
         self.engine.trigger(self.camera, t, source)
         self.emit({"type": "trigger", "camera": self.camera, "t": round(t, 3), "source": source})
 
+    def _detect_cached(self, key: tuple, image: Callable[[], np.ndarray | None]) -> list[dict[str, Any]] | None:
+        """One detector pass per picture and region, shared across variants through detections_cache."""
+        cache = self.detections_cache
+        if cache is not None and key in cache:
+            return cache[key]
+        picture = image()
+        objects = None
+        if picture is not None and picture.size:
+            self._admit()
+            self.passes += 1
+            objects = self.detect(np.ascontiguousarray(picture))
+        if cache is not None:
+            cache[key] = objects
+        return objects
+
+    def _motion(self, t: float) -> tuple[bool, tuple[float, float, float, float] | None]:
+        """As runtime._motion, from the replayed motion: (motion in a reporting zone, the motion box)."""
+        if self.motion is None:
+            return False, None
+        box = self.motion.motion_box(t, self.settings.motion_max_age_s)
+        if box is None:
+            return False, None
+        if self.facts.policy:
+            from ..scene_zone_admission import interpret_motion_region
+
+            return bool(interpret_motion_region(box, self.facts.policy).get("establishment_eligible")), box
+        return True, box
+
+    def _build_look(self, plan: PlannedLook, frame_t: float, image: np.ndarray) -> Look:
+        """A look as the live runtime makes it (_run_look): the normal pass, then the second pass if due."""
+        s = self.settings
+        height, width = image.shape[:2]
+        key = (self.camera, round(frame_t, 3))
+        objects = self._detect_cached(key + ("full",), lambda: image) or []
+        detections = zoned_detections(objects, s, width, height, self.facts.policy, self.facts.trusted,
+                                      0, 0, width, height)
+        motion, box = self._motion(frame_t)
+        crop = False
+        crop_hit = False
+        kinds_found = any(s.kind_of(d.label) for d in detections)
+        crop_allowed = plan.reason not in ("sweep", "sweep_followup") or s.sweep_crop_pass
+        force = self.crop_left > 0 and self.engine.stretch_open(self.camera) is None
+        if self.crop_source != "none" and crop_allowed and box is not None and (not kinds_found or force):
+            source: np.ndarray | None = image
+            if self.crop_source == "main":
+                found = self.main_frames(self.camera, frame_t) if self.main_frames is not None else None
+                source = found[1] if found is not None else None
+            if source is not None:
+                full_h, full_w = source.shape[:2]
+                region = _crop_region(box, full_w, full_h, s.crop_margin)
+                if region is not None:
+                    x1, y1, x2, y2 = region
+                    crop_objects = self._detect_cached(key + (self.crop_source, region),
+                                                       lambda: source[y1:y2, x1:x2])
+                    crop = True
+                    self.crop_passes += 1
+                    if crop_objects is not None:
+                        extra = zoned_detections(crop_objects, s, x2 - x1, y2 - y1, self.facts.policy,
+                                                 self.facts.trusted, x1, y1, full_w, full_h, found_by="crop")
+                        extra = [d for d in extra if s.kind_of(d.label)]
+                        crop_hit = bool(extra)
+                        detections.extend(extra)
+        if crop_hit:
+            self.crop_left = s.crop_repeat_max
+        elif force:
+            self.crop_left = max(0, self.crop_left - 1)
+        return Look(camera=self.camera, t=round(frame_t, 3), seq=int(round(frame_t * 100)), stream="recording",
+                    status=LOOK_OK, source=plan.kind, width=width, height=height, light=frame_light(image),
+                    detections=tuple(detections), motion=motion, crop=crop)
+
+    def _sweep_hit(self, look: Look) -> bool:
+        s = self.settings
+        return any(s.kind_of(d.label) and d.reporting and d.confidence >= s.floor_confidence for d in look.detections)
+
     def _look(self, plan: PlannedLook, now: float) -> None:
         target = plan.target_t if plan.kind == RING else now
         found = self.frames(self.camera, target)
@@ -487,17 +591,20 @@ class CameraReplay:
             look = Look(camera=self.camera, t=now, seq=int(round(now * 100)), stream="recording", status=LOOK_FAILED)
         else:
             frame_t, image = found
-            self._admit()
-            objects = self.detect(image)
-            height, width = image.shape[:2]
-            detections = zoned_detections(objects, self.settings, width, height, self.facts.policy, self.facts.trusted,
-                                          0, 0, width, height)
-            look = Look(camera=self.camera, t=round(frame_t, 3), seq=int(round(frame_t * 100)), stream="recording",
-                        status=LOOK_OK, source=plan.kind, width=width, height=height, light=frame_light(image),
-                        detections=tuple(detections))
+            look = self._build_look(plan, frame_t, image)
             self.looks += 1
+            if plan.reason == "sweep" and self.lookback_on_hit and self._sweep_hit(look) \
+                    and self.engine.stretch_open(self.camera) is None and not self.engine.window_active(self.camera):
+                # Look-back only when the sweep found something: the earlier
+                # frames go in first, as they would have been seen first.
+                for offset in self.lookback_on_hit:
+                    self._look(PlannedLook(now, now + offset, self.camera, RING, "sweep_followup"), now)
+        if self.engine.stretch_open(self.camera) is None and not self.engine.window_active(self.camera):
+            self.crop_left = 0
         record = look.to_record()
         record["type"] = "look"
+        if look.crop:
+            record["crop_source"] = self.crop_source
         self.emit(record)
         self.engine.look(look)
         if plan.reason in ("sweep", "sweep_followup"):

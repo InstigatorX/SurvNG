@@ -450,3 +450,114 @@ def test_the_default_cases_are_the_owners_five():
         ("new-camera", "21 09:51:29"), ("gate", "21 11:32:16"), ("new-camera", "22 10:21:50"),
         ("new-camera", "22 10:25:22"), ("new-camera", "22 10:27:04")]
     assert sc.parse_cases(["gate@2026-12-23 15:28:22"])[0].camera == "gate"
+
+
+# ------------------------------------------- live motion: second pass, motion flag, change sweeps
+def _motion_track(box=(0.4, 0.2, 0.6, 0.9), change_at=(), continuous=True, every=0.5, until=120):
+    from survng.app.shadow_run.motion_replay import MotionSample, MotionTrack
+
+    samples = [MotionSample(T0 - 10 + i * every, "qualified" if box else "no_motion_blobs", bool(box), box,
+                            any(abs(T0 - 10 + i * every - c) < every / 2 for c in change_at))
+               for i in range(int((until + 10) / every))]
+    return MotionTrack("door", continuous, samples)
+
+
+def _crop_only_person(image):
+    """A detector that finds a person only in a crop (a picture smaller than the 640 px frame)."""
+    if image.shape[1] >= 640:
+        return []
+    return [{"label": "person", "confidence": 0.8, "box": {"x1": 5, "y1": 5, "x2": image.shape[1] - 5,
+                                                          "y2": image.shape[0] - 5}}]
+
+
+def _replay(settings, *, detect=_crop_only_person, inputs=(), **kwargs):
+    out = []
+    sim = fr.CameraReplay("door", settings, fr.ReplaySettings(), list(inputs), fr.CameraFacts(), Frames(), detect,
+                          lambda: True, out.append, sleep=lambda s: None, clock=lambda: 0.0, **kwargs)
+    return sim, out
+
+
+def test_the_second_pass_crops_the_motion_box_when_the_normal_pass_found_nothing():
+    sim, out = _replay(ShadowSettings(sweep_enabled=False), inputs=[fr.Input(T0, "trigger", "onvif:motion")],
+                       motion=_motion_track())
+    sim.run(T0 - 1, T0 + 12)
+    looks = _looks(out)
+    assert looks and all(r["crop"] and r.get("crop_source") == "zoom" for r in looks if r["source"] == "live")
+    found = [d for r in looks for d in r["detections"]]
+    assert found and {d["found_by"] for d in found} == {"crop"}
+    assert all(r["motion"] for r in looks)  # the motion flag comes from the replayed motion
+    x1, _y1, x2, _y2 = found[0]["box"]
+    assert 0.35 <= x1 and x2 <= 0.65  # mapped back into the whole frame, around the motion box
+
+
+def test_no_second_pass_without_motion_or_in_the_no_zoom_variant_or_on_sweeps_when_turned_off():
+    for kwargs, settings in (({}, ShadowSettings(sweep_enabled=False)),
+                             ({"motion": _motion_track(), "crop_source": "none"}, ShadowSettings(sweep_enabled=False))):
+        sim, out = _replay(settings, inputs=[fr.Input(T0, "trigger", "onvif:motion")], **kwargs)
+        sim.run(T0 - 1, T0 + 12)
+        assert _looks(out) and not any(r["crop"] for r in _looks(out))
+    sim, out = _replay(ShadowSettings(sweep_crop_pass=False), motion=_motion_track(), sweep_times=[T0 + 5])
+    sim.run(T0, T0 + 8)
+    assert _looks(out) and not any(r["crop"] for r in _looks(out))  # sweep_crop_pass 0, as the owner has it
+
+
+def test_sweeps_follow_the_replayed_change_signal_like_live():
+    settings = ShadowSettings(sweep_interval_s=10.0, sweep_heartbeat_s=120.0)
+    sim, _out = _replay(settings, detect=lambda image: [], motion=_motion_track(box=None, change_at=(T0 + 31,)))
+    sim.run(T0, T0 + 200)
+    sweeps = [round(t - T0) for t in _sweeps(sim)]
+    # The first sweep at once; with the interval passed, the next as soon as the scene changes
+    # (+31 s), not at the heartbeat; then the heartbeat again while nothing changes.
+    assert sweeps[0] == 0 and 31 <= sweeps[1] <= 32 and sweeps[2] - sweeps[1] >= 120
+
+
+def test_each_picture_is_detected_once_across_variants():
+    cache = {}
+    calls = []
+
+    def detect(image):
+        calls.append(image.shape)
+        return _crop_only_person(image)
+
+    for followups in ((), (1.0, 2.0, 4.0)):
+        sim, _out = _replay(ShadowSettings(sweep_followups_s=followups, sweep_enabled=False),
+                            detect=detect, inputs=[fr.Input(T0, "trigger", "onvif:motion")], motion=_motion_track(),
+                            detections_cache=cache)
+        sim.run(T0 - 1, T0 + 12)
+        if not followups:
+            first = len(calls)
+        else:
+            assert len(calls) == first and sim.passes == 0  # the same pictures: no new detector passes
+
+
+def test_the_main_stream_close_up_crops_the_same_region_from_the_main_frame():
+    asked = []
+
+    def main_frames(camera, t):
+        asked.append(t)
+        return t, np.zeros((1080, 1920, 3), dtype=np.uint8)
+
+    seen = []
+
+    def detect(image):
+        seen.append(image.shape[:2])
+        return []
+
+    sim, out = _replay(ShadowSettings(sweep_enabled=False), detect=detect, inputs=[fr.Input(T0, "trigger", "x")],
+                       motion=_motion_track(), crop_source="main", main_frames=main_frames)
+    sim.run(T0 - 1, T0 + 12)
+    assert asked and any(h > 360 for h, _w in seen)  # crops of the 1080p frame, not of the 360p one
+    assert all(r.get("crop_source") == "main" for r in _looks(out) if r["crop"])
+
+
+def test_look_back_only_when_a_sweep_finds_something():
+    def person_at_15(image):
+        return [{"label": "person", "confidence": 0.9, "box": {"x1": 100, "y1": 60, "x2": 160, "y2": 300}}] \
+            if int(image[0, 0, 0]) == 60 else []  # quarter-second stamp 60: T0 + 15 s
+
+    sim, out = _replay(ShadowSettings(), detect=person_at_15, sweep_times=[T0 + 5, T0 + 15],
+                       lookback_on_hit=(-2.0, -1.0, -0.5))
+    sim.frames = StampedFrames()
+    sim.run(T0, T0 + 20)
+    times = [round(r["t"] - T0, 2) for r in _looks(out)]
+    assert times[:4] == [5, 13, 14, 14.5] and times[4] == 15  # nothing before the empty sweep at +5
