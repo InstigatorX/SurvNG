@@ -14,6 +14,8 @@ from .packet_report import PacketReport
 
 MAIN_RETRY_INITIAL_SECONDS = 60.0
 MAIN_RETRY_MAX_SECONDS = 3600.0
+# Main ran this long: its next failure is a new one, not the last one again.
+MAIN_STEADY_SECONDS = 60.0
 # Main ran this long: its next failure starts over with the short retry.
 MAIN_HEALTHY_SECONDS = 600.0
 
@@ -35,9 +37,10 @@ class StreamChoice:
     """Decide which stream detection reads. Holds no resources and no clock.
 
     A stream that arrives but cannot be decoded sends detection to the small
-    stream at once. A stream that does not arrive gets one more try, then the
-    two take turns, so detection resumes on whichever comes back first. From
-    the small stream, main is tried again after a minute, then less often.
+    stream at once. A stream that does not arrive, or ends within a minute,
+    gets one more try, then the two take turns, so detection resumes on
+    whichever comes back first. From the small stream, main is tried again
+    after a minute, then less often.
     """
 
     def __init__(self) -> None:
@@ -49,9 +52,13 @@ class StreamChoice:
 
     def next_is_main(self, now: float) -> bool:
         """Which stream to open when none is being read."""
-        if self._retry_at is not None:
-            return now >= self._retry_at
-        return self._failures < 2 or self._failures % 2 == 1
+        if self._retry_at is None:
+            return self._failures < 2 or self._failures % 2 == 1
+        if now >= self._retry_at:
+            return True
+        # Not yet due. But without the small stream there is nothing to lose,
+        # unless main cannot be decoded: that would only trouble the chip.
+        return self.reason == "connection" and self._failures >= 2 and self._failures % 2 == 0
 
     def main_due(self, now: float) -> bool:
         """Whether to try main beside the small stream that is being read."""
@@ -61,23 +68,27 @@ class StreamChoice:
         return None if self._retry_at is None else max(0.0, self._retry_at - now)
 
     def opened(self, main: bool, now: float) -> None:
-        self._failures = 0
         if main:
             self.reason = ""
             self._main_since = now
             self._retry_at = None
-        elif self._retry_at is None:
+            return
+        self._failures = 0
+        if self._retry_at is None:
             self._leave_main(now, "connection")
 
     def failed(self, main: bool, *, decoding: bool, now: float) -> None:
         if not main:
-            self._failures += self._retry_at is None
+            self._failures += 1
             return
-        if self._main_since is not None and now - self._main_since >= MAIN_HEALTHY_SECONDS:
-            self._retry_delay = MAIN_RETRY_INITIAL_SECONDS
+        ran = 0.0 if self._main_since is None else now - self._main_since
         self._main_since = None
+        if ran >= MAIN_STEADY_SECONDS:
+            self._failures = 0
+        if ran >= MAIN_HEALTHY_SECONDS:
+            self._retry_delay = MAIN_RETRY_INITIAL_SECONDS
         self.reason = "decoding" if decoding else "connection"
-        if decoding or self._retry_at is not None:
+        if decoding or (self._retry_at is not None and now >= self._retry_at):
             self._leave_main(now, self.reason)
         else:
             self._failures += 1

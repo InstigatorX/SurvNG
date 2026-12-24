@@ -6,7 +6,8 @@
   moment FFmpeg opened its first file, which is 1 to 5 seconds after the video
   arrived. The recorder worked that off at 50 ms a minute, so times were wrong
   for up to an hour and a half after every restart. FFmpeg now reports when the
-  first packets arrived, and the first file is named after those.
+  packets arrived. The first file is named after those, and later files stay
+  on that time even when a camera's own clock runs fast or slow.
 - **Live frames carry the time their video arrived.** They were stamped when
   the decoded picture reached SurvNG, 0.3 to 1 second later and by a varying
   amount. Live and recorded sightings of the same moment now carry nearly the

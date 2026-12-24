@@ -5,7 +5,9 @@ from __future__ import annotations
 import os
 import shutil
 import signal
+import socket
 import subprocess
+import threading
 import time
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -13,6 +15,7 @@ from unittest.mock import Mock, patch
 import pytest
 
 from survng.app import packet_report
+from survng.app.camera_capture import CaptureOpenLimiter, FfmpegCaptureBackend, FfmpegCaptureOptions
 from survng.app.config import CameraConfig
 from survng.app.packet_report import (
     ArrivalClock,
@@ -139,12 +142,45 @@ def test_the_clock_follows_drift_within_its_window():
     assert clock.zero == pytest.approx(0.36, abs=0.035)
 
 
-def test_timestamps_that_start_over_restart_the_clock():
+def test_a_stall_does_not_move_the_clock():
     clock = ArrivalClock()
-    for second in range(100):
-        clock.observe(float(second), second * 1_000_000)
-    clock.observe(100.0, 0)
-    assert clock.zero == 100.0
+    for tick in range(2000):
+        media = tick / 10
+        # Nothing for 15 s, then all of it at once.
+        clock.observe(115.0 if 100 <= media < 115 else media, round(media * 1e6))
+        assert clock.zero == pytest.approx(0.0, abs=1e-6)
+
+
+def test_times_that_step_back_are_followed_as_soon_as_they_pass_the_last_one():
+    clock = ArrivalClock()
+    for tick in range(2000):
+        media = tick / 10
+        # Three seconds back at 100 s. FFmpeg never lists a time before the
+        # last one: it adds a tick to that until the stream has caught up.
+        held = 99.9 + (tick - 999) * 0.001
+        clock.observe(media, round((media if media < 100 else max(held, media - 3)) * 1e6))
+        assert clock.zero == pytest.approx(3.0 if tick >= 1030 else 0.0, abs=1e-6)
+
+
+def test_a_stream_that_falls_behind_for_good_is_followed_before_the_window_ends():
+    clock = ArrivalClock()
+    for tick in range(6000):
+        media = tick / 10
+        clock.observe(media + (1.07 if media >= 100 else 0.0), round(media * 1e6))
+        if 130 < media < 390:
+            assert clock.zero == pytest.approx(0.82, abs=0.01)
+    assert clock.zero == pytest.approx(1.07, abs=0.01)
+
+
+@pytest.mark.parametrize(("rate", "usable"), [(0.9995, True), (0.995, True), (0.96, False), (0.4, False)])
+def test_a_stream_that_is_not_real_time_gives_no_time(rate, usable):
+    clock = ArrivalClock()
+    for tick in range(9000):
+        clock.observe(tick / 10, round(tick / 10 * rate * 1e6))
+        if tick > 200 and usable:
+            assert tick / 10 - (clock.zero + tick / 10 * rate) < 0.4
+        elif tick > 200:
+            assert clock.zero is None
 
 
 # --- When a recording started -------------------------------------------------
@@ -259,6 +295,8 @@ def test_later_packets_improve_every_cut_but_the_first(tmp_path):
                 publisher.publish()
         names = [path.name for path in publisher.published_paths]
         starts = [first_cut_epoch(publisher.published_paths[0]), *(publisher._epoch(i, i * 10) for i in (1, 2, 3))]
+        # Builds before the packet report accept one record for each cut.
+        assert [sequence for sequence, _ in publisher.adjustments] == [0, 1, 2]
     finally:
         publisher.close()
     assert [start - 1_800_000_000.0 for start in starts] == pytest.approx([1.8, 9.94, 19.92, 29.92], abs=1e-6)
@@ -345,8 +383,9 @@ def test_an_ffmpeg_without_the_muxers_is_asked_once_and_not_used(monkeypatch):
         assert not packet_reports_supported("old-ffmpeg")
         assert run.call_count == 2
         listing.stdout += "  E  framecrc        framecrc testing\n"
-        assert not packet_reports_supported("no-filter-ffmpeg")
-        listing.stdout += "noise\n"
+        listing.stdout += "Bit stream filter noise\n  -amount  <string>\n"
+        assert not packet_reports_supported("no-condition-ffmpeg")
+        listing.stdout += "  -drop    <string>\n"
         assert packet_reports_supported("new-ffmpeg")
     with patch("survng.app.packet_report.subprocess.run", side_effect=subprocess.TimeoutExpired("x", 5)) as run:
         assert not packet_reports_supported("busy-ffmpeg")
@@ -457,20 +496,6 @@ def test_a_recorder_is_not_held_up_when_nobody_reads_the_report(tmp_path, ffmpeg
         assert recorder._probe_recording(path)[1] == ""
 
 
-@pytest.mark.parametrize("audio", [False, True])
-def test_the_whole_start_report_fits_an_unprivileged_pipe(ffmpeg, tmp_path, audio):
-    args = packet_report_args(1, audio=audio, seconds=packet_report.START_REPORT_SECONDS)
-    source = tmp_path / "fast.mkv"
-    subprocess.run([
-        ffmpeg, "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=64x48:rate=30:duration=20",
-        "-f", "lavfi", "-i", "sine=r=16000:duration=20", "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", str(source),
-    ], check=True, timeout=30)
-    listing = subprocess.run([
-        ffmpeg, "-v", "error", "-i", str(source), "-f", "null", "-", *args,
-    ], check=True, capture_output=True, timeout=30).stdout
-    assert 200 < listing.count(b"\n") and len(listing) < 65536
-
-
 def test_a_reader_failure_closes_the_pipe():
     report = PacketReport("test")
     write = os.dup(report.write_fds[0])
@@ -483,23 +508,19 @@ def test_a_reader_failure_closes_the_pipe():
     os.close(write)
 
 
-def test_the_continuous_form_has_no_time_limit():
-    args = packet_report_args(9)
-    assert "-t" not in args and "0:a:0?" not in args and args[-1] == "pipe:9"
+def test_only_the_audio_list_ends_by_itself():
+    assert "-t" not in packet_report_args(9)
+    args = packet_report_args(9, audio=True)
+    assert args[args.index("-t") + 1] == "12" and args[-1] == "pipe:9"
 
 
-def test_a_start_report_stops_listening_by_itself():
-    report = PacketReport("test", audio=True)
-    writes = [os.dup(fd) for fd in report.write_fds]
-    with patch.object(packet_report, "START_LISTEN_SECONDS", 0.2):
-        report.start()
-        os.write(writes[0], HEADER + _line(0, key=True))
-        report.join(2)
-    assert not report._thread.is_alive() and report.first_key_micros == 0
-    for write in writes:
-        with pytest.raises(BrokenPipeError):
-            os.write(write, b"more\n")
-        os.close(write)
+def test_a_stream_without_packet_times_costs_one_wait():
+    handle = FfmpegCaptureBackend(CaptureOpenLimiter(1), FfmpegCaptureOptions()).create_handle()
+    handle._report, handle._frame_micros = _report(), 0
+    handle._report._thread = Mock()  # reading, but there is nothing to read
+    started = time.monotonic()
+    assert [handle.captured_at() for _ in range(5)] == [None] * 5
+    assert 0.4 < time.monotonic() - started < 0.9
 
 
 def test_missing_audio_does_not_delay_the_clock(ffmpeg, joined_live, tmp_path):
@@ -558,3 +579,54 @@ def test_packets_without_a_time_are_left_out_not_fatal(ffmpeg, tmp_path):
         ], capture_output=True, timeout=30)
         assert result.returncode == 0, result.stderr
         assert sum(not line.startswith(b"#") for line in result.stdout.splitlines()) == lines
+
+
+def test_frames_go_by_receipt_after_the_camera_restarts_its_clock(ffmpeg, tmp_path):
+    """FFmpeg strips the times of such a stream for good and guesses the frames'."""
+    source = tmp_path / "source.flv"
+    subprocess.run([
+        ffmpeg, "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=64x48:rate=10:duration=20",
+        "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-g", "10",
+        "-flvflags", "no_duration_filesize", str(source),
+    ], check=True, timeout=30)
+    data, at, frame, jump = source.read_bytes(), 13, 0, 75  # FFmpeg looks at the stream for 5 s first
+    listener = socket.create_server(("127.0.0.1", 0))
+
+    def relay():
+        nonlocal at, frame
+        connection, _ = listener.accept()
+        with connection:
+            connection.sendall(data[:13])
+            started = time.monotonic()
+            while at + 11 <= len(data):
+                body = data[at + 11:at + 11 + int.from_bytes(data[at + 1:at + 4], "big")]
+                milliseconds = wall = frame * 100
+                if frame >= jump:  # 1.5 s without video, then unrelated times
+                    milliseconds, wall = milliseconds + 50_000, wall + 1500
+                if data[at] == 9 and body[1:2] != b"\0":
+                    time.sleep(max(0.0, started + wall / 1000 - time.monotonic()))
+                    frame += 1
+                header = data[at:at + 4] + (milliseconds & 0xFFFFFF).to_bytes(3, "big") + bytes([milliseconds >> 24]) + bytes(3)
+                try:
+                    connection.sendall(header + body + (11 + len(body)).to_bytes(4, "big"))
+                except OSError:
+                    return
+                at += 15 + len(body)
+
+    thread = threading.Thread(target=relay)
+    thread.start()
+    backend = FfmpegCaptureBackend(CaptureOpenLimiter(1), FfmpegCaptureOptions(ffmpeg_path=ffmpeg))
+    handle = backend.create_handle()
+    before, after = [], []
+    try:
+        assert backend.open(handle, f"tcp://127.0.0.1:{listener.getsockname()[1]}", lambda: False, open_timeout_ms=10_000)
+        started = time.monotonic()
+        while time.monotonic() - started < 14 and after[-5:] != [None] * 5:
+            assert handle.read()[0], handle.error_detail()
+            (before if frame < jump else after).append(handle.captured_at())
+    finally:
+        handle.close()
+        listener.close()
+        thread.join(5)
+    assert len(before) > 3 and None not in before
+    assert after[-5:] == [None] * 5

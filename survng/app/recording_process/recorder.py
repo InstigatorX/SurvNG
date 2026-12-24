@@ -20,7 +20,6 @@ from ..ffmpeg_process import named_ffmpeg_executable
 from ..go2rtc import Go2RtcAdapter, Go2RtcError
 from ..media_storage import MediaStorageRegistry
 from ..packet_report import (
-    START_REPORT_SECONDS,
     PacketReport,
     packet_report_args,
     packet_reports_supported,
@@ -304,7 +303,7 @@ class Recorder(RecordingIndexMixin):
                 "mp4",
                 *self._segment_layout_args(camera),
                 output,
-                *(self._report_args(*report.write_fds, continuous=shared) if report is not None else ()),
+                *(self._report_args(*report.write_fds) if report is not None else ()),
             ]
             executable = named_ffmpeg_executable(
                 self.ffmpeg_path,
@@ -931,9 +930,8 @@ class Recorder(RecordingIndexMixin):
         # under an exact configured root and current stream layout. Only our own
         # packet report may follow it.
         reports = "|".join(
-            re.escape(" ".join(self._report_args(*fds, continuous=continuous))).replace("pipe:FD", r"pipe:\d+")
+            re.escape(" ".join(self._report_args(*fds))).replace("pipe:FD", r"pipe:\d+")
             for fds in (("FD",), ("FD", "FD"))
-            for continuous in (False, True)
         )
         outputs = {
             key: [
@@ -1001,20 +999,16 @@ class Recorder(RecordingIndexMixin):
                 pass
 
     @staticmethod
-    def _report_args(
-        video_fd: int | str, audio_fd: int | str | None = None, *, continuous: bool = False,
-    ) -> list[str]:
-        """List the first seconds' packets, to learn when the recording began.
-
-        ``continuous`` goes on listing video for as long as the recorder runs.
+    def _report_args(video_fd: int | str, audio_fd: int | str | None = None) -> list[str]:
+        """List the video packets, to know when the recording began and to stay on time.
 
         They must stay the command's last outputs. FFmpeg finalizes outputs in
         order, so the recording is complete before these can hold anything up.
         ``_owned_ffmpeg_recorders`` accepts exactly this after the output path.
         """
-        args = packet_report_args(video_fd, seconds=None if continuous else START_REPORT_SECONDS)
+        args = packet_report_args(video_fd)
         if audio_fd is not None:
-            args += packet_report_args(audio_fd, audio=True, seconds=START_REPORT_SECONDS)
+            args += packet_report_args(audio_fd, audio=True)
         return args
 
     @staticmethod

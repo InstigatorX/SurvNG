@@ -26,8 +26,10 @@ from ..packet_report import PacketReport
 LOGGER = logging.getLogger("survng.app.recorder")
 STAGE = r"\.survng-[0-9a-f]{32}"
 OUTPUT = "%09d.mp4"
-# The packet report ends after 12 s. Its later packets still improve the start.
+# Until then an earlier packet corrects the start at once. Later the clock moves
+# in small steps, of which each costs a write, and none for less than this.
 START_REFINE_SECONDS = 60.0
+CLOCK_TOLERANCE_SECONDS = 0.02
 
 
 # Keep the original v1 anchor readable in the first 128 bytes. Sparse
@@ -39,12 +41,30 @@ _TIMING = struct.Struct(">Qddd")
 
 
 class SegmentClock:
-    """Bound drift by the earliest deliveries, never by remote file times."""
+    """Keep cut names on this host's clock, never on remote file times.
+
+    ``follow`` uses the packets' measured arrival. Without it, ``observe``
+    bounds drift by the earliest deliveries, to about a second.
+    """
 
     def __init__(self) -> None:
         self.shift = 0.0
         self.samples: deque[tuple[float, float]] = deque()
         self.changed = 0.0
+        self.followed = 0.0
+
+    def follow(self, late: float, elapsed: float) -> float:
+        """``late``: how much later the stream's zero arrives than first measured."""
+        interval, self.followed = elapsed - self.followed, elapsed
+        if elapsed < START_REFINE_SECONDS:
+            # The start was measured from one second of packets, up to 80 ms
+            # late. The next few seconds nearly always hold an earlier one.
+            self.shift = min(self.shift, late)
+        elif elapsed - self.changed >= 59 and abs(late - self.shift) >= CLOCK_TOLERANCE_SECONDS:
+            step = min(0.25, max(0.05, interval / 1200))
+            self.shift += max(-step, min(step, late - self.shift))
+            self.changed = elapsed
+        return self.shift
 
     def observe(self, offset: float, elapsed: float) -> float:
         # A burst drained by a single poll is one clock observation. Delayed
@@ -106,7 +126,6 @@ class SegmentPublisher:
         self.started: float | None = None
         # When each packet arrived.
         self.report: PacketReport | None = None
-        self.report_zero: float | None = None
         # Epoch of the stream's zero as cuts are named now. Only once measured.
         self.media_zero: float | None = None
         self.first_seen: tuple[float, float] | None = None
@@ -136,7 +155,7 @@ class SegmentPublisher:
                     raise ValueError("unknown recorder lease")
                 anchor = contents[len(self.header):].strip()
                 self.anchor = float(anchor) if anchor else None
-                # One record per cut, two for cut one. Only the last 64 published
+                # One record at most per cut. Only the last 64 published
                 # names can be pending. A partial write preceded any link.
                 size = max(0, os.fstat(self.fd).st_size - 128)
                 end = size - size % _ADJUSTMENT.size
@@ -145,7 +164,7 @@ class SegmentPublisher:
                 if len(data) != end - begin:
                     raise OSError("incomplete recording clock")
                 for seq, shift in _ADJUSTMENT.iter_unpack(data):
-                    if not math.isfinite(shift) or (self.adjustments and seq < self.adjustments[-1][0]):
+                    if not math.isfinite(shift) or (self.adjustments and seq <= self.adjustments[-1][0]):
                         raise ValueError("invalid recording clock")
                     self.adjustments.append((seq, shift))
         except BaseException:
@@ -435,26 +454,29 @@ class SegmentPublisher:
             return
         if self.sequence == self.calibrated:
             return  # a retry after link must derive exactly the same name
-        if self.report is not None and self.report_zero is not None and offset < START_REFINE_SECONDS:
-            # Cut zero was named after one second of packets, up to 80 ms late.
-            # The few seconds since then nearly always hold an earlier one.
-            zero = self.report.zero()
-            if zero is not None and zero < self.report_zero:
-                self.clock.shift -= self.report_zero - zero
-                self.report_zero = zero
-        shift = self.clock.observe(offset, time.monotonic() - self.started)
+        elapsed = time.monotonic() - self.started
+        zero = self.report.zero() if self.report is not None and self.media_zero is not None else None
+        if zero is None:
+            shift = self.clock.observe(offset, elapsed)
+        else:
+            shift = self.clock.follow(zero - self.started, elapsed)
         if shift == (self.adjustments[-1][1] if self.adjustments else 0.0):
             self.calibrated = self.sequence
             return
         data = _ADJUSTMENT.pack(self.sequence, shift)
         pos = os.fstat(self.fd).st_size
+        # Cut one has a record since the start. Builds before the packet
+        # report accept only one for each cut.
+        replaces = bool(self.adjustments) and self.adjustments[-1][0] == self.sequence
         try:
-            if os.pwrite(self.fd, data, pos) != len(data):
+            if os.pwrite(self.fd, data, pos - replaces * len(data)) != len(data):
                 raise OSError("incomplete recording clock")
             os.fsync(self.fd)
         except OSError:
             os.ftruncate(self.fd, pos)
             raise
+        if replaces:
+            self.adjustments.pop()
         self.adjustments.append((self.sequence, shift))
         self.calibrated = self.sequence
         if self.media_zero is not None:
@@ -558,8 +580,8 @@ class SegmentPublisher:
                 return None
             if start:
                 self.started, origin = start
-                self.report_zero = self.started
-                return self.started + time.time() - time.monotonic(), origin
+                self.media_zero = self.started + time.time() - time.monotonic()
+                return self.media_zero, origin
             LOGGER.warning("No packet times for a new recording; its start is approximate")
         self.started = seen
         return seen_epoch, 0.0
@@ -595,8 +617,6 @@ class SegmentPublisher:
                     raise
                 self.adjustments.extend(adjustments)
                 self.anchor = anchor
-                if self.report_zero is not None:
-                    self.media_zero = anchor
             cursor = self.cursor
             offset = self._read_offset()
             try:

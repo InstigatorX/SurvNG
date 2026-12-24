@@ -386,13 +386,11 @@ def test_recorder_recognizes_its_own_generation_template_only(tmp_path):
         f"104 ffmpeg -f segment {camera.parent}/live/{template}\n"
         f"105 ffmpeg -f segment {camera}/{template} {' '.join(Recorder._report_args(23))}\n"
         f"108 ffmpeg -f segment {camera}/{template} {' '.join(Recorder._report_args(23, 24))}\n"
-        f"109 ffmpeg -f segment {camera}/{template} {' '.join(Recorder._report_args(23, continuous=True))}\n"
-        f"110 ffmpeg -f segment {camera}/{template} {' '.join(Recorder._report_args(23, 24, continuous=True))}\n"
         f"106 ffmpeg -f segment {camera}/{template} {' '.join(Recorder._report_args(23))} extra\n"
         f"107 ffmpeg -f segment {camera}/{template} -f null pipe:23\n"
     )
     with patch("subprocess.check_output", return_value=ps):
-        assert recorder._owned_ffmpeg_recorders({("gate", "main")}) == {("gate", "main"): [101, 105, 108, 109, 110]}
+        assert recorder._owned_ffmpeg_recorders({("gate", "main")}) == {("gate", "main"): [101, 105, 108]}
 
 
 def test_startup_recovers_a_disabled_stream_on_the_previous_disk_only_after_verification(tmp_path):
@@ -2048,6 +2046,29 @@ def test_clock_tracks_sustained_rate_error_in_both_directions(seconds_per_cut, s
         observed = offset / speed
         shift = clock.observe(offset, observed)
         assert abs(offset + shift - observed) < 2.0
+
+
+@pytest.mark.parametrize("speed", [0.9995, 0.9998, 1.0, 1.0002, 1.0005])
+def test_measured_arrival_keeps_names_within_a_few_frames(speed):
+    clock, changes, last = SegmentClock(), [], 0.0
+    for cut in range(1, 6 * 360):
+        offset = cut * 10
+        late = offset / speed - offset
+        shift = clock.follow(late, offset / speed)
+        assert abs(late - shift) <= 0.06
+        if shift != last:
+            changes.append(offset / speed)
+        last = shift
+    assert all(later - earlier >= 59 for earlier, later in zip(changes[1:], changes[2:]) if earlier > 60)
+    assert speed != 1.0 or not changes
+
+
+def test_a_stream_that_slips_is_followed_in_small_steps():
+    clock, shifts = SegmentClock(), []
+    for cut in range(1, 360):
+        shifts.append(clock.follow(1.07 if cut >= 60 else 0.0, cut * 10.0))
+    assert shifts[58] == 0.0 and max(b - a for a, b in zip(shifts, shifts[1:])) <= 0.0501
+    assert shifts[60 + 22 * 6] == pytest.approx(1.07, abs=0.021)
 
 
 def test_index_failure_preserves_the_csv_and_retries_on_recovery(tmp_path):

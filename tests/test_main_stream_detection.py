@@ -72,7 +72,41 @@ def test_a_connection_failure_retries_main_once_then_takes_turns():
     assert choice.reason == "connection" and choice.retry_in(10) == 60
 
 
-def test_the_small_stream_failing_does_not_bring_main_forward():
+def test_a_main_stream_that_always_drops_gives_way_to_the_small_one():
+    choice, now, small = StreamChoice(), 0.0, 0
+    for _ in range(40):
+        main = choice.next_is_main(now)
+        small += not main
+        choice.opened(main, now)
+        now += 2.0 if main else 60.0
+        choice.failed(main, decoding=False, now=now)
+    assert small >= 12
+    # A stream that ran for a while gets its second try each time.
+    choice, now = StreamChoice(), 0.0
+    for _ in range(10):
+        assert choice.next_is_main(now)
+        choice.opened(True, now)
+        now += 90
+        choice.failed(True, decoding=False, now=now)
+
+
+def test_main_is_not_left_waiting_when_the_small_stream_is_gone():
+    choice = StreamChoice()
+    for now in (0, 1):
+        choice.failed(True, decoding=False, now=now)
+    choice.opened(False, 2)
+    wait = choice.retry_in(2)
+    opened = []
+    for now in range(3, 9):
+        main = choice.next_is_main(now)
+        opened.append(main)
+        choice.failed(main, decoding=False, now=now)
+    assert opened == [False, False, True, False, True, False]
+    # Trying early does not put off the regular attempt.
+    assert choice.retry_in(2) == wait
+
+
+def test_the_small_stream_failing_does_not_bring_an_undecodable_main_forward():
     choice = StreamChoice()
     choice.failed(True, decoding=True, now=0)
     choice.opened(False, 0)
@@ -310,6 +344,35 @@ def test_main_takes_over_when_the_small_stream_fails_during_the_attempt(capture)
         _until(lambda: _stream(service) == "main")
 
 
+def test_main_that_drops_after_its_first_frame_ends_on_the_small_stream(capture):
+    backend = _Backend()
+    service, _frames = capture(backend)
+    for _ in range(2):
+        _until(lambda: backend.handles and backend.handles[-1].main and not backend.handles[-1].closed.is_set())
+        handle = backend.handles[-1]
+        handle.stopped.set()
+        _until(handle.closed.is_set)
+    _until(lambda: _stream(service) == "small")
+    assert backend.opens == ["main", "main", "small"]
+
+
+def test_main_connects_anew_when_its_times_are_lost(capture):
+    backend = _Backend()
+    with patch("survng.app.camera_capture.CAPTURE_UNTIMED_SECONDS", 0.1):
+        service, frames = capture(backend)
+        _until(lambda: frames)
+        first = backend.reading(main=True)
+        time.sleep(0.2)
+        assert not first.closed.is_set()  # never had times: connecting anew would not help
+        first.captured_at = time.monotonic
+        _until(lambda: service.status()["capture_stats"]["live"]["frames_timed_by_packet"] > 2)
+        first.decoding_failed = True  # pictures did stop being usable, but not for that reason
+        first.captured_at = lambda: None
+        _until(first.closed.is_set)
+        _until(lambda: len(backend.opens) == 2)
+    assert backend.opens == ["main", "main"]
+
+
 def test_stopping_ends_an_attempt_at_main(capture):
     backend = _Backend(main="undecodable")
     with patch("survng.app.main_stream_detection.MAIN_RETRY_INITIAL_SECONDS", 0.05):
@@ -463,7 +526,6 @@ def test_live_frames_carry_the_time_of_the_same_packets_in_the_recording(tmp_pat
     handle = None
     try:
         time.sleep(2.0)
-        assert "-t" not in Path(f"/proc/{recorder.processes[('gate', 'main')][0].pid}/cmdline").read_text().split("\0")
         # A second reader of the same video, 2 s behind in this test.
         handle, opened = _open_main(clip, ("null",))
         assert opened

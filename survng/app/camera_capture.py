@@ -67,8 +67,13 @@ CAPTURE_REPORT_KEEP_SECONDS = 30.0
 CAPTURE_MAIN_PIPE_BYTES = 1024 * 1024
 # Packets this recent, and still no frame, mean the decoder has stopped.
 CAPTURE_PACKETS_FLOWING_SECONDS = 2.0
-# A frame waits this long for the first line of the packet report.
+# The first frame waits this long for the first line of the packet report.
 CAPTURE_REPORT_WAIT_SECONDS = 0.5
+# A frame can be read before its packet's line. One further ahead than this has
+# no line: FFmpeg strips the times of a stream that jumped, and then guesses.
+CAPTURE_REPORT_BEHIND_SECONDS = 1.0
+# Main-stream detection connects anew when it has been without times this long.
+CAPTURE_UNTIMED_SECONDS = 5.0
 # Capture times only step back while the packet clock is still settling. Longer
 # steps are a changed wall clock and must reach motion analysis, which resets.
 CAPTURE_TIME_STEP_SECONDS = 1.0
@@ -164,6 +169,7 @@ class FfmpegCaptureHandle:
         self._prefetched: tuple[np.ndarray, int | None] | None = None
         self._time_base: tuple[int, int] | None = None
         self._report: PacketReport | None = None
+        self._report_wait = CAPTURE_REPORT_WAIT_SECONDS
         # Presentation time of the frame the last read() returned.
         self._frame_micros: int | None = None
         self._input_opened = False
@@ -248,6 +254,7 @@ class FfmpegCaptureHandle:
             self._prefetched = None
             self._time_base = None
             self._report = None
+            self._report_wait = CAPTURE_REPORT_WAIT_SECONDS
             self._frame_micros = None
             self._input_opened = False
             self._decoding_failed = False
@@ -351,8 +358,11 @@ class FfmpegCaptureHandle:
         """
         if self._report is None or self._frame_micros is None:
             return None
-        zero = self._report.zero(CAPTURE_REPORT_WAIT_SECONDS)
-        return None if zero is None else zero + self._frame_micros / 1e6
+        wait, self._report_wait = self._report_wait, 0.0
+        zero, listed = self._report.zero(wait), self._report.last_micros
+        if zero is None or listed is None or self._frame_micros - listed > CAPTURE_REPORT_BEHIND_SECONDS * 1e6:
+            return None
+        return zero + self._frame_micros / 1e6
 
     def recording_clock(self, recorded_time: RecordedTime) -> RecordingClock | None:
         return RecordingClock(self._report, recorded_time) if self._report is not None else None
@@ -845,8 +855,7 @@ class FfmpegCaptureBackend:
                     report = None
                     if packet_times:
                         report = PacketReport(
-                            "capture", continuous=True,
-                            keep_seconds=CAPTURE_REPORT_KEEP_SECONDS if shrink_main else 0.0,
+                            "capture", keep_seconds=CAPTURE_REPORT_KEEP_SECONDS if shrink_main else 0.0,
                         )
                         command += packet_report_args(*report.write_fds)
                     handle.start(
@@ -1670,6 +1679,7 @@ class CameraCaptureService:
                 failure_reason = ""
                 handle: CaptureHandle | None = None
                 session_received_frame = False
+                untimed = False
                 # Main is opened here, or beside the small stream below. The
                 # small one may fail while an attempt at main is under way.
                 if choice is not None and attempt is not None and attempt.finished:
@@ -1715,6 +1725,7 @@ class CameraCaptureService:
                         self._set_error(source, failure_reason)
                     else:
                         clock = self._stream_opened(source, handle, choice, from_main)
+                        timed_at: float | None = None
                         with self._lock:
                             stats = self._stats[source]
                             if stats["frames_received"] > 0:
@@ -1730,6 +1741,7 @@ class CameraCaptureService:
                                     small.close()
                                     from_main = True
                                     clock = self._stream_opened(source, handle, choice, True)
+                                    timed_at = None
                             ok, image = handle.read()
                             if not ok or image is None:
                                 if self._cancelled(stop_event):
@@ -1745,6 +1757,18 @@ class CameraCaptureService:
                                 break
                             if self._cancelled(stop_event):
                                 break
+                            arrived_at = self._arrived_at(handle)
+                            now = self._monotonic_clock()
+                            if arrived_at is not None:
+                                timed_at = now
+                            elif from_main and timed_at is not None and now - timed_at > CAPTURE_UNTIMED_SECONDS:
+                                # Frames can no longer be matched to the recording.
+                                # Its recorder connects anew after such a jump too.
+                                untimed = True
+                                failure_reason = "the main stream's timestamps jumped"
+                                self._increment(source, "read_failures")
+                                self._set_error(source, failure_reason)
+                                break
                             session_received_frame = True
                             consecutive_open_failures = 0
                             retry_delay = self.retry_initial_seconds
@@ -1752,7 +1776,7 @@ class CameraCaptureService:
                                 source,
                                 image,
                                 stop_event,
-                                self._arrived_at(handle),
+                                arrived_at,
                                 clock=clock,
                                 micros=getattr(handle, "frame_micros", None),
                                 from_main=from_main,
@@ -1786,7 +1810,7 @@ class CameraCaptureService:
                     break
                 wait_delay = retry_delay
                 if choice is not None:
-                    decoding = bool(getattr(handle, "decoding_failed", False))
+                    decoding = not untimed and bool(getattr(handle, "decoding_failed", False))
                     self._stream_failed(choice, from_main, decoding, failure_reason)
                     if from_main and decoding:
                         wait_delay = 0.0  # The small stream is not at fault.

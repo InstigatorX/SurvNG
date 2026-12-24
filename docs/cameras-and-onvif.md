@@ -39,7 +39,7 @@ A camera's two streams are separate videos with separate clocks, so the time of 
 
 - **It needs hardware decoding.** The main stream is decoded through VAAPI and shrunk to 1280 pixels on its longer side by the graphics chip. There is no CPU path. `hardware_acceleration: off` rules it out.
 - **It opens a second reader of the main stream.** Without a relay such as go2rtc, that is one more connection to the camera.
-- **It falls back to the sub stream.** That happens at once when the main stream cannot be decoded, and after a second failed try when it does not arrive. Main is tried again after a minute, then less often, up to once an hour, while detection stays on the sub stream.
+- **It falls back to the sub stream.** That happens at once when the main stream cannot be decoded, and after a second failed try when it does not arrive or keeps dropping. Main is tried again after a minute, then less often, up to once an hour, while detection stays on the sub stream.
 - **Moving from one stream to the other restarts motion analysis.** Motion under way at that moment can open a second incident.
 - **Without a matching packet**, for example while the main stream is not being recorded, frames carry the time their video arrived.
 

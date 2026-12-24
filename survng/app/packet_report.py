@@ -13,6 +13,9 @@ The list that sets the clock holds video alone. With audio in it, FFmpeg keeps
 each video line back until audio arrives, for up to 10 seconds if a camera
 announces audio but sends none. What an audio recording starts with comes from
 a second list.
+
+A camera that sends B-frames is listed by when they are shown, which FFmpeg's
+own cut times trail by the reordering delay. Names are off by that much.
 """
 
 from __future__ import annotations
@@ -32,19 +35,22 @@ from typing import NamedTuple
 LOGGER = logging.getLogger(__name__)
 
 # Long enough for real-time packets to follow the burst FFmpeg releases after
-# probing (up to 5 s), short enough that the whole list fits in the pipe. A
-# recorder can then never be held up, even by a process that stopped reading.
-START_REPORT_SECONDS = 12
+# probing (up to 5 s).
+START_SECONDS = 12
 START_SETTLE_SECONDS = 1.0
 START_MISSING_SECONDS = 3.0
 START_UNKNOWN_SECONDS = 15.0
-START_LISTEN_SECONDS = 20.0
-START_PIPE_BYTES = 256 * 1024
-CONTINUOUS_PIPE_BYTES = 1024 * 1024
-CONTINUOUS_READ_INTERVAL_SECONDS = 0.25
-CLOCK_BUCKET_SECONDS = 10.0
+# Minutes of lines, for when this process is too busy to read them.
+PIPE_BYTES = 256 * 1024
+READ_INTERVAL_SECONDS = 0.25
+CLOCK_BUCKET_SECONDS = 5.0
 CLOCK_WINDOW_SECONDS = 300.0
-CLOCK_RESTART_SECONDS = 1.0
+CLOCK_RECENT_BUCKETS = 5
+CLOCK_LAG_SECONDS = 0.25
+CLOCK_SLOW_BUCKETS = 4
+CLOCK_SLOW_RISE_SECONDS = 0.1
+CLOCK_HELD_PACKETS = 5
+CLOCK_TICK_MICROS = 1500
 # How far apart two connections can place the same packet. A connection that
 # is still starting is seconds off; that only matters if a packet occurs twice.
 MATCH_SECONDS = 6.0
@@ -78,13 +84,10 @@ def media_micros(ticks: int, numerator: int, denominator: int) -> int:
     return ticks * numerator * 1_000_000 // denominator
 
 
-def packet_report_args(
-    fd: int | str,
-    *,
-    audio: bool = False,
-    seconds: float | None = None,
-) -> list[str]:
+def packet_report_args(fd: int | str, *, audio: bool = False) -> list[str]:
     """The extra output. It must be FFmpeg's last, after the real one.
+
+    ``audio`` lists audio as well, for the first seconds only.
 
     ``-copyinkf`` lists packets before the first keyframe as well: the clock
     then settles without waiting for one. A packet without a time would end
@@ -97,7 +100,7 @@ def packet_report_args(
         "-c", "copy",
         "-copyinkf:v",
         "-bsf:v", "noise=drop=eq(pts\\,nopts)+eq(dts\\,nopts)",
-        *(("-t", f"{seconds:g}") if seconds is not None else ()),
+        *(("-t", str(START_SECONDS)) if audio else ()),
         *_MUXER_ARGS,
         f"pipe:{fd}",
     ]
@@ -114,19 +117,19 @@ def packet_reports_supported(ffmpeg_path: str) -> bool:
         if key in _supported:
             return _supported[key]
     try:
-        muxers, filters = (
+        muxers, options = (
             subprocess.run(
-                [key, "-hide_banner", listing],
+                [key, "-hide_banner", *listing],
                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                 text=True, timeout=5, check=False,
             ).stdout or ""
-            for listing in ("-muxers", "-bsfs")
+            for listing in (["-muxers"], ["-h", "bsf=noise"])
         )
     except (OSError, subprocess.TimeoutExpired):
         # Not remembered: a busy moment must not disable this until a restart.
         return False
     names = {fields[1] for line in muxers.splitlines() if len(fields := line.split(None, 2)) >= 2}
-    supported = {"fifo", "framecrc"} <= names and "noise" in filters.split()
+    supported = {"fifo", "framecrc"} <= names and "-drop" in options.split()
     if not supported:
         LOGGER.warning("FFmpeg cannot list packets; frame and recording times use the local clock at hand-over")
     with _supported_lock:
@@ -137,20 +140,28 @@ def packet_reports_supported(ffmpeg_path: str) -> bool:
 class ArrivalClock:
     """When the stream's clock read zero, on ``time.monotonic()``.
 
-    Keeps the best value per 10 s over 5 minutes, so a camera clock that runs
-    slightly fast or slow is followed while single late packets are ignored.
+    That is the earliest of 5 minutes, so late packets are ignored and a camera
+    clock that runs slightly fast or slow is followed. An early value can also
+    be one the stream has left behind. It may therefore lead the last 20 to
+    25 s by a quarter second at most.
     """
 
     def __init__(self) -> None:
         self._buckets: deque[tuple[float, float]] = deque()
         self._last_micros: int | None = None
+        self._held = 0
 
     def observe(self, arrival: float, micros: int) -> None:
-        if self._last_micros is not None and self._last_micros - micros > CLOCK_RESTART_SECONDS * 1e6:
-            # The stream started its timestamps over. Older values would keep
-            # winning as the minimum and stamp new packets too early.
+        previous, self._last_micros = self._last_micros, micros
+        if previous is not None and micros - previous <= CLOCK_TICK_MICROS:
+            # Two frames may share a time. More than that is a stream whose
+            # times stepped back: FFmpeg adds one tick (1 ms at most) to the
+            # last one, over and over, until the stream has passed it.
+            self._held += 1
+            return
+        if self._held >= CLOCK_HELD_PACKETS:
             self._buckets.clear()
-        self._last_micros = micros
+        self._held = 0
         zero = arrival - micros / 1e6
         if self._buckets and arrival - self._buckets[-1][0] < CLOCK_BUCKET_SECONDS:
             began, best = self._buckets[-1]
@@ -163,16 +174,29 @@ class ArrivalClock:
 
     @property
     def zero(self) -> float | None:
-        return min((best for _, best in self._buckets), default=None)
+        """``None`` also for a stream whose times are not real time.
+
+        FFmpeg numbers the pictures of an MJPEG stream as if there were 25 a
+        second. With 10 a second they fall behind by 0.6 s every second.
+        """
+        if not self._buckets:
+            return None
+        best = [zero for _, zero in self._buckets]
+        latest = best[-CLOCK_SLOW_BUCKETS:]
+        if len(latest) == CLOCK_SLOW_BUCKETS and all(
+            later - earlier > CLOCK_SLOW_RISE_SECONDS for earlier, later in zip(latest, latest[1:])
+        ):
+            return None
+        return max(min(best), min(best[-CLOCK_RECENT_BUCKETS:]) - CLOCK_LAG_SECONDS)
 
 
 class _Pipe:
-    def __init__(self, size: int) -> None:
+    def __init__(self) -> None:
         self.pending = b""
         self.time_bases: dict[int, tuple[int, int]] = {}
         self.read_fd, self.write_fd = os.pipe()
         try:
-            fcntl.fcntl(self.write_fd, getattr(fcntl, "F_SETPIPE_SZ", 1031), size)
+            fcntl.fcntl(self.write_fd, getattr(fcntl, "F_SETPIPE_SZ", 1031), PIPE_BYTES)
         except OSError:
             pass  # An unprivileged service may be limited to the 64 KiB default.
 
@@ -191,23 +215,19 @@ class _Pipe:
 class PacketReport:
     """Owns the report pipes: their write ends until FFmpeg starts, then a reader.
 
-    The first pipe lists video. ``audio`` adds a second one, which only tells
-    where the audio starts. ``continuous`` follows the clock for as long as
-    FFmpeg runs, and ``keep_seconds`` also remembers that many seconds of
-    packets. Otherwise just the first seconds are of interest, and the reader
-    ends by itself.
+    The first pipe lists video and is followed for as long as FFmpeg runs.
+    ``audio`` adds a second one, which only tells where the audio starts.
+    ``keep_seconds`` remembers that many seconds of packets.
     """
 
-    def __init__(
-        self, name: str, *, audio: bool = False, continuous: bool = False, keep_seconds: float = 0.0,
-    ) -> None:
+    def __init__(self, name: str, *, audio: bool = False, keep_seconds: float = 0.0) -> None:
         self.name = name
         self.audio = audio
-        self.continuous = continuous or keep_seconds > 0
         self.keep_seconds = keep_seconds
         self.clock = ArrivalClock()
         self.first_arrival: float | None = None
         self.last_arrival: float | None = None
+        self.last_micros: int | None = None
         self.first_key_micros: int | None = None
         self.first_audio_micros: int | None = None
         self._ready = threading.Condition()
@@ -215,10 +235,10 @@ class PacketReport:
         self._by_time: dict[int, Packet] = {}
         self._by_content: dict[tuple[int, bytes], deque[Packet]] = {}
         self._thread: threading.Thread | None = None
-        self._pipes = [_Pipe(CONTINUOUS_PIPE_BYTES if self.continuous else START_PIPE_BYTES)]
+        self._pipes = [_Pipe()]
         if audio:
             try:
-                self._pipes.append(_Pipe(START_PIPE_BYTES))
+                self._pipes.append(_Pipe())
             except OSError:
                 self._pipes[0].close()
                 raise
@@ -257,13 +277,7 @@ class PacketReport:
             for fd in reading:
                 poller.register(fd, select.POLLIN)
             while reading:
-                timeout = None
-                if not self.continuous and self.first_arrival is not None:
-                    timeout = max(0.0, self.first_arrival + START_LISTEN_SECONDS - time.monotonic()) * 1000
-                ready = poller.poll(timeout)
-                if not ready:
-                    return  # The start is long known. FFmpeg writes nothing more.
-                for fd, _event in ready:
+                for fd, _event in poller.poll():
                     chunk = os.read(fd, 65536)
                     if not chunk:
                         poller.unregister(fd)
@@ -277,10 +291,10 @@ class PacketReport:
                         for line in lines:
                             self._note(line, arrival, pipe)
                         self._ready.notify_all()
-                if self.continuous and not self.keep_seconds and self._settled():
+                if not self.keep_seconds and self._settled():
                     # Only the clock is wanted. A few looks a second find the
                     # earliest packets as well as one wake-up per packet.
-                    time.sleep(CONTINUOUS_READ_INTERVAL_SECONDS)
+                    time.sleep(READ_INTERVAL_SECONDS)
         except Exception:
             LOGGER.exception("packet report reader failed for %s", self.name)
         finally:
@@ -316,6 +330,7 @@ class PacketReport:
         if self.first_arrival is None:
             self.first_arrival = arrival
         self.last_arrival = arrival
+        self.last_micros = micros if self.last_micros is None else max(self.last_micros, micros)
         if key and self.first_key_micros is None:
             self.first_key_micros = micros
         self.clock.observe(arrival, micros)
@@ -338,7 +353,7 @@ class PacketReport:
                 del self._by_content[(old.size, old.checksum)]
 
     def _settled(self) -> bool:
-        return self.first_arrival is not None and time.monotonic() - self.first_arrival > CLOCK_BUCKET_SECONDS
+        return self.first_arrival is not None and time.monotonic() - self.first_arrival > START_SECONDS
 
     def zero(self, timeout: float = 0.0) -> float | None:
         """When the stream's clock read zero. ``timeout`` waits for the first packet."""
