@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 
 import pytest
 
-from survng.app.event_store.live_links import Look, live_links
+from survng.app.event_store.live_links import Look, live_links, same_live_look
 from survng.app.event_store.scenes import _overlap, _ProjectedObservations
 from survng.app.events import EventStore
 
@@ -18,6 +18,11 @@ def look(second, x, key="", *, y=100, label="car", **extra):
             "box": {"x1": x, "y1": y, "x2": x + 100, "y2": y + 60},
             **({"scene_track_key": key, "frame_timestamp_exact": True, "recording_path": "recordings/yard.mp4"} if key
                else {"frame_geometry_trusted": True}), **extra}
+
+
+def again(live, **extra):
+    """The same thing in the same live frame, found by the other check of it."""
+    return {**live, "frame_source": "live_fast_path", **extra}
 
 
 def track(key, places, **extra):
@@ -202,6 +207,51 @@ def test_two_parked_cars_that_overlap_do_not_multiply(scene):
     assert len(scene.objects()) == 2
 
 
+# A live frame may be checked twice, which stores what it shows twice.
+TWICE = {"both checks, recording": "LMR", "recording, both checks": "RLM", "recording between": "LRM", "one batch": ["LMR"],
+         "checks in one batch": ["LM", "R"], "after the recording": ["R", "LM"], "with the recording": ["L", "MR"]}
+
+
+@pytest.mark.parametrize("order", TWICE.values(), ids=TWICE)
+def test_a_live_frame_that_was_checked_twice_is_linked(scene, order):
+    parts = {"L": [look(0, 100)], "M": [again(look(0, 100))], "R": track("R", PASSING)}
+    scene.add(*(sum((parts[name] for name in batch), []) for batch in order))
+    assert [sorted(seen) for seen in scene.objects()] == [["R"] * 5 + ["live"] * 2]
+
+
+@pytest.mark.parametrize("order", TWICE.values(), ids=TWICE)
+def test_two_people_who_overlap_and_were_checked_twice_stay_two(scene, order):
+    people = [look(0, 100), look(0, 138)]
+    parts = {"L": people, "M": [again(person) for person in people],
+             "R": track("R", {-.5: 98, .09: 101, .5: 100}) + track("S", {-.5: 140, .09: 139, .5: 138})}
+    scene.add(*(sum((parts[name] for name in batch), []) for batch in order))
+    assert sorted(sorted(seen) for seen in scene.objects()) == [["R"] * 3 + ["live"] * 2, ["S"] * 3 + ["live"] * 2]
+
+
+@pytest.mark.parametrize("together", [True, False])
+def test_a_live_frame_that_was_checked_twice_shows_each_thing_once(scene, together):
+    first = [look(0, 100), look(0, 105)]  # 90 % overlap: not the same box
+    second = [again(live) for live in first]
+    scene.add(*([first + second] if together else [first, second]))
+    assert scene.objects() == [["live", "live"], ["live", "live"]]
+
+
+def test_the_second_check_of_a_frame_follows_the_first(scene):
+    # The object was elsewhere at another moment, so the recorded one is not it.
+    scene.add([look(0, 100), look(1, 110)], [again(look(1, 110))] + track("R", {.02: 300, 1.02: 110}))
+    assert sorted(scene.objects()) == [["R", "R"], ["live", "live", "live"]]
+
+
+def test_the_second_check_of_a_frame_does_not_join_a_corrected_object(scene):
+    scene.add([look(0, 100)])
+    incident = scene.incident
+    corrected = incident["scene_objects"][0]["id"]
+    scene.store.correct_scene_incident(incident["id"], incident["revision"], {
+        "operation": "label", "object_id": corrected, "label": "van"})
+    scene.add([again(look(0, 100))] + track("R", PASSING))
+    assert [len(subject["observations"]) for subject in scene.incident["scene_objects"] if subject["id"] == corrected] == [1]
+
+
 @pytest.mark.parametrize("live_first", [True, False])
 def test_a_parked_car_whose_track_breaks_within_one_batch_is_one_object(scene, live_first):
     live = [look(0, 100)], [look(2, 100)]
@@ -348,3 +398,15 @@ def test_label_overlap_and_picture_must_agree():
     assert links(("L", look(0, 125)), recorded) == {}  # 60 % overlap
     assert links(("L", look(0, 100, frame_geometry_trusted=False)), recorded) == {}
     assert links(("L", look(0, 100)), recorded, movable=()) == {}
+
+
+def test_two_checks_of_one_live_frame_are_told_by_time_label_and_place():
+    def same(one, other):
+        return same_live_look(*(Look(payload["box"], payload["captured_at_epoch"], payload) for payload in (one, other)), _overlap)
+
+    live = look(0, 100)
+    assert same(live, again(live)) and same(again(live), live)
+    assert not same(live, again(look(.002, 100)))
+    assert not same(live, again(live, label="truck"))
+    assert not same(live, again(look(0, 103)))  # 94 % overlap
+    assert not same(live, look(0, 100, "r")) and not same(look(0, 100, "r"), live)

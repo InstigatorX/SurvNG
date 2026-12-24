@@ -19,7 +19,7 @@ from ..incident_utils import display_confidence as _display_confidence, incident
 from ..main_database import create_index_logged
 from ..perf_samples import ACQUISITION_PROFILE_FIELDS
 from ..scene_identity import observation_identity
-from .live_links import LINK_SECONDS, LIVE_SOURCES, RECORDED_SOURCE, Look, live_links
+from .live_links import LINK_SECONDS, LIVE_SOURCES, RECORDED_SOURCE, SAME_LOOK_OVERLAP, Look, live_links, same_live_look
 from .scene_acquisition import insert_rows, packed_rows
 from ..motion_topics import DOORBELL_TOPIC, SPEECH_TOPIC
 from ..scene_zone_admission import (
@@ -963,7 +963,8 @@ class EventStoreSceneMixin:
 
         Decided before anything is stored, so the first look of a track already
         finds its live look. A track or live look without an object goes by its
-        track key or observation id.
+        track key or observation id. A live frame may be checked twice: the
+        second look at a thing goes by the object of the first.
         """
         batch, movable, recorded = [], set(), set()
         for _, item, captured, track_key, source_id in looks:
@@ -971,11 +972,18 @@ class EventStoreSceneMixin:
             if known.get(observation_id):
                 continue
             subject = (known.sighted_track(track_key) or track_key) if track_key else observation_id
-            batch.append(Look(subject, captured, item))
+            look = Look(subject, captured, item)
             if item.get("frame_source") == RECORDED_SOURCE:
                 recorded.add(captured)
             elif item.get("frame_source") in LIVE_SOURCES and not track_key:
-                movable.add(subject)
+                stored = (Look(o["object_id"], o["captured_epoch"], json.loads(o["payload_json"]))
+                          for o in known.simultaneous(captured))
+                first = next((other for other in (*stored, *batch) if same_live_look(look, other, _overlap)), None)
+                if first:
+                    look = first
+                else:
+                    movable.add(subject)
+            batch.append(look)
         times = {look.captured for look in batch if look.object_id in movable}
         near = ("select n.rowid from json_each(?) t cross join scene_observations n "
                 "where n.episode_id=? and n.captured_epoch between t.value-? and t.value+?")
@@ -1323,10 +1331,12 @@ class EventStoreSceneMixin:
                 continue
             previous = known.sighted_track(track_key) if track_key else None
             shared=[o for o in known.simultaneous(captured)
-                    if evidence(o).get("label")==item["label"] and _overlap(item,evidence(o))>=0.95]
+                    if evidence(o).get("label")==item["label"] and _overlap(item,evidence(o))>=SAME_LOOK_OVERLAP]
             if shared:
                 store_pending()
-                shared=[o for o in shared if self._scene_same_source_frame(conn,o,item,evidence(o))]
+                look=Look(track_key or observation_id,captured,item)
+                shared=[o for o in shared if self._scene_same_source_frame(conn,o,item,evidence(o))
+                        or same_live_look(look,Look(o["object_id"],o["captured_epoch"],evidence(o)),_overlap)]
             shared_ids={o["object_id"] for o in shared}
             shared_ids.discard(previous)
             if len(shared_ids)==1:

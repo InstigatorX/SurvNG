@@ -21,7 +21,8 @@
 - **A live sighting joins the recorded object it shows.** Only the first look
   of a recorded track was compared with live sightings, so something that
   moved often appeared twice in an incident. The recorded frame nearest to the
-  live one now decides, within a quarter second. Unclear matches and corrected
+  live one now decides, within a quarter second. A live frame that was checked
+  twice no longer shows everything in it twice. Unclear matches and corrected
   objects stay as they are, and stored incidents are not changed.
 - **Saving an event no longer stops to tidy the main database file.** About
   every 1,000 logged pages, one commit copied the write-ahead log back into

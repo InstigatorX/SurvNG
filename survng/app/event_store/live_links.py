@@ -26,6 +26,8 @@ LINK_OVERLAP = 0.65
 RIVAL_OVERLAP = 0.5
 # Looks at one live frame carry the same capture time.
 SAME_FRAME_SECONDS = 0.001
+# Two looks at one frame that agree this well are one look, found twice.
+SAME_LOOK_OVERLAP = 0.95
 
 Overlap = Callable[[dict[str, Any], dict[str, Any]], float]
 
@@ -34,6 +36,17 @@ class Look(NamedTuple):
     object_id: str
     captured: float
     payload: dict[str, Any]
+
+
+def same_live_look(look: Look, other: Look, overlap: Overlap) -> bool:
+    """Whether two checks of one live frame found the same thing."""
+    return (
+        abs(other.captured - look.captured) <= SAME_FRAME_SECONDS
+        and look.payload.get("frame_source") in LIVE_SOURCES
+        and other.payload.get("frame_source") in LIVE_SOURCES
+        and other.payload.get("label") == look.payload.get("label")
+        and overlap(look.payload, other.payload) >= SAME_LOOK_OVERLAP
+    )
 
 
 def live_links(looks: Iterable[Look], movable: set[str], overlap: Overlap) -> tuple[dict[str, str], set[tuple[str, str]]]:
