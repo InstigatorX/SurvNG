@@ -494,8 +494,8 @@ def test_a_stream_that_arrives_without_pictures_is_a_decoding_failure(clip, filt
     assert not opened and handle.decoding_failed
 
 
-def test_a_stream_that_does_not_arrive_is_a_connection_failure(tmp_path):
-    handle, opened = _open_main(tmp_path / "missing.mkv", ("null",))
+def test_a_stream_that_does_not_arrive_is_a_connection_failure(clip):
+    handle, opened = _open_main(clip.with_name("missing.mkv"), ("null",))
     assert not opened and not handle.decoding_failed
 
 
