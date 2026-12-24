@@ -626,6 +626,32 @@ def run(args: argparse.Namespace) -> int:
         state["calibration"] = calibration
         save_state()
         (out / "results" / "calibration.json").write_text(json.dumps(calibration, indent=1, default=str))
+    if "closeups" not in state and not args.skip_closeups:
+        # Before the other days: these recordings expire soonest.
+        from .closeups import Closeups, render, run_groups
+
+        log("close-ups: main stream versus the zoomed pass")
+        tracks: dict[tuple[str, date], Any] = {}
+
+        def motion_for(camera: str, day: date) -> Any:
+            if camera not in runner.by_id:
+                return None
+            if (camera, day) not in tracks:
+                start, end = day_bounds(day)
+                tracks[(camera, day)] = runner.motion(camera, day, start, end) \
+                    if runner.frames._rows(camera, start, end) else None
+            return tracks[(camera, day)]
+
+        def save(result: dict[str, Any]) -> None:
+            (out / "results" / "closeups.json").write_text(json.dumps(result, indent=1, default=str))
+            (out / "results" / "closeups.txt").write_text(render(result))
+
+        closeups = Closeups(runner.frames.frame_at, runner.main_frames.frame_at, runner.detect, motion_for,
+                            runner.settings.crop_margin, runner.settings.motion_max_age_s, out / "pictures", log)
+        run_groups(closeups, runner.shadow_path, runner.gate, save)
+        state["closeups"] = "done"
+        save_state()
+        log(f"close-ups done: results/closeups.txt; pictures in {out / 'pictures'} (not in the .tgz)")
     calibrated = bool(calibration and calibration.get("calibrated"))
     why = "" if calibrated else (calibration or {}).get("why", "no calibration day")
     log("calibration: " + json.dumps({k: v for k, v in (calibration or {}).items()
@@ -705,6 +731,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-wait-s", type=float, default=15.0, help="longest wait for live security work")
     parser.add_argument("--main-width", type=int, default=1920, help="main-stream width read for close-ups")
     parser.add_argument("--socket", type=Path)
+    parser.add_argument("--skip-closeups", action="store_true", help="leave out the main-stream close-up groups")
     parser.add_argument("--min-free-gb", type=float, default=2.0)
     parser.add_argument("--min-free-share", type=float, default=0.02)
     args = parser.parse_args(argv)

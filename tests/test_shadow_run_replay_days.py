@@ -118,6 +118,8 @@ def test_the_batch_calibrates_replays_every_variant_and_packs_one_tgz(host, caps
             looks = [json.loads(line) for line in handle if '"look"' in line]
         assert looks and all("found_by" in d for r in looks for d in r["detections"])
     assert "triggers from shadow store" in tables["note"]
+    assert (out / "results" / "closeups.txt").is_file() and "close-ups done" in log
+    assert not (out / "results" / "pictures").exists()  # pictures stay out of the .tgz
     with tarfile.open(out / "replay-results.tgz") as archive:
         names = archive.getnames()
         assert "shadow-replays/tables.txt" in names and "shadow-replays/calibration.json" in names
@@ -155,3 +157,67 @@ def test_parts_are_matched_one_to_one_on_camera_and_time():
                 {"camera": "door", "opened_t": T0 + 20, "closed_t": T0 + 25}]
     result = rd.match_parts(live, replayed, T0 + 3600)
     assert (result["matched"], result["only_live"], result["only_replay"], result["matched_share"]) == (1, 1, 1, 0.5)
+
+
+# ------------------------------------------------------------------ close-ups (main stream versus zoom)
+def _scene(width, height, box=(0.4, 0.2, 0.5, 0.8)):
+    image = np.full((height, width, 3), 60, np.uint8)
+    x1, y1, x2, y2 = box
+    image[int(y1 * height):int(y2 * height), int(x1 * width):int(x2 * width)] = 220
+    return image
+
+
+def test_a_close_up_moment_compares_the_four_passes_and_measures_the_offset(tmp_path):
+    from survng.app.shadow_run.closeups import Closeups
+    from survng.app.shadow_run.motion_replay import MotionSample, MotionTrack
+
+    track = MotionTrack("door", True, [MotionSample(T0 - 0.5, "qualified", True, (0.38, 0.18, 0.52, 0.82), True)])
+    closeups = Closeups(lambda camera, t: (t, _scene(640, 360)), lambda camera, t: (t + 0.04, _scene(1920, 1080)),
+                        _bright_person, lambda camera, day: track, 0.15, 1.5, tmp_path / "pictures", lambda s: None)
+    row = closeups.moment("door", T0, picture_name="one")
+    assert row["region_from"] == "motion box"
+    assert row["A_person"] and row["B_person"] and row["C_person"] and row["D"].startswith("person")
+    assert closeups.offsets and closeups.offsets[0] < 0.05  # the same place in both streams
+    assert closeups.stream_gaps == [pytest.approx(0.04)] and closeups.timings
+    assert (tmp_path / "pictures" / "one.jpg").is_file()
+    missing = Closeups(lambda camera, t: None, lambda camera, t: None, _bright_person, lambda c, d: None,
+                       0.15, 1.5, None, lambda s: None).moment("door", T0)
+    assert missing["missing"] == "sub-stream recording not on disk"
+
+
+def test_gate_samples_take_only_unbacked_zoomed_people_and_strong_normal_ones(tmp_path):
+    from survng.app.shadow_run.closeups import gate_samples
+
+    day = date(2026, 12, 22)
+    t = datetime(2026, 12, 22, 9, 0).timestamp()
+    store = tmp_path / "shadow-run.sqlite3"
+    with closing(sqlite3.connect(store)) as conn:
+        conn.execute("create table shadow_looks (camera text, t real, status text, crop integer, detections_json text)")
+        rows = [
+            ("gate", t, "ok", 1, [{"label": "person", "confidence": 0.9, "box": [0, 0, 1, 1], "found_by": "crop",
+                                   "ignored": "crop_unbacked"}]),
+            ("gate", t + 1, "ok", 1, [{"label": "person", "confidence": 0.9, "box": [0, 0, 1, 1], "found_by": "crop"}]),
+            ("gate", t + 2, "ok", 1, [{"label": "person", "confidence": 0.7, "box": [0, 0, 1, 1]}]),  # older look
+            ("gate", t + 3, "ok", 0, [{"label": "person", "confidence": 0.85, "box": [0, 0, 1, 1], "found_by": "full"}]),
+            ("gate", t + 4, "ok", 0, [{"label": "person", "confidence": 0.6, "box": [0, 0, 1, 1], "found_by": "full"}]),
+            ("door", t + 5, "ok", 1, [{"label": "person", "confidence": 0.9, "box": [0, 0, 1, 1]}]),
+        ]
+        conn.executemany("insert into shadow_looks values (?,?,?,?,?)",
+                         [(c, tt, st, cr, json.dumps(d)) for c, tt, st, cr, d in rows])
+        conn.commit()
+    false_people, controls = gate_samples(store, "gate", days=(day,))
+    assert [round(s["t"] - t) for s in false_people] == [0, 2]  # the backed one at +1 is not a false person
+    assert [round(s["t"] - t) for s in controls] == [3]
+
+
+def test_the_close_up_groups_say_plainly_when_recordings_are_gone(tmp_path):
+    from survng.app.shadow_run.closeups import Closeups, render, run_groups
+
+    saved = []
+    closeups = Closeups(lambda camera, t: None, lambda camera, t: None, _bright_person, lambda c, d: None,
+                        0.15, 1.5, tmp_path / "pictures", lambda s: None)
+    result = run_groups(closeups, tmp_path / "no-store.sqlite3", "gate", saved.append)
+    assert len(saved) == 4  # saved after every group
+    parts = result["2_zoom_only_parts"]["parts"]
+    assert len(parts) == 15 and not any(p["on_disk"] for p in parts)
+    assert "not on disk" in render(result) and "live_extra_delay_s_estimated" in result["measurements"]
