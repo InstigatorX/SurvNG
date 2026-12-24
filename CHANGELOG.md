@@ -24,6 +24,13 @@
   live one now decides, within a quarter second. A live frame that was checked
   twice no longer shows everything in it twice. Unclear matches and corrected
   objects stay as they are, and stored incidents are not changed.
+- **Adding an event no longer reads a camera's whole incident history.** With
+  no incident open, the search for one read every past episode of that camera
+  while other writers waited, and took longer as history grew.
+- **Nightly cleanup and snapshot checks hold the main database less.** They
+  read from disk before taking the write lock. Cleanup also starts with small
+  batches and no longer waits for a disk sync to delete unlinked analysis
+  records. After a power cut, the next run deletes any that came back.
 - **Saving an event no longer stops to tidy the main database file.** About
   every 1,000 logged pages, one commit copied the write-ahead log back into
   the database file while every other writer waited. A background thread now

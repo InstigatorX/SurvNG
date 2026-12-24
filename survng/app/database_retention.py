@@ -74,6 +74,9 @@ WRITE_HOLD_TARGET_SECONDS = 0.25
 # grows no faster than rows, so sizes do not flip back and forth.
 WRITE_HOLD_GROW_BELOW = 0.5
 MIN_BATCH_ROWS = 10
+# A stage's first batch after a start. Rows with random ids sit on separate
+# pages, so on a cold cache a full batch can hold the writer for seconds.
+FIRST_BATCH_ROWS = 50
 # The yield is capped: a hold dominated by a slow commit or by waiting for
 # another writer says little about how long the next batch will hold.
 MAX_YIELD_SECONDS = 0.5
@@ -473,7 +476,7 @@ class DatabaseRetention:
             ids = [str(row[0]) for row in rows]
             step["eligible"] += len(ids)
             if not dry:
-                self._write_batches("candidate_jobs", step, ids, BATCH_ROWS, delete)
+                self._write_batches("candidate_jobs", step, ids, BATCH_ROWS, delete, durable=False)
 
     def _referenced_decisions(self) -> set[str]:
         """Preselect decisions already named by an event or candidate."""
@@ -494,6 +497,14 @@ class DatabaseRetention:
             "and not exists(select 1 from scene_candidate_jobs j where j.decision_id=scene_activity_decisions.id)"
         )
         newest = max(cutoffs["empty"], cutoffs["activity"])
+
+        def warm(conn: MainDatabaseConnection, batch: Sequence[str]) -> None:
+            conn.execute(
+                "select count(*) from scene_activity_decisions d "
+                "join scene_decision_samples s on s.decision_id=d.id "
+                f"join scene_decision_samples r on r.sample_id=s.sample_id where d.id in ({_marks(batch)})", batch,
+            ).fetchone()
+
         last_rowid = 0
         # Decisions are appended in time order: page by rowid and stop at the
         # newest cutoff. Establishment and candidate admissions also hold
@@ -521,7 +532,7 @@ class DatabaseRetention:
                     f"delete from scene_activity_decisions where id in ({_marks(batch)}) "
                     f"and {recheck}",
                     batch,
-                ).rowcount)
+                ).rowcount, durable=False, warm=warm)
             if float(rows[-1][3]) >= newest:
                 return
 
@@ -582,6 +593,16 @@ class DatabaseRetention:
             with conn.time_phase("delete_samples_ms"):
                 return conn.execute(f"delete from acquired_samples where id in ({marks})", final).rowcount
 
+        def warm(conn: MainDatabaseConnection, batch: Sequence[str]) -> None:
+            conn.execute(
+                f"select count(*) from acquired_samples s where s.id in ({_marks(batch)}) and {due} and {unlinked}",
+                (*batch, *due_args),
+            ).fetchone()
+            conn.execute(
+                "select count(*) from acquired_sample_observations a join acquired_sample_observations b "
+                f"on b.observation_id=a.observation_id where a.sample_id in ({_marks(batch)})", batch,
+            ).fetchone()
+
         # Use row-value cursors matching the time/id indexes here and below.
         # An equivalent OR predicate with bound parameters can rescan every
         # preceding page when a dry run or retained links keep the rows.
@@ -610,7 +631,7 @@ class DatabaseRetention:
                 step["eligible"] += len(ids)
                 if not dry:
                     self._write_batches("acquired_samples", step, ids, min(SAMPLE_BATCH_ROWS, BATCH_ROWS),
-                                        delete_sample_batch)
+                                        delete_sample_batch, durable=False, warm=warm)
 
     def _acquired_observations(
         self, step: dict[str, int], cutoffs: dict[str, float], dry: bool,
@@ -620,6 +641,13 @@ class DatabaseRetention:
             "and not exists(select 1 from scene_observations s where s.source_observation_id=o.id)"
         )
         cutoff = cutoffs["activity"]
+
+        def warm(conn: MainDatabaseConnection, batch: Sequence[str]) -> None:
+            conn.execute(
+                f"select count(*) from acquired_observations o where o.id in ({_marks(batch)}) "
+                f"and o.captured_epoch < ? and {unlinked}", (*batch, cutoff),
+            ).fetchone()
+
         page_size = min(SCAN_ROWS, ACQUISITION_SCAN_ROWS)
         cameras = self._acquisition_cameras("acquired_observations")
         # In a dry run, samples are not removed, so observations they still
@@ -646,7 +674,7 @@ class DatabaseRetention:
                         f"delete from acquired_observations as o where o.id in ({_marks(batch)}) "
                         f"and o.captured_epoch < ? and {unlinked}",
                         (*batch, cutoff),
-                    ).rowcount)
+                    ).rowcount, durable=False, warm=warm)
 
     def _motion_audits(self, result: dict[str, Any], cutoffs: dict[str, float], dry: bool) -> None:
         step = result["steps"]["motion_audits"]
@@ -937,23 +965,41 @@ class DatabaseRetention:
         ids: Sequence[Any],
         limit: int,
         operation: Callable[[MainDatabaseConnection, Sequence[Any]], int],
+        *,
+        durable: bool = True,
+        warm: Callable[[MainDatabaseConnection, Sequence[Any]], None] | None = None,
     ) -> None:
-        """Delete ``ids`` in batches sized to keep each writer hold short."""
+        """Delete ``ids`` in batches sized to keep each writer hold short.
+
+        ``warm`` reads the pages a batch will change before the writer is
+        taken, so the delete does not wait for the disk while holding it.
+        """
         key = stage
         offset = 0
         while offset < len(ids):
-            rows = min(limit, self._batch_rows.get(key, limit))
+            rows = min(limit, self._batch_rows.get(key, FIRST_BATCH_ROWS))
             batch = ids[offset:offset + rows]
             offset += len(batch)
-            held = self._write(step, lambda conn, batch=batch: operation(conn, batch))
+            if warm is not None:
+                self._check_stop()
+                with self._events._connect() as conn:
+                    warm(conn, batch)
+            held = self._write(step, lambda conn, batch=batch: operation(conn, batch), durable=durable)
             if held > WRITE_HOLD_TARGET_SECONDS:
                 rows = max(MIN_BATCH_ROWS, rows // 2)
             elif held < WRITE_HOLD_TARGET_SECONDS * WRITE_HOLD_GROW_BELOW:
                 rows = min(limit, rows * 2)
             self._batch_rows[key] = rows
 
-    def _write(self, step: dict[str, int], operation: Callable[[MainDatabaseConnection], int]) -> float:
-        """Run one deleting transaction; returns how long it held the writer."""
+    def _write(
+        self, step: dict[str, int], operation: Callable[[MainDatabaseConnection], int], *, durable: bool = True,
+    ) -> float:
+        """Run one deleting transaction; returns how long it held the writer.
+
+        One that is not ``durable`` commits without waiting for the disk. A
+        power cut can only bring its rows back, and the next run deletes them
+        again. Rows that decide whether a file is deleted must stay durable.
+        """
         self._check_stop()
         held = 0.0
         try:
@@ -961,6 +1007,8 @@ class DatabaseRetention:
                 started = time.monotonic()
                 try:
                     with self._events._connect() as conn:
+                        if not durable:
+                            conn.execute("pragma synchronous=normal")
                         conn.execute("begin immediate")
                         step["deleted"] += max(0, int(operation(conn) or 0))
                 finally:

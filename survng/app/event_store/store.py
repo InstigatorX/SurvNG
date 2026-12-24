@@ -2472,17 +2472,27 @@ class EventStore(
         if not portable:
             return
         aliases = self._snapshot_aliases(portable)
-        # Every probe must be an index search. Claim before releasing the
-        # writer so another event cannot adopt the image during the unlink.
+
+        def in_use(conn: sqlite3.Connection) -> bool:
+            # Every probe must be an index search.
+            return self._snapshot_deletion_claimed(conn, portable) or any(
+                conn.execute(SNAPSHOT_REFERENCE_SQL, (name,) * 7).fetchone()[0]
+                or conn.execute("select 1 from scene_snapshot_assets where snapshot_path=?", (name,)).fetchone()
+                for name in aliases
+            )
+
+        # These probes land all over seven indexes. Look without the shared
+        # writer first: most images are still in use, and otherwise the
+        # deciding check below finds its pages already read from disk.
+        with self._connect() as conn:
+            if in_use(conn):
+                return
+        # Claim before releasing the writer so another event cannot adopt
+        # the image during the unlink.
         with self._lock, self._connect() as conn:
             conn.execute("begin immediate")
-            if self._snapshot_deletion_claimed(conn, portable):
+            if in_use(conn):
                 return
-            for name in aliases:
-                if conn.execute(SNAPSHOT_REFERENCE_SQL, (name,) * 7).fetchone()[0]:
-                    return
-                if conn.execute("select 1 from scene_snapshot_assets where snapshot_path=?", (name,)).fetchone():
-                    return
             claimed_at = datetime.now(timezone.utc).isoformat()
             conn.execute(
                 "insert into media_deletion_claims(path,role,claimed_at) values (?,'snapshot',?)",
