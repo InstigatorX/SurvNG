@@ -15,7 +15,8 @@ from survng.app.face_capture import service as service_module
 from survng.app.face_capture.pipeline import CapturedFace, CaptureResult
 from survng.app.face_capture.service import MAX_ATTEMPTS, FaceCaptureService
 from survng.app.face_capture.store import FaceCaptureStore
-from survng.app.inference_runtime.types import InferenceShed, InferenceUnavailable
+from survng.app.inference_runtime.supervisor import InferenceSupervisor
+from survng.app.inference_runtime.types import InferenceShed, InferenceUnavailable, InferenceWorkload
 
 NOW = datetime(2026, 11, 25, 12, 0, tzinfo=timezone.utc)
 
@@ -407,77 +408,94 @@ def _searchable_service(tmp_path, monkeypatch, inference):
     return service
 
 
-class _BusyInference:
-    """Answers every frame; incident work turns ``refusals`` calls away before each answer."""
+class _BusyDevice:
+    """The real inference gate with stand-in models.
 
-    def __init__(self, refusals=0):
-        self.refusals = refusals
-        self.refused = self.answered = self._turned_away = 0
+    Incident inference takes the device after every answer and lets go once it
+    has turned ``refusals`` offers away. The gate itself decides how a refusal
+    is reported, which differs between the detector and the face models.
+    """
 
-    def _admitted(self):
-        if self._turned_away < self.refusals:
-            self._turned_away += 1
-            self.refused += 1
-            return False
-        self._turned_away = 0
-        self.answered += 1
-        return True
+    def __init__(self, monkeypatch, refusals=0):
+        self.supervisor = InferenceSupervisor(
+            DetectorConfig(enabled=False, face_capture_enabled=True, object_worker_count=1))
+        self.answered = {"detect": 0, "capture_faces": 0}
+        self.refused = 0
+        enter, leave = self.supervisor._enter_device_workload, self.supervisor._leave_device_workload
+        turned_away = 0
 
-    def detect_enrichment(self, frame, **kwargs):
-        if not self._admitted():
-            return [{"status": "inference_deferred", "error": "deferred for device capacity"}]
-        return [{"label": "person", "box": {"x1": 20, "y1": 10, "x2": 180, "y2": 190}}]
+        def offered(workload, **kwargs):
+            nonlocal turned_away
+            admitted = enter(workload, **kwargs)
+            if not admitted:
+                self.refused += 1
+                turned_away += 1
+                if turned_away == refusals:
+                    turned_away = 0
+                    leave(InferenceWorkload.INCIDENT_INITIAL)
+            return admitted
 
-    def capture_faces(self, crop, embed=True):
-        if not self._admitted():
-            raise InferenceShed("face capture shed for incident inference")
-        return [{"box": (10.0, 10.0, 70.0, 80.0), "landmarks": [[20.0, 20.0]] * 5, "confidence": 0.9,
-                 "norm": 17.0, "embedding": np.ones(512, np.float32)}]
+        def left(workload, route=None):
+            leave(workload, route)
+            if refusals:
+                assert enter(InferenceWorkload.INCIDENT_INITIAL)
+
+        def answer(operation, **kwargs):
+            self.answered[operation] += 1
+            if operation == "detect":
+                return [{"label": "person", "box": {"x1": 20, "y1": 10, "x2": 180, "y2": 190}}]
+            return [{"box": (10.0, 10.0, 70.0, 80.0), "landmarks": [[20.0, 20.0]] * 5, "confidence": 0.9,
+                     "norm": 17.0, "embedding": np.ones(512, np.float32)}]
+
+        monkeypatch.setattr(self.supervisor, "_enter_device_workload", offered)
+        monkeypatch.setattr(self.supervisor, "_leave_device_workload", left)
+        for worker in (*self.supervisor._object_workers, self.supervisor._face):
+            monkeypatch.setattr(worker, "request", answer)
 
 
 def test_frames_refused_for_incident_work_are_offered_again_not_the_whole_event(tmp_path, monkeypatch):
     kept, answered = {}, {}
-    for name, inference in (("idle", _BusyInference()), ("busy", _BusyInference(refusals=2))):
+    for name, refusals in (("idle", 0), ("busy", 2)):
         (tmp_path / name).mkdir()
-        service = _searchable_service(tmp_path / name, monkeypatch, inference)
+        device = _BusyDevice(monkeypatch, refusals)
+        service = _searchable_service(tmp_path / name, monkeypatch, device.supervisor)
         assert service.capture(*service.next_event(NOW)) > 0
         assert service.store.attempts([1])[1][:2] == ("done", 1)
         kept[name] = [(face["track"], face["offset_seconds"], face["norm"]) for face in service.store.faces(1)]
-        answered[name] = inference.answered
+        answered[name] = device.answered
     assert kept["busy"] == kept["idle"]
     # Every frame was searched once: nothing already answered was thrown away.
     assert answered["busy"] == answered["idle"]
-    assert inference.refused == 2 * answered["busy"]
+    assert min(answered["busy"].values()) > 1
+    # Every answer but the first was preceded by two refusals.
+    assert device.refused == 2 * (sum(answered["busy"].values()) - 1)
 
 
 def test_a_frame_refused_for_too_long_sets_the_event_aside_without_an_attempt(tmp_path, monkeypatch):
-    inference = _BusyInference(refusals=10**9)
-    service = _searchable_service(tmp_path, monkeypatch, inference)
+    device = _BusyDevice(monkeypatch, refusals=10**9)
+    service = _searchable_service(tmp_path, monkeypatch, device.supervisor)
     monkeypatch.setattr(service_module, "REFUSED_FRAME_LIMIT_SECONDS", 0.05)
     assert service.capture(*service.next_event(NOW)) is None
-    assert inference.refused > 1
+    assert device.refused > 1
     assert service.store.attempts([1]) == {}
     assert service._deferred[1][0] == 0  # held for later, not counted toward failure
 
 
 def test_stopping_does_not_wait_for_a_refused_frame(tmp_path, monkeypatch):
-    service = _searchable_service(tmp_path, monkeypatch, None)
+    device = _BusyDevice(monkeypatch, refusals=10**9)
+    service = _searchable_service(tmp_path, monkeypatch, device.supervisor)
     monkeypatch.setattr(service_module, "REFUSED_FRAME_RETRY_SECONDS", 30.0)
-    waiting = threading.Event()
-
-    def refuse(*args, **kwargs):
-        waiting.set()
-        return [{"status": "inference_deferred"}]
-
-    service._inference = lambda: SimpleNamespace(detect_enrichment=refuse, capture_faces=None)
     outcome = []
     thread = threading.Thread(target=lambda: outcome.append(service.capture(*service.next_event(NOW))))
     thread.start()
-    assert waiting.wait(10.0)
+    deadline = time.monotonic() + 10.0
+    while not device.refused and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert device.refused == 1
     service._stop.set()
     thread.join(10.0)
     assert not thread.is_alive() and outcome == [None]
-    assert service.store.attempts([1]) == {}
+    assert service.store.attempts([1]) == {} and 1 not in service._deferred
 
 
 def test_a_detector_failure_is_not_retried_like_a_refusal(tmp_path, monkeypatch):
