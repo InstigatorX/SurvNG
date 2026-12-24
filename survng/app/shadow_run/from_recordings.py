@@ -668,9 +668,9 @@ class CameraReplay:
                     s = self.settings
                     change = self.motion.next_change_after(self.last_sweep)
                     heartbeat = self.last_sweep + max(s.sweep_interval_s, s.sweep_heartbeat_s)
-                    due = heartbeat if change is None else min(heartbeat, max(self.last_sweep + s.sweep_interval_s,
-                                                                              change))
-                    upcoming.append(due)
+                    sweep_at = heartbeat if change is None else min(
+                        heartbeat, max(self.last_sweep + s.sweep_interval_s, change))
+                    upcoming.append(sweep_at)
                 elif self.settings.sweep_enabled and self.last_sweep is not None:
                     upcoming.append(self.last_sweep + (self.settings.sweep_heartbeat_s if self.facts.continuous
                                                        else self.settings.sweep_interval_s))
