@@ -19,6 +19,11 @@ from ..ffmpeg_input import ffmpeg_input_args, ffmpeg_timestamp_repair_args
 from ..ffmpeg_process import named_ffmpeg_executable
 from ..go2rtc import Go2RtcAdapter, Go2RtcError
 from ..media_storage import MediaStorageRegistry
+from ..packet_report import (
+    PacketReport,
+    packet_report_args,
+    packet_reports_supported,
+)
 from ..recording_ownership import recording_locks
 from ..security import redact_secret_text
 from ..recording_retention import RecordingRetentionService
@@ -32,7 +37,11 @@ LOGGER = logging.getLogger("survng.app.recorder")
 
 DTS_WARNING_WINDOW_SECONDS = 5.0
 DTS_WARNING_RESTART_COUNT = 12
+# Far more than live detection can lag behind the recording.
+SHARED_PACKET_SECONDS = 120.0
 # Output stream #1 is the audio: the recorder maps video first (-map 0:v:0).
+# What FFmpeg calls the outputs after the recording, the packet reports.
+_REPORT_MESSAGE = re.compile(r"\[(?:[vas]ost#[1-9]:|out#[1-9]/|fifo @|framecrc @)")
 _UNSUPPORTED_AUDIO_COPY = re.compile(
     r"Could not find tag for codec (\S+) in stream #1\b.*not currently supported in container"
 )
@@ -242,6 +251,7 @@ class Recorder(RecordingIndexMixin):
         keeper: threading.Thread | None = None
         process: subprocess.Popen | None = None
         publisher: SegmentPublisher | None = None
+        report: PacketReport | None = None
         try:
             camera_dir = self._camera_dir(camera.id, source).absolute()
             camera_dir.mkdir(parents=True, exist_ok=True)
@@ -253,6 +263,14 @@ class Recorder(RecordingIndexMixin):
             publisher = SegmentPublisher.start(camera_dir)
             publisher.correct = lambda *args: self._store_segment_timing(camera.id, source, *args)
             output = str(publisher.directory).replace("%", "%%") + "/" + OUTPUT
+            # Live frames of the same stream are timed by the recording.
+            shared = source == "main" and camera.detects_main_stream()
+            if packet_reports_supported(self.ffmpeg_path):
+                report = PacketReport(
+                    f"{camera.id}-{source}", audio=bool(audio_args),
+                    keep_seconds=SHARED_PACKET_SECONDS if shared else 0.0,
+                )
+                publisher.report = report
             command = [
                 self.ffmpeg_path,
                 "-hide_banner",
@@ -285,6 +303,7 @@ class Recorder(RecordingIndexMixin):
                 "mp4",
                 *self._segment_layout_args(camera),
                 output,
+                *(self._report_args(*report.write_fds) if report is not None else ()),
             ]
             executable = named_ffmpeg_executable(
                 self.ffmpeg_path,
@@ -296,9 +315,11 @@ class Recorder(RecordingIndexMixin):
             process = subprocess.Popen(
                 [executable, *command[1:]],
                 stderr=subprocess.PIPE,
-                pass_fds=(publisher.fd,),
+                pass_fds=(publisher.fd, *(report.write_fds if report is not None else ())),
                 start_new_session=True,
             )
+            if report is not None:
+                report.start()
             keeper = threading.Thread(
                 target=publisher.run,
                 args=(process, stop_event, self.segment_seconds,
@@ -311,6 +332,7 @@ class Recorder(RecordingIndexMixin):
             keeper.closed_starts = publisher.closed_starts
             keeper.drain_timings = publisher.drain_timings
             keeper.settled_sequence_limit = publisher.settled_sequence_limit
+            keeper.packet_epoch = publisher.packet_epoch
             keeper.start()
             threading.Thread(
                 target=self._monitor_ffmpeg_stderr,
@@ -346,6 +368,8 @@ class Recorder(RecordingIndexMixin):
             stop_event.set()
             if process is not None and process.poll() is None:
                 self._kill_pid(process.pid)
+            if report is not None:
+                report.abandon()
             if keeper is not None and keeper.ident is not None:
                 keeper.join(timeout=1)
             elif publisher is not None:
@@ -358,6 +382,16 @@ class Recorder(RecordingIndexMixin):
             with self._lock:
                 self._starting.discard(key)
         self.cleanup_duplicate_recorders({key})
+
+    def packet_epoch(self, camera_id: str, size: int, checksum: bytes, near: float) -> float | None:
+        """When the running main recording has a packet that live capture received too.
+
+        ``None`` without a recording, or when its start could not be measured.
+        """
+        with self._lock:
+            item = self.processes.get((camera_id, "main"))
+        find = getattr(item[2], "packet_epoch", None) if item is not None else None
+        return find(size, checksum, near) if callable(find) else None
 
     @staticmethod
     def _audio_cache_key(camera: CameraConfig, source: str) -> tuple[str, str, str]:
@@ -442,6 +476,11 @@ class Recorder(RecordingIndexMixin):
                 else raw_line.strip()
             )
             if not line:
+                continue
+            if _REPORT_MESSAGE.match(line):
+                # FFmpeg repeats a timestamp complaint for every output. Only
+                # the recording's own may count toward a rollover.
+                LOGGER.debug("Recorder packet report %s/%s: %s", key[0], key[1], redact_secret_text(line))
                 continue
             warning_kind = self._timestamp_warning_kind(line)
             if warning_kind is not None:
@@ -888,21 +927,28 @@ class Recorder(RecordingIndexMixin):
     def _owned_ffmpeg_recorders(self, keys: set[RecorderKey]) -> dict[RecorderKey, list[int]]:
         result: dict[RecorderKey, list[int]] = {key: [] for key in keys}
         # A camera ID is not an installation boundary. Match the terminal output
-        # under an exact configured root and current stream layout.
+        # under an exact configured root and current stream layout. Only our own
+        # packet report may follow it.
+        reports = "|".join(
+            re.escape(" ".join(self._report_args(*fds))).replace("pipe:FD", r"pipe:\d+")
+            for fds in (("FD",), ("FD", "FD"))
+        )
         outputs = {
             key: [
                 re.compile(
                     r"(?:^| )(?:" + re.escape(str(directory.absolute()))
                     + r"/%Y-%m-%d/%H/[^/\s]+\.mp4|"
                     + re.escape(str(directory.absolute()).replace("%", "%%"))
-                    + rf"/{STAGE}/{re.escape(OUTPUT)})$"
+                    + rf"/{STAGE}/{re.escape(OUTPUT)}(?: (?:{reports}))?)$"
                 )
                 for directory in self._recording_search_dirs(*key)
             ]
             for key in keys
         }
         try:
-            output = subprocess.check_output(["ps", "-eo", "pid=,command="], text=True)
+            # The output path is near the end of a long line. Never let ps cut
+            # it to a terminal width inherited from the environment.
+            output = subprocess.check_output(["ps", "-ww", "-eo", "pid=,command="], text=True)
         except (OSError, subprocess.SubprocessError):
             return result
         for line in output.splitlines():
@@ -951,6 +997,19 @@ class Recorder(RecordingIndexMixin):
                 os.kill(pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
+
+    @staticmethod
+    def _report_args(video_fd: int | str, audio_fd: int | str | None = None) -> list[str]:
+        """List the video packets, to know when the recording began and to stay on time.
+
+        They must stay the command's last outputs. FFmpeg finalizes outputs in
+        order, so the recording is complete before these can hold anything up.
+        ``_owned_ffmpeg_recorders`` accepts exactly this after the output path.
+        """
+        args = packet_report_args(video_fd)
+        if audio_fd is not None:
+            args += packet_report_args(audio_fd, audio=True)
+        return args
 
     @staticmethod
     def _segment_layout_args(camera: CameraConfig) -> list[str]:

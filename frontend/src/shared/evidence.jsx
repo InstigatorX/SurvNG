@@ -114,6 +114,27 @@ export function IncidentObjectBadges({ labels, incident = null }) {
   </>;
 }
 
+// The class belongs to the incident. The cover can show a different vehicle.
+function incidentClassNames(incident) {
+  const entries = incident.incident_classifications ?? incident.scene_objects?.flatMap((item) => item.classifications || []) ?? [];
+  const names = new Map();
+  for (const item of entries) {
+    if (!item.label || (names.has(item.value) && item.status !== "confirmed")) continue;
+    names.set(item.value, item);
+  }
+  return [...names.values()].sort((a, b) => Number(b.status === "confirmed") - Number(a.status === "confirmed"));
+}
+
+function IncidentClassBadge({ classes, description }) {
+  if (!classes.length) return null;
+  const label = `In this incident, ${description}`;
+  return <span className="pill incident-class-badge" title={label} aria-label={label}>
+    <span>Incident · </span><b>{classes[0].label}</b>
+    {classes[0].status !== "confirmed" && <span> · auto</span>}
+    {classes.length > 1 && <span> +{classes.length - 1}</span>}
+  </span>;
+}
+
 export function IncidentSourceDot({ trigger, className = "", onClick, ariaLabel = "", title = "" }) {
   const normalized = String(trigger || "Camera").toUpperCase();
   const source = normalized === "EMA" ? "EMA" : normalized === "SPEECH" ? "Speech" : normalized === "DOORBELL" ? "Doorbell" : "Camera";
@@ -458,6 +479,9 @@ function liveActivityLabel(incident) {
 
 export function IncidentListItem({ incident, cameraName, timeZone, selected, thumbnailAnnotations, thumbnailObjectFocus = "off", thumbnailObjectFocusZoom = 1, onSelect, onOpenOverlay, livePreview = false, hud = false, thumbnailWidth = null, reviewed = null, reviewDisabled = false, onReviewChange = null, onExplainPriority = null, hudBadges = null, hudBadgesLabel = "" }) {
   const labels = incidentLabels(incident);
+  const classes = incidentClassNames(incident);
+  const description = classes.map((item) => item.status === "confirmed" ? item.label : `${item.label} · auto`).join(", ");
+  const classLabel = description ? `, in this incident, ${description}` : "";
   const trigger = incidentTriggerLabel(incident);
   const eventId = liveActivityEventId(incident);
   const time = incident.start_at || incident.created_at;
@@ -466,19 +490,19 @@ export function IncidentListItem({ incident, cameraName, timeZone, selected, thu
   return (
     <article className={`live-activity-item${livePreview ? " live-preview-row" : ""}${hud ? " with-hud" : ""}${hud && reviewed ? " is-reviewed" : ""}${selected ? " selected" : ""}`} aria-current={selected ? "true" : undefined}>
       <button type="button" className="live-activity-select" onClick={() => onSelect(incident)} aria-label={livePreview
-        ? `Preview ${liveActivityLabel(incident)} in ${cameraName} at ${fullTime}` : `Open ${cameraName} activity at ${fullTime}${hudBadgesLabel ? `, ${hudBadgesLabel}` : ""}`}>
+        ? `Preview ${liveActivityLabel(incident)} in ${cameraName} at ${fullTime}${classLabel}` : `Open ${cameraName} activity at ${fullTime}${classLabel}${hudBadgesLabel ? `, ${hudBadgesLabel}` : ""}`}>
         <span className="live-activity-thumb"><SnapshotImage event={incident} alt="" className="live-activity-snapshot" thumbnail thumbnailWidth={thumbnailWidth} objectFocusMode={thumbnailObjectFocus} objectFocusZoom={thumbnailObjectFocusZoom} objectFocusControls={false} showAnnotations={thumbnailAnnotations} />
         </span>
         {hud ? <span className="sr-only">{activityLabel}</span> : <span className="live-activity-copy">
-          {livePreview ? <strong className="live-preview-row-label">{liveActivityLabel(incident)}</strong>
-            : <span className="live-activity-kind"><IncidentObjectBadges labels={labels} incident={incident} /><IncidentSpeechBadge speech={incident.speech} /><span className="sr-only">{activityLabel}</span></span>}
+          {livePreview ? <strong className="live-preview-row-label">{liveActivityLabel(incident)}{description ? ` · ${description}` : ""}</strong>
+            : <span className="live-activity-kind"><IncidentObjectBadges labels={labels} incident={incident} /><IncidentClassBadge classes={classes} description={description} /><IncidentSpeechBadge speech={incident.speech} /><span className="sr-only">{activityLabel}</span></span>}
           <b>{cameraName}</b>
           <time dateTime={time} title={livePreview ? fullTime : undefined}>{livePreview ? formatTimeOnly(time, timeZone) : fullTime}</time>
         </span>}
       </button>
       {hud && <span className="incident-hud incident-hud-objects">
         {onExplainPriority && <PriorityBadge incident={incident} onExplain={onExplainPriority} />}
-        <IncidentObjectBadges labels={labels} incident={incident} /><IncidentSpeechBadge speech={incident.speech} />{hudBadges}
+        <IncidentObjectBadges labels={labels} incident={incident} /><IncidentClassBadge classes={classes} description={description} /><IncidentSpeechBadge speech={incident.speech} />{hudBadges}
       </span>}
       {hud && <a className="incident-hud incident-hud-where" href={appUrl(`/incidents/${encodeURIComponent(incident.incident_id || incident.id)}`)}
         aria-label={`Open incident at ${cameraName}, ${fullTime}`} title="Open incident">

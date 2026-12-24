@@ -161,6 +161,7 @@ def _motion_snapshot(raw: object, incidents: dict[str, Any]) -> dict[str, Any] |
         "analysis": _numeric_fields(analysis, (
             "metrics_started_monotonic", "frames_sampled", "raw_frames_submitted",
             "mailbox_replacements", "analysis_slot_deferrals", "clock_discontinuity_resets",
+            "stream_switch_resets",
             *(f"{prefix}_{suffix}" for prefix in (
                 "preprocess", "qualification", "capture_to_analysis", "analysis_cycle",
             ) for suffix in ("count", "total_ms", "last_ms", "max_ms", "p95_ms", "p99_ms")),
@@ -366,6 +367,11 @@ def _camera_snapshot(raw: dict[str, Any]) -> dict[str, Any]:
     lifecycle = lifecycle if isinstance(lifecycle, dict) else {}
     alignment = raw.get("spatial_alignment")
     alignment = alignment if isinstance(alignment, dict) else {}
+    stream = raw.get("detection_stream")
+    stream = stream if isinstance(stream, dict) else {}
+    live_stats = raw.get("capture_stats")
+    live_stats = live_stats.get("live") if isinstance(live_stats, dict) else None
+    live_stats = live_stats if isinstance(live_stats, dict) else {}
     return {
         "id": str(raw.get("id") or ""),
         "name": str(raw.get("name") or ""),
@@ -391,6 +397,18 @@ def _camera_snapshot(raw: dict[str, Any]) -> dict[str, Any]:
             _number(raw.get("onvif_prompt_empty_poll_pauses"))
         ),
         "lifecycle_generation": _optional_number(lifecycle.get("generation")),
+        "live_frames": {
+            # Which stream detection reads. Empty unless set to use main.
+            "stream": stream.get("stream") if stream.get("stream") in {"main", "small"} else "",
+            "main_unavailable": stream.get("reason") if stream.get("reason") in {"decoding", "connection"} else "",
+            "main_retry_seconds": _optional_number(stream.get("main_retry_seconds")),
+            "stream_switches": int(_number(live_stats.get("stream_switches"))),
+            "timed_by_recording": int(_number(live_stats.get("frames_timed_by_recording"))),
+            "timed_by_packet": int(_number(live_stats.get("frames_timed_by_packet"))),
+            "received": int(_number(live_stats.get("frames_received"))),
+            "out_of_order": int(_number(live_stats.get("frames_out_of_order"))),
+            "capture_delay_ms": _number(live_stats.get("capture_delay_last_ms")),
+        },
         "motion": _motion_snapshot(raw.get("motion_qualification"), incidents),
         "spatial_alignment": {
             "mode": str(alignment.get("mode") or "untrusted"),

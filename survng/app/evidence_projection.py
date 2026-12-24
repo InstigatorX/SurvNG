@@ -10,6 +10,7 @@ from typing import Any, Callable
 from .semantic_search import semantic_event_searchable
 
 LOGGER = logging.getLogger("uvicorn.error")
+_IMAGE_UPDATES = {"evidence_updated", "gallery_updated", "classifier_gallery_updated"}
 
 
 class EvidenceProjection:
@@ -124,10 +125,14 @@ class EvidenceProjection:
                             expire()
                         except Exception:
                             self._log_failure()
-            rows = self.events.pending_evidence_updates(limit=self.batch_size, after_id=self._cursor)
+            semantic = self.semantic_search_provider()
+            defer_gallery = not (semantic.config.enabled and getattr(semantic.config, "index_object_crops", True))
+            rows = self.events.pending_evidence_updates(limit=self.batch_size, after_id=self._cursor,
+                                                        defer_classifier_gallery=defer_gallery)
             if not rows and self._cursor:
                 self._cursor = 0
-                rows = self.events.pending_evidence_updates(limit=self.batch_size, after_id=0)
+                rows = self.events.pending_evidence_updates(limit=self.batch_size, after_id=0,
+                                                            defer_classifier_gallery=defer_gallery)
             if rows:
                 self._cursor = max(int(row["id"]) for row in rows)
             grouped: dict[int, list[dict]] = {}
@@ -137,16 +142,17 @@ class EvidenceProjection:
                     # The durable cover requirement itself is polled by the
                     # evidence workflow; acknowledging this wakeup loses no work.
                     acknowledged += bool(self.events.acknowledge_evidence_update(int(row["id"])))
-                elif row["kind"] in {"evidence_updated", "cover_requirement_updated", "incident_metadata_updated", "gallery_updated"}:
+                elif row["kind"] in _IMAGE_UPDATES or row["kind"] in {"cover_requirement_updated", "incident_metadata_updated"}:
                     grouped.setdefault(int(row["event_id"]), []).append(row)
                 else:
                     raise ValueError(f"unsupported evidence outbox kind: {row['kind']}")
-            semantic = self.semantic_search_provider()
             for event_id, updates in grouped.items():
                 if self._stop.is_set():
                     break
                 try:
-                    needs_semantic = any(row["kind"] == "evidence_updated" for row in updates)
+                    needs_semantic = any(row["kind"] == "evidence_updated" or
+                                         (row["kind"] == "classifier_gallery_updated" and not defer_gallery)
+                                         for row in updates)
                     metadata_token = max(
                         (int(row["id"]) for row in updates if row["kind"] == "incident_metadata_updated"), default=0,
                     )
@@ -163,7 +169,7 @@ class EvidenceProjection:
                             expected_scene_media_revisions={
                                 int(row["id"]): processed_media_revision
                                 for row in updates
-                                if row["kind"] in {"evidence_updated", "gallery_updated"} and processed_media_revision is not None
+                                if row["kind"] in _IMAGE_UPDATES and processed_media_revision is not None
                             },
                             expected_payloads={int(row["id"]): row["payload"] for row in updates if "payload" in row},
                         ):
@@ -171,13 +177,15 @@ class EvidenceProjection:
                     if not current or not published:
                         continue
                     for row in updates:
+                        if defer_gallery and row["kind"] == "classifier_gallery_updated":
+                            continue
                         # A later revision has its own entry; never acknowledge
                         # a broad range containing work this batch did not read.
                         acknowledged += bool(self.events.acknowledge_evidence_update(
                             int(row["id"]),
                             expected_scene_media_revision=(
                                 processed_media_revision
-                                if row["kind"] in {"evidence_updated", "gallery_updated"} else None
+                                if row["kind"] in _IMAGE_UPDATES else None
                             ),
                             expected_payload=row.get("payload"),
                         ))

@@ -8,6 +8,7 @@ need no bookkeeping here (those paths bump the incident revision already).
 from __future__ import annotations
 
 import json
+import math
 import time
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime, timezone
@@ -25,6 +26,10 @@ from ..object_classes.model import (
 # the newest MAX_TRAINING_SAMPLES_PER_CLASS of each class (service.py).
 LIVE_SECONDS = 30 * 60.0
 
+# The retention transaction can finish before semantic reconciliation.
+# Do not offer an expired crop in that interval, even if indexing is paused.
+_RETAINED_CROP_SQL = "not exists(select 1 from scene_expired_snapshots x where x.snapshot_path=e.image_path)"
+
 # Probe idx_semantic_observation, never a generation for every result.
 # One predicate for discovery and the final check under the writer lock.
 _BACKING_CROP_SQL = (
@@ -32,7 +37,11 @@ _BACKING_CROP_SQL = (
     "and +e.model_fingerprint=r.model_fingerprint and +e.preprocessing_fingerprint=r.preprocessing_fingerprint "
     "and e.source_kind='object_crop'"
 )
+# A vector is physically orphaned only after the semantic worker's deletion
+# wakes live reconciliation. The silent sweep must not race that publication.
 _ORPHAN_CROP_SQL = f"not exists({_BACKING_CROP_SQL})"
+_CURRENT_HINT_SQL = ("and r.model_fingerprint=? and r.preprocessing_fingerprint=? "
+                     f"and exists({_BACKING_CROP_SQL} and {_RETAINED_CROP_SQL}) ")
 
 _SCHEMA = """
 create table if not exists object_classifiers (
@@ -76,6 +85,9 @@ create table if not exists object_crop_classes (
   primary key (observation_id, classifier_id)
 );
 create index if not exists object_crop_classes_class on object_crop_classes(classifier_id, class_key);
+-- The incident rail checks for a name on each observation in the page.
+-- Keep the much more numerous abstentions out of that lookup.
+create index if not exists object_crop_classes_named on object_crop_classes(observation_id) where class_key!='';
 create table if not exists object_classifier_cursor (
   model_fingerprint text not null, preprocessing_fingerprint text not null,
   last_embedding_id integer not null,
@@ -116,6 +128,28 @@ def _effective_label_sql(objects_alias: str) -> str:
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _ranked_crops(rows, labels: Sequence[str], min_side: int = 0) -> list[dict]:
+    """The pictures offered for review should be the ones a tag would train on."""
+    crops = []
+    for row in rows:
+        try:
+            x1, y1, x2, y2 = map(float, json.loads(row["bbox_json"]))
+        except (ValueError, TypeError, OverflowError):
+            continue
+        width, height = x2 - x1, y2 - y1
+        if not (math.isfinite(width) and math.isfinite(height) and min(width, height) > 0):
+            continue
+        crops.append({**dict(row), "area": width * height, "min_side": min(width, height),
+                      "width": round(width), "height": round(height)})
+    # A hand-relabelled object can have no detector label matching its
+    # corrected one. Keep that object's own pictures in that case.
+    wanted = {str(label).lower() for label in labels}
+    crops = [crop for crop in crops if str(crop["object_label"] or "").lower() in wanted] or crops
+    crops = [crop for crop in crops if crop["min_side"] >= min_side] or crops
+    crops.sort(key=lambda item: (item["is_main"], item["area"]), reverse=True)
+    return crops
 
 
 def object_class_filter_sql(values: Sequence[str]) -> tuple[str, list[Any]]:
@@ -416,14 +450,15 @@ class EventStoreObjectClassMixin:
         return result
 
     def object_class_examples(self) -> dict[int, dict[str, str]]:
-        """classifier id -> class key -> observation id of a tagged crop with a
-        picture (the largest picture), shown as the class's selector image."""
+        """Pick a saved main-stream example first, keeping older samples usable."""
         result: dict[int, dict[str, str]] = {}
         with self._connect() as conn:
             for row in conn.execute(
-                    "select classifier_id, class_key, observation_id from (select classifier_id, class_key, observation_id, "
-                    "row_number() over (partition by classifier_id, class_key order by length(crop_jpeg) desc, id desc) n "
-                    "from object_classifier_samples where crop_jpeg is not null and observation_id is not null) where n=1"):
+                    "select classifier_id, class_key, observation_id from (select t.classifier_id, t.class_key, t.observation_id, "
+                    f"row_number() over (partition by t.classifier_id, t.class_key order by {_main_stream_sql('o')} desc, "
+                    "length(t.crop_jpeg) desc, t.id desc) n from object_classifier_samples t "
+                    "left join scene_observations o on o.id=t.observation_id "
+                    "where t.crop_jpeg is not null and t.observation_id is not null) where n=1"):
                 result.setdefault(int(row[0]), {})[str(row[1])] = str(row[2])
         return result
 
@@ -435,22 +470,9 @@ class EventStoreObjectClassMixin:
                 f"e.object_label, {_main_stream_sql('o')} is_main "
                 "from scene_observations o join semantic_embeddings e on e.observation_id=o.id "
                 "where o.object_id=? and e.source_kind='object_crop' and +e.model_fingerprint=? and +e.preprocessing_fingerprint=? "
-                f"and {_display_sql('o')}",
+                f"and {_display_sql('o')} and {_RETAINED_CROP_SQL}",
                 (object_id, *generation)).fetchall()
-        crops = []
-        for row in rows:
-            try:
-                x1, y1, x2, y2 = json.loads(row["bbox_json"])
-            except (TypeError, ValueError):
-                continue
-            crops.append({**dict(row), "area": max(0, x2 - x1) * max(0, y2 - y1), "min_side": min(x2 - x1, y2 - y1)})
-        # Train on crops the classifier scores (detector label one of its
-        # labels). Only an object relabelled by hand, with no such crop, gives
-        # its others: the operator has said what it is.
-        wanted = {str(label).lower() for label in labels}
-        crops = [crop for crop in crops if str(crop["object_label"] or "").lower() in wanted] or crops
-        crops.sort(key=lambda item: (item["is_main"], item["area"]), reverse=True)
-        return crops
+        return _ranked_crops(rows, labels)
 
     def tag_scene_object_class(
         self, incident_id: str, expected_revision: int | None, object_id: str, classifier_key: str,
@@ -507,9 +529,11 @@ class EventStoreObjectClassMixin:
     # page shows and tags. Unconfirmed incidents were never shown, so they are
     # left out.
 
-    def object_class_review(self, classifier_key: str, limit: int, offset: int) -> dict | None:
+    def object_class_review(self, classifier_key: str, limit: int, offset: int, *,
+                            generation: tuple[str, str] | None = None) -> dict | None:
         """Almost-named visits, most likely first: objects with a hint, no named crop and no tag."""
         with self._connect() as conn:
+            conn.execute("begin")
             classifier = conn.execute("select id from object_classifiers where key=?", (classifier_key,)).fetchone()
             if classifier is None:
                 return None
@@ -523,6 +547,7 @@ class EventStoreObjectClassMixin:
                 "(select key from object_classifier_classes where classifier_id=? and archived=0) "
                 # Only shown crops: a tag needs one, and only they name an object on read.
                 f"and {_display_sql('o')} "
+                f"{_CURRENT_HINT_SQL if generation else ''}"
                 "group by o.object_id), "
                 "pending as (select h.* from hinted h join scene_incidents i on i.id=h.incident_id "
                 "join scene_objects s on s.id=h.object_id "
@@ -537,39 +562,94 @@ class EventStoreObjectClassMixin:
                 "and not exists(select 1 from scene_observations x join object_classifier_samples t "
                 "on t.observation_id=x.id where x.object_id=h.object_id and +t.classifier_id=?) "
                 "and not exists(select 1 from object_classifier_ignored g where g.classifier_id=? and g.object_id=h.object_id)) ")
-            args = (k, k, k, k, k, k)
+            args = (k, k, *(generation or ()), k, k, k, k)
             total = conn.execute(pending + "select count(distinct incident_id) from pending", args).fetchone()[0]
             page = conn.execute(
                 pending + "select incident_id, group_concat(object_id) objects from pending group by incident_id "
                 "order by max(score) desc, incident_id limit ? offset ?", (*args, int(limit), int(offset))).fetchall()
             groups = [(row["incident_id"], str(row["objects"]).split(",")) for row in page]
             return {"total": int(total), "has_more": int(offset) + len(groups) < int(total),
-                    "visits": self._class_visits(conn, k, classifier_key, groups)}
+                    "visits": self._class_visits(conn, k, classifier_key, groups, generation=generation)}
 
-    def object_class_visits(self, classifier_key: str, observation_ids: Sequence[str]) -> list[dict] | None:
-        """Visits of these observations (Smart Search hits), in the order first hit."""
+    @staticmethod
+    def _visit_hits(conn, observation_ids: Sequence[str], labels_json: str) -> dict[str, dict[str, str]]:
+        """Incident -> object -> first visible hit, in search rank order."""
+        ids = list(dict.fromkeys(observation_ids))
+        places = {}
+        for start in range(0, len(ids), 500):
+            chunk = ids[start:start + 500]
+            for row in conn.execute(
+                    "select o.id, o.object_id, p.incident_id from scene_observations o "
+                    "join scene_episodes p on p.id=o.episode_id join scene_incidents i on i.id=p.incident_id "
+                    f"where o.id in ({','.join('?' * len(chunk))}) and i.state!='unconfirmed' and {_display_sql('o')}", chunk):
+                places[row["id"]] = (row["incident_id"], row["object_id"])
+        # A long track may have dozens of hits. Resolve its label once.
+        object_ids = list({object_id for _, object_id in places.values()})
+        applicable = set()
+        for start in range(0, len(object_ids), 500):
+            chunk = object_ids[start:start + 500]
+            applicable.update(row[0] for row in conn.execute(
+                f"select s.id from scene_objects s where s.id in ({','.join('?' * len(chunk))}) "
+                f"and {_effective_label_sql('s')} in (select lower(value) from json_each(?))", (*chunk, labels_json)))
+        groups: dict[str, dict[str, str]] = {}
+        for observation_id in ids:
+            if observation_id in places:
+                incident_id, object_id = places[observation_id]
+                if object_id in applicable:
+                    groups.setdefault(incident_id, {}).setdefault(object_id, observation_id)
+        return groups
+
+    def classifier_search_observations(self, classifier_key: str, observation_ids: Sequence[str], *,
+                                       generation: tuple[str, str] | None = None) -> dict[str, bool] | None:
+        """Map each selected observation to whether it replaced a different matching object.
+
+        The best hit may itself be small but already have a full-sized crop on
+        the same object. A fallback to another matching object requires a
+        deliberate selection for bulk tagging, even in the same incident.
+        """
         with self._connect() as conn:
-            classifier = conn.execute("select id from object_classifiers where key=?", (classifier_key,)).fetchone()
+            conn.execute("begin")
+            classifier = conn.execute("select id, min_side, labels_json from object_classifiers where key=?",
+                                      (classifier_key,)).fetchone()
             if classifier is None:
                 return None
-            places: dict[str, tuple[str, str]] = {}
-            ids = list(dict.fromkeys(str(item) for item in observation_ids))
-            for start in range(0, len(ids), 500):
-                chunk = ids[start:start + 500]
-                for row in conn.execute(
-                        "select o.id, o.object_id, p.incident_id from scene_observations o "
-                        "join scene_episodes p on p.id=o.episode_id join scene_incidents i on i.id=p.incident_id "
-                        # A hit on a crop below its camera's confidence threshold cannot be tagged.
-                        f"where i.state!='unconfirmed' and {_display_sql('o')} and o.id in ({','.join('?' * len(chunk))})", chunk):
-                    places[row["id"]] = (row["incident_id"], row["object_id"])
-            groups: dict[str, list[str]] = {}
-            for observation_id in ids:
-                if observation_id in places:
-                    incident_id, object_id = places[observation_id]
-                    members = groups.setdefault(incident_id, [])
-                    if object_id not in members:
-                        members.append(object_id)
-            return self._class_visits(conn, int(classifier["id"]), classifier_key, list(groups.items()))
+            groups = self._visit_hits(conn, observation_ids, classifier["labels_json"])
+            selected = {}
+            for members in groups.values():
+                first = chosen = next(iter(members.values()))
+                if len(members) > 1:
+                    # The UI removes tagged and ignored matches. Never let one
+                    # hide a different, unanswered vehicle in the same visit.
+                    unanswered = None
+                    for object_id, hit in members.items():
+                        answered = conn.execute(
+                            "select 1 from object_classifier_ignored where classifier_id=? and object_id=? "
+                            "union all select 1 from scene_observations o join object_classifier_samples t "
+                            "on t.observation_id=o.id where o.object_id=? and +t.classifier_id=? limit 1",
+                            (classifier["id"], object_id, object_id, classifier["id"])).fetchone()
+                        if answered:
+                            continue
+                        unanswered = unanswered or hit
+                        crops = self._preferred_crops(conn, classifier["id"], object_id, 1, generation=generation)
+                        if crops and min(crops[0]["width"], crops[0]["height"]) >= classifier["min_side"]:
+                            unanswered = hit
+                            break
+                    chosen = unanswered or chosen
+                selected[chosen] = chosen != first
+            return selected
+
+    def object_class_visits(self, classifier_key: str, observation_ids: Sequence[str], *,
+                            generation: tuple[str, str] | None = None) -> list[dict] | None:
+        """Visits of these observations (Smart Search hits), in the order first hit."""
+        with self._connect() as conn:
+            conn.execute("begin")
+            classifier = conn.execute("select id, labels_json from object_classifiers where key=?", (classifier_key,)).fetchone()
+            if classifier is None:
+                return None
+            groups = self._visit_hits(conn, observation_ids, classifier["labels_json"])
+            return self._class_visits(conn, int(classifier["id"]), classifier_key,
+                                      [(visit, list(members)) for visit, members in groups.items()],
+                                      require_label=False, generation=generation)
 
     def object_class_tagged(self, classifier_key: str, class_key: str, limit: int, offset: int) -> dict | None:
         """Visits with objects tagged ``class_key`` ("" = "Not any of these"), newest tag first."""
@@ -590,7 +670,7 @@ class EventStoreObjectClassMixin:
             groups = [(row["incident_id"], str(row["objects"]).split(",")) for row in page]
             # A tag stays listed after a label change, so it can still be removed.
             return {"total": int(total), "has_more": int(offset) + len(groups) < int(total),
-                    "visits": self._class_visits(conn, k, classifier_key, groups, require_label=False)}
+                    "visits": self._class_visits(conn, k, classifier_key, groups, require_label=False, saved_tags=True)}
 
     def object_class_ignored(self, classifier_key: str, limit: int, offset: int) -> dict | None:
         """Visits with objects the user chose to ignore (no tag, no training), newest first."""
@@ -662,7 +742,7 @@ class EventStoreObjectClassMixin:
                 "where o.object_id=? order by o.captured_epoch desc limit 1", (object_id,)).fetchone()
         return (str(row[0]), str(row[1])) if row else None
 
-    def object_crop_image_source(self, observation_id: str) -> dict | None:
+    def object_crop_image_source(self, observation_id: str, *, generation: tuple[str, str] | None = None) -> dict | None:
         """Where an observation's crop comes from: a stored sample crop, else its snapshot and box."""
         with self._connect() as conn:
             sample = conn.execute(
@@ -671,12 +751,15 @@ class EventStoreObjectClassMixin:
             if sample is not None:
                 return {"crop_jpeg": bytes(sample[0])}
             row = conn.execute(
-                "select image_path, bbox_json from semantic_embeddings where observation_id=? and source_kind='object_crop' "
-                "order by id desc limit 1", (observation_id,)).fetchone()
+                "select image_path, bbox_json from semantic_embeddings e where observation_id=? and source_kind='object_crop' "
+                f"and {_RETAINED_CROP_SQL} "
+                "order by (model_fingerprint=? and preprocessing_fingerprint=?) desc, id desc limit 1",
+                (observation_id, *(generation or ("", "")))).fetchone()
         return {"image_path": row["image_path"], "bbox_json": row["bbox_json"]} if row else None
 
     def _class_visits(self, conn, classifier_id: int, classifier_key: str,
-                      groups: Sequence[tuple[str, Sequence[str]]], *, require_label: bool = True) -> list[dict]:
+                      groups: Sequence[tuple[str, Sequence[str]]], *, require_label: bool = True,
+                      generation: tuple[str, str] | None = None, saved_tags: bool = False) -> list[dict]:
         visits = []
         for incident_id, object_ids in groups:
             incident = conn.execute("select start_epoch, end_epoch from scene_incidents where id=?",
@@ -688,7 +771,16 @@ class EventStoreObjectClassMixin:
             classes = self._object_classes(conn, applicable)
             objects = []
             for object_id in applicable:
-                crops = self._preferred_crops(conn, classifier_id, object_id, 4)
+                crops = self._preferred_crops(conn, classifier_id, object_id, 4, generation=generation)
+                if not crops and saved_tags:
+                    # The operator can still see and undo a saved tag after
+                    # retention has removed the original frame and vector.
+                    crops = [dict(row) for row in conn.execute(
+                        "select o.id observation_id, o.camera_id, o.captured_epoch epoch, "
+                        "json_extract(o.payload_json,'$.frame_source') frame_source "
+                        "from scene_observations o join object_classifier_samples t on t.observation_id=o.id "
+                        "where o.object_id=? and +t.classifier_id=? and t.crop_jpeg is not null "
+                        f"order by {_main_stream_sql('o')} desc, t.id desc limit 4", (object_id, classifier_id))]
                 if not crops:
                     continue
                 tag = conn.execute(
@@ -699,8 +791,9 @@ class EventStoreObjectClassMixin:
                     "select r.hint_class, r.hint_score from object_crop_classes r join scene_observations o "
                     "on o.id=r.observation_id where o.object_id=? and +r.classifier_id=? and r.hint_class!='' "
                     "and r.hint_class in (select key from object_classifier_classes where classifier_id=? and archived=0) "
+                    f"{_CURRENT_HINT_SQL if generation else ''}"
                     f"and {_display_sql('o')} order by {_main_stream_sql('o')} desc, r.hint_score desc limit 1",
-                    (object_id, classifier_id, classifier_id)).fetchone()
+                    (object_id, classifier_id, classifier_id, *(generation or ()))).fetchone()
                 class_key, status = classes.get(object_id, {}).get(classifier_key, (None, None))
                 ignored = conn.execute("select 1 from object_classifier_ignored where classifier_id=? and object_id=?",
                                        (classifier_id, object_id)).fetchone() is not None
@@ -736,28 +829,31 @@ class EventStoreObjectClassMixin:
         return visits
 
     @staticmethod
-    def _preferred_crops(conn, classifier_id: int, object_id: str, count: int) -> list[dict]:
-        """Prefer shown, large enough main crops, then area, one per observation."""
+    def _preferred_crops(conn, classifier_id: int, object_id: str, count: int, *,
+                         generation: tuple[str, str] | None = None) -> list[dict]:
+        """Use the same label, size and source order as tagging, without loading vectors."""
+        current = "and +e.model_fingerprint=? and +e.preprocessing_fingerprint=?" if generation else ""
         rows = conn.execute(
-            f"select o.id, o.camera_id, o.captured_epoch, e.bbox_json, ({_display_sql('o')}) shown, "
-            f"{_main_stream_sql('o')} is_main, k.min_side "
+            "select o.id observation_id, o.camera_id, o.captured_epoch, e.bbox_json, e.object_label, "
+            "json_extract(o.payload_json,'$.frame_source') frame_source, "
+            f"{_main_stream_sql('o')} is_main, k.min_side, k.labels_json "
             "from scene_observations o join semantic_embeddings e on e.observation_id=o.id "
             "join object_classifiers k on k.id=? "
-            "where o.object_id=? and e.source_kind='object_crop'", (classifier_id, object_id)).fetchall()
-        best: dict[str, tuple] = {}
-        for row in rows:
-            try:
-                x1, y1, x2, y2 = json.loads(row["bbox_json"])
-            except (TypeError, ValueError):
-                continue
-            width, height = max(0, x2 - x1), max(0, y2 - y1)
-            large_enough = min(width, height) >= row["min_side"]
-            rank = (bool(row["shown"]), large_enough, large_enough and row["is_main"], width * height)
-            if row["id"] not in best or rank > best[row["id"]][0]:
-                best[row["id"]] = (rank, row)
-        chosen = sorted(best.values(), key=lambda item: item[0], reverse=True)[:count]
-        return [{"observation_id": row["id"], "camera_id": row["camera_id"], "epoch": float(row["captured_epoch"])}
-                for _rank, row in chosen]
+            f"where o.object_id=? and e.source_kind='object_crop' and {_display_sql('o')} and {_RETAINED_CROP_SQL} {current}",
+            (classifier_id, object_id, *(generation or ()))).fetchall()
+        if not rows:
+            return []
+        ranked = _ranked_crops(rows, json.loads(rows[0]["labels_json"]), int(rows[0]["min_side"]))
+        chosen = {}
+        for row in ranked:
+            chosen.setdefault(row["observation_id"], {
+                "observation_id": row["observation_id"], "camera_id": row["camera_id"],
+                "epoch": float(row["captured_epoch"]), "frame_source": row["frame_source"],
+                "width": row["width"], "height": row["height"],
+            })
+            if len(chosen) >= count:
+                break
+        return list(chosen.values())
 
     @staticmethod
     def _classifier_applies(conn, classifier_id: int, object_id: str) -> bool:
@@ -912,7 +1008,7 @@ class EventStoreObjectClassMixin:
         # By id page, the unary + keeps SQLite on the rowid range (it stops at
         # the limit); by event, the generation/event index is the short path.
         fingerprint = "" if event_ids is not None else "+"
-        where = ["e.source_kind='object_crop'", "e.observation_id!=''", f"{fingerprint}e.model_fingerprint=?",
+        where = ["e.source_kind='object_crop'", "e.observation_id!=''", _RETAINED_CROP_SQL, f"{fingerprint}e.model_fingerprint=?",
                  f"{fingerprint}e.preprocessing_fingerprint=?", f"e.object_label in ({','.join('?' * len(labels))})"]
         args: list[Any] = [*generation, *labels]
         if event_ids is not None:
@@ -1017,6 +1113,7 @@ class EventStoreObjectClassMixin:
                 "select e.id, e.observation_id, e.bbox_json, e.embedding_blob from semantic_embeddings e "
                 "where e.source_kind='object_crop' and e.observation_id!='' and +e.model_fingerprint=? "
                 f"and +e.preprocessing_fingerprint=? and e.object_label in ({','.join('?' * len(labels))}) "
+                f"and {_RETAINED_CROP_SQL} "
                 "order by e.id desc limit ?", (*generation, *labels, int(limit)))]
 
     def semantic_embedding_id_range(self, generation: tuple[str, str]) -> tuple[int, int] | None:
@@ -1258,6 +1355,31 @@ class EventStoreObjectClassMixin:
                     "status": status, "value": f"{classifier_key}:{class_key}",
                 })
         return result
+
+    def incident_card_classifications(self, conn, summaries: Sequence) -> dict[str, list[dict]]:
+        """Use the detail view's naming rule without loading the page's detection histories."""
+        observations: dict[str, list[dict]] = {}
+        owner = {}
+        for row in summaries:
+            for object_id, observation_id in json.loads(row["classified"]):
+                owner[object_id] = row["incident_id"]
+                observations.setdefault(object_id, []).append({"id": observation_id})
+        if not observations:
+            return {}
+        labels = {}
+        ids = list(observations)
+        for start in range(0, len(ids), 500):
+            chunk = ids[start:start + 500]
+            labels.update(conn.execute(
+                f"select s.id, {_effective_label_sql('s')} from scene_objects s "
+                f"where s.id in ({','.join('?' * len(chunk))})", chunk))
+        by_incident: dict[str, dict[str, dict]] = {}
+        for object_id, names in self.scene_object_classifications(conn, observations, labels).items():
+            unique = by_incident.setdefault(owner[object_id], {})
+            for name in names:
+                if name["value"] not in unique or name["status"] == "confirmed":
+                    unique[name["value"]] = name
+        return {key: [names[value] for value in sorted(names)] for key, names in by_incident.items()}
 
     def object_class_facet_values(self, conn=None, scope: str = "", args: Sequence[Any] = ()) -> list[str]:
         """Classes with a crop result or tag, as classifier:class.

@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+- **Recordings start at the right time.** A new recording was named after the
+  moment FFmpeg opened its first file, which is 1 to 5 seconds after the video
+  arrived. The recorder worked that off at 50 ms a minute, so times were wrong
+  for up to an hour and a half after every restart. FFmpeg now reports when the
+  packets arrived. The first file is named after those, and later files stay
+  on that time even when a camera's own clock runs fast or slow.
+- **Live frames carry the time their video arrived.** They were stamped when
+  the decoded picture reached SurvNG, 0.3 to 1 second later and by a varying
+  amount. Live and recorded sightings of the same moment now carry nearly the
+  same time.
+- **Detection can read the main stream.** A camera's two streams have separate
+  clocks, so live and recorded times of one moment never match exactly.
+  **Detect on main stream** (Admin → Cameras, off by default) runs motion
+  analysis and live checks on the recorded stream and gives each frame the
+  recorded time of the identical video packet. It needs hardware decoding and
+  goes back to the sub stream when that fails.
+- **A live sighting joins the recorded object it shows.** Only the first look
+  of a recorded track was compared with live sightings, so something that
+  moved often appeared twice in an incident. The recorded frame nearest to the
+  live one now decides, within a quarter second. A live frame that was checked
+  twice no longer shows everything in it twice. Unclear matches and corrected
+  objects stay as they are, and stored incidents are not changed.
 - **Saving an event no longer stops to tidy the main database file.** About
   every 1,000 logged pages, one commit copied the write-ahead log back into
   the database file while every other writer waited. A background thread now

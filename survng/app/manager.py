@@ -340,6 +340,9 @@ class AppManager:
                 # substream. hardware_acceleration still applies to those
                 # recorded frames.
                 hardware_acceleration="off",
+                # Detection on a camera's main stream is opt-in and has no
+                # software path. It does share the render node.
+                main_hardware_acceleration=lambda: self.config.hardware_acceleration,
                 frame_rate=lambda: self.config.motion_qualification.sample_fps,
             ),
         )
@@ -1823,7 +1826,9 @@ class AppManager:
             result["incidents_url"] = f"{base_url}/incidents"
             if not incident_id:
                 result["event_url"] = f"{base_url}/incidents?event_ids={int(event_id)}" if event_id else result["incidents_url"]
-            if payload.get("snapshot_observation_id"):
+            if payload.get("image_available") is False:
+                result["snapshot_url"] = None
+            elif payload.get("snapshot_observation_id"):
                 observation_id = quote(str(payload["snapshot_observation_id"]), safe="")
                 result["snapshot_url"] = f"{base_url}/api/incidents/observations/{observation_id}/snapshot"
             elif event_id:

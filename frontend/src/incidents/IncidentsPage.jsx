@@ -795,7 +795,7 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
   useAppEvents(({ type, data }) => {
     // After a reconnect the offered attributes may have changed (restart, recalibration).
     if (type === "resync") void loadSemanticStatus();
-    if (document.hidden || (type !== "incident" && type !== "resync")) return;
+    if (document.hidden || (type !== "incident" && type !== "object_class_update" && type !== "resync")) return;
     const affectedId = Number(data?.event_id);
     const affectedIncidentId = data?.incident_id;
     const forceReconcile = data?.reason === "operator_correction";
@@ -819,7 +819,7 @@ export function IncidentsPage({ timeZone, canCorrectIncident = false, onRecordin
       },
       1000,
     );
-  }, true, ["incident"]);
+  }, true, ["incident", "object_class_update"]);
 
   useEffect(() => () => {
     window.clearTimeout(incidentEventRefreshTimer.current);

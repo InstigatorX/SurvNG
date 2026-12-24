@@ -11,6 +11,20 @@ Classifiers run no model of their own. They score the SigLIP 2 crop vectors
 that [Smart Search](semantic-search.md) already stores for each detected
 object, so Smart Search must be on and indexing.
 
+For newly saved incident gallery pictures, SurvNG can also use the exact
+recorded frame of a detection that has no snapshot of its own. At capture,
+the event store verifies the camera, event, source recording, timestamp,
+detection key, box, dimensions, label and visibility checks. Only a unique
+match for a configured classifier label qualifies. This reuses an image
+already selected for the gallery. It never copies a picture, score or tag to
+another tracked object. Existing gallery images are left alone.
+
+Smart Search indexes the additional crops on its existing worker. Turning
+off automatic scoring still permits manual tagging. If indexing is paused,
+the gallery remains visible and outstanding crop work resumes when indexing
+returns. Expired images leave the crop list. A saved training JPEG remains
+available in **Tagged** so the operator can remove the tag.
+
 A classifier has:
 
 - one or more detector labels it applies to (vehicles are `car`: the detector
@@ -57,6 +71,13 @@ For review, SurvNG uses the strongest main-stream suggestion when available.
 The Classifier page shows main-stream pictures first among visible crops that
 meet the minimum size. Tags use the same source preference, with larger crops
 first within each group.
+
+Classifier search starts with visible, matching observation hits. It
+prefers an unanswered object with a usable crop, keeping search order
+within that group. A different matching object always keeps its own
+score. Extra gallery pictures can improve the chosen object's crops without
+competing for search result slots. Ordinary Smart Search does not return
+these extra pictures as standalone results.
 
 The **named** counts show automatic predictions before manual tags. Each
 object counts toward at most one class per classifier. Conflicting predictions
@@ -111,7 +132,11 @@ ships no carrier artwork. Every write is admin-only.
 - **MQTT.** A live incident is published again when an object's class
   arrives, and `events/object_class` carries `assigned` or `cleared` for live
   incidents (ended less than 30 minutes ago). It is best-effort.
-- Notification rules are unchanged; the class only rides in the payload.
+- **Cards and notifications.** Cards include incident-wide
+  `incident_classifications` and keep the detector labels. Public snapshot
+  links preserve the selected observation when a retained photo is the
+  cover. Retaining an extra picture by itself does not send a notification.
+  A new name follows the existing live update rules above.
 
 ## API
 

@@ -727,6 +727,29 @@
   filter: drop-shadow(0 1px 1px rgba(0, 0, 0, .8));
 }
 
+.pill.incident-class-badge {
+  display: inline-flex;
+  min-width: 0;
+  gap: 3px;
+  white-space: nowrap;
+  font-size: var(--text-xs);
+  font-weight: 650;
+}
+
+.pill.incident-class-badge b {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.incident-hud-objects:has(.incident-class-badge) {
+  flex-wrap: wrap;
+}
+
+.incident-hud-objects .pill.incident-class-badge {
+  background: rgba(3, 4, 5, .74);
+  padding: 4px 7px;
+}
+
 /* The review mark takes the upper right; the source dot moves to the lower right. */
 .live-activity-item.with-hud .live-activity-trigger,
 .gallery-expanded .incident-rail .live-activity-item.with-hud .live-activity-trigger {

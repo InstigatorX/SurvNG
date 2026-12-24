@@ -239,11 +239,11 @@ def create_object_class_router(deps: ObjectClassRouteDependencies) -> APIRouter:
     @router.get("/api/object-classifiers/crops/{observation_id}")
     def crop_image(observation_id: str) -> Response:
         active = manager()
-        source = active.events.object_crop_image_source(observation_id)
+        job = service(active)
+        source = active.events.object_crop_image_source(observation_id, generation=job.generation if job else None)
         jpeg = None
         if source is not None:
             jpeg = source.get("crop_jpeg")
-            job = service(active)
             if jpeg is None and job is not None:
                 jpeg = job.crop_jpeg(str(source["image_path"]), str(source["bbox_json"]))
         if not jpeg:
@@ -252,7 +252,9 @@ def create_object_class_router(deps: ObjectClassRouteDependencies) -> APIRouter:
 
     @router.get("/api/object-classifiers/{key}/review")
     def review(key: str, limit: int = Query(24, ge=1, le=MAX_PAGE), offset: int = Query(0, ge=0)) -> dict[str, Any]:
-        result = manager().events.object_class_review(key, limit, offset)
+        active = manager()
+        job = service(active)
+        result = active.events.object_class_review(key, limit, offset, generation=job.generation if job else None)
         if result is None:
             raise HTTPException(status_code=404, detail="classifier was not found")
         return result
@@ -357,7 +359,9 @@ def create_object_class_router(deps: ObjectClassRouteDependencies) -> APIRouter:
 
     @router.post("/api/object-classifiers/{key}/visits")
     def visits(key: str, request: VisitsRequest) -> dict[str, Any]:
-        result = manager().events.object_class_visits(key, request.observation_ids)
+        active = manager()
+        job = service(active)
+        result = active.events.object_class_visits(key, request.observation_ids, generation=job.generation if job else None)
         if result is None:
             raise HTTPException(status_code=404, detail="classifier was not found")
         return {"visits": result}

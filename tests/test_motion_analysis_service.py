@@ -719,6 +719,28 @@ def test_fleet_contention_preserves_each_cameras_sampled_history() -> None:
         assert not worker.is_alive()
 
 
+def test_a_notice_is_matched_to_frames_by_when_both_were_received() -> None:
+    service = _service(_hooks())
+    now, wall = time.monotonic(), time.time()
+    assert service.first_captured_since_receipt(wall) == wall
+    # Video from 0.7 s before each frame was received, 0.2 s apart.
+    for index in range(5):
+        received = index * 0.2
+        assert service._preprocess_frame(
+            np.zeros((90, 160, 3), dtype=np.uint8), wall + received - 0.7,
+            captured_at_monotonic=now + received,
+        )
+    assert service.first_captured_since_receipt(wall + 0.3) == pytest.approx(wall - 0.3)
+    assert service.first_captured_since_receipt(wall - 5) == pytest.approx(wall - 0.7)
+    assert service.first_captured_since_receipt(wall + 1.0) == float("inf")
+    result = MotionQualificationResult(True, 0.8, 0.5, "qualified", 4, {})
+    service.qualification_results.extend((wall + index * 0.2 - 0.7, result) for index in range(5))
+    since = service.first_captured_since_receipt(wall + 0.3)
+    assert len(service.qualification_results_since(since)) == 3
+    service.reset()
+    assert service.first_captured_since_receipt(wall) == wall
+
+
 def test_backward_wall_clock_step_resets_runtime_without_suspending_frames() -> None:
     stop_event = threading.Event()
     reset_runtime = Mock()
@@ -764,6 +786,21 @@ def test_backward_wall_clock_step_resets_runtime_without_suspending_frames() -> 
     reset_runtime.assert_called_once()
     assert callable(reset_runtime.call_args.kwargs["clear_observation_evidence"])
     assert service.telemetry_snapshot()["clock_discontinuity_resets"] == 1
+
+
+def test_moving_to_the_other_stream_starts_motion_analysis_over() -> None:
+    # The two streams' pictures differ in size, compression and brightness.
+    reset_runtime = Mock()
+    service = _service(_hooks(reset_temporal_runtime=reset_runtime))
+    frame = np.zeros((90, 160, 3), dtype=np.uint8)
+    for epoch, generation in ((100.0, 1), (100.2, 1)):
+        service._preprocess_frame(frame, epoch, capture_generation=generation)
+    reset_runtime.assert_not_called()
+    service._preprocess_frame(frame, 100.4, capture_generation=2)
+    assert [timestamp for timestamp, _frame in service.frames] == [100.4]
+    reset_runtime.assert_called_once()
+    telemetry = service.telemetry_snapshot()
+    assert (telemetry["stream_switch_resets"], telemetry["clock_discontinuity_resets"]) == (1, 0)
 
 
 def test_runtime_reset_clears_both_ema_conditioners_and_route_replay_history() -> None:
