@@ -45,6 +45,10 @@ CONTINUOUS_READ_INTERVAL_SECONDS = 0.25
 CLOCK_BUCKET_SECONDS = 10.0
 CLOCK_WINDOW_SECONDS = 300.0
 CLOCK_RESTART_SECONDS = 1.0
+# How far apart two connections can place the same packet. A connection that
+# is still starting is seconds off; that only matters if a packet occurs twice.
+MATCH_SECONDS = 6.0
+MATCH_REPEATED_SECONDS = 0.5
 
 _MUXER_ARGS = (
     "-f", "fifo",
@@ -351,10 +355,19 @@ class PacketReport:
             return self._by_time.get(micros)
 
     def find(self, size: int, checksum: bytes, near: float) -> Packet | None:
-        """The same packet as another connection received at about ``near``."""
+        """The packet another connection received too, for its clock at ``near``.
+
+        Times are compared by the streams' clocks, not by when either process
+        got round to reading.
+        """
         with self._ready:
             same = self._by_content.get((size, checksum))
-            return min(same, key=lambda packet: abs(packet.arrival - near)) if same else None
+            zero = self.clock.zero
+            if not same or zero is None:
+                return None
+            nearest = min(same, key=lambda packet: abs(zero + packet.micros / 1e6 - near))
+            limit = MATCH_SECONDS if len(same) == 1 else MATCH_REPEATED_SECONDS
+            return nearest if abs(zero + nearest.micros / 1e6 - near) <= limit else None
 
     def recording_start(self, *, seen: float, final: bool) -> tuple[float, float] | None | bool:
         """(media zero on the monotonic clock, seconds from there to the first file's start).

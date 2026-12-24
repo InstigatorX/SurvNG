@@ -38,6 +38,8 @@ LOGGER = logging.getLogger("survng.app.recorder")
 
 DTS_WARNING_WINDOW_SECONDS = 5.0
 DTS_WARNING_RESTART_COUNT = 12
+# Far more than live detection can lag behind the recording.
+SHARED_PACKET_SECONDS = 120.0
 # Output stream #1 is the audio: the recorder maps video first (-map 0:v:0).
 # What FFmpeg calls the outputs after the recording, the packet reports.
 _REPORT_MESSAGE = re.compile(r"\[(?:[vas]ost#[1-9]:|out#[1-9]/|fifo @|framecrc @)")
@@ -262,8 +264,13 @@ class Recorder(RecordingIndexMixin):
             publisher = SegmentPublisher.start(camera_dir)
             publisher.correct = lambda *args: self._store_segment_timing(camera.id, source, *args)
             output = str(publisher.directory).replace("%", "%%") + "/" + OUTPUT
+            # Live frames of the same stream are timed by the recording.
+            shared = source == "main" and camera.detects_main_stream()
             if packet_reports_supported(self.ffmpeg_path):
-                report = PacketReport(f"{camera.id}-{source}", audio=bool(audio_args))
+                report = PacketReport(
+                    f"{camera.id}-{source}", audio=bool(audio_args),
+                    keep_seconds=SHARED_PACKET_SECONDS if shared else 0.0,
+                )
                 publisher.report = report
             command = [
                 self.ffmpeg_path,
@@ -297,7 +304,7 @@ class Recorder(RecordingIndexMixin):
                 "mp4",
                 *self._segment_layout_args(camera),
                 output,
-                *(self._report_args(*report.write_fds) if report is not None else ()),
+                *(self._report_args(*report.write_fds, continuous=shared) if report is not None else ()),
             ]
             executable = named_ffmpeg_executable(
                 self.ffmpeg_path,
@@ -326,6 +333,7 @@ class Recorder(RecordingIndexMixin):
             keeper.closed_starts = publisher.closed_starts
             keeper.drain_timings = publisher.drain_timings
             keeper.settled_sequence_limit = publisher.settled_sequence_limit
+            keeper.packet_epoch = publisher.packet_epoch
             keeper.start()
             threading.Thread(
                 target=self._monitor_ffmpeg_stderr,
@@ -375,6 +383,16 @@ class Recorder(RecordingIndexMixin):
             with self._lock:
                 self._starting.discard(key)
         self.cleanup_duplicate_recorders({key})
+
+    def packet_epoch(self, camera_id: str, size: int, checksum: bytes, near: float) -> float | None:
+        """When the running main recording has a packet that live capture received too.
+
+        ``None`` without a recording, or when its start could not be measured.
+        """
+        with self._lock:
+            item = self.processes.get((camera_id, "main"))
+        find = getattr(item[2], "packet_epoch", None) if item is not None else None
+        return find(size, checksum, near) if callable(find) else None
 
     @staticmethod
     def _audio_cache_key(camera: CameraConfig, source: str) -> tuple[str, str, str]:
@@ -913,8 +931,9 @@ class Recorder(RecordingIndexMixin):
         # under an exact configured root and current stream layout. Only our own
         # packet report may follow it.
         reports = "|".join(
-            re.escape(" ".join(self._report_args(*fds))).replace("pipe:FD", r"pipe:\d+")
+            re.escape(" ".join(self._report_args(*fds, continuous=continuous))).replace("pipe:FD", r"pipe:\d+")
             for fds in (("FD",), ("FD", "FD"))
+            for continuous in (False, True)
         )
         outputs = {
             key: [
@@ -982,14 +1001,18 @@ class Recorder(RecordingIndexMixin):
                 pass
 
     @staticmethod
-    def _report_args(video_fd: int | str, audio_fd: int | str | None = None) -> list[str]:
+    def _report_args(
+        video_fd: int | str, audio_fd: int | str | None = None, *, continuous: bool = False,
+    ) -> list[str]:
         """List the first seconds' packets, to learn when the recording began.
+
+        ``continuous`` goes on listing video for as long as the recorder runs.
 
         They must stay the command's last outputs. FFmpeg finalizes outputs in
         order, so the recording is complete before these can hold anything up.
         ``_owned_ffmpeg_recorders`` accepts exactly this after the output path.
         """
-        args = packet_report_args(video_fd, seconds=START_REPORT_SECONDS)
+        args = packet_report_args(video_fd, seconds=None if continuous else START_REPORT_SECONDS)
         if audio_fd is not None:
             args += packet_report_args(audio_fd, audio=True, seconds=START_REPORT_SECONDS)
         return args

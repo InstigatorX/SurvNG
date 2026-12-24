@@ -182,6 +182,39 @@ def capture_decode_plans(
     return tuple(plans)
 
 
+MAIN_STREAM_DETECTION_SIZE = 1280
+
+
+def main_stream_decode_plan(mode: str | None, ffmpeg_path: str) -> CaptureDecodePlan | None:
+    """Decode and shrink a main stream on the graphics chip, or ``None``.
+
+    There is no software plan: decoding every main stream on the CPU is what
+    the small stream exists to avoid. Scaling also happens on the chip, so
+    only the small picture is copied back. The longer side becomes 1280.
+    """
+    if (
+        hardware_mode(mode) == "off"
+        or not render_device_available()
+        or "vaapi" not in ffmpeg_hwaccels(ffmpeg_path)
+    ):
+        return None
+    size = MAIN_STREAM_DETECTION_SIZE
+    return CaptureDecodePlan(
+        "vaapi-main",
+        (
+            "-hwaccel", "vaapi",
+            "-hwaccel_device", dri_render_device(),
+            "-hwaccel_output_format", "vaapi",
+        ),
+        (
+            f"scale_vaapi=w='if(gte(iw,ih),min({size},iw),-2)':"
+            f"h='if(gte(iw,ih),-2,min({size},ih))':format=nv12",
+            "hwdownload",
+            "format=nv12",
+        ),
+    )
+
+
 def resolve_capture_decode_plans(
     mode: str | None,
     ffmpeg_path: str,

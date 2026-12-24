@@ -838,6 +838,9 @@ class CameraConfig(BaseModel):
     # Write this camera's segments as fragmented MP4: same files and length,
     # but readable while still open and after an unclean stop.
     recording_fragmented: bool = False
+    # Detect on the recorded main stream, decoded by the graphics chip, instead
+    # of the small stream. Falls back to the small stream when that fails.
+    detect_main_stream: bool = False
     retention: CameraRetentionConfig = Field(default_factory=CameraRetentionConfig)
     require_incident_zone: bool | None = None
     object_activity_attribution: Literal["inherit", "off", "shadow", "enforce"] = "inherit"
@@ -875,6 +878,10 @@ class CameraConfig(BaseModel):
                     raise ValueError("live_stream_url must include a supported scheme and camera host")
         apply_stream_url_defaults(self)
         return self
+
+    def detects_main_stream(self) -> bool:
+        """Only with a small stream to fall back to. Without one, live is main."""
+        return self.detect_main_stream and self.live_url() != self.stream_url
 
     def live_url(self) -> str:
         return self.live_stream_url or self.stream_url

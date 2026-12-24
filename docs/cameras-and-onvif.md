@@ -14,6 +14,7 @@ Each camera is an entry in `cameras[]` in `config.json`.
 | **Live/Sub Stream URL** | `live_stream_url` | none | Lighter stream for live view and visual motion analysis |
 | **Record** (sub) | `record_sub` | `false` | Also record the sub stream |
 | **Fragmented recording segments** | `recording_fragmented` | `false` | Write fragmented MP4 segments, readable while open and after an unclean stop. Applies to new segments; saving reloads all cameras. |
+| **Detect on main stream** | `detect_main_stream` | `false` | Run motion analysis and live checks on the main stream instead of the sub stream. See [Detecting on the main stream](#detecting-on-the-main-stream). Saving reloads all cameras. |
 | **Main stream history** / **Substream history** | `retention.main_days` / `retention.live_days` | global | Per-camera override of recording retention |
 | ONVIF **Enabled** | `onvif.enabled` | `false` | Subscribe to camera events |
 | **Host**, **Port**, **Username**, **Password** | `onvif.host`, `onvif.port`, `onvif.username`, `onvif.password` | port `8000` | Empty host, user name and password are filled from the main stream URL |
@@ -29,8 +30,20 @@ Per-camera motion keys (`motion_qualification`) are in [Motion triggers and vali
 ## Stream roles
 
 - The main stream (`stream_url`) is recorded by stream copy and supplies the high-resolution frames used to confirm and refine detections.
-- The live stream (`live_stream_url`, or `stream_url` when none is set) feeds live view, the fresh-frame check after a trigger, and EMA motion analysis.
+- The live stream (`live_stream_url`, or `stream_url` when none is set) feeds live view, the fresh-frame check after a trigger, and EMA motion analysis. **Detect on main stream** moves the last two to the main stream.
 - After a trigger, a fresh live frame gives a fast provisional check; the main recording supplies temporal confirmation and normally the incident cover. See [Incident evidence data path](incident-evidence-data-path.md).
+
+### Detecting on the main stream
+
+A camera's two streams are separate videos with separate clocks, so the time of a live sighting and the time of the same moment in the recording are both estimates. With `detect_main_stream` on, live frames come from the stream that is recorded. SurvNG finds the identical video packet in the recording and gives the live frame its recorded time.
+
+- **It needs hardware decoding.** The main stream is decoded through VAAPI and shrunk to 1280 pixels on its longer side by the graphics chip. There is no CPU path. `hardware_acceleration: off` rules it out.
+- **It opens a second reader of the main stream.** Without a relay such as go2rtc, that is one more connection to the camera.
+- **It falls back to the sub stream.** That happens at once when the main stream cannot be decoded, and after a second failed try when it does not arrive. Main is tried again after a minute, then less often, up to once an hour, while detection stays on the sub stream.
+- **Moving from one stream to the other restarts motion analysis.** Motion under way at that moment can open a second incident.
+- **Without a matching packet**, for example while the main stream is not being recorded, frames carry the time their video arrived.
+
+`./survngctl status` shows the stream in use, the reason when it is not main, and how many frames were timed by the recording (`cameras[].live_frames`).
 
 ## Lens projection
 

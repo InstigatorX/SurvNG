@@ -788,6 +788,21 @@ def test_backward_wall_clock_step_resets_runtime_without_suspending_frames() -> 
     assert service.telemetry_snapshot()["clock_discontinuity_resets"] == 1
 
 
+def test_moving_to_the_other_stream_starts_motion_analysis_over() -> None:
+    # The two streams' pictures differ in size, compression and brightness.
+    reset_runtime = Mock()
+    service = _service(_hooks(reset_temporal_runtime=reset_runtime))
+    frame = np.zeros((90, 160, 3), dtype=np.uint8)
+    for epoch, generation in ((100.0, 1), (100.2, 1)):
+        service._preprocess_frame(frame, epoch, capture_generation=generation)
+    reset_runtime.assert_not_called()
+    service._preprocess_frame(frame, 100.4, capture_generation=2)
+    assert [timestamp for timestamp, _frame in service.frames] == [100.4]
+    reset_runtime.assert_called_once()
+    telemetry = service.telemetry_snapshot()
+    assert (telemetry["stream_switch_resets"], telemetry["clock_discontinuity_resets"]) == (1, 0)
+
+
 def test_runtime_reset_clears_both_ema_conditioners_and_route_replay_history() -> None:
     service = _service(_hooks())
     service._record_timing("qualification", 1.25)

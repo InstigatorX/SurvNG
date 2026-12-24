@@ -386,11 +386,13 @@ def test_recorder_recognizes_its_own_generation_template_only(tmp_path):
         f"104 ffmpeg -f segment {camera.parent}/live/{template}\n"
         f"105 ffmpeg -f segment {camera}/{template} {' '.join(Recorder._report_args(23))}\n"
         f"108 ffmpeg -f segment {camera}/{template} {' '.join(Recorder._report_args(23, 24))}\n"
+        f"109 ffmpeg -f segment {camera}/{template} {' '.join(Recorder._report_args(23, continuous=True))}\n"
+        f"110 ffmpeg -f segment {camera}/{template} {' '.join(Recorder._report_args(23, 24, continuous=True))}\n"
         f"106 ffmpeg -f segment {camera}/{template} {' '.join(Recorder._report_args(23))} extra\n"
         f"107 ffmpeg -f segment {camera}/{template} -f null pipe:23\n"
     )
     with patch("subprocess.check_output", return_value=ps):
-        assert recorder._owned_ffmpeg_recorders({("gate", "main")}) == {("gate", "main"): [101, 105, 108]}
+        assert recorder._owned_ffmpeg_recorders({("gate", "main")}) == {("gate", "main"): [101, 105, 108, 109, 110]}
 
 
 def test_startup_recovers_a_disabled_stream_on_the_previous_disk_only_after_verification(tmp_path):

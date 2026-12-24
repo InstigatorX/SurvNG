@@ -90,6 +90,7 @@ const CAMERA_DEFAULTS = {
   record: true,
   record_sub: true,
   recording_fragmented: false,
+  detect_main_stream: false,
   retention: {"main_days": null, "live_days": null},
   require_incident_zone: null,
   object_activity_attribution: "inherit",

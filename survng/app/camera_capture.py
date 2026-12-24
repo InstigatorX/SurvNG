@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import logging
 import math
 import queue
@@ -21,10 +22,12 @@ import numpy as np
 from .ffmpeg_hw import (
     CaptureDecodePlan,
     hardware_mode,
+    main_stream_decode_plan,
     resolve_capture_decode_plans,
 )
 from .ffmpeg_input import ffmpeg_url_input_args
 from .ffmpeg_process import named_ffmpeg_executable
+from .main_stream_detection import RecordedTime, RecordingClock, StreamChoice
 from .media_sessions import (
     MediaResourceClass,
     MediaSessionAdmissionError,
@@ -59,6 +62,11 @@ CAPTURE_STDERR_JOIN_SECONDS = 1.0
 # than the stdout pipe. Overflow fails the stream instead of growing forever.
 CAPTURE_RAW_GEOMETRY_QUEUE_DEPTH = 64
 
+# Main-stream detection. Long enough to match a decoded frame to its packet.
+CAPTURE_REPORT_KEEP_SECONDS = 30.0
+CAPTURE_MAIN_PIPE_BYTES = 1024 * 1024
+# Packets this recent, and still no frame, mean the decoder has stopped.
+CAPTURE_PACKETS_FLOWING_SECONDS = 2.0
 # A frame waits this long for the first line of the packet report.
 CAPTURE_REPORT_WAIT_SECONDS = 0.5
 # Capture times only step back while the packet clock is still settling. Longer
@@ -101,7 +109,10 @@ class CaptureBackend(Protocol):
         cancelled: Callable[[], bool],
         *,
         open_timeout_ms: int | None = None,
-    ) -> bool: ...
+        shrink_main: bool = False,
+    ) -> bool:
+        """``shrink_main``: decode and scale down a main stream for detection."""
+        ...
 
 
 class CaptureOpenLimiter:
@@ -133,6 +144,8 @@ class FfmpegCaptureOptions:
     # Default stays software so tests and the camera.py fallback match Phase 1.
     # The manager passes config.hardware_acceleration, whose default is auto.
     hardware_acceleration: str = "off"
+    # The same setting for detection on main streams, which has no CPU path.
+    main_hardware_acceleration: Callable[[], str] | None = None
 
 
 class FfmpegCaptureHandle:
@@ -153,6 +166,8 @@ class FfmpegCaptureHandle:
         self._report: PacketReport | None = None
         # Presentation time of the frame the last read() returned.
         self._frame_micros: int | None = None
+        self._input_opened = False
+        self._decoding_failed = False
         self._stderr = bytearray()
         self._stderr_pending = bytearray()
         self._stderr_thread: threading.Thread | None = None
@@ -186,6 +201,7 @@ class FfmpegCaptureHandle:
         *,
         decode_plan: str = "cpu",
         report: PacketReport | None = None,
+        pipe_bytes: int = 0,
     ) -> None:
         """Run ``command``. ``report`` holds the pipe that its packet list uses."""
         try:
@@ -208,6 +224,11 @@ class FfmpegCaptureHandle:
         if report is not None:
             report.start()
         self._report = report
+        if pipe_bytes and self._process.stdout is not None:
+            try:
+                fcntl.fcntl(self._process.stdout, getattr(fcntl, "F_SETPIPE_SZ", 1031), pipe_bytes)
+            except OSError:
+                pass  # Only fewer, larger reads. The default works too.
         self._stderr_thread = threading.Thread(
             target=self._drain_stderr,
             name="ffmpeg-capture-stderr",
@@ -228,6 +249,8 @@ class FfmpegCaptureHandle:
             self._time_base = None
             self._report = None
             self._frame_micros = None
+            self._input_opened = False
+            self._decoding_failed = False
             self._stderr.clear()
             self._stderr_pending.clear()
             self._transport_failed.clear()
@@ -331,6 +354,39 @@ class FfmpegCaptureHandle:
         zero = self._report.zero(CAPTURE_REPORT_WAIT_SECONDS)
         return None if zero is None else zero + self._frame_micros / 1e6
 
+    def recording_clock(self, recorded_time: RecordedTime) -> RecordingClock | None:
+        return RecordingClock(self._report, recorded_time) if self._report is not None else None
+
+    @property
+    def frame_micros(self) -> int | None:
+        return self._frame_micros
+
+    @property
+    def decoding_failed(self) -> bool:
+        """After ``close()``: the stream arrived but gave no picture."""
+        return self._decoding_failed
+
+    def refuse(self, reason: str) -> None:
+        """Record why no decoder was started."""
+        self._reset_stream_state()
+        self._failure_detail = reason
+        self._decoding_failed = True
+
+    def _stream_without_picture(self, exited: bool, now: float) -> bool:
+        report = self._report
+        with self._stream_lock:
+            delivered = self._open_phase == "delivered"
+            input_opened = self._input_opened
+        if exited:
+            # After a working period an exit is usually the connection. A
+            # broken decoder then shows when the stream is opened again.
+            return input_opened and not delivered
+        if report is None or report.last_arrival is None:
+            return False
+        if not delivered:
+            return report.first_key_micros is not None
+        return now - report.last_arrival < CAPTURE_PACKETS_FLOWING_SECONDS
+
     def close(self) -> None:
         # Open reports failure after this returns, so keep the detail that was
         # true while the process object still existed.
@@ -339,7 +395,9 @@ class FfmpegCaptureHandle:
         process, self._process = self._process, None
         if process is None:
             return
-        if process.poll() is None:
+        closing_at = time.monotonic()
+        exited = process.poll() is not None
+        if not exited:
             process.terminate()
             try:
                 process.wait(timeout=CAPTURE_SHUTDOWN_WAIT_SECONDS)
@@ -364,6 +422,7 @@ class FfmpegCaptureHandle:
                     "FFmpeg capture stderr reader did not stop during shutdown; "
                     "leaving stderr open to avoid racing its blocking read"
                 )
+        self._decoding_failed = self._stream_without_picture(exited, closing_at)
         streams = (process.stdout, process.stderr) if stderr_reader_stopped else (process.stdout,)
         for stream in streams:
             if stream is not None:
@@ -451,6 +510,9 @@ class FfmpegCaptureHandle:
 
     def _note_showinfo_line(self, line: bytes) -> None:
         if self._transport_failed.is_set():
+            return
+        if line.startswith(b"Input #0,"):
+            self._input_opened = True
             return
         parsed = _parse_showinfo_frame(line)
         if parsed is None:
@@ -740,9 +802,21 @@ class FfmpegCaptureBackend:
         cancelled: Callable[[], bool],
         *,
         open_timeout_ms: int | None = None,
+        shrink_main: bool = False,
     ) -> bool:
         if not isinstance(handle, FfmpegCaptureHandle):
             raise TypeError("FfmpegCaptureBackend requires FfmpegCaptureHandle")
+        packet_times = (
+            self.options.frame_transport == "rawvideo"
+            and packet_reports_supported(self.options.ffmpeg_path)
+        )
+        plans: tuple[CaptureDecodePlan, ...] | None = None
+        if shrink_main:
+            plan = self._main_stream_plan() if packet_times else None
+            if plan is None:
+                handle.refuse("the graphics chip cannot decode main streams with the current settings")
+                return False
+            plans = (plan,)
         while not cancelled():
             if not self.limiter.acquire(self.options.admission_poll_seconds):
                 continue
@@ -757,7 +831,8 @@ class FfmpegCaptureBackend:
                         else open_timeout_ms
                     ),
                 )
-                plans = self._decode_plans()
+                if plans is None:
+                    plans = self._decode_plans()
                 opened = False
                 for index, plan in enumerate(plans):
                     if cancelled():
@@ -768,13 +843,18 @@ class FfmpegCaptureBackend:
                     handle.close()
                     command = self._command(source_url, plan)
                     report = None
-                    if (
-                        self.options.frame_transport == "rawvideo"
-                        and packet_reports_supported(self.options.ffmpeg_path)
-                    ):
-                        report = PacketReport("capture", continuous=True)
+                    if packet_times:
+                        report = PacketReport(
+                            "capture", continuous=True,
+                            keep_seconds=CAPTURE_REPORT_KEEP_SECONDS if shrink_main else 0.0,
+                        )
                         command += packet_report_args(*report.write_fds)
-                    handle.start(command, decode_plan=plan.name, report=report)
+                    handle.start(
+                        command,
+                        decode_plan=plan.name,
+                        report=report,
+                        pipe_bytes=CAPTURE_MAIN_PIPE_BYTES if shrink_main else 0,
+                    )
                     if cancelled():
                         handle.close()
                         return False
@@ -800,6 +880,10 @@ class FfmpegCaptureBackend:
             finally:
                 self.limiter.release()
         return False
+
+    def _main_stream_plan(self) -> CaptureDecodePlan | None:
+        mode = self.options.main_hardware_acceleration
+        return main_stream_decode_plan(mode() if mode is not None else "off", self.options.ffmpeg_path)
 
     def _decode_plans(self) -> tuple[CaptureDecodePlan, ...]:
         plans = resolve_capture_decode_plans(
@@ -939,6 +1023,9 @@ class CapturedFrame:
     height: int
     sequence: int
     generation: int = 0
+    # Detection's "live" frame came from the main stream: the recording's own
+    # view, at a smaller size.
+    from_main: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -1071,6 +1158,38 @@ class LatestFrameObserver:
                 self._pending.clear()
 
 
+class _StreamAttempt:
+    """Open a stream on its own thread while the current one is still read."""
+
+    def __init__(
+        self,
+        name: str,
+        handle: CaptureHandle,
+        open_stream: Callable[[CaptureHandle, Callable[[], bool]], bool],
+    ) -> None:
+        self.handle = handle
+        self.opened = False
+        self._open_stream = open_stream
+        self._cancelled = threading.Event()
+        self._thread = threading.Thread(target=self._run, name=name, daemon=False)
+        self._thread.start()
+
+    def _run(self) -> None:
+        try:
+            self.opened = self._open_stream(self.handle, self._cancelled.is_set) and self.handle.is_opened()
+        except Exception as error:
+            LOGGER.warning("%s failed: %s", self._thread.name, redact_secret_text(error)[:160])
+
+    @property
+    def finished(self) -> bool:
+        return not self._thread.is_alive()
+
+    def cancel(self) -> None:
+        self._cancelled.set()
+        self._thread.join()
+        self.handle.close()
+
+
 class CameraCaptureService:
     """Own both capture sources, their latest frames, and native lifecycle."""
 
@@ -1091,8 +1210,20 @@ class CameraCaptureService:
         reconnect_open_timeout_ms: int = CAPTURE_RECONNECT_OPEN_TIMEOUT_MS,
         media_sessions: MediaSessionManager | None = None,
         owner_generation: str | int | None = None,
+        detect_main: bool = False,
+        recorded_time: RecordedTime | None = None,
     ) -> None:
+        """``detect_main`` reads the main stream for the ``live`` source.
+
+        The small stream takes over while main cannot be used.
+        ``recorded_time`` finds a packet's time in this camera's recording.
+        """
         self.camera_id = camera_id
+        self._detect_main = detect_main
+        self._recorded_time = recorded_time
+        self._live_from_main: bool | None = None
+        self._main_reason = ""
+        self._main_retry_at: float | None = None
         self._source_url = source_url
         self.backend = backend
         self._wall_clock = wall_clock
@@ -1148,6 +1279,8 @@ class CameraCaptureService:
             source: {
                 "frames_received": 0,
                 "frames_timed_by_packet": 0,
+                "frames_timed_by_recording": 0,
+                "stream_switches": 0,
                 "frames_out_of_order": 0,
                 "capture_delay_last_ms": 0.0,
                 "read_failures": 0,
@@ -1286,6 +1419,7 @@ class CameraCaptureService:
             height=frame.height,
             sequence=frame.sequence,
             generation=frame.generation,
+            from_main=frame.from_main,
         )
 
     def request_stop(self) -> None:
@@ -1436,11 +1570,29 @@ class CameraCaptureService:
                     for source, dimensions in self._dimensions.items()
                 },
                 "capture_stats": capture_stats,
+                "detection_stream": self._detection_stream_locked(now),
                 "decode_plan": {
                     "live": self._decode_plans.get("live", ""),
                     "main": self._decode_plans.get("main", ""),
                 },
             }
+
+    def _detection_stream_locked(self, now: float) -> dict[str, object]:
+        """Which stream detection reads, when the camera is set to use main."""
+        if not self._detect_main:
+            return {}
+        return {
+            "stream": {None: "", True: "main", False: "small"}[self._live_from_main],
+            "reason": self._main_reason,
+            "main_retry_seconds": (
+                round(max(0.0, self._main_retry_at - now), 1) if self._main_retry_at is not None else None
+            ),
+        }
+
+    @property
+    def generation(self) -> int:
+        with self._lock:
+            return self._generation
 
     def frame_ready(self, source: str = "live") -> bool:
         """Return freshness without copying the captured image."""
@@ -1490,6 +1642,8 @@ class CameraCaptureService:
     def _run_source(self, source: str, stop_event: threading.Event) -> None:
         retry_delay = self.retry_initial_seconds
         consecutive_open_failures = 0
+        choice = StreamChoice() if source == "live" and self._detect_main else None
+        attempt: _StreamAttempt | None = None
         session = None
         if self._media_sessions is not None:
             session = self._media_sessions.acquire(
@@ -1516,51 +1670,39 @@ class CameraCaptureService:
                 failure_reason = ""
                 handle: CaptureHandle | None = None
                 session_received_frame = False
+                # Main is opened here, or beside the small stream below. The
+                # small one may fail while an attempt at main is under way.
+                if choice is not None and attempt is not None and attempt.finished:
+                    attempt = self._try_main_beside(choice, attempt, stop_event)
+                    if attempt is not None:
+                        handle, attempt = attempt.handle, None
+                opened = handle is not None
+                from_main = opened or (
+                    choice is not None
+                    and attempt is None
+                    and choice.next_is_main(self._monotonic_clock())
+                )
                 try:
-                    handle = self.backend.create_handle()
+                    if handle is None:
+                        handle = self.backend.create_handle()
                     open_timeout_ms = (
                         self.reconnect_open_timeout_ms
-                        if source == "live" and consecutive_open_failures > 0
+                        # A main stream's first keyframe alone can take seconds.
+                        if source == "live" and (consecutive_open_failures > 0 or from_main)
                         else self.initial_open_timeout_ms
                     )
-                    with self._lock:
-                        self._stats[source]["last_open_timeout_ms"] = open_timeout_ms
-                        if open_timeout_ms > self.initial_open_timeout_ms:
-                            self._stats[source]["open_timeout_escalations"] += 1
-                    open_session = None
-                    if self._media_sessions is not None:
-                        while not self._cancelled(stop_event):
-                            try:
-                                open_session = self._media_sessions.acquire(
-                                    MediaSessionRequest(
-                                        MediaSessionKind.CAPTURE_OPEN,
-                                        camera_id=self.camera_id,
-                                        source=source,
-                                        resources={
-                                            MediaResourceClass.CAPTURE_OPEN: 1
-                                        },
-                                        owner_generation=self._owner_generation,
-                                    ),
-                                    timeout=0.1,
-                                )
-                                break
-                            except MediaSessionAdmissionError:
-                                continue
-                    if open_session is None:
-                        opened = self.backend.open(
+                    if not opened:
+                        with self._lock:
+                            self._stats[source]["last_open_timeout_ms"] = open_timeout_ms
+                            if open_timeout_ms > self.initial_open_timeout_ms:
+                                self._stats[source]["open_timeout_escalations"] += 1
+                        opened = self._open_stream(
+                            source,
                             handle,
-                            self._source_url(source),
                             lambda: self._cancelled(stop_event),
-                            open_timeout_ms=open_timeout_ms,
+                            open_timeout_ms,
+                            from_main,
                         )
-                    else:
-                        with open_session:
-                            opened = self.backend.open(
-                                handle,
-                                self._source_url(source),
-                                lambda: self._cancelled(stop_event),
-                                open_timeout_ms=open_timeout_ms,
-                            )
                     if self._cancelled(stop_event):
                         return
                     if not opened or not handle.is_opened():
@@ -1572,19 +1714,22 @@ class CameraCaptureService:
                         self._increment(source, "open_failures")
                         self._set_error(source, failure_reason)
                     else:
-                        handle.set_buffer_size(1)
-                        decode_plan = str(getattr(handle, "decode_plan", "") or "")
+                        clock = self._stream_opened(source, handle, choice, from_main)
                         with self._lock:
                             stats = self._stats[source]
                             if stats["frames_received"] > 0:
                                 stats["reconnects"] += 1
                             stats["starts"] += 1
-                            if decode_plan:
-                                self._decode_plans[source] = decode_plan
-                        self._set_error(source, "")
                         while not self._cancelled(stop_event):
                             if self._should_exit_for_idle(source, stop_event):
                                 return
+                            if choice is not None and not from_main:
+                                attempt = self._try_main_beside(choice, attempt, stop_event)
+                                if attempt is not None and attempt.finished and attempt.opened:
+                                    small, handle, attempt = handle, attempt.handle, None
+                                    small.close()
+                                    from_main = True
+                                    clock = self._stream_opened(source, handle, choice, True)
                             ok, image = handle.read()
                             if not ok or image is None:
                                 if self._cancelled(stop_event):
@@ -1603,12 +1748,14 @@ class CameraCaptureService:
                             session_received_frame = True
                             consecutive_open_failures = 0
                             retry_delay = self.retry_initial_seconds
-                            captured_at = getattr(handle, "captured_at", None)
                             self._publish_frame(
                                 source,
                                 image,
                                 stop_event,
-                                captured_at() if callable(captured_at) else None,
+                                self._arrived_at(handle),
+                                clock=clock,
+                                micros=getattr(handle, "frame_micros", None),
+                                from_main=from_main,
                             )
                 except Exception as exc:
                     if not session_received_frame:
@@ -1637,14 +1784,19 @@ class CameraCaptureService:
                     source, stop_event
                 ):
                     break
+                wait_delay = retry_delay
+                if choice is not None:
+                    decoding = bool(getattr(handle, "decoding_failed", False))
+                    self._stream_failed(choice, from_main, decoding, failure_reason)
+                    if from_main and decoding:
+                        wait_delay = 0.0  # The small stream is not at fault.
                 LOGGER.info(
                     "camera=%s source=%s retry_delay=%s failure_reason=%s",
                     self.camera_id,
                     source,
-                    retry_delay,
+                    wait_delay,
                     failure_reason,
                 )
-                wait_delay = retry_delay
                 if source != "live":
                     with self._lock:
                         last_access = self._last_access.get(source)
@@ -1657,11 +1809,120 @@ class CameraCaptureService:
                         wait_delay = min(wait_delay, idle_in)
                 if stop_event.wait(wait_delay):
                     break
-                retry_delay = min(retry_delay * 2.0, self.retry_max_seconds)
+                if wait_delay > 0:
+                    retry_delay = min(retry_delay * 2.0, self.retry_max_seconds)
         finally:
+            if attempt is not None:
+                attempt.cancel()
             self._source_finished(source, stop_event)
             if session is not None:
                 session.close()
+
+    def _open_stream(
+        self,
+        source: str,
+        handle: CaptureHandle,
+        cancelled: Callable[[], bool],
+        open_timeout_ms: int,
+        from_main: bool,
+    ) -> bool:
+        """One admitted open. ``from_main``: the main stream, sized for detection."""
+        options = {"open_timeout_ms": open_timeout_ms}
+        if from_main:
+            options["shrink_main"] = True
+        url = self._source_url("main" if from_main else source)
+        if self._media_sessions is None:
+            return self.backend.open(handle, url, cancelled, **options)
+        while not cancelled():
+            try:
+                open_session = self._media_sessions.acquire(
+                    MediaSessionRequest(
+                        MediaSessionKind.CAPTURE_OPEN,
+                        camera_id=self.camera_id,
+                        source=source,
+                        resources={MediaResourceClass.CAPTURE_OPEN: 1},
+                        owner_generation=self._owner_generation,
+                    ),
+                    timeout=0.1,
+                )
+            except MediaSessionAdmissionError:
+                continue
+            with open_session:
+                return self.backend.open(handle, url, cancelled, **options)
+        return False
+
+    def _stream_opened(
+        self,
+        source: str,
+        handle: CaptureHandle,
+        choice: StreamChoice | None,
+        from_main: bool,
+    ) -> RecordingClock | None:
+        handle.set_buffer_size(1)
+        decode_plan = str(getattr(handle, "decode_plan", "") or "")
+        if decode_plan:
+            with self._lock:
+                self._decode_plans[source] = decode_plan
+        self._set_error(source, "")
+        if choice is not None:
+            choice.opened(from_main, self._monotonic_clock())
+            self._note_choice(choice)
+        recording_clock = getattr(handle, "recording_clock", None)
+        if not from_main or self._recorded_time is None or not callable(recording_clock):
+            return None
+        return recording_clock(self._recorded_time)
+
+    def _stream_failed(self, choice: StreamChoice, from_main: bool, decoding: bool, reason: str) -> None:
+        choice.failed(from_main, decoding=decoding, now=self._monotonic_clock())
+        self._note_choice(choice)
+        if from_main and choice.retry_in(self._monotonic_clock()) is not None:
+            LOGGER.warning(
+                "camera=%s detection cannot use the main stream (%s); using the small stream, next try in %.0f s: %s",
+                self.camera_id,
+                choice.reason,
+                choice.retry_in(self._monotonic_clock()),
+                reason,
+            )
+
+    def _note_choice(self, choice: StreamChoice) -> None:
+        now = self._monotonic_clock()
+        retry_in = choice.retry_in(now)
+        with self._lock:
+            self._main_reason = choice.reason
+            self._main_retry_at = None if retry_in is None else now + retry_in
+
+    def _try_main_beside(
+        self,
+        choice: StreamChoice,
+        attempt: _StreamAttempt | None,
+        stop_event: threading.Event,
+    ) -> _StreamAttempt | None:
+        """Start or follow an attempt at main. A finished one has its first frame."""
+        if attempt is None:
+            if not choice.main_due(self._monotonic_clock()):
+                return None
+            return _StreamAttempt(
+                f"camera-{self.camera_id}-main-attempt",
+                self.backend.create_handle(),
+                lambda handle, cancelled: self._open_stream(
+                    "live",
+                    handle,
+                    lambda: cancelled() or self._cancelled(stop_event),
+                    self.reconnect_open_timeout_ms,
+                    True,
+                ),
+            )
+        if not attempt.finished or attempt.opened:
+            return attempt
+        reason = self._capture_failure_reason("failed to open stream", attempt.handle)
+        attempt.handle.close()
+        self._stream_failed(choice, True, bool(getattr(attempt.handle, "decoding_failed", False)), reason)
+        return None
+
+    @staticmethod
+    def _arrived_at(handle: CaptureHandle) -> float | None:
+        captured_at = getattr(handle, "captured_at", None)
+        return captured_at() if callable(captured_at) else None
 
     def _cancelled(self, stop_event: threading.Event) -> bool:
         return self._stop.is_set() or stop_event.is_set()
@@ -1686,13 +1947,24 @@ class CameraCaptureService:
         image: np.ndarray,
         stop_event: threading.Event | None = None,
         captured_at: float | None = None,
+        *,
+        clock: RecordingClock | None = None,
+        micros: int | None = None,
+        from_main: bool = False,
     ) -> bool:
         captured_at_epoch = self._wall_clock()
         captured_at_monotonic = self._monotonic_clock()
         delay = 0.0
+        recorded = None
         if captured_at is not None:
+            received_at_epoch = captured_at_epoch
             delay = max(0.0, captured_at_monotonic - captured_at)
             captured_at_epoch -= delay
+            if clock is not None and micros is not None:
+                recorded = clock.epoch(micros, arrived=captured_at_epoch, now=received_at_epoch)
+            if recorded is not None:
+                captured_at_epoch = recorded
+                delay = max(0.0, received_at_epoch - recorded)
         captured_at_iso = datetime.fromtimestamp(
             captured_at_epoch, timezone.utc
         ).isoformat()
@@ -1705,7 +1977,7 @@ class CameraCaptureService:
             if captured_at is not None:
                 stats = self._stats[source]
                 stats["capture_delay_last_ms"] = round(delay * 1000.0, 3)
-                stats["frames_timed_by_packet"] += 1
+                stats["frames_timed_by_recording" if recorded is not None else "frames_timed_by_packet"] += 1
                 if (
                     previous is not None
                     and 0.0 <= previous.captured_at_epoch - captured_at_epoch < CAPTURE_TIME_STEP_SECONDS
@@ -1713,6 +1985,13 @@ class CameraCaptureService:
                     # Better no frame than one with an invented time.
                     stats["frames_out_of_order"] += 1
                     return False
+            if source == "live":
+                if self._live_from_main not in (None, from_main):
+                    # A different picture of the same scene. Whatever compares
+                    # frames must not compare across this.
+                    self._generation += 1
+                    self._stats[source]["stream_switches"] += 1
+                self._live_from_main = from_main
             self._sequence += 1
             # CaptureHandle.read() transfers ownership. Store that allocation
             # directly and make shared access read-only; latest() remains the
@@ -1729,6 +2008,7 @@ class CameraCaptureService:
                 height=int(image.shape[0]),
                 sequence=self._sequence,
                 generation=self._generation,
+                from_main=from_main,
             )
             self._frames[source] = frame
             self._dimensions[source] = {

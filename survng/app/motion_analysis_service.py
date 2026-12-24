@@ -243,6 +243,7 @@ class MotionAnalysisService:
         self.last_processed_sequence = 0
         self._submission_sequence = 0
         self._last_frame_epoch = 0.0
+        self._last_capture_generation = 0
         self.primary_last_processed_at = 0.0
         # Newest frame timestamp, and the qualification runtime generation,
         # already handed to the stateful pipeline (see analyze_continuous).
@@ -280,6 +281,7 @@ class MotionAnalysisService:
             "mailbox_replacements": 0,
             "analysis_slot_deferrals": 0,
             "clock_discontinuity_resets": 0,
+            "stream_switch_resets": 0,
             "raw_frames_submitted": 0,
             "frames_sampled": 0,
             "preprocess_count": 0,
@@ -427,6 +429,7 @@ class MotionAnalysisService:
             self.last_processed_at = 0.0
             self.last_processed_sequence = 0
             self._last_frame_epoch = 0.0
+            self._last_capture_generation = 0
             self.primary_last_processed_at = 0.0
             self._pipeline_anchor_at = 0.0
             self._pending_analysis_at = 0.0
@@ -558,7 +561,7 @@ class MotionAnalysisService:
         capture_generation: int = 0,
         lifecycle_generation: int = 0,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None] | None:
-        self._reset_for_clock_discontinuity(frame_epoch)
+        self._reset_for_discontinuity(frame_epoch, capture_generation)
         preprocess_started = time.monotonic()
         try:
             height, width = frame.shape[:2]
@@ -678,13 +681,21 @@ class MotionAnalysisService:
             if retained > EVIDENCE_SOURCE_FRAME_BUDGET_BYTES and index < len(self.evidence_frames) - 1:
                 self.evidence_frames[index] = replace(item, source_image=None)
 
-    def _reset_for_clock_discontinuity(self, frame_epoch: float) -> None:
+    def _reset_for_discontinuity(self, frame_epoch: float, capture_generation: int = 0) -> None:
+        """Start over when frames stop being comparable with earlier ones.
+
+        That is after the clock went back, and when detection moved to the
+        camera's other stream, which capture marks with a new generation.
+        """
         with self.frame_lock:
             previous_epoch = self._last_frame_epoch
             self._last_frame_epoch = frame_epoch
+            previous_generation = self._last_capture_generation
+            self._last_capture_generation = capture_generation
+            switched = 0 < previous_generation != capture_generation > 0
             # Only a backward step is a discontinuity. An equal timestamp is a
             # duplicate sample that the stateful stages skip as stale.
-            if previous_epoch <= 0.0 or frame_epoch >= previous_epoch:
+            if not switched and (previous_epoch <= 0.0 or frame_epoch >= previous_epoch):
                 return
             self.frames.clear()
             self._receipts.clear()
@@ -708,7 +719,7 @@ class MotionAnalysisService:
             self.ema_verification.reset()
         self.events.reset_timebase()
         with self._telemetry_lock:
-            self._telemetry["clock_discontinuity_resets"] += 1
+            self._telemetry["stream_switch_resets" if switched else "clock_discontinuity_resets"] += 1
         self.qualification.reset_runtime(
             clear_observation_evidence=self.evidence.clear,
         )

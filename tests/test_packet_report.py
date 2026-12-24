@@ -94,13 +94,18 @@ def test_the_first_of_two_packets_with_one_timestamp_owns_the_frame():
     assert report.find(2, b"0x2", 1.0).micros == 100_000
 
 
-def test_identical_packets_are_told_apart_by_arrival():
+def test_identical_packets_are_told_apart_by_the_stream_clock():
     report = _report(keep_seconds=60)
     _feed(report, HEADER, 0.0)
     _feed(report, _line(0, 7, "0x7"), 10.0)
-    _feed(report, _line(900000, 7, "0x7"), 20.0)
+    # A connection still starting may be seconds off. One candidate is enough.
+    assert report.find(7, b"0x7", 14.0).micros == 0
+    assert report.find(7, b"0x7", 17.0) is None
+    # Read late by this process: that must not matter.
+    _feed(report, _line(900000, 7, "0x7"), 21.5)
     assert report.find(7, b"0x7", 10.4).micros == 0
-    assert report.find(7, b"0x7", 19.0).micros == 10_000_000
+    assert report.find(7, b"0x7", 19.8).micros == 10_000_000
+    assert report.find(7, b"0x7", 14.0) is None
 
 
 def test_old_packets_are_forgotten_everywhere():

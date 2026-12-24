@@ -201,6 +201,7 @@ jobs:
             tests/test_recorded_video_frames.py \
             tests/test_recorded_decoder.py \
             tests/test_packet_report.py \
+            tests/test_main_stream_detection.py \
             tests/test_recording_fragmented.py \
             tests/test_recording_frame_steps.py \
             tests/test_recording_frame_runs.py \
