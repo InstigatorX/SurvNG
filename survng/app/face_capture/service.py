@@ -606,15 +606,18 @@ class FaceCaptureService:
     def _when_admitted(self, infer: Callable[[], list[Any]]) -> list[Any]:
         """``infer()``, offered again while incident inference turns it away.
 
-        Only a refusal is offered again; any other failure is the caller's.
+        The detector reports that as ``EvidenceWorkPreempted``, the face models
+        as ``InferenceShed``. The first also means this service is stopping,
+        which ends the wait. Any other failure is the caller's.
         """
+        from ..evidence_work import EvidenceWorkPreempted
         from ..inference_runtime.types import InferenceShed
 
         give_up: float | None = None
         while True:
             try:
                 return infer()
-            except InferenceShed:
+            except (EvidenceWorkPreempted, InferenceShed):
                 now = time.monotonic()
                 if give_up is None:
                     give_up = now + REFUSED_FRAME_LIMIT_SECONDS
