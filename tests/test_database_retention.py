@@ -13,6 +13,7 @@ from survng.app.config import DatabaseRetentionConfig
 from survng.app import database_retention
 from survng.app.database_retention import DatabaseRetention
 from survng.app.events import EventStore
+from survng.app.main_database import MainDatabaseConnection
 
 NOW = 1_800_000_000.0
 HOUR = 3600.0
@@ -344,12 +345,12 @@ def test_motion_audit_sparse_pages_keep_delete_batches_and_recheck_links(tmp_pat
     batches = []
     write = retention._write
 
-    def attach_before_write(step, operation):
+    def attach_before_write(step, operation, **options):
         before = step["deleted"]
         if not batches:
             with store._connect() as conn:
                 conn.execute("update motion_audits set event_id=? where id=1", (linked,))
-        held = write(step, operation)
+        held = write(step, operation, **options)
         batches.append(step["deleted"] - before)
         return held
 
@@ -1128,13 +1129,13 @@ def test_sample_batches_bound_writer_work_and_recheck_new_links(tmp_path, monkey
     write = retention._write
     sizes = []
 
-    def interleave(step, operation):
+    def interleave(step, operation, **options):
         # A new link after the page scan must survive the in-transaction check.
         if not sizes:
             with store._connect() as conn:
                 conn.execute("insert into acquired_sample_events values (?, 1)", (ids[-1],))
         before = step["deleted"]
-        held = write(step, operation)
+        held = write(step, operation, **options)
         sizes.append(step["deleted"] - before)
         return held
 
@@ -1177,7 +1178,7 @@ def test_deleting_batches_shrink_while_they_hold_the_writer_long_and_grow_back(t
     holds = iter([0.6, 0.6, 0.3, 0.12, 0.01, 0.2, 0.01, 0.01, 0.01, 0.01, 0.01])
     sizes = []
 
-    def scripted(step, operation):
+    def scripted(step, operation, **_options):
         rows = []
 
         class Recorder:
@@ -1190,6 +1191,7 @@ def test_deleting_batches_shrink_while_they_hold_the_writer_long_and_grow_back(t
         return next(holds)
 
     monkeypatch.setattr(retention, "_write", scripted)
+    retention._batch_rows["activity_decisions"] = 500
     step = {"eligible": 0, "deleted": 0}
     ids = list(range(2000))
     retention._write_batches("activity_decisions", step, ids, 500,
@@ -1207,7 +1209,7 @@ def test_deleting_batches_never_shrink_below_the_floor(tmp_path, monkeypatch):
     retention = _retention(store)
     sizes = []
 
-    def slow(step, operation):
+    def slow(step, operation, **_options):
         class Recorder:
             def execute(self, _sql, batch):
                 sizes.append(len(batch))
@@ -1241,3 +1243,33 @@ def test_the_job_yields_the_writer_at_least_as_long_as_it_held_it(tmp_path, monk
     waits.clear()
     quick = retention._write({"eligible": 0, "deleted": 0}, lambda conn: 0)
     assert quick < 0.05 and waits == [0.05]
+
+
+def test_unlinked_rows_delete_in_small_first_batches_without_a_disk_sync(tmp_path, monkeypatch):
+    store = EventStore(tmp_path)
+    with store._connect() as conn:
+        conn.executemany(
+            "insert into scene_activity_decisions values(?,'gate','[]','unsupported',null,'r','1','{}',?)",
+            [(f"d{index}", NOW - 90 * DAY) for index in range(120)],
+        )
+    retention = _retention(store)
+    batches = []
+    commit = store._connect().__class__.__exit__
+
+    def record(conn, *error):
+        if conn.in_transaction:
+            batches.append((conn.execute("pragma synchronous").fetchone()[0], conn.total_changes))
+        return commit(conn, *error)
+
+    monkeypatch.setattr(MainDatabaseConnection, "__exit__", record)
+    step = {"eligible": 0, "deleted": 0}
+    retention._activity_decisions(step, {"empty": NOW, "activity": NOW}, set(), False)
+    assert step["deleted"] == 120
+    assert batches[0] == (1, database_retention.FIRST_BATCH_ROWS)
+    assert {synchronous for synchronous, _changes in batches} == {1}
+
+    batches.clear()
+    # A transaction that decides whether a file goes keeps its disk sync.
+    retention._write(step, lambda conn: conn.execute(
+        "insert into media_deletion_claims values('snapshots/a.jpg','snapshot','now')").rowcount)
+    assert batches == [(2, 1)]

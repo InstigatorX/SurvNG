@@ -56,6 +56,21 @@ MAX_SCENE_EPISODE_SECONDS = 900.0
 # exist after projection updates the bounds of an existing episode.
 CONTEXT_SPAN_SECONDS = 900
 LONG_CONTEXT_EPISODE = f"last_activity_epoch - start_epoch > {CONTEXT_SPAN_SECONDS}"
+# The latest open episode a new event can join. Usually there is none, so an
+# unbounded "start_epoch<=?" read every past episode of the camera under the
+# shared writer. An episode that started before :earliest can still be open
+# only if it is in the long-episode index.
+OPEN_EPISODE_SQL = f"""
+    select p.* from scene_episodes p join scene_incidents i on i.id=p.incident_id
+    where p.rowid in (
+        select rowid from scene_episodes
+        where camera_id=:camera and start_epoch between :earliest and :latest
+        union all
+        select rowid from scene_episodes
+        where camera_id=:camera and start_epoch<:earliest and {LONG_CONTEXT_EPISODE}
+    ) and i.state!='unconfirmed' and p.boundary_locked=0 and p.last_activity_epoch>=:active_after
+    order by p.start_epoch desc,p.end_epoch desc,p.rowid desc limit 1
+"""
 SCENE_NOTIFICATION_CACHE_MAX_BYTES = 16 * 1024 * 1024
 _NOTIFICATION_READ_BATCH = 4
 _ACTIVITY_PAGE_SIZE = 500
@@ -1104,10 +1119,11 @@ class EventStoreSceneMixin:
         if new_event:
             continued_incident = None
             if episode is None:
-                episode = conn.execute("select p.* from scene_episodes p join scene_incidents i on i.id=p.incident_id "
-                                   "where i.state!='unconfirmed' and p.camera_id=? and p.boundary_locked=0 "
-                                   "and p.start_epoch<=? and p.last_activity_epoch>=? order by p.start_epoch desc limit 1",
-                                   (camera_id, at+45, at-45)).fetchone()
+                episode = conn.execute(OPEN_EPISODE_SQL, {
+                    "camera": camera_id, "latest": at+45, "active_after": at-45,
+                    # Rounded outward. The activity bound above stays exact.
+                    "earliest": at-45-CONTEXT_SPAN_SECONDS-1,
+                }).fetchone()
                 if episode is not None and at - float(episode["start_epoch"]) >= MAX_SCENE_EPISODE_SECONDS:
                     conn.execute("update scene_episodes set boundary_locked=1 where id=?", (episode["id"],))
                     continued_incident, episode = episode["incident_id"], None

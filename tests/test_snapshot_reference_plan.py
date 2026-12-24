@@ -12,6 +12,7 @@ from pathlib import Path
 
 from survng.app.event_store import EventStore
 from survng.app.event_store.store import SNAPSHOT_REFERENCE_SQL
+from survng.app.main_database import MainDatabaseConnection
 
 
 def _plan(db_path: Path, sql: str, parameters: tuple[str, ...]) -> list[str]:
@@ -50,3 +51,31 @@ def test_replaced_snapshot_is_kept_while_referenced_and_deleted_after(tmp_path: 
         connection.execute("update events set snapshot_path = '' where id = ?", (event["id"],))
     store._delete_snapshot_if_unreferenced(str(snapshot))
     assert not snapshot.exists()
+
+
+def test_reference_check_takes_the_writer_only_to_claim_and_decides_there(tmp_path: Path, monkeypatch) -> None:
+    store = EventStore(tmp_path)
+    kept, adopted = (tmp_path / "snapshots" / "gate" / name for name in ("kept.jpg", "adopted.jpg"))
+    kept.parent.mkdir(parents=True)
+    kept.write_bytes(b"jpeg")
+    adopted.write_bytes(b"jpeg")
+    store.add_event("gate", "motion", snapshot_path=str(kept))
+    writers = []
+    acquire = MainDatabaseConnection._acquire_writer
+
+    def before_writer(conn):
+        if not writers:
+            writers.append(conn)
+            # Another event takes the image between the look and the claim.
+            store_event()
+        acquire(conn)
+
+    def store_event():
+        with sqlite3.connect(store.db_path) as connection:
+            connection.execute("update events set snapshot_path='snapshots/gate/adopted.jpg'")
+
+    monkeypatch.setattr(MainDatabaseConnection, "_acquire_writer", before_writer)
+    store._delete_snapshot_if_unreferenced(str(kept))
+    assert kept.exists() and not writers
+    store._delete_snapshot_if_unreferenced(str(adopted))
+    assert writers and adopted.exists()
