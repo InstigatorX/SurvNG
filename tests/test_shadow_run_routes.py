@@ -647,3 +647,41 @@ def test_a_motion_only_part_only_today_had_is_listed_apart_not_as_missed(tmp_pat
         files = {m.name.split("/", 1)[1]: archive.extractfile(m).read().decode() for m in archive.getmembers()}
     assert "incident-fixture-morning" in files["motion_only.tsv"]
     assert files["missed.tsv"].count("\n") == 1  # the header only
+
+
+def test_the_collection_includes_the_shadow_run_status_from_the_socket(tmp_path, monkeypatch):
+    import tarfile
+
+    from survng.app.shadow_run import collect
+
+    directory, _store, _ = _collection_dir(tmp_path)
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({"shadow_run": {"enabled": True}}))
+    asked = []
+
+    def status(path, *, timeout):
+        asked.append(path)
+        return {"generated_at": "2026-12-19T00:00:00Z", "shadow_run": {"running": True, "cameras": 2}}
+
+    monkeypatch.setattr(collect, "request_runtime_status", status)
+    out = tmp_path / "day.tgz"
+    collect.main(["--day", DAY.isoformat(), "--config", str(config), "--database-dir", str(directory),
+                  "--socket", str(tmp_path / "obs.sock"), "--out", str(out)])
+    with tarfile.open(out) as archive:
+        member = next(m for m in archive.getmembers() if m.name.endswith("/status.json"))
+        body = json.loads(archive.extractfile(member).read())
+    assert asked == [tmp_path / "obs.sock"]
+    assert body == {"available": True, "shadow_run": {"running": True, "cameras": 2}, "at": "2026-12-19T00:00:00Z"}
+
+    def refused(path, *, timeout):
+        raise PermissionError("not the service user")
+
+    monkeypatch.setattr(collect, "request_runtime_status", refused)
+    assert collect.socket_status(None) == {"available": False, "reason": "PermissionError"}
+
+    def broken(path, *, timeout):
+        raise ImportError("a bug, not an unavailable socket")
+
+    monkeypatch.setattr(collect, "request_runtime_status", broken)
+    with pytest.raises(ImportError):
+        collect.socket_status(None)

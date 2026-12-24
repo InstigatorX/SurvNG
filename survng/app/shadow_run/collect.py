@@ -48,6 +48,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable
 
+from ...ctl import default_socket_path, request_runtime_status
 from .report import build_report, day_bounds, render_markdown
 from .replay import incident_lines, read_store, replay, summarise
 from .routes import ShadowRunRouteDependencies, create_shadow_run_router
@@ -113,10 +114,10 @@ def today_labels(main_db: Path | None, incident_ids: list[str]) -> dict[tuple[st
 def socket_status(socket: Path | None) -> dict[str, Any]:
     """The shadow run's allowlisted status from the observability socket, or why it could not be read."""
     try:
-        from ..ctl import default_socket_path, request_runtime_status
-
         status = request_runtime_status(socket or default_socket_path(), timeout=3.0)
-    except Exception as error:  # report, never fail the collection over it
+    except (OSError, RuntimeError, ValueError) as error:
+        # The socket is absent, not ours to read, or answered badly: say so in
+        # the collection, never fail it. Anything else (a bug) is raised.
         return {"available": False, "reason": type(error).__name__}
     return {"available": True, "shadow_run": status.get("shadow_run"), "at": status.get("generated_at")}
 
