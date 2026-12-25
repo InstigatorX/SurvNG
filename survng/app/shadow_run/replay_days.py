@@ -924,6 +924,7 @@ def calibrate(runner: Runner, day: date) -> dict[str, Any]:
             out["only_live_detail"] = only_live_detail(live_parts, replay_parts, live_looks, replay_looks, end,
                                                        runner.settings) + match["looks"]["normal_pass_disagreements"]
             out["stability"] = pass_stability(runner, replay_looks, tracks)
+            out["clock_offset"] = clock_offset(runner, live_looks)
         out[label] = {**match, "sounds": sum(1 for r in merged if r["type"] == "sound"),
                       "zoomed_passes": sum(1 for r in looks if r.get("type") == "look" and r.get("crop")),
                       "sweeps": sum(1 for r in engines if r.get("type") == "window" and r.get("outcome") == "sweep"),
@@ -1035,6 +1036,62 @@ def pass_stability(runner: Runner, replay_looks: list[dict[str, Any]], tracks: d
                                 "found, not the motion box or the crop region"),
         "note": "kinds straight from the detector at strong confidence, without the zone rule",
     }
+
+
+def _iou(a: tuple[float, ...], b: tuple[float, ...]) -> float:
+    ix = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
+    iy = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+    inter = ix * iy
+    union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
+    return inter / union if union > 0 else 0.0
+
+
+def clock_offset(runner: Runner, live_looks: list[dict[str, Any]], samples: int = 30,
+                 reach_s: float = 1.0, step_s: float = 0.1) -> dict[str, Any]:
+    """Which recorded frame matches a live frame? For live looks with one strong normal-pass box, the
+    recorded frames from reach_s before to reach_s after: the offset whose box overlaps live's most.
+    Live stamps a frame when it arrives; the recording by its own clock, so they can slip apart."""
+    settings = runner.settings
+    chosen = []
+    for look in sorted(live_looks, key=lambda r: (r["camera"], float(r["t"]))):
+        boxes = [d for d in look.get("detections") or () if _found_by(d, look) == "full"
+                 and float(d.get("confidence") or 0) >= settings.strong_confidence and settings.kind_of(d.get("label", ""))]
+        if look.get("status", "ok") == "ok" and len(boxes) == 1 and boxes[0].get("box"):
+            chosen.append((look, boxes[0]))
+    if len(chosen) > samples:
+        step = len(chosen) / samples
+        chosen = [chosen[int(i * step)] for i in range(samples)]
+    found: dict[str, list[float]] = {}
+    steps = int(round(reach_s / step_s))
+    for look, det in chosen:
+        kind = settings.kind_of(det["label"])
+        live_box = tuple(float(v) for v in det["box"])
+        best = (0.0, None)
+        for k in range(-steps, steps + 1):
+            frame = runner.frame_at(look["camera"], float(look["t"]) + k * step_s)
+            if frame is None:
+                continue
+            height, width = frame[1].shape[:2]
+            for o in runner.detect(frame[1]):
+                if settings.kind_of(str(o.get("label") or "")) != kind:
+                    continue
+                b = o["box"]
+                overlap = _iou(live_box, (b["x1"] / width, b["y1"] / height, b["x2"] / width, b["y2"] / height))
+                if overlap > best[0]:
+                    best = (overlap, frame[0] - float(look["t"]))
+        if best[1] is not None and best[0] >= 0.3:
+            found.setdefault(look["camera"], []).append(round(best[1], 2))
+
+    def summary(values: list[float]) -> dict[str, Any]:
+        values = sorted(values)
+        return {"n": len(values), "median_s": statistics.median(values) if values else None,
+                "p25_s": values[len(values) // 4] if values else None,
+                "p75_s": values[(3 * len(values)) // 4] if values else None}
+
+    return {"overall": summary([v for vs in found.values() for v in vs]),
+            "per_camera": {camera: summary(vs) for camera, vs in found.items()}, "looked_at": len(chosen),
+            "note": ("recorded frame time minus live frame time where the boxes overlap best; a steady non-zero "
+                     "median is a timestamp slip between live capture and the recording")}
 
 
 def luck(runner: Runner, day: date, start: float, end: float, inputs: dict[str, list[Any]],
@@ -1224,6 +1281,8 @@ def run(args: argparse.Namespace) -> int:
                     f"{coverage.get('replay_parts')}, splits {len(coverage.get('splits') or [])}, merges "
                     f"{len(coverage.get('merges') or [])}; frames {run.get('frames')}: "
                     + ("calibrated" if run["calibrated"] else "NOT calibrated"))
+        if calibration.get("clock_offset"):
+            log(f"recorded versus live frame time: {json.dumps(calibration['clock_offset'])}")
         if calibration.get("stability"):
             log(f"stability of the second pass: {json.dumps(calibration['stability'])}")
         if calibration.get("luck"):

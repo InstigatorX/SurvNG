@@ -480,3 +480,30 @@ def test_the_stability_check_tells_a_steady_second_pass_from_an_unsteady_one():
 
     unsteady = rd.pass_stability(runner(fussy), looks, {"door": track})
     assert unsteady["zoom"]["jitter"]["share"] < 0.5
+
+
+def test_the_clock_offset_between_live_and_recorded_frames_is_measured():
+    from types import SimpleNamespace
+
+    slip = 0.3  # the recorded frame showing what live saw at t is stamped t + 0.3
+
+    def frame_at(camera, t):
+        image = np.zeros((360, 640, 3), np.uint8)
+        image[0, 0, 0] = int(round((t - T0) * 10)) % 256  # tenths of a second
+        return t, image
+
+    def detect(image):  # a person walking right, 0.05 of the width per tenth of a second
+        x = 0.05 * int(image[0, 0, 0]) * 640
+        return [{"label": "person", "confidence": 0.9, "box": {"x1": x, "y1": 36, "x2": x + 64, "y2": 300}}]
+
+    runner = SimpleNamespace(settings=ShadowSettings(), frame_at=frame_at, detect=detect)
+    live = []
+    for i in range(5):
+        t = T0 + 1 + i
+        x1 = 0.05 * round((t + slip - T0) * 10)
+        live.append({"camera": "gate", "t": t, "status": "ok",
+                     "detections": [{"label": "person", "confidence": 0.9, "box": [x1, 0.1, x1 + 0.1, 300 / 360],
+                                     "found_by": "full", "reporting": True}]})
+    result = rd.clock_offset(runner, live, samples=5)
+    assert result["overall"]["n"] == 5 and result["overall"]["median_s"] == pytest.approx(0.3)
+    assert result["per_camera"]["gate"]["median_s"] == pytest.approx(0.3)
