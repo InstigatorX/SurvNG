@@ -1679,9 +1679,8 @@ class SemanticIndex:
         ]
         label_clause: int | None = None
         if classifier_crops:
-            # A classifier search still starts from an independently viewable
-            # observation. Supplementary photos improve that object's crops
-            # later without using up the search budget or displacing a hit.
+            # Only a detected object can be tagged: covers and whole frames
+            # would use up the hits.
             clauses.append("source_kind='object_crop' and observation_id!=''")
         if camera_ids:
             normalized_cameras = sorted({str(value) for value in camera_ids if str(value)})

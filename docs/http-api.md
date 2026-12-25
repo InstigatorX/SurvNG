@@ -212,7 +212,7 @@ is named once on the People page. Every route here needs the admin role except
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| GET | `/api/face-capture/status` | Capture status, counts and runs over previous incidents |
+| GET | `/api/face-capture/status` | Capture status, counts, events still waiting for the search (`backlog`: how many and the oldest one's time) and runs over previous incidents |
 | POST | `/api/face-capture/seeds` | Start one (`start`, `end`, optional `cameras`) |
 | POST | `/api/face-capture/seeds/{seed_id}/{action}` | Control a run (`action` is `pause`, `resume` or `cancel`) |
 | GET | `/api/face-groups?status=` | Groups of faces (`unnamed`, `named` or `ignored`) |
@@ -263,7 +263,7 @@ incident, with the classifier's objects in it:
 | Method | Path | Purpose |
 | --- | --- | --- |
 | GET | `/api/object-classifiers/{key}/review?limit=&offset=` | Visits the classifier almost named, most likely first, with `total` |
-| POST | `/api/object-classifiers/{key}/visits` | `{"observation_ids": [...]}` (for example Smart Search hits) grouped into visits (admin) |
+| POST | `/api/object-classifiers/{key}/search` | `{"query": text, "start_at": time, "limit": n}`: visits Smart Search finds that are still to be tagged, best first, and how many were left out as answered (`hidden`) (admin) |
 | GET | `/api/object-classifiers/{key}/tagged?class=&limit=&offset=` | Visits tagged with a class (`class=` empty for "Not any of these") |
 | POST | `/api/object-classifiers/{key}/tags` | `{"class": key or null, "clear": false, "objects": [object_id, ...]}`, up to 100 objects; `class` is required unless `clear` |
 | GET | `/api/object-classifiers/crops/{observation_id}` | An object's picture as JPEG |

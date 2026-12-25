@@ -26,10 +26,11 @@ LOGGER = logging.getLogger(__name__)
 _KEY = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 # Tag samples per object, preferring recorded main crops, then larger area.
 MAX_SAMPLES_PER_TAG = 8
-# Classifier page: objects per bulk tag, hits per visit lookup, visits per page.
+# Classifier page: objects per bulk tag, visits per page.
 MAX_BULK_OBJECTS = 100
-MAX_VISIT_HITS = 500
 MAX_PAGE = 100
+# Smart Search hits read per visit asked for: one visit has many crops.
+HITS_PER_VISIT = 4
 # Pictures kept per object by a bulk tag: each is a full snapshot decode.
 BULK_CROP_PICTURES = 2
 # Seconds a classifier's per-class counts are reused: the status line polls.
@@ -138,8 +139,10 @@ class ClassifierRequest(_Stripped):
         return labels
 
 
-class VisitsRequest(BaseModel):
-    observation_ids: list[str] = Field(..., max_length=MAX_VISIT_HITS)
+class SearchRequest(_Stripped):
+    query: str = Field(..., min_length=1, max_length=500)
+    start_at: str = Field(default="", max_length=64)
+    limit: int = Field(default=MAX_PAGE, ge=1, le=500)
 
 
 class BulkTagRequest(BaseModel):
@@ -357,14 +360,26 @@ def create_object_class_router(deps: ObjectClassRouteDependencies) -> APIRouter:
                     "incident_id": incident_id, "revision": revision, "updated": True, "reason": "operator_correction"})
         return {"tagged": done, "failed": failed, "classifier": _one(describe(active), key)}
 
-    @router.post("/api/object-classifiers/{key}/visits")
-    def visits(key: str, request: VisitsRequest) -> dict[str, Any]:
+    @router.post("/api/object-classifiers/{key}/search")
+    def search(key: str, request: SearchRequest) -> dict[str, Any]:
+        """Visits Smart Search finds for a description that still need an answer."""
         active = manager()
+        rows = {row["key"]: (row, classes) for row, classes in active.events.object_classifier_rows()}
+        if key not in rows:
+            raise HTTPException(status_code=404, detail="classifier was not found")
+        limit = min(request.limit, active.config.semantic_search.max_results)
+        try:
+            hits = active.semantic_search.search_text(
+                request.query, object_labels=list(spec_from_rows(*rows[key]).labels), start_at=request.start_at,
+                limit=limit * HITS_PER_VISIT, classifier_crops=True)
+        except (RuntimeError, ValueError) as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
         job = service(active)
-        result = active.events.object_class_visits(key, request.observation_ids, generation=job.generation if job else None)
+        result = active.events.object_class_search(
+            key, [hit.observation_id for hit in hits], limit, generation=job.generation if job else None)
         if result is None:
             raise HTTPException(status_code=404, detail="classifier was not found")
-        return {"visits": result}
+        return result
 
     @router.post("/api/object-classifiers/{key}/tags")
     def bulk_tag(key: str, request: BulkTagRequest) -> dict[str, Any]:

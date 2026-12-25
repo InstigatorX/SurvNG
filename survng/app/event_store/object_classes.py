@@ -572,8 +572,8 @@ class EventStoreObjectClassMixin:
                     "visits": self._class_visits(conn, k, classifier_key, groups, generation=generation)}
 
     @staticmethod
-    def _visit_hits(conn, observation_ids: Sequence[str], labels_json: str) -> dict[str, dict[str, str]]:
-        """Incident -> object -> first visible hit, in search rank order."""
+    def _visit_hits(conn, observation_ids: Sequence[str], labels_json: str) -> dict[str, list[str]]:
+        """Incident -> its objects with a visible hit, in search rank order."""
         ids = list(dict.fromkeys(observation_ids))
         places = {}
         for start in range(0, len(ids), 500):
@@ -591,65 +591,47 @@ class EventStoreObjectClassMixin:
             applicable.update(row[0] for row in conn.execute(
                 f"select s.id from scene_objects s where s.id in ({','.join('?' * len(chunk))}) "
                 f"and {_effective_label_sql('s')} in (select lower(value) from json_each(?))", (*chunk, labels_json)))
-        groups: dict[str, dict[str, str]] = {}
+        groups: dict[str, list[str]] = {}
         for observation_id in ids:
-            if observation_id in places:
-                incident_id, object_id = places[observation_id]
-                if object_id in applicable:
-                    groups.setdefault(incident_id, {}).setdefault(object_id, observation_id)
+            incident_id, object_id = places.get(observation_id, ("", ""))
+            if object_id in applicable and object_id not in groups.setdefault(incident_id, []):
+                groups[incident_id].append(object_id)
         return groups
 
-    def classifier_search_observations(self, classifier_key: str, observation_ids: Sequence[str], *,
-                                       generation: tuple[str, str] | None = None) -> dict[str, bool] | None:
-        """Map each selected observation to whether it replaced a different matching object.
+    def object_class_search(self, classifier_key: str, observation_ids: Sequence[str], limit: int = 100, *,
+                            generation: tuple[str, str] | None = None) -> dict | None:
+        """The visits of these Smart Search hits that are still to be tagged, best hit first.
 
-        The best hit may itself be small but already have a full-sized crop on
-        the same object. A fallback to another matching object requires a
-        deliberate selection for bulk tagging, even in the same incident.
+        A visit shows the object of its best hit that has no answer yet, whatever
+        its picture's size: another vehicle beside it is not what was searched
+        for. ``hidden`` counts the visits left out because every hit is answered.
         """
-        with self._connect() as conn:
-            conn.execute("begin")
-            classifier = conn.execute("select id, min_side, labels_json from object_classifiers where key=?",
-                                      (classifier_key,)).fetchone()
-            if classifier is None:
-                return None
-            groups = self._visit_hits(conn, observation_ids, classifier["labels_json"])
-            selected = {}
-            for members in groups.values():
-                first = chosen = next(iter(members.values()))
-                if len(members) > 1:
-                    # The UI removes tagged and ignored matches. Never let one
-                    # hide a different, unanswered vehicle in the same visit.
-                    unanswered = None
-                    for object_id, hit in members.items():
-                        answered = conn.execute(
-                            "select 1 from object_classifier_ignored where classifier_id=? and object_id=? "
-                            "union all select 1 from scene_observations o join object_classifier_samples t "
-                            "on t.observation_id=o.id where o.object_id=? and +t.classifier_id=? limit 1",
-                            (classifier["id"], object_id, object_id, classifier["id"])).fetchone()
-                        if answered:
-                            continue
-                        unanswered = unanswered or hit
-                        crops = self._preferred_crops(conn, classifier["id"], object_id, 1, generation=generation)
-                        if crops and min(crops[0]["width"], crops[0]["height"]) >= classifier["min_side"]:
-                            unanswered = hit
-                            break
-                    chosen = unanswered or chosen
-                selected[chosen] = chosen != first
-            return selected
-
-    def object_class_visits(self, classifier_key: str, observation_ids: Sequence[str], *,
-                            generation: tuple[str, str] | None = None) -> list[dict] | None:
-        """Visits of these observations (Smart Search hits), in the order first hit."""
         with self._connect() as conn:
             conn.execute("begin")
             classifier = conn.execute("select id, labels_json from object_classifiers where key=?", (classifier_key,)).fetchone()
             if classifier is None:
                 return None
-            groups = self._visit_hits(conn, observation_ids, classifier["labels_json"])
-            return self._class_visits(conn, int(classifier["id"]), classifier_key,
-                                      [(visit, list(members)) for visit, members in groups.items()],
-                                      require_label=False, generation=generation)
+            k = int(classifier["id"])
+            groups, hidden = [], 0
+            for incident_id, members in self._visit_hits(conn, observation_ids, classifier["labels_json"]).items():
+                if len(groups) >= limit:
+                    break
+                open_object = next((object_id for object_id in members if not self._answered(conn, k, object_id)), None)
+                if open_object is None:
+                    hidden += 1
+                else:
+                    groups.append((incident_id, [open_object]))
+            return {"visits": self._class_visits(conn, k, classifier_key, groups, require_label=False, generation=generation),
+                    "hidden": hidden}
+
+    @staticmethod
+    def _answered(conn, classifier_id: int, object_id: str) -> bool:
+        """Whether the object has a tag or is ignored for this classifier."""
+        return conn.execute(
+            "select 1 from object_classifier_ignored where classifier_id=? and object_id=? "
+            "union all select 1 from scene_observations o join object_classifier_samples t "
+            "on t.observation_id=o.id where o.object_id=? and +t.classifier_id=? limit 1",
+            (classifier_id, object_id, object_id, classifier_id)).fetchone() is not None
 
     def object_class_tagged(self, classifier_key: str, class_key: str, limit: int, offset: int) -> dict | None:
         """Visits with objects tagged ``class_key`` ("" = "Not any of these"), newest tag first."""

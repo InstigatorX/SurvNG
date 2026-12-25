@@ -8,7 +8,7 @@ import { useIncidentDetails } from "../shared/polling.js";
 import { EventOverlay } from "../shared/evidence.jsx";
 import { effectiveSemanticSearchPeriod, normalizeSemanticSearchPeriod, semanticHorizonDate, semanticOlderReadText, semanticSearchOlderRead, semanticSearchStartMs, semanticSearchPeriodLabel, semanticSearchPeriods, semanticSearchStartAt } from "../semanticSearchState.mjs";
 import {
-  IGNORED, addProgressSample, liveStatus, mergeVisitPages, trainingBar, visitCrops, visitErrors, visitObjectIds, withoutAnswered, defaultSelection, hitObservationIds, nextStatusPoll, notLabel, progressChips, remainingSeconds,
+  IGNORED, addProgressSample, liveStatus, mergeVisitPages, trainingBar, visitCrops, visitErrors, visitObjectIds, defaultSelection, nextStatusPoll, notLabel, progressChips, remainingSeconds,
   retainedSelection, selectedObjectIds, tickedText, trainingStatusLine, visitState, withoutTagged,
 } from "../classifierPage.mjs";
 import { cloneDraft, emptyDraft } from "../classifierManage.mjs";
@@ -259,7 +259,6 @@ function VisitCard({ visit, classifier, classes, cameraName, timeZone, selected,
     <a className={`classifier-media count-${crops.length}`} href={href} onClick={(event) => previewClick(event, open)} aria-label="Preview the incident">
       {crops.map((crop) => <VisitCrop key={crop.observation_id} crop={crop} minSide={classifier.min_side} />)}
     </a>
-    {visit.alternate_match && <small className="classifier-more">Alternate match from this incident</small>}
     {onTag && unpictured > 0 ? <small className="classifier-more" title="An answer here tags the pictured objects; the others are listed after it">
       +{unpictured} more {unpictured === 1 ? "object" : "objects"} after this answer</small> : null}
     {onTag ? <ClassTiles classifier={classifier} classes={classes} guess={state.guess} busy={busy} onTag={onTag} onIgnore={onIgnore} /> : null}
@@ -464,22 +463,13 @@ function SearchTab({ classifier, classes, cameraName, timeZone, onChanged, reque
     const startAt = semanticSearchStartAt(days, Date.now(), semanticStatus);
     setBusy(true);
     try {
-      const found = await call("/api/semantic-search", {
-        method: "POST", body: { query: value, classifier_key: classifier.key, object_labels: classifier.labels,
-          limit: SEARCH_LIMIT, ...(startAt ? { start_at: startAt } : {}) },
+      const { visits, hidden } = await call(`/api/object-classifiers/${encodeURIComponent(classifier.key)}/search`, {
+        method: "POST", body: { query: value, limit: SEARCH_LIMIT, ...(startAt ? { start_at: startAt } : {}) },
       });
-      const ids = hitObservationIds(found.results, classifier.labels);
-      const grouped = ids.length
-        ? await call(`/api/object-classifiers/${encodeURIComponent(classifier.key)}/visits`, { method: "POST", body: { observation_ids: ids } })
-        : { visits: [] };
       if (request !== latest.current) return;
-      // Already tagged or ignored: answered, so not offered again.
-      const alternates = new Set(found.results.filter((hit) => hit.evidence?.alternate_match).map((hit) => hit.incident_id));
-      const { visits, hidden } = withoutAnswered(grouped.visits.map((visit) =>
-        alternates.has(visit.incident_id) ? { ...visit, alternate_match: true } : visit));
       // A new search starts from its default ticks; the same one run again after
       // a tag keeps the user's (selection stays the same key).
-      setResult((current) => ({ query: value, hits: ids.length, visits, hidden,
+      setResult((current) => ({ query: value, visits, hidden,
         selection: fresh || !current ? request : current.selection }));
       // The days searched become the period shown and used again after a tag,
       // even if the server's default arrives later.
@@ -495,7 +485,7 @@ function SearchTab({ classifier, classes, cameraName, timeZone, onChanged, reque
     } finally {
       if (request === latest.current) setBusy(false);
     }
-  }, [classifier.key, classifier.labels, searchPeriod, semanticStatus]);
+  }, [classifier.key, searchPeriod, semanticStatus]);
   // "Find more" on the strip: search for that class at once, once per click (a tag
   // refreshes the classifier, which must not repeat the search).
   const searchRef = useRef(search);

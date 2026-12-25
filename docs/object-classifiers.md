@@ -58,10 +58,9 @@ The Classifier page shows main-stream pictures first among visible crops that
 meet the minimum size. Tags use the same source preference, with larger crops
 first within each group.
 
-Classifier search starts with visible, matching observation hits. It
-prefers an unanswered object with a usable crop, keeping search order
-within that group. A different matching object always keeps its own
-score.
+Classifier search shows one object per incident: its best Smart Search hit
+that has no tag yet and is not ignored. Picture size does not change which
+object is shown.
 
 The **named** counts show automatic predictions before manual tags. Each
 object counts toward at most one class per classifier. Conflicting predictions
@@ -133,7 +132,7 @@ ships no carrier artwork. Every write is admin-only.
 | `PATCH`, `DELETE /api/object-classifiers/{key}/classes/{class}` | Edit, or archive (tags are kept) |
 | `GET`, `PUT`, `DELETE /api/object-classifiers/{key}/classes/{class}/logo` | Class logo |
 | `GET /api/object-classifiers/{key}/review` | Almost-named visits, most likely first |
-| `POST /api/object-classifiers/{key}/visits` | Group Smart Search hits (`observation_ids`) into visits |
+| `POST /api/object-classifiers/{key}/search` | Visits Smart Search finds for a description (`query`) that are still to be tagged |
 | `GET /api/object-classifiers/{key}/tagged?class=` | Tagged visits of one class (empty: "Not any of these") |
 | `POST /api/object-classifiers/{key}/tags` | Tag or clear up to 100 objects |
 | `GET`, `POST /api/object-classifiers/{key}/ignored` | Ignored visits; ignore or stop ignoring objects |

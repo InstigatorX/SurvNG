@@ -40,10 +40,9 @@ available, with larger pictures first within each source.
 
 Select a card's picture to preview the incident.
 
-Search shows one matching object per incident. If the first object is
-already answered or has only tiny pictures, another matching object can
-appear. These **Alternate match** cards start unticked. A refreshed visit clears
-its tick if the pictured objects change.
+Search shows the best match in each incident that you have not answered yet.
+If you already answered another object in the same incident, the card starts
+unticked. A refreshed visit clears its tick if the pictured objects change.
 
 You can also tag a single vehicle from its incident page: select the sighting, choose **Correct this object**, and pick the class.
 

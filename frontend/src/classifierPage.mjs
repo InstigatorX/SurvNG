@@ -63,7 +63,7 @@ const hasAnswer = (item) => (item.tag !== null && item.tag !== undefined) || Boo
  * answer (``answered``: perhaps the same vehicle) is left for a deliberate tick.
  */
 export function defaultSelection(visits) {
-  return new Set((visits || []).filter((visit) => !visit.alternate_match && !visit.answered && !(visit.objects || []).some(hasAnswer))
+  return new Set((visits || []).filter((visit) => !visit.answered && !(visit.objects || []).some(hasAnswer))
     .map((visit) => visit.incident_id));
 }
 
@@ -74,7 +74,7 @@ export function retainedSelection(previous, visits, selected) {
   return new Set(visits.filter((visit) => {
     const before = shown.get(visit.incident_id);
     if (!selected.has(visit.incident_id) || !before) return false;
-    if ((visit.alternate_match && !before.alternate_match) || (visit.answered && !before.answered)) return false;
+    if (visit.answered && !before.answered) return false;
     const earlier = new Set(visitObjectIds(before));
     const current = visitObjectIds(visit);
     return current.length === earlier.size && current.every((id) => earlier.has(id));
@@ -132,9 +132,6 @@ export function tickedText(visits, target = null) {
   const total = (visits || []).length;
   if (!total) return "";
   const ticked = defaultSelection(visits).size;
-  if (visits.some((visit) => visit.alternate_match)) {
-    return " · Alternate matches start unticked. Check the pictured object before tagging.";
-  }
   const untick = `untick any that ${target ? `are not ${target.label}` : "are wrong"}`;
   if (ticked === total) return ` · ticked: ${untick}`;
   if (!ticked) return " · none ticked: each has another object already answered";
@@ -258,24 +255,6 @@ export function visitErrors(current, touchedVisits, failed) {
     else next.delete(visit.incident_id);
   }
   return next;
-}
-
-/**
- * Search results without what is already answered: objects tagged or ignored are
- * dropped, and a visit with nothing left goes. A visit whose other objects are
- * answered (``answered``) keeps its unanswered ones: they may be a different
- * vehicle, so they stay taggable (defaultSelection leaves them unticked).
- * ``hidden`` counts the visits that went.
- */
-export function withoutAnswered(visits) {
-  const kept = [];
-  let hidden = 0;
-  for (const visit of visits || []) {
-    const objects = (visit.objects || []).filter((item) => !hasAnswer(item));
-    if (objects.length) kept.push(objects.length === (visit.objects || []).length ? visit : { ...visit, objects });
-    else hidden += 1;
-  }
-  return { visits: kept, hidden };
 }
 
 /**

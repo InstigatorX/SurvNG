@@ -53,8 +53,7 @@ async function open(viewport = { width: 1440, height: 900 }) {
     if (path === "/api/semantic-search/status") return route.fulfill({ json: {} });
     if (path === "/api/semantic-search") return route.fulfill({ json: { results: [1, 2, 3].map((n) => ({
       incident_id: `visit-${n}`,
-      evidence: { observation_id: `observation-${n}`, object_label: body.object_labels?.[0],
-        alternate_match: body.query === "delivery truck" },
+      evidence: { observation_id: `observation-${n}`, object_label: body.object_labels?.[0] },
     })) } });
     if (path.startsWith("/api/object-classifiers/crops/")) return route.fulfill({
       contentType: "image/svg+xml", body: '<svg xmlns="http://www.w3.org/2000/svg" width="248" height="95"><rect width="248" height="95" fill="#224"/></svg>',
@@ -76,8 +75,8 @@ async function open(viewport = { width: 1440, height: 900 }) {
     if (!rest && method === "DELETE") { store.delete(item.key); return route.fulfill({ json: { removed: item.key } }); }
     if (rest === "/status") return route.fulfill({ json: { named: Object.fromEntries(item.classes.map((entry) => [entry.key, 10])), trained_at: "2026-03-08T12:00:00Z", training_in: null, scoring: null } });
     if (rest.startsWith("/review") || rest.startsWith("/tagged") || rest.startsWith("/ignored")) return route.fulfill({ json: { total: 0, has_more: false, visits: [] } });
-    if (rest === "/visits") return route.fulfill({ json: { visits: [{
-      incident_id: "visit-1", start_epoch: 1798052449, camera_ids: ["drive"],
+    if (rest === "/search") return route.fulfill({ json: { hidden: 2, visits: [{
+      incident_id: "visit-1", start_epoch: 1798052449, camera_ids: ["drive"], answered: body.query === "delivery truck",
       objects: [{ object_id: "car-1", crops: [
         { observation_id: "observation-1", frame_source: "recorded_main", width: 248, height: 95 },
         { observation_id: "observation-2", frame_source: "live_fast_path", width: 160, height: 74 },
@@ -109,13 +108,16 @@ try {
     await page.locator(".classifier-search button[type=submit]").click();
     const card = page.locator(".classifier-visit").first();
     await card.waitFor();
-    assert.equal(last(sent, "POST", "/api/semantic-search").body.classifier_key, "delivery_vehicle");
+    // One request finds the visits; what is already answered is counted, not shown.
+    assert.deepEqual(sent.map((item) => item.path), ["/api/object-classifiers/delivery_vehicle/search"]);
+    assert.equal(sent[0].body.query, "pickup truck");
+    assert.match(await page.locator(".classifier-summary").textContent(), /1 to tag for “pickup truck” · 2 already answered, hidden/);
     assert.deepEqual(await card.locator(".classifier-crop small").allTextContents(), ["Main · 248 × 95", "Live · 160 × 74"]);
     assert.equal(await card.locator("img").first().evaluate((img) => getComputedStyle(img).objectFit), "contain");
     await card.getByRole("checkbox", { checked: true }).waitFor();
     await input.fill("delivery truck");
     await page.locator(".classifier-search button[type=submit]").click();
-    await card.getByText("Alternate match from this incident").waitFor();
+    await card.getByText("Another object here is answered").waitFor();
     await card.getByRole("checkbox", { checked: false }).waitFor();
     assert.equal(await page.getByRole("toolbar", { name: "Selected visits" }).count(), 0);
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));

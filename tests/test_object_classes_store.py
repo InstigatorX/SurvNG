@@ -876,44 +876,45 @@ class ObjectClassStoreTest(unittest.TestCase):
             conn.execute("update scene_objects set label_override='cat' where id="
                          "(select object_id from scene_observations where id=?)", (changed,))
             conn.execute("update object_classifiers set min_side=88 where id=?", (self.delivery,))
-        self.assertEqual(self.store.classifier_search_observations(
-            "delivery_vehicle", [shown, faint, unconfirmed, changed, "missing"]), {shown: False})
-        self.assertIsNone(self.store.classifier_search_observations("missing", [shown]))
+        self.assertEqual(self.search(shown, faint, unconfirmed, changed, "missing"), ([[self.owner(shown)]], 0))
+        self.assertIsNone(self.store.object_class_search("missing", [shown]))
 
-    def test_classifier_search_only_falls_through_when_top_object_has_no_usable_picture(self):
-        live = self.index_crops(self.add(objects=[car(frame_source="live_fast_path")]), side=32)[0]
-        main = self.index_crops(self.add(1, objects=[car(400, frame_source="recorded_main")]), side=80)[0]
-        search = self.store.classifier_search_observations
-        self.assertEqual(search("delivery_vehicle", [live]), {live: False})
-        self.assertEqual(search("delivery_vehicle", [live, main]), {main: True})
+    def search(self, *observation_ids, limit=100, generation=None):
+        """The object each found visit shows, and the number hidden."""
+        found = self.store.object_class_search("delivery_vehicle", observation_ids, limit, generation=generation)
+        return [[item["object_id"] for item in visit["objects"]] for visit in found["visits"]], found["hidden"]
+
+    def owner(self, observation_id):
         with sqlite3.connect(self.store.db_path) as conn:
-            conn.execute("update object_classifiers set min_side=88 where id=?", (self.delivery,))
-        self.assertEqual(search("delivery_vehicle", [live, main]), {live: False})
-        # The original object now has its own larger picture. It need not
-        # independently match the text, and no other vehicle gets its score.
+            return conn.execute("select object_id from scene_observations where id=?", (observation_id,)).fetchone()[0]
+
+    def test_search_shows_the_best_hit_even_when_a_larger_vehicle_is_beside_it(self):
+        best = self.index_crops(self.add(objects=[car(frame_source="live_fast_path")]), side=32)[0]
+        beside = self.index_crops(self.add(1, objects=[car(400, frame_source="recorded_main")]), side=80)[0]
+        self.assertNotEqual(self.owner(best), self.owner(beside))
+        self.assertEqual(self.search(best, beside), ([[self.owner(best)]], 0))
+        self.assertEqual(self.search(beside, best), ([[self.owner(beside)]], 0))
+        # The best hit's own larger picture is still the one shown.
         own = self.index_crops(self.add(2, objects=[car(frame_source="recorded_main")]), side=100)[0]
-        with sqlite3.connect(self.store.db_path) as conn:
-            conn.execute("update object_classifiers set min_side=64 where id=?", (self.delivery,))
-        self.assertEqual(search("delivery_vehicle", [live, main], generation=SIGLIP2_GENERATION), {live: False})
-        [visit] = self.store.object_class_visits("delivery_vehicle", [live])
+        [visit] = self.store.object_class_search("delivery_vehicle", [best, beside], generation=SIGLIP2_GENERATION)["visits"]
         self.assertEqual([crop["observation_id"] for crop in visit["objects"][0]["crops"]], [own])
 
-    def test_classifier_search_preserves_an_unanswered_vehicle_beside_an_answered_one(self):
+    def test_search_leaves_out_answered_objects_and_keeps_an_unanswered_one_beside_them(self):
         event = self.add(objects=[car(frame_source="live_fast_path")])
         [a] = self.index_crops(event, side=32)
         [b] = self.index_crops(self.add(1, objects=[car(400, frame_source="recorded_main")]), side=120)
-        search = self.store.classifier_search_observations
-        self.assertEqual(search("delivery_vehicle", [a, b]), {b: True})
-        incident = self.incident(event)
-        owners = {o["id"]: obj["id"] for obj in incident["scene_objects"] for o in obj["observations"]}
-        self.assertTrue(self.store.set_object_class_ignored("delivery_vehicle", owners[b], True))
-        self.assertEqual(search("delivery_vehicle", [a, b]), {a: False})
-        [visit] = self.store.object_class_visits("delivery_vehicle", [a])
-        self.assertTrue(visit["answered"])
-        self.assertTrue(self.store.set_object_class_ignored("delivery_vehicle", owners[b], False))
-        self.assertEqual(self.tag(self.incident(event), owners[b], OTHER, [b])[0], "ok")
-        self.assertEqual(search("delivery_vehicle", [b, a]), {a: True})
-        self.assertEqual(search("delivery_vehicle", [b]), {b: False})
+        [other] = self.index_crops(self.add(3600))
+        first, second, third = self.owner(a), self.owner(b), self.owner(other)
+        self.assertTrue(self.store.set_object_class_ignored("delivery_vehicle", second, True))
+        self.assertEqual(self.search(b, a, other), ([[first], [third]], 0))
+        [visit, _] = self.store.object_class_search("delivery_vehicle", [b, a, other])["visits"]
+        self.assertTrue(visit["answered"])  # so the page does not tick it for a bulk tag
+        self.assertTrue(self.store.set_object_class_ignored("delivery_vehicle", second, False))
+        self.assertEqual(self.tag(self.incident(event), second, OTHER, [b])[0], "ok")
+        self.assertEqual(self.search(b, other), ([[third]], 1))
+        # An answered visit does not use up the limit.
+        self.assertEqual(self.search(b, other, limit=1), ([[third]], 1))
+        self.assertEqual(self.search(a, other, limit=1), ([[first]], 0))
 
     def test_review_shows_the_same_usable_images_as_training(self):
         events = [self.add(n, objects=[car(frame_source="live_fast_path" if n == 0 else "recorded_main")])
@@ -931,7 +932,7 @@ class ObjectClassStoreTest(unittest.TestCase):
         self.assertEqual([c["observation_id"] for c in obj["crops"]], [main, live])
         self.assertEqual([(c["frame_source"], c["width"], c["height"]) for c in obj["crops"]],
                          [("recorded_main", 150, 150), ("live_fast_path", 200, 200)])
-        [searched] = self.store.object_class_visits("delivery_vehicle", [live], generation=SIGLIP2_GENERATION)
+        [searched] = self.store.object_class_search("delivery_vehicle", [live], generation=SIGLIP2_GENERATION)["visits"]
         self.assertEqual(searched["objects"][0]["crops"], obj["crops"])
         eligible = [c for c in self.store.object_crops_for_tagging(obj["object_id"], ["car"], SIGLIP2_GENERATION)
                     if c["min_side"] >= 64]
@@ -971,7 +972,7 @@ class ObjectClassStoreTest(unittest.TestCase):
         [saved] = tagged["objects"][0]["crops"]
         self.assertEqual(saved["observation_id"], live)
         self.assertEqual(self.store.object_crop_image_source(live)["crop_jpeg"], b"large live jpeg")
-        self.assertEqual(self.store.object_class_visits("delivery_vehicle", [live]), [])
+        self.assertEqual(self.store.object_class_search("delivery_vehicle", [live])["visits"], [])
 
     def test_tiny_or_hidden_main_crop_does_not_displace_live_review_evidence(self):
         event = self.add(objects=[car(frame_source="live_fast_path")])
@@ -996,14 +997,15 @@ class ObjectClassStoreTest(unittest.TestCase):
         self.assertEqual(self.store.count_scene_incidents(object_class="delivery_vehicle:ups"), 1)
         self.assertEqual(self.store.object_class_named_counts(self.delivery), {"ups": 1})
 
-    def test_visits_group_hits_by_incident_and_report_tags(self):
+    def test_search_groups_hits_by_incident_and_reports_names(self):
         first, second = self.add(), self.add(3600, objects=[car(), car(400)])
         self.index_crops(first)
         hits = self.index_crops(second)
         self.result(self.observations(first)[0], "ups")
-        visits = self.store.object_class_visits("delivery_vehicle", [hits[1], self.observations(first)[0], hits[0], "nope"])
+        visits = self.store.object_class_search(
+            "delivery_vehicle", [hits[1], self.observations(first)[0], hits[0], "nope"])["visits"]
         self.assertEqual([v["incident_id"] for v in visits], [self.incident(second)["id"], self.incident(first)["id"]])
-        self.assertEqual(len(visits[0]["objects"]), 2)
+        self.assertEqual([item["object_id"] for item in visits[0]["objects"]], [self.owner(hits[1])])  # the best hit's
         self.assertEqual((visits[1]["objects"][0]["class"], visits[1]["objects"][0]["status"]), ("ups", "automatic"))
 
         incident = self.incident(first)
@@ -1032,7 +1034,7 @@ class ObjectClassStoreTest(unittest.TestCase):
         review = self.store.object_class_review("delivery_vehicle", 10, 0)
         self.assertEqual([v["incident_id"] for v in review["visits"]], [self.incident(shown)["id"]])
         self.assertEqual(review["total"], 1)
-        visits = self.store.object_class_visits("delivery_vehicle", self.observations(faint) + self.observations(shown))
+        visits = self.store.object_class_search("delivery_vehicle", self.observations(faint) + self.observations(shown))["visits"]
         self.assertEqual([v["incident_id"] for v in visits], [self.incident(shown)["id"]])
 
     def test_ignored_objects_leave_the_review_queue_and_go_with_their_classifier(self):
@@ -1063,18 +1065,18 @@ class ObjectClassStoreTest(unittest.TestCase):
             owner = dict(conn.execute("select id, object_id from scene_observations where event_id=?", (event["id"],)))
         tagged_object, hit_object = owner[first], owner[second]
         self.assertNotEqual(tagged_object, hit_object)
-        [visit] = self.store.object_class_visits("delivery_vehicle", [second])
+        [visit] = self.store.object_class_search("delivery_vehicle", [second])["visits"]
         self.assertFalse(visit["answered"])
         # The other object of the visit is tagged: the hit's own object is not, but the visit is answered.
         self.assertEqual(self.tag(incident, tagged_object, "ups", [first])[0], "ok")
-        [visit] = self.store.object_class_visits("delivery_vehicle", [second])
+        [visit] = self.store.object_class_search("delivery_vehicle", [second])["visits"]
         self.assertEqual([(o["object_id"], o["tag"]) for o in visit["objects"]], [(hit_object, None)])
         self.assertTrue(visit["answered"])
         self.store.tag_scene_object_class(incident["id"], None, tagged_object, "delivery_vehicle", None, [], SIGLIP2_GENERATION)
-        self.assertFalse(self.store.object_class_visits("delivery_vehicle", [second])[0]["answered"])
+        self.assertFalse(self.store.object_class_search("delivery_vehicle", [second])["visits"][0]["answered"])
         # Ignoring the other object counts too.
         self.store.set_object_class_ignored("delivery_vehicle", tagged_object, True)
-        self.assertTrue(self.store.object_class_visits("delivery_vehicle", [second])[0]["answered"])
+        self.assertTrue(self.store.object_class_search("delivery_vehicle", [second])["visits"][0]["answered"])
 
     def test_review_statements_stay_on_the_objects_rows(self):
         event = self.add()

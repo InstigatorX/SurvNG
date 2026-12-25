@@ -25,7 +25,6 @@ class SemanticSearchRequest(BaseModel):
     priority: IncidentPriorityFilter | None = None
     camera_ids: list[str] = Field(default_factory=list, max_length=100)
     object_labels: list[str] = Field(default_factory=list, max_length=100)
-    classifier_key: str = Field(default="", max_length=48)
     attributes: list[Annotated[str, Field(min_length=1, max_length=64)]] = Field(
         default_factory=list, max_length=32,
     )
@@ -127,7 +126,6 @@ def create_semantic_router(deps: SemanticRouteDependencies) -> SemanticRouteBund
         maximum: int,
         *,
         exclude_event_id: int | None = None,
-        classifier_matches: dict[str, bool] | None = None,
     ) -> list[dict[str, Any]]:
         best_by_event: dict[int, Any] = {}
         canonical_by_event: dict[int, dict] = {}
@@ -241,8 +239,6 @@ def create_semantic_router(deps: SemanticRouteDependencies) -> SemanticRouteBund
             if observation_id:
                 from urllib.parse import quote
                 snapshot_url = f"{base_path}/api/incidents/observations/{quote(observation_id, safe='')}/snapshot"
-                if classifier_matches is not None:
-                    snapshot_url = f"{base_path}/api/object-classifiers/crops/{quote(observation_id, safe='')}"
                 thumbnail_url = snapshot_url
             canonical = canonical_by_event.get(event_id)
             results.append({
@@ -262,7 +258,6 @@ def create_semantic_router(deps: SemanticRouteDependencies) -> SemanticRouteBund
                     "object_label": hit.object_label,
                     "bbox": hit.bbox,
                     "observation_id": observation_id or None,
-                    **({"alternate_match": classifier_matches[observation_id]} if classifier_matches is not None else {}),
                 },
                 "event": event,
                 "snapshot_url": snapshot_url,
@@ -290,8 +285,6 @@ def create_semantic_router(deps: SemanticRouteDependencies) -> SemanticRouteBund
                     search_filters["priority"] = request.priority
                 if request.attributes:
                     search_filters["attributes"] = request.attributes
-                if request.classifier_key:
-                    search_filters["classifier_crops"] = True
                 hits = semantic_service.search_text(
                     request.query,
                     camera_ids=request.camera_ids,
@@ -306,18 +299,7 @@ def create_semantic_router(deps: SemanticRouteDependencies) -> SemanticRouteBund
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
             except (RuntimeError, ValueError) as exc:
                 raise HTTPException(status_code=503, detail=str(exc)) from exc
-            selected = None
-            if request.classifier_key:
-                hits = [hit for hit in hits if hit.observation_id and hit.bbox
-                        and hit.bbox[2] > hit.bbox[0] and hit.bbox[3] > hit.bbox[1]]
-                job = getattr(active_manager, "object_classes", None)
-                selected = active_manager.events.classifier_search_observations(
-                    request.classifier_key, [hit.observation_id for hit in hits],
-                    generation=job.generation if job else None)
-                if selected is None:
-                    raise HTTPException(status_code=404, detail="classifier was not found")
-                hits = [hit for hit in hits if hit.observation_id in selected]
-            results = hydrate_results(active_manager, hits, maximum, classifier_matches=selected)
+            results = hydrate_results(active_manager, hits, maximum)
             return {
                 "query": request.query.strip(),
                 "attributes": request.attributes,

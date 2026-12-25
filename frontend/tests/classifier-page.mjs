@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import {
   IGNORED, addProgressSample, classifierSections, countdownText, liveStatus, trainingBar, visitCrops, defaultSelection, hitObservationIds, nextStatusPoll, notLabel, progressChips, remainingSeconds,
-  mergeVisitPages, retainedSelection, selectedObjectIds, tickedText, timeLeftText, trainingStatusLine, visitErrors, visitObjectIds, visitState, withoutAnswered, withoutTagged,
+  mergeVisitPages, retainedSelection, selectedObjectIds, tickedText, timeLeftText, trainingStatusLine, visitErrors, visitObjectIds, visitState, withoutTagged,
 } from "../src/classifierPage.mjs";
 
 const CLASSES = [{ key: "ups", label: "UPS" }, { key: "fedex", label: "FedEx" }];
@@ -40,12 +40,8 @@ const visits = [
   { incident_id: "i2", objects: [object({ object_id: "c", tag: "ups" })] },
 ];
 assert.deepEqual([...defaultSelection(visits)], ["i1"]);
-const alternate = { ...visits[0], alternate_match: true };
-assert.deepEqual([...defaultSelection([alternate])], []);
-assert.match(tickedText([alternate]), /Alternate matches start unticked/);
 const selected = new Set(["i1"]);
-assert.deepEqual([...retainedSelection(visits, [alternate], selected)], []);
-assert.deepEqual([...retainedSelection([alternate], [alternate], selected)], ["i1"]);
+assert.deepEqual([...retainedSelection(visits, [{ ...visits[0], answered: true }], selected)], []);
 assert.deepEqual([...retainedSelection(visits, visits, selected)], ["i1"]);
 assert.deepEqual([...retainedSelection(visits, [{ ...visits[0], objects: [object({ object_id: "different" })] }], selected)], []);
 assert.deepEqual([...retainedSelection(visits, [{ ...visits[0], objects: visits[0].objects.slice(1) }], selected)], []);
@@ -121,23 +117,15 @@ const errors = visitErrors(new Map([["i9", "old"], ["i2", "old"]]), visits, [{ o
 assert.deepEqual([...errors], [["i9", "old"], ["i1", "Could not tag: this object has no Smart Search crops yet"]]);
 assert.deepEqual([...visitErrors(errors, [visits[0]], [])], [["i9", "old"]]);
 
-// Search shows only what is still to answer: tagged and ignored objects go, and so do emptied visits.
-// The server marks a visit answered when any of its objects has an answer, as it does for "mixed".
-const answered = withoutAnswered([
+// Only a visit with no answer anywhere starts ticked for a bulk tag: another
+// object of the incident (perhaps a different vehicle) may have one.
+const searched = [
   { incident_id: "fresh", objects: [object({ object_id: "a" })] },
-  { incident_id: "mixed", answered: true, objects: [object({ object_id: "b", tag: "ups" }), object({ object_id: "c" })] },
-  { incident_id: "tagged", answered: true, objects: [object({ object_id: "d", tag: "" })] },
-  { incident_id: "ignored", answered: true, objects: [object({ object_id: "e", ignored: true })] },
-  // Another object of the incident (perhaps a different vehicle) was tagged: this one stays taggable.
   { incident_id: "sibling", answered: true, objects: [object({ object_id: "f" })] },
-]);
-assert.deepEqual(answered.visits.map((visit) => [visit.incident_id, visit.objects.map((item) => item.object_id)]),
-  [["fresh", ["a"]], ["mixed", ["c"]], ["sibling", ["f"]]]);
-assert.equal(answered.hidden, 2);
-// ...but only a visit with no answer anywhere starts ticked for a bulk tag.
-assert.deepEqual([...defaultSelection(answered.visits)], ["fresh"]);
-assert.equal(visitState(answered.visits[2], CLASSES).text, "Another object here is answered");
-assert.equal(visitState({ ...answered.visits[2], hint: "ups" }, CLASSES).text, "Looks like UPS · another object here is answered");
+];
+assert.deepEqual([...defaultSelection(searched)], ["fresh"]);
+assert.equal(visitState(searched[1], CLASSES).text, "Another object here is answered");
+assert.equal(visitState({ ...searched[1], hint: "ups" }, CLASSES).text, "Looks like UPS · another object here is answered");
 
 // The bar: countdown fills toward the retrain, then training, re-walk progress, done.
 assert.deepEqual(trainingBar({ state: "idle", training_in: 90, training_delay: 120 }), { kind: "wait", fraction: 0.25 });
