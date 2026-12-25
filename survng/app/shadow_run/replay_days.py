@@ -504,6 +504,15 @@ def recordings_free_share(config: Any, override: str | None, log: Callable[[str]
     return min(shares.values())
 
 
+def _hours_per_day(measured: dict[str, Any] | None) -> float | None:
+    """The measured hours per recorded day; None (unknown, never "under the limit") when missing or zero."""
+    try:
+        value = float((measured or {}).get("hours_per_recorded_day") or 0.0)
+    except (TypeError, ValueError):
+        return None
+    return value if value > 0 else None
+
+
 def _memory() -> str:
     """Total and available memory, from /proc/meminfo (Linux)."""
     try:
@@ -1241,19 +1250,31 @@ def run(args: argparse.Namespace) -> int:
         state_path.with_suffix(".tmp").write_text(json.dumps(state, indent=1))
         state_path.with_suffix(".tmp").replace(state_path)
 
-    if "timing" not in state and not args.calibrate_only:
-        state["timing"] = timing(runner, days[0], len(days))
+    # The timing belongs to this run, worker count and decoding: another build or setting measures again.
+    timing_key = f"{key}-w{args.motion_workers}-hw{int(args.hw_decode)}-lpm{args.looks_per_minute}"
+    timings = run_state.setdefault("timing", {})
+    measured = timings.get(timing_key)
+    if not args.calibrate_only and not _hours_per_day(measured):
+        measured = timing(runner, days[0], len(days))
+        timings[timing_key] = measured
         save_state()
-    if "timing" in state:
-        log(f"timing: {json.dumps(state['timing'])}")
-        per_day = float(state["timing"].get("hours_per_recorded_day") or 0.0)
-        log(f"projection: {per_day:.1f} h per recorded day, about "
-            f"{state['timing'].get('projected_hours_for_all_days')} h for {len(days)} day(s)")
-        if per_day > args.max_hours_per_day and not args.allow_slow and not args.calibrate_only:
+    if measured is not None:
+        log(f"timing: {json.dumps(measured)}")
+    if not args.calibrate_only:
+        per_day = _hours_per_day(measured)
+        if per_day:
+            log(f"projection: {per_day:.1f} h per recorded day, about "
+                f"{measured.get('projected_hours_for_all_days')} h for {len(days)} day(s)")
+        if (per_day is None or per_day > args.max_hours_per_day) and not args.allow_slow:
             runner.close()
-            log(f"stopping: {per_day:.1f} h per recorded day is over {args.max_hours_per_day:g} h, so the run would "
-                f"take about {per_day * len(days):.0f} h. Nothing else was started. Rerun with --allow-slow to go "
-                "ahead anyway.")
+            if per_day is None:
+                log("stopping: the time per recorded day could not be measured, so the run cannot be shown to stay "
+                    f"under {args.max_hours_per_day:g} h. Nothing else was started. Rerun with --allow-slow to go "
+                    "ahead anyway.")
+            else:
+                log(f"stopping: {per_day:.1f} h per recorded day is over {args.max_hours_per_day:g} h, so the run "
+                    f"would take about {per_day * len(days):.0f} h. Nothing else was started. Rerun with "
+                    "--allow-slow to go ahead anyway.")
             return 4
     calibration = run_state.get("calibration")
     if calibration is None and days[0] == args.calibration_day:

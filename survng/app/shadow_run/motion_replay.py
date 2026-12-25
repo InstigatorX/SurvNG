@@ -317,6 +317,60 @@ def _analyse_chunk(job: dict[str, Any]) -> tuple[list[MotionSample], list, list,
                     job["keep_from"], job["ffmpeg"])
 
 
+def run_chunks(jobs: list[dict[str, Any]], work_dir: Path) -> list[tuple[list[MotionSample], list, list, bool]]:
+    """Each chunk in its own plain Python subprocess: a JSON job file in, a JSON result file out.
+
+    No multiprocessing pool, so nothing is created in /dev/shm (a semaphore there fails beside live,
+    whose inference worker can fill Docker's 64 MB /dev/shm). The child runs this package from the
+    same folder, so it is the same code.
+    """
+    import os
+    import shutil
+    import subprocess
+    import sys
+
+    work_dir.mkdir(parents=True, exist_ok=True)
+    package_root = Path(__file__).resolve().parents[3]
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join([str(package_root), env.get("PYTHONPATH", "")]).rstrip(os.pathsep)
+    processes = []
+    try:
+        for index, job in enumerate(jobs):
+            job_path, result_path = work_dir / f"job-{index}.json", work_dir / f"result-{index}.json"
+            job_path.write_text(json.dumps(job))
+            result_path.unlink(missing_ok=True)
+            processes.append((subprocess.Popen(
+                [sys.executable, "-m", "survng.app.shadow_run.motion_replay", str(job_path), str(result_path)],
+                cwd=str(package_root), env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE), result_path))
+        parts = []
+        for process, result_path in processes:
+            _out, err = process.communicate()
+            if process.returncode != 0 or not result_path.is_file():
+                tail = (err or b"").decode(errors="replace").strip().splitlines()[-5:]
+                raise RuntimeError(f"motion chunk failed (exit {process.returncode}): " + " | ".join(tail))
+            body = json.loads(result_path.read_text())
+            samples = [MotionSample(float(t), str(reason), bool(accepted), tuple(region) if region else None,
+                                    bool(change)) for t, reason, accepted, region, change in body["samples"]]
+            parts.append((samples, [tuple(g) for g in body["gaps"]], [tuple(c) for c in body["covered"]],
+                          bool(body["continuous"])))
+        return parts
+    finally:
+        for process, _result in processes:
+            if process.poll() is None:
+                process.kill()
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
+def _chunk_main(job_path: str, result_path: str) -> int:
+    samples, gaps, covered, continuous = _analyse_chunk(json.loads(Path(job_path).read_text()))
+    tmp = Path(result_path + ".tmp")
+    tmp.write_text(json.dumps({"samples": [[s.t, s.reason, s.accepted, list(s.region) if s.region else None, s.change]
+                                           for s in samples], "gaps": gaps, "covered": covered,
+                               "continuous": continuous}))
+    tmp.replace(result_path)
+    return 0
+
+
 def motion_pass(camera: Any, motion_config: Any, rows: list[dict[str, Any]], start: float, end: float,
                 cache_dir: Path, day: str, ffmpeg: str = "ffmpeg", *, log: Callable[[str], None] = lambda s: None,
                 registry: Any | None = None, decode: Callable[..., Iterator[tuple[float, np.ndarray]]] = decode_scaled,
@@ -340,17 +394,11 @@ def motion_pass(camera: Any, motion_config: Any, rows: list[dict[str, Any]], sta
         samples, gaps, covered, continuous = _analyse(camera, motion_config, rows, start, end, start, ffmpeg,
                                                       registry, decode)
     else:
-        from concurrent.futures import ProcessPoolExecutor
-
         bounds = [start + (end - start) * i / chunks for i in range(chunks + 1)]
         jobs = [{"camera": camera.model_dump(mode="json"), "motion": motion_config.model_dump(mode="json"),
                  "rows": rows, "start": max(start, bounds[i] - warmup_s) if i else start, "end": bounds[i + 1],
                  "keep_from": bounds[i], "ffmpeg": ffmpeg} for i in range(chunks)]
-        import multiprocessing
-
-        # Spawned, not forked: the replay has decoder threads running.
-        with ProcessPoolExecutor(max_workers=chunks, mp_context=multiprocessing.get_context("spawn")) as pool:
-            parts = list(pool.map(_analyse_chunk, jobs))
+        parts = run_chunks(jobs, cache_dir / f".chunks-{camera.id}-{day}-{key}")
         samples = [s for part in parts for s in part[0]]
         gaps = [g for part in parts for g in part[1]]
         covered = [c for part in parts for c in part[2]]
@@ -366,3 +414,9 @@ def motion_pass(camera: Any, motion_config: Any, rows: list[dict[str, Any]], sta
     log(f"{camera.id} {day}: motion analysed in {time.monotonic() - started:.0f} s "
         f"({len(samples)} analyses, {len(gaps)} gaps, {chunks} chunk(s))")
     return track
+
+
+if __name__ == "__main__":
+    import sys
+
+    raise SystemExit(_chunk_main(sys.argv[1], sys.argv[2]))

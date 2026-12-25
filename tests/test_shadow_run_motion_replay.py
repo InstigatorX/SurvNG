@@ -105,7 +105,14 @@ def test_a_recording_gap_resets_the_analysis_and_is_listed(tmp_path):
     assert not any(T0 + 4.5 < s.t < T0 + 10 for s in track.samples)
 
 
-def test_chunks_with_a_warm_up_give_the_same_boxes_and_change_times_as_one_pass(tmp_path):
+def test_chunks_with_a_warm_up_give_the_same_boxes_and_change_times_as_one_pass(tmp_path, monkeypatch):
+    # Beside live, Docker's 64 MB /dev/shm can be full: creating a semaphore there fails (OSError 28).
+    import multiprocessing.synchronize
+
+    def no_semaphores(*args, **kwargs):
+        raise OSError(28, "No space left on device (a semaphore was created)")
+
+    monkeypatch.setattr(multiprocessing.synchronize.SemLock, "__init__", no_semaphores)
     path = tmp_path / "long.mp4"
     subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=c=0x3c3c3c:s=640x360:r=10:d=180",
                     "-f", "lavfi", "-i", "color=c=0xdcdcdc:s=60x200:r=10:d=180", "-filter_complex",
