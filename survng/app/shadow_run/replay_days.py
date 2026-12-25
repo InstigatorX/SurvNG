@@ -45,6 +45,7 @@ for at most --max-wait-s at a time.
 from __future__ import annotations
 
 import argparse
+import bisect
 import gzip
 import hashlib
 import json
@@ -100,6 +101,7 @@ class Variant:
     followups: tuple[float, ...] = ()
     lookback_on_hit: tuple[float, ...] = ()
     crop_source: str = "zoom"
+    settings: tuple[tuple[str, Any], ...] = ()  # threshold overrides, for this variant only
 
 
 VARIANTS = (
@@ -109,6 +111,8 @@ VARIANTS = (
     Variant("lookback_on_hit", lookback_on_hit=(-2.0, -1.0, -0.5)),
     Variant("main_closeup", crop_source="main"),
     Variant("no_second_pass", crop_source="none"),
+    # A trigger during a running window also looks at once (test only; live is unchanged).
+    Variant("look_on_retrigger", settings=(("extend_offsets_s", (0.0, 3.0, 5.0, 8.0)),)),
 )
 
 
@@ -495,6 +499,17 @@ def recordings_free_share(config: Any, override: str | None, log: Callable[[str]
     return min(shares.values())
 
 
+def _memory() -> str:
+    """Total and available memory, from /proc/meminfo (Linux)."""
+    try:
+        info = dict(line.split(":", 1) for line in Path("/proc/meminfo").read_text().splitlines() if ":" in line)
+        total = int(info["MemTotal"].split()[0]) / 1e6
+        available = int(info["MemAvailable"].split()[0]) / 1e6
+        return f"{total:.1f} GB total, {available:.1f} GB available"
+    except (OSError, KeyError, ValueError):
+        return "unknown"
+
+
 def free_share(path: Path) -> float | None:
     try:
         usage = shutil.disk_usage(path)
@@ -608,14 +623,16 @@ class Runner:
 
     def run_variant(self, variant: Variant, camera: str, start: float, end: float, inputs: list[Any],
                     sweep_times: list[float] | None, track: MotionTrack | None,
-                    cache: dict) -> tuple[list[dict], list[dict], int]:
+                    cache: dict, look_shift_s: float = 0.0) -> tuple[list[dict], list[dict], int]:
         """(the inputs it produced: looks and triggers; that camera's engine records; detector passes run)."""
         records: list[dict[str, Any]] = []
-        settings = ShadowSettings.from_record({**self.settings.as_record(), "sweep_followups_s": list(variant.followups)})
+        settings = ShadowSettings.from_record({**self.settings.as_record(), "sweep_followups_s": list(variant.followups),
+                                               **{k: list(v) if isinstance(v, tuple) else v for k, v in variant.settings}})
         sim = CameraReplay(camera, settings, self.replay, inputs, self.facts[camera], self.frame_at,
                            self.detect, self.admission, records.append, sweep_times=sweep_times, motion=track,
                            crop_source=variant.crop_source, main_frames=self.main_frame_at,
-                           lookback_on_hit=variant.lookback_on_hit, detections_cache=cache)
+                           lookback_on_hit=variant.lookback_on_hit, detections_cache=cache,
+                           look_shift_s=look_shift_s)
         sim.run(start, end)
         self.last_stats[camera] = {"frame_offsets": sim.frame_offsets, "missing_frames": sim.missing_frames,
                                    "missing_ring_frames": sim.missing_ring_frames}
@@ -683,10 +700,100 @@ def render_tables(results: dict[str, Any]) -> str:
         lines.append(f"{day}  run {body.get('run', '')}  ({body['note']}){'' if body['calibrated'] else '  NOT CALIBRATED: ' + body['why']}")
         lines.append("  " + f"{'variant':22}" + "".join(f"{c[:14]:>15}" for c in columns))
         for name, row in body["variants"].items():
-            lines.append("  " + f"{name:22}" + "".join(f"{str(row.get(c, '')):>15}" for c in columns))
+            luck_marks = row.get("within_luck") or {}
+            cells = [f"{str(row.get(c, '')) + ('~' if name != 'current' and luck_marks.get(c) else ''):>15}"
+                     for c in columns]
+            lines.append("  " + f"{name:22}" + "".join(cells))
+        spread = body.get("luck_spread")
+        if spread:
+            lines.append("  luck spread (looks 0.2 s later or earlier, calibration day): "
+                         + ", ".join(f"{k} {v}" for k, v in spread.items())
+                         + "; ~ marks a difference from current no larger than that")
         lines.append("")
     lines.append("Opening delays are on the replay's clock; live delay is estimated, not measured.")
     return "\n".join(lines)
+
+
+LOOK_PAIR_S = 0.3
+LUCK_SHIFT_S = 0.2
+LUCK_METRICS = ("parts", "sounds", "missed_labelled", "shadow_only")
+
+
+def _strong_kinds(look: dict[str, Any], settings: ShadowSettings) -> frozenset[str]:
+    return frozenset(kind for d in look.get("detections") or ()
+                     if (kind := settings.kind_of(d.get("label", ""))) and d.get("reporting", True)
+                     and float(d.get("confidence") or 0) >= settings.strong_confidence)
+
+
+def look_agreement(live_looks: list[dict[str, Any]], replay_looks: list[dict[str, Any]],
+                   settings: ShadowSettings, within: float = LOOK_PAIR_S) -> dict[str, Any]:
+    """Live and replayed looks paired one to one within ``within`` s (nearest first), per camera:
+    the share of pairs that saw the same kinds at strong_confidence or more."""
+    per_camera: dict[str, dict[str, Any]] = {}
+    for camera in sorted({r["camera"] for r in live_looks} | {r["camera"] for r in replay_looks}):
+        live = sorted((r for r in live_looks if r["camera"] == camera and r.get("status", "ok") == "ok"),
+                      key=lambda r: float(r["t"]))
+        replay = sorted((r for r in replay_looks if r["camera"] == camera and r.get("status", "ok") == "ok"),
+                        key=lambda r: float(r["t"]))
+        times = [float(r["t"]) for r in replay]
+        candidates = []
+        for i, a in enumerate(live):
+            t = float(a["t"])
+            lo = bisect.bisect_left(times, t - within)
+            for j in range(lo, len(replay)):
+                if times[j] > t + within:
+                    break
+                candidates.append((abs(times[j] - t), i, j))
+        candidates.sort()
+        used_live: set[int] = set()
+        used_replay: set[int] = set()
+        agree = pairs = 0
+        offsets = []
+        for gap, i, j in candidates:
+            if i in used_live or j in used_replay:
+                continue
+            used_live.add(i)
+            used_replay.add(j)
+            pairs += 1
+            offsets.append(float(replay[j]["t"]) - float(live[i]["t"]))
+            agree += int(_strong_kinds(live[i], settings) == _strong_kinds(replay[j], settings))
+        per_camera[camera] = {"pairs": pairs, "agree": agree, "share": round(agree / pairs, 3) if pairs else None,
+                              "live_only": len(live) - pairs, "replay_only": len(replay) - pairs,
+                              "offset_median_s": round(statistics.median(offsets), 3) if offsets else None}
+    pairs = sum(c["pairs"] for c in per_camera.values())
+    agree = sum(c["agree"] for c in per_camera.values())
+    return {"share": round(agree / pairs, 3) if pairs else None, "pairs": pairs, "agree": agree,
+            "live_only": sum(c["live_only"] for c in per_camera.values()),
+            "replay_only": sum(c["replay_only"] for c in per_camera.values()),
+            "unpaired": sum(c["live_only"] + c["replay_only"] for c in per_camera.values()),
+            "per_camera": per_camera}
+
+
+def part_coverage(live_parts: list[dict[str, Any]], replay_parts: list[dict[str, Any]],
+                  day_end: float) -> dict[str, Any]:
+    """Parts by coverage, both ways: covered when a part on the other side shares a kind and overlaps it."""
+    def covers(a: dict[str, Any], b: dict[str, Any]) -> bool:
+        return (a["camera"] == b["camera"] and bool(set(a.get("kinds") or {}) & set(b.get("kinds") or {}))
+                and float(a["opened_t"]) <= _end(b, day_end) and float(b["opened_t"]) <= _end(a, day_end))
+
+    live_by = [[j for j, b in enumerate(replay_parts) if covers(a, b)] for a in live_parts]
+    replay_by = [[i for i, a in enumerate(live_parts) if covers(a, b)] for b in replay_parts]
+    return {
+        "live_parts": len(live_parts), "live_covered": sum(1 for c in live_by if c),
+        "replay_parts": len(replay_parts), "replay_covered": sum(1 for c in replay_by if c),
+        "splits": [_brief(live_parts[i]) | {"into": len(c)} for i, c in enumerate(live_by) if len(c) > 1],
+        "merges": [_brief(replay_parts[j]) | {"of": len(c)} for j, c in enumerate(replay_by) if len(c) > 1],
+        "live_not_covered": [_brief(live_parts[i]) for i, c in enumerate(live_by) if not c],
+        "replay_not_covered": [_brief(replay_parts[j]) for j, c in enumerate(replay_by) if not c],
+        "note": "for information: a small sample, not a pass mark",
+    }
+
+
+def within_luck(row: dict[str, Any], current: dict[str, Any], spread: dict[str, float] | None) -> dict[str, bool]:
+    """Per metric: is this variant's difference from current no larger than the luck spread?"""
+    if not spread:
+        return {}
+    return {m: abs((row.get(m) or 0) - (current.get(m) or 0)) <= spread.get(m, 0) for m in LUCK_METRICS}
 
 
 def calibrate(runner: Runner, day: date) -> dict[str, Any]:
@@ -738,25 +845,51 @@ def calibrate(runner: Runner, day: date) -> dict[str, Any]:
             "looks_without_a_recorded_frame": sum(s["missing_frames"] for s in runner.last_stats.values()),
             "ring_looks_without_a_recorded_frame": sum(s["missing_ring_frames"] for s in runner.last_stats.values()),
         }
+        replay_looks = [r for r in looks if r.get("type") == "look"]
+        match["looks"] = look_agreement(live_looks, replay_looks, runner.settings)
+        match["coverage"] = part_coverage(live_parts, replay_parts, end)
         if label == "stored_sweeps":
-            out["only_live_detail"] = only_live_detail(live_parts, replay_parts, live_looks,
-                                                       [r for r in looks if r.get("type") == "look"], end, runner.settings)
+            out["only_live_detail"] = only_live_detail(live_parts, replay_parts, live_looks, replay_looks, end,
+                                                       runner.settings)
         out[label] = {**match, "sounds": sum(1 for r in merged if r["type"] == "sound"),
                       "zoomed_passes": sum(1 for r in looks if r.get("type") == "look" and r.get("crop")),
                       "sweeps": sum(1 for r in engines if r.get("type") == "window" and r.get("outcome") == "sweep"),
                       "detector_passes": passes}
-    # Both ways: live parts the replay found, and replayed parts live had. Days with a shadow
-    # store use the stored-sweeps verdict, days without one the replayed-sweeps verdict.
+    # The pass mark is look agreement: looks paired within 0.3 s seeing the same kinds at strong
+    # confidence. Parts are for information (a brief subject seen 0.2 s apart can make or lose one).
+    # Days with a shadow store use the stored-sweeps verdict, days without one the replayed one.
     for label in ("stored_sweeps", "replayed_sweeps"):
         run = out[label]
-        ok = run["matched_share"] >= CALIBRATED_SHARE and run["replay_matched_share"] >= CALIBRATED_SHARE
+        share = run["looks"]["share"]
+        ok = share is not None and share >= CALIBRATED_SHARE
         run["calibrated"] = ok
         run["why"] = "" if ok else (
-            f"{run['matched_share']:.0%} of live parts matched and {run['replay_matched_share']:.0%} of replayed "
-            f"parts matched (each needs {CALIBRATED_SHARE:.0%}); see only_live_parts and only_replay_parts")
+            f"looks agree on {share:.0%} (needs {CALIBRATED_SHARE:.0%}); "
+            f"{run['looks']['live_only']} live and {run['looks']['replay_only']} replayed looks found no pair"
+            if share is not None else "no looks could be paired")
     out["calibrated"] = out["stored_sweeps"]["calibrated"]
     out["why"] = out["stored_sweeps"]["why"]
+    out["luck"] = luck(runner, day, start, end, inputs, stored_sweeps, tracks)
     return out
+
+
+def luck(runner: Runner, day: date, start: float, end: float, inputs: dict[str, list[Any]],
+         sweeps: dict[str, list[float]], tracks: dict[str, Any]) -> dict[str, Any]:
+    """How far the day's numbers move when every look is LUCK_SHIFT_S later or earlier: two live runs
+    looking a fraction of a second apart differ this much, so smaller differences are noise."""
+    today = today_parts(runner.main_db, start, end)
+    rows = {}
+    cache: dict[tuple, Any] = {}
+    for shift in (0.0, LUCK_SHIFT_S, -LUCK_SHIFT_S):
+        per_camera = {}
+        for camera in runner.cameras:
+            per_camera[camera] = runner.run_variant(VARIANTS[0], camera, start, end, inputs.get(camera, []),
+                                                    sweeps.get(camera, []), tracks[camera], cache, look_shift_s=shift)[0]
+        merged, _looks = _merge_cameras(per_camera, runner.settings)
+        table = day_table(merged, today, runner.gate, end, 0, None)
+        rows[f"{shift:+.1f} s"] = {m: table[m] for m in LUCK_METRICS}
+    spread = {m: max(r[m] for r in rows.values()) - min(r[m] for r in rows.values()) for m in LUCK_METRICS}
+    return {"runs": rows, "spread": spread, "shift_s": LUCK_SHIFT_S}
 
 
 def _look_line(look: dict[str, Any], settings: ShadowSettings) -> dict[str, Any]:
@@ -871,6 +1004,7 @@ def run(args: argparse.Namespace) -> int:
     results = out / "results" / key
     results.mkdir(parents=True, exist_ok=True)
     log(f"run {key} (window {args.window or 'whole days'}, build {build_fingerprint()})")
+    log(f"host: {os.cpu_count()} cores, memory {_memory()}")
 
     def save_state() -> None:
         state_path.with_suffix(".tmp").write_text(json.dumps(state, indent=1))
@@ -892,11 +1026,17 @@ def run(args: argparse.Namespace) -> int:
         for label in ("stored_sweeps", "replayed_sweeps"):
             run = calibration.get(label)
             if run:
-                log(f"calibration {label}: {run['matched']}/{run['live']} live parts matched, "
-                    f"{run['matched']}/{run['replay']} replayed parts matched, by slack only "
-                    f"{run['matched_by_slack_only']}, opened difference median {run['opened_difference_median_s']} s "
-                    f"p90 {run['opened_difference_p90_s']} s, frames {run.get('frames')}: "
+                looks = run.get("looks") or {}
+                coverage = run.get("coverage") or {}
+                log(f"calibration {label}: looks agree {looks.get('agree')}/{looks.get('pairs')} "
+                    f"({looks.get('share')}), live only {looks.get('live_only')}, replay only "
+                    f"{looks.get('replay_only')}; parts covered live {coverage.get('live_covered')}/"
+                    f"{coverage.get('live_parts')}, replay {coverage.get('replay_covered')}/"
+                    f"{coverage.get('replay_parts')}, splits {len(coverage.get('splits') or [])}, merges "
+                    f"{len(coverage.get('merges') or [])}; frames {run.get('frames')}: "
                     + ("calibrated" if run["calibrated"] else "NOT calibrated"))
+        if calibration.get("luck"):
+            log(f"luck spread (looks {LUCK_SHIFT_S} s later or earlier): {json.dumps(calibration['luck'])}")
     if args.calibrate_only:
         runner.close()
         log(f"calibration only: {results / 'calibration.json'}")
@@ -961,6 +1101,7 @@ def run(args: argparse.Namespace) -> int:
                 log(f"{camera} {day.isoformat()}: {len(caches[camera])} detections reused")
         calibrated, why = verdict(calibration, stored)
         body: dict[str, Any] = {"run": key, "note": note, "calibrated": calibrated, "why": why, "variants": {},
+                                "luck_spread": ((calibration or {}).get("luck") or {}).get("spread"),
                                 "gaps": {c: tracks[c].gaps for c in tracks}}
         looks_by_variant: dict[str, list[dict[str, Any]]] = {}
         records_by_variant: dict[str, list[dict[str, Any]]] = {}
@@ -974,6 +1115,9 @@ def run(args: argparse.Namespace) -> int:
             body["variants"][variant.name] = day_table(merged, today, runner.gate, end, alone,
                                                        None if variant.name == "current" else body["variants"]
                                                        ["current"]["detector_passes"])
+            if variant.name != "current":
+                body["variants"][variant.name]["within_luck"] = within_luck(
+                    body["variants"][variant.name], body["variants"]["current"], body.get("luck_spread"))
             write_jsonl_gz(results / day.isoformat() / f"looks-{variant.name}.jsonl.gz", looks)
             if variant.name in CASE_VARIANTS:
                 looks_by_variant[variant.name] = looks

@@ -512,7 +512,7 @@ class CameraReplay:
                  motion: Any | None = None, crop_source: str = "zoom",
                  main_frames: Callable[[str, float], tuple[float, np.ndarray] | None] | None = None,
                  lookback_on_hit: tuple[float, ...] = (),
-                 detections_cache: dict[tuple, Any] | None = None) -> None:
+                 detections_cache: dict[tuple, Any] | None = None, look_shift_s: float = 0.0) -> None:
         self.camera = camera
         self.settings = settings
         self.replay = replay
@@ -548,6 +548,8 @@ class CameraReplay:
         self.lookback_on_hit = tuple(sorted(o for o in lookback_on_hit if o < 0))
         # Detections per picture, shared by every variant of the same day.
         self.detections_cache = detections_cache
+        # Calibration's luck measure: every look a little later or earlier than planned.
+        self.look_shift_s = look_shift_s
         self.crop_left = 0
         self.passes = 0  # detector passes actually run (cache hits excluded)
         self.decodes = 0  # frames fetched from the recording (cache hits excluded)
@@ -703,7 +705,7 @@ class CameraReplay:
         return any(s.kind_of(d.label) and d.reporting and d.confidence >= s.floor_confidence for d in look.detections)
 
     def _look(self, plan: PlannedLook, now: float) -> None:
-        target = plan.target_t if plan.kind == RING else now
+        target = (plan.target_t if plan.kind == RING else now) + self.look_shift_s
         # The frame's facts (its time, size and light) are cached with the detections, so a
         # variant that finds everything cached decodes nothing.
         cache = self.detections_cache
