@@ -40,6 +40,16 @@ def inference_source() -> str:
     return _inference_source.get()
 
 
+@contextmanager
+def attributed_inference(source: str):
+    """Name the job behind optional inference for device-gate counters."""
+    token = _inference_source.set(source)
+    try:
+        yield
+    finally:
+        _inference_source.reset(token)
+
+
 def evidence_cancelled() -> bool:
     callback = _cancelled.get()
     return bool(callback and callback())

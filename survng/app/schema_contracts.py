@@ -134,6 +134,19 @@ _TABLES = {
     "ema": {
         "ema_route_candidates": Table("camera_id captured_at", "camera_id payload_json created_at", "", "captured_at"),
     },
+    # The shadow run's own file. Keys back its upserts (ON CONFLICT) and its
+    # gap ids (rowid); the other tables are append-only logs.
+    "shadow": {
+        "shadow_stretches": Table(
+            "id", "id camera incident_id chain_id end_reason fact_line record_json",
+            "movement follow_on would_describe zone_not_checked", "opened_t closed_t last_presence_t",
+        ),
+        "shadow_incidents": Table("id", "id cameras_json", "stretches follow_ons", "start_t closed_t"),
+        "shadow_gaps": Table("id", "camera reason", "id", "start_t end_t", rowid=True),
+        "shadow_ledger": Table("hour stage", "stage", "hour count shed failed", "seconds"),
+        "shadow_state": _METADATA,
+        "shadow_reports": Table("day", "day report_json", "", "written_t"),
+    },
 }
 
 

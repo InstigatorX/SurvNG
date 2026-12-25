@@ -417,6 +417,9 @@ class AppManager:
         self.database_retention = DatabaseRetention(
             self.events, lambda: self.config.database_retention,
         )
+        # Shadow run (clean-slate incident design, step 1): built only when
+        # enabled, in start_all, so a disabled flag adds nothing at all.
+        self.shadow_run: Any = None
         try:
             self.mqtt = MqttLifecycle(config.mqtt, self._build_mqtt_service)
         except BaseException:
@@ -508,6 +511,11 @@ class AppManager:
         self.database_health = DatabaseHealth(
             self.telemetry, self.recorder.index_path, self.media_storage.volume_gate().store.path,
             self.database_write_lock,
+            # The shadow run's file is monitored only while the shadow run is on.
+            optional=(
+                {"shadow": self.database_dir / "shadow-run.sqlite3"}
+                if getattr(getattr(config, "shadow_run", None), "enabled", False) else None
+            ),
         )
         self.runtime_monitor = ApplicationRuntimeMonitor(
             sample_database_sizes=self.database_health.sample_sizes,
@@ -784,6 +792,22 @@ class AppManager:
                 pipeline.close()
             raise
 
+    def _start_shadow_run(self) -> None:
+        """Start the shadow run when enabled. It must never affect startup."""
+        settings_config = getattr(self.config, "shadow_run", None)
+        if settings_config is None or not settings_config.enabled:
+            return
+        try:
+            from .shadow_run.runtime import ShadowRuntime
+            from .shadow_run.settings import ShadowSettings
+
+            runtime = ShadowRuntime(self, ShadowSettings.from_record(dict(settings_config.thresholds)))
+            runtime.start()
+            self.shadow_run = runtime
+        except Exception as error:
+            LOGGER.warning("Shadow run did not start: %s", type(error).__name__)
+            self.shadow_run = None
+
     def _unique_cameras(self):
         seen: set[str] = set()
         for camera in self.config.cameras:
@@ -888,6 +912,7 @@ class AppManager:
                 self.evidence_projection.start()
                 if getattr(self, "database_retention", None) is not None:
                     self.database_retention.start()
+                self._start_shadow_run()
                 if getattr(self, "face_capture", None) is not None:
                     self.face_capture.start()
                     self._resume_identity_sync()
@@ -1180,6 +1205,9 @@ class AppManager:
                 for failure in error.failures
             )
         attempt("runtime monitor", self.runtime_monitor.stop)
+        if getattr(self, "shadow_run", None) is not None:
+            attempt("shadow run", self.shadow_run.stop)
+            self.shadow_run = None
         if getattr(self, "database_retention", None) is not None:
             attempt("database retention", self.database_retention.stop)
         if getattr(self, "face_capture", None) is not None:
