@@ -120,11 +120,11 @@ def test_the_batch_calibrates_replays_every_variant_and_packs_one_tgz(host, caps
     assert "replayed_sweeps" in calibration and calibration["motion_flag_agreement"] is not None
     day = results / DAY.isoformat()
     tables = json.loads((day / "tables.json").read_text())
-    assert set(tables["variants"]) == {v.name for v in rd.VARIANTS}
+    assert set(tables["variants"]) == set(rd.DAY_VARIANT_NAMES)  # the costly two only around brief visits
     current = tables["variants"]["current"]
     assert current["parts"] >= 1 and current["sounds"] >= 1 and current["detector_passes"] > 0
-    assert tables["variants"]["followups_1_2_4"]["extra_passes"] >= 0
-    for variant in rd.VARIANTS:
+    assert tables["variants"]["lookback_on_hit"]["extra_passes"] >= 0
+    for variant in rd.day_variants(False):
         with gzip.open(day / f"looks-{variant.name}.jsonl.gz", "rt") as handle:
             looks = [json.loads(line) for line in handle if '"look"' in line]
         assert looks and all("found_by" in d for r in looks for d in r["detections"])
@@ -531,3 +531,34 @@ def test_an_old_or_empty_timing_is_measured_again_never_taken_as_under_the_limit
     assert rd.main(_argv(host, "--skip-closeups", "--motion-workers", "3")) == 0
     assert calls == [0.0, 1.5, 1.5]  # another worker count is measured again
     assert "projection: 1.5 h per recorded day" in (out / "progress.log").read_text()
+
+
+def test_the_costly_variants_run_only_around_brief_visits_unless_asked(host, monkeypatch):
+    monkeypatch.setattr(rd, "BRIEF_CASES", (("door", "2026-12-20 12:00:30", "Door test visit"),))
+    assert rd.main(_argv(host, "--skip-closeups")) == 0
+    (results,) = (host["out"] / "results").iterdir()
+    tables = json.loads((results / DAY.isoformat() / "tables.json").read_text())
+    assert "brief visits only" in tables["cases_note"] and "followups_1_2_4" not in tables["variants"]
+    (row,) = tables["cases"]
+    assert row["brief_visits_only"] and set(rd.CASE_VARIANTS) <= set(row)
+    log = (host["out"] / "progress.log").read_text()
+    assert "calibration written and packed" in log and "detections reused" in log  # the day reused calibration's
+    assert "finishing about" in log
+    assert (results / "calibration.txt").read_text().startswith("Calibration 2026-12-20")
+    assert rd.main(_argv(host, "--skip-closeups", "--full-variants")) == 0
+    full = [p for p in (host["out"] / "results").iterdir() if p != results]
+    (full_results,) = full  # a different run: other variants
+    assert set(json.loads((full_results / DAY.isoformat() / "tables.json").read_text())["variants"]) == \
+        {v.name for v in rd.VARIANTS}
+
+
+def test_a_long_variant_saves_its_detections_every_half_hour(tmp_path):
+    from types import SimpleNamespace
+
+    saved = []
+    runner = SimpleNamespace(cache_saved={"door": -1e9}, save_cache=lambda camera: saved.append(camera))
+    rd.Runner.checkpoint(runner, "door")
+    assert saved == ["door"]  # more than 30 minutes since the last save
+    runner.cache_saved["door"] = __import__("time").monotonic()
+    rd.Runner.checkpoint(runner, "door")
+    assert saved == ["door"]
