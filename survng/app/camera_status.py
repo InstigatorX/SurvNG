@@ -231,7 +231,6 @@ class CameraStatusService:
             "main_last_error": capture["main_error"],
             "capture_stats": capture["capture_stats"],
             "stream_dimensions": capture["stream_dimensions"],
-            "detection_stream": capture.get("detection_stream") or {},
             "onvif_enabled": self.camera.onvif.enabled,
             "onvif_connected": self.onvif.connected,
             "onvif_last_event_at": self.onvif.last_event_at,

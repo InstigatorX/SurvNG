@@ -634,54 +634,6 @@ class CameraWorkerTest(unittest.TestCase):
                     self.assertIsNotNone(worker._latest_stable_recording_still())
             self.assertEqual(decoded, [fresh])
 
-    def test_the_main_stream_needs_no_alignment_and_the_small_one_gets_its_own(self) -> None:
-        camera = CameraConfig(
-            id="gate", name="Gate", stream_url="rtsp://camera/main", live_stream_url="rtsp://camera/sub",
-            detect_main_stream=True,
-        )
-
-        def frame(from_main: bool, sequence: int) -> CapturedFrame:
-            return CapturedFrame(
-                source="live", image=np.zeros((8, 8, 3), dtype=np.uint8), captured_at_epoch=100.0 + sequence,
-                captured_at_monotonic=100.0 + sequence, captured_at_iso="", width=8, height=8, sequence=sequence,
-                generation=1 if from_main else 2, from_main=from_main,
-            )
-
-        with tempfile.TemporaryDirectory() as temp_dir:
-            recorder = DummyRecorder()
-            recorder.packet_epoch = Mock(return_value=99.5)
-            worker = make_worker(camera, Path(temp_dir), recorder=recorder)
-            worker.runtime_state.detection_enabled = True
-            worker._stop.clear()
-            worker.motion_runtime.submit_frame = Mock()
-            small = dict(worker._effective_spatial_alignment)
-            self.assertFalse(small["reliable"])
-            self.assertTrue(worker.motion_decision_handler.spatial_alignment["reliable"])
-            with (
-                patch.object(worker._stream_alignment, "observe", return_value=None) as observe,
-                patch.object(worker, "_request_spatial_alignment_calibration") as request,
-                patch.object(worker, "_maybe_spawn_healthy_spatial_recheck"),
-                patch.object(worker.capture, "request_frame") as latest,
-            ):
-                worker._capture_frame(frame(True, 1))
-                observe.assert_not_called()
-                request.assert_not_called()
-                latest.return_value = frame(True, 1)
-                self.assertTrue(worker._get_latest_detection_frame().geometry_trusted)
-                worker._capture_frame(frame(False, 2))
-                observe.assert_called_once()
-                request.assert_called_once()
-                self.assertEqual(worker.motion_decision_handler.spatial_alignment, small)
-                latest.return_value = frame(False, 2)
-                self.assertFalse(worker._get_latest_detection_frame().geometry_trusted)
-                worker._capture_frame(frame(True, 3))
-                self.assertEqual(observe.call_count, 1)
-            self.assertTrue(worker.motion_decision_handler.spatial_alignment["reliable"])
-            # What was learned about the small stream is kept for next time.
-            self.assertEqual(worker._effective_spatial_alignment, small)
-            self.assertEqual(worker.capture._recorded_time(5, b"0x5", 12.0), 99.5)
-            recorder.packet_epoch.assert_called_once_with("gate", 5, b"0x5", 12.0)
-
     def test_startup_spatial_alignment_uses_recording_still(self) -> None:
         camera = CameraConfig(
             id="gate",
@@ -2009,7 +1961,6 @@ class CameraWorkerTest(unittest.TestCase):
             generation = 3
             with worker.runtime_state.lock:
                 worker.runtime_state.generation = generation
-            worker.capture._generation = 4
             live = np.full((360, 640, 3), 50, dtype=np.uint8)
             live.setflags(write=False)
             worker.motion_analysis._preprocess_frame(
@@ -2179,7 +2130,7 @@ class CameraWorkerTest(unittest.TestCase):
                 [ts for ts, _ in analysis.qualification_results_since(received_at)],
                 [recovered_at],
             )
-            analysis._reset_for_discontinuity(received_at - 10)
+            analysis._reset_for_clock_discontinuity(received_at - 10)
             self.assertEqual(analysis.qualification_results_since(0.0), [])
 
     def test_pending_persistent_motion_verifies_generic_notices_without_replay(self) -> None:

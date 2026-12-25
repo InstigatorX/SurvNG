@@ -37,8 +37,6 @@ LOGGER = logging.getLogger("survng.app.recorder")
 
 DTS_WARNING_WINDOW_SECONDS = 5.0
 DTS_WARNING_RESTART_COUNT = 12
-# Far more than live detection can lag behind the recording.
-SHARED_PACKET_SECONDS = 120.0
 # Output stream #1 is the audio: the recorder maps video first (-map 0:v:0).
 # What FFmpeg calls the outputs after the recording, the packet reports.
 _REPORT_MESSAGE = re.compile(r"\[(?:[vas]ost#[1-9]:|out#[1-9]/|fifo @|framecrc @)")
@@ -263,13 +261,8 @@ class Recorder(RecordingIndexMixin):
             publisher = SegmentPublisher.start(camera_dir)
             publisher.correct = lambda *args: self._store_segment_timing(camera.id, source, *args)
             output = str(publisher.directory).replace("%", "%%") + "/" + OUTPUT
-            # Live frames of the same stream are timed by the recording.
-            shared = source == "main" and camera.detects_main_stream()
             if packet_reports_supported(self.ffmpeg_path):
-                report = PacketReport(
-                    f"{camera.id}-{source}", audio=bool(audio_args),
-                    keep_seconds=SHARED_PACKET_SECONDS if shared else 0.0,
-                )
+                report = PacketReport(f"{camera.id}-{source}", audio=bool(audio_args))
                 publisher.report = report
             command = [
                 self.ffmpeg_path,
@@ -332,7 +325,6 @@ class Recorder(RecordingIndexMixin):
             keeper.closed_starts = publisher.closed_starts
             keeper.drain_timings = publisher.drain_timings
             keeper.settled_sequence_limit = publisher.settled_sequence_limit
-            keeper.packet_epoch = publisher.packet_epoch
             keeper.start()
             threading.Thread(
                 target=self._monitor_ffmpeg_stderr,
@@ -382,16 +374,6 @@ class Recorder(RecordingIndexMixin):
             with self._lock:
                 self._starting.discard(key)
         self.cleanup_duplicate_recorders({key})
-
-    def packet_epoch(self, camera_id: str, size: int, checksum: bytes, near: float) -> float | None:
-        """When the running main recording has a packet that live capture received too.
-
-        ``None`` without a recording, or when its start could not be measured.
-        """
-        with self._lock:
-            item = self.processes.get((camera_id, "main"))
-        find = getattr(item[2], "packet_epoch", None) if item is not None else None
-        return find(size, checksum, near) if callable(find) else None
 
     @staticmethod
     def _audio_cache_key(camera: CameraConfig, source: str) -> tuple[str, str, str]:

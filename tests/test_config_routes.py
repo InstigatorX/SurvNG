@@ -341,7 +341,6 @@ class ConfigRoutesTest(unittest.TestCase):
         gate, yard = (CameraConfig.model_validate(camera) for camera in payload["cameras"])
         gate.recording_fragmented = True
         yard.recording_fragmented = True
-        yard.detect_main_stream = True
         yard.name = "Back Yard"
         added = CameraConfig(id="new-camera", name="Porch", stream_url="rtsp://porch/main")
 
@@ -356,7 +355,6 @@ class ConfigRoutesTest(unittest.TestCase):
         self.assertEqual(list(applied), ["gate", "yard", "porch"])
         self.assertTrue(applied["gate"].recording_fragmented)
         self.assertTrue(applied["yard"].recording_fragmented)
-        self.assertEqual([applied[name].detect_main_stream for name in applied], [False, True, False])
         self.assertEqual(applied["yard"].name, "Back Yard")
         # Redacted credentials come back as the stored ones.
         self.assertEqual(applied["gate"].stream_url, "rtsp://admin:camera-secret@gate/main")

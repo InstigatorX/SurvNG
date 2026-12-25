@@ -2141,12 +2141,10 @@ class EventStore(
             scene_event_ids = [int(row[0]) for row in conn.execute(
                 f"select distinct event_id from scene_observations where snapshot_path in ({slots})", names,
             )]
-            gallery_events = {r[0]: bool(r[1]) for r in conn.execute(
-                "select event_id, max(json_array_length(payload_json,'$._classifier_observations')) "
-                f"from scene_evidence_images where snapshot_path in ({slots}) group by event_id", names,
-            )}
-            direct_events = set(scene_event_ids)
-            scene_event_ids = list(set(scene_event_ids).union(gallery_events))
+            gallery_events = [r[0] for r in conn.execute(
+                f"select distinct event_id from scene_evidence_images where snapshot_path in ({slots})", names,
+            )]
+            scene_event_ids = list(set(scene_event_ids + gallery_events))
             for event_id in gallery_events:
                 incident_id = self._gallery_incident(conn, event_id)
                 if incident_id and incident_id not in scene_ids:
@@ -2166,9 +2164,8 @@ class EventStore(
                     "select * from events where id=?", (event_id,),
                 ).fetchone()
                 if current is not None:
-                    kind = "evidence_updated" if event_id in direct_events else "gallery_updated"
                     self._evidence_outbox(
-                        conn, current, "classifier_gallery_updated" if gallery_events.get(event_id) else kind,
+                        conn, current, "gallery_updated" if event_id in gallery_events else "evidence_updated",
                         reason="scene_snapshot_expired", notify=event_id not in gallery_events,
                     )
             # Match the partial index predicate explicitly in both probes.

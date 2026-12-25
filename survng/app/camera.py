@@ -76,11 +76,6 @@ SPATIAL_ALIGNMENT_RECORDING_FINALIZE_GRACE_SECONDS = 2.0
 # right after a restart the previous process's last segment is seconds old,
 # but the scene can change before the first new one closes.
 SPATIAL_ALIGNMENT_REFERENCE_MAX_AGE_SECONDS = 300.0
-MAIN_STREAM_ALIGNMENT: dict[str, Any] = {
-    "mode": "identity", "reliable": True, "confidence": 1.0,
-    "scale_x": 1.0, "scale_y": 1.0, "offset_x": 0.0, "offset_y": 0.0,
-    "reference_source": "main_stream",
-}
 LOGGER = logging.getLogger(__name__)
 
 
@@ -347,10 +342,7 @@ class CameraWorker:
         self._lifecycle_lock = threading.RLock()
         self._frame_lock = threading.Lock()
         self._stream_alignment = _AutoStreamAlignment(camera)
-        # How the small stream's picture maps to the recording's. While
-        # detection reads the main stream they are the same picture.
         self._effective_spatial_alignment = self._motion_spatial_alignment(camera)
-        self._live_from_main = camera.detects_main_stream()
         self._spatial_alignment_startup_active = False
         self._spatial_alignment_startup_lock = threading.Lock()
         self._spatial_alignment_recheck_armed = False
@@ -424,7 +416,7 @@ class CameraWorker:
                 self.motion_state.publish_event if event_callback is not None else None
             ),
             activity_attributor=self.activity_attributor,
-            spatial_alignment=self._live_alignment(),
+            spatial_alignment=self._effective_spatial_alignment,
             route_admission_callback=route_target_admitted,
         )
         self.motion_incidents = MotionIncidentService(
@@ -525,8 +517,6 @@ class CameraWorker:
             frame_observer=self._capture_frame,
             media_sessions=media_sessions,
             owner_generation=media_session_generation,
-            detect_main=camera.detects_main_stream(),
-            recorded_time=self._recorded_packet_time,
         )
         self.onvif = OnvifEventListener(
             camera,
@@ -570,7 +560,7 @@ class CameraWorker:
             incidents=self.motion_incidents,
             lifecycle=self.lifecycle,
             spatial_alignment=lambda: {
-                **self._stream_alignment.status(dict(self._live_alignment())),
+                **self._stream_alignment.status(dict(self._effective_spatial_alignment)),
                 "startup_calibration": self._spatial_alignment_startup_active,
             },
         )
@@ -600,21 +590,6 @@ class CameraWorker:
             "offset_x": 0.0 if identity_transform else configured.offset_x,
             "offset_y": 0.0 if identity_transform else configured.offset_y,
         }
-
-    def _live_alignment(self) -> dict[str, Any]:
-        return MAIN_STREAM_ALIGNMENT if self._live_from_main else self._effective_spatial_alignment
-
-    def _live_stream_changed(self, from_main: bool) -> None:
-        """Detection moved to the camera's other stream."""
-        self._live_from_main = from_main
-        self.motion_decision_handler.spatial_alignment = dict(self._live_alignment())
-        if not from_main and self._stream_alignment.is_pending(self._effective_spatial_alignment):
-            self._request_spatial_alignment_calibration(reason="small_stream")
-
-    def _recorded_packet_time(self, size: int, checksum: bytes, near: float) -> float | None:
-        recorder = getattr(self.motion_object_detector, "recorder", None)
-        packet_epoch = getattr(recorder, "packet_epoch", None)
-        return packet_epoch(self.camera.id, size, checksum, near) if callable(packet_epoch) else None
 
     def start(self) -> None:
         with self.runtime_state.lock:
@@ -659,7 +634,7 @@ class CameraWorker:
                     "offset_y": 0.0,
                 }
                 self._effective_spatial_alignment = pending
-                self.motion_decision_handler.spatial_alignment = dict(self._live_alignment())
+                self.motion_decision_handler.spatial_alignment = dict(pending)
             with self.runtime_state.lock:
                 phase = self.runtime_state.phase
                 detection_enabled = bool(self.runtime_state.detection_enabled)
@@ -684,8 +659,6 @@ class CameraWorker:
                 return
             if not self.motion_state.detection_enabled():
                 return
-            if self._live_from_main:
-                return  # Nothing to align. Falling back asks again.
             if not self._stream_alignment.is_pending(self._effective_spatial_alignment):
                 return
             with self._spatial_alignment_startup_lock:
@@ -703,7 +676,7 @@ class CameraWorker:
 
     def _apply_spatial_alignment(self, calibrated: dict[str, Any]) -> None:
         self._effective_spatial_alignment = calibrated
-        self.motion_decision_handler.spatial_alignment = dict(self._live_alignment())
+        self.motion_decision_handler.spatial_alignment = dict(calibrated)
         if bool(calibrated.get("reliable")) or str(calibrated.get("mode") or "") == "untrusted":
             self._spatial_alignment_recheck_armed = False
 
@@ -828,9 +801,7 @@ class CameraWorker:
                         or not self.motion_state.detection_enabled()
                     ):
                         return
-                    if self._live_from_main or not self._stream_alignment.is_pending(
-                        self._effective_spatial_alignment
-                    ):
+                    if not self._stream_alignment.is_pending(self._effective_spatial_alignment):
                         return
                     live: CapturedFrame | None = None
                     try:
@@ -842,8 +813,6 @@ class CameraWorker:
                             type(error).__name__,
                             redact_secret_text(error)[:300],
                         )
-                    if live is not None and live.from_main:
-                        return
                     if recording_still is None:
                         recording_still = self._latest_stable_recording_still(skip=failed_reference)
                         reference_path = self._spatial_alignment_reference_path
@@ -917,7 +886,7 @@ class CameraWorker:
         """One-shot follow-up after live/recording become healthy — not periodic."""
         if not self._spatial_alignment_recheck_armed:
             return
-        if self._spatial_alignment_recheck_used or self._live_from_main:
+        if self._spatial_alignment_recheck_used:
             return
         if not self._stream_alignment.is_pending(self._effective_spatial_alignment):
             self._spatial_alignment_recheck_armed = False
@@ -1128,13 +1097,9 @@ class CameraWorker:
             with self.runtime_state.lock:
                 if not self.runtime_state.detection_enabled:
                     return
-            if frame.source == "live" and frame.from_main != self._live_from_main:
-                self._live_stream_changed(frame.from_main)
             # FOV is one-shot (startup / detection-on / one recheck). Do not keep
             # re-scoring when demand-driven main capture later publishes frames.
-            if not self._live_from_main and self._stream_alignment.is_pending(
-                self._effective_spatial_alignment
-            ):
+            if self._stream_alignment.is_pending(self._effective_spatial_alignment):
                 calibrated = self._stream_alignment.observe(frame)
                 if calibrated is not None:
                     self._apply_spatial_alignment(calibrated)
@@ -1175,7 +1140,7 @@ class CameraWorker:
                         captured_at_monotonic=frame.captured_at_monotonic,
                         sequence=frame.sequence, camera_generation=lifecycle_generation,
                         capture_generation=frame.generation, source=frame.source,
-                        geometry_trusted=bool(self._live_alignment().get("reliable", False)),
+                        geometry_trusted=bool(self._effective_spatial_alignment.get("reliable", False)),
                         width=width, height=height,
                     ))
                     self.motion_incidents.offer_scene_discovery(
@@ -1197,7 +1162,7 @@ class CameraWorker:
             return None
         with self.runtime_state.lock:
             generation = self.runtime_state.generation
-        alignment = MAIN_STREAM_ALIGNMENT if frame.from_main else self._effective_spatial_alignment
+        alignment = self._effective_spatial_alignment
         height, width = frame.image.shape[:2]
         return TimestampedLiveFrame(
             frame=frame.image,
@@ -1236,15 +1201,13 @@ class CameraWorker:
             capture_generation=expected_capture,
             lifecycle_generation=expected_lifecycle,
         )
-        latest = self.capture.generation
-        if selected is None or selected.capture_generation != latest:
-            # After a change of stream the current alignment is not this frame's.
+        if selected is None:
             return None
         # Detect on the full-resolution live capture EMA analysed, not the
         # analysis-width copy, when that reference is still retained.
         image = selected.detection_image
         height, width = image.shape[:2]
-        alignment = self._live_alignment()
+        alignment = self._effective_spatial_alignment
         return TimestampedLiveFrame(
             frame=image,
             captured_at_epoch=selected.captured_at_epoch,

@@ -15,10 +15,8 @@ class Events:
                       "snapshot_path": "new.png", "objects": [{"label": "person"}]}
         self.fail_ack = False
 
-    def pending_evidence_updates(self, *, limit, after_id=0, defer_classifier_gallery=False):
-        return copy.deepcopy([row for row in self.rows if row["id"] > after_id and not (
-            defer_classifier_gallery and row["kind"] == "classifier_gallery_updated" and row.get("publication_done")
-        )][:limit])
+    def pending_evidence_updates(self, *, limit, after_id=0):
+        return copy.deepcopy([row for row in self.rows if row["id"] > after_id][:limit])
 
     def get(self, event_id):
         return copy.deepcopy(self.event)
