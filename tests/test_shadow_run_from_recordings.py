@@ -600,3 +600,19 @@ def test_the_sequential_reader_gives_the_same_frames_with_far_fewer_decoder_star
         assert sequential.decoder_starts < windows.decoded_runs
     finally:
         sequential.close()
+
+
+def test_the_sequential_reader_seeks_across_sweep_gaps_with_the_same_frames(tmp_path):
+    index = _recording(tmp_path)
+    times = [T0 + x for x in (0.5, 1.0, 1.5, 5.5, 9.5)]  # gaps of 4 s between sweeps
+    through = fr.SequentialFrames(index, "ffmpeg", {"door": 640}, fr.ReplaySettings(), seek_gap_s=15.0)
+    seeking = fr.SequentialFrames(index, "ffmpeg", {"door": 640}, fr.ReplaySettings())
+    try:
+        a = [through.frame_at("door", t) for t in times]
+        b = [seeking.frame_at("door", t) for t in times]
+        assert [x[0] for x in a] == [y[0] for y in b]
+        assert all(np.array_equal(x[1], y[1]) for x, y in zip(a, b))
+        assert seeking.decoder_starts > through.decoder_starts == 1  # it sought instead of decoding through
+    finally:
+        through.close()
+        seeking.close()
