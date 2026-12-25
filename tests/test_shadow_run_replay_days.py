@@ -87,7 +87,8 @@ def _argv(host, *extra):
     return ["--days", "all", "--config", str(host["config"]), "--database-dir", str(host["data"] / "database"),
             "--recording-index", str(host["index"]),
             "--out-dir", str(host["out"]), "--window", "12:00-12:01", "--calibration-day", DAY.isoformat(),
-            "--socket", str(host["data"] / "missing.sock"), "--gate-camera", "gate", "--no-hw-decode", *extra]
+            "--socket", str(host["data"] / "missing.sock"), "--gate-camera", "gate", "--no-hw-decode",
+            "--max-hours-per-day", "100000", *extra]
 
 
 def _digests(root):
@@ -395,3 +396,26 @@ def test_every_look_can_be_shifted_for_the_luck_measure():
 
     base, later = run(0.0), run(0.2)
     assert len(base) == len(later) == 8 and all(abs(b + 0.2 - a) < 1e-6 for a, b in zip(later, base))
+
+
+def test_a_slow_projection_stops_before_anything_else_unless_allowed(host, monkeypatch):
+    monkeypatch.setattr(rd, "timing", lambda runner, day, days: {"hours_per_recorded_day": 5.0,
+                                                                  "projected_hours_for_all_days": 5.0})
+    assert rd.main(_argv(host, "--skip-closeups", "--max-hours-per-day", "3")) == 4
+    log = (host["out"] / "progress.log").read_text()
+    assert "projection: 5.0 h per recorded day" in log and "stopping: 5.0 h per recorded day is over 3 h" in log
+    (results,) = (host["out"] / "results").iterdir()
+    assert not (results / "calibration.json").exists()  # nothing else was started
+    assert rd.main(_argv(host, "--skip-closeups", "--max-hours-per-day", "3", "--allow-slow")) == 0
+    assert (results / "calibration.json").exists()
+
+
+def test_an_error_is_written_to_the_logs_and_the_run_can_be_resumed(host, monkeypatch):
+    def broken(runner, day):
+        raise RuntimeError("decoder vanished")
+
+    monkeypatch.setattr(rd, "calibrate", broken)
+    assert rd.main(_argv(host, "--skip-closeups")) == 1
+    errors = (host["out"] / "errors.log").read_text()
+    assert "RuntimeError: decoder vanished" in errors and "Traceback" in errors
+    assert "stopped on an error: RuntimeError: decoder vanished" in (host["out"] / "progress.log").read_text()
