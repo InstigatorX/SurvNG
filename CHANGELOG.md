@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **Incident cards show classifier names.** A card carries the names a
+  classifier gave in that incident, such as the carrier of a delivery vehicle,
+  marked **auto** until someone confirms them. The name belongs to the
+  incident, so the cover can show another vehicle. Cards refresh when a name
+  changes.
+- **The Classifier page shows the pictures that a tag trains on.** Search,
+  review and tagging now prefer the same ones: main-stream crops that are large
+  enough, then the largest. Each picture shows its stream and size. When search
+  has to offer another matching object of an incident, it is marked **Alternate
+  match** and starts unticked.
 - **Recordings start at the right time.** A new recording was named after the
   moment FFmpeg opened its first file, which is 1 to 5 seconds after the video
   arrived. The recorder worked that off at 50 ms a minute, so times were wrong
@@ -12,12 +22,6 @@
   the decoded picture reached SurvNG, 0.3 to 1 second later and by a varying
   amount. Live and recorded sightings of the same moment now carry nearly the
   same time.
-- **Detection can read the main stream.** A camera's two streams have separate
-  clocks, so live and recorded times of one moment never match exactly.
-  **Detect on main stream** (Admin → Cameras, off by default) runs motion
-  analysis and live checks on the recorded stream and gives each frame the
-  recorded time of the identical video packet. It needs hardware decoding and
-  goes back to the sub stream when that fails.
 - **A live sighting joins the recorded object it shows.** Only the first look
   of a recorded track was compared with live sightings, so something that
   moved often appeared twice in an incident. The recorded frame nearest to the

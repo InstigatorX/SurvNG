@@ -126,8 +126,8 @@ class SegmentPublisher:
         self.started: float | None = None
         # When each packet arrived.
         self.report: PacketReport | None = None
-        # Epoch of the stream's zero as cuts are named now. Only once measured.
-        self.media_zero: float | None = None
+        # The first file's start came from the report, not from its appearance.
+        self.start_measured = False
         self.first_seen: tuple[float, float] | None = None
         self.adjustments: deque[tuple[int, float]] = deque(maxlen=66)
         self.last_offset: float | None = None
@@ -455,7 +455,7 @@ class SegmentPublisher:
         if self.sequence == self.calibrated:
             return  # a retry after link must derive exactly the same name
         elapsed = time.monotonic() - self.started
-        measured = self.report is not None and self.media_zero is not None
+        measured = self.report is not None and self.start_measured
         arrival = self.report.arrival(round(offset * 1e6)) if measured else None
         if arrival is None:
             shift = self.clock.observe(offset, elapsed)
@@ -480,15 +480,6 @@ class SegmentPublisher:
             self.adjustments.pop()
         self.adjustments.append((self.sequence, shift))
         self.calibrated = self.sequence
-        if self.media_zero is not None:
-            assert self.anchor is not None
-            self.media_zero = self.anchor + shift
-
-    def packet_epoch(self, size: int, checksum: bytes, near: float) -> float | None:
-        """When this recording has a packet that another connection received too."""
-        zero = self.media_zero
-        packet = self.report.find(size, checksum, near) if zero is not None and self.report is not None else None
-        return zero + packet.micros / 1e6 if packet is not None else None
 
     def _destination(self, sequence: int, offset: float) -> Path:
         return self._named_path(sequence, self._epoch(sequence, offset))
@@ -581,8 +572,8 @@ class SegmentPublisher:
                 return None
             if start:
                 self.started, origin = start
-                self.media_zero = self.started + time.time() - time.monotonic()
-                return self.media_zero, origin
+                self.start_measured = True
+                return self.started + time.time() - time.monotonic(), origin
             LOGGER.warning("No packet times for a new recording; its start is approximate")
         self.started = seen
         return seen_epoch, 0.0

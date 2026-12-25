@@ -30,7 +30,6 @@ import subprocess
 import threading
 import time
 from collections import deque
-from typing import NamedTuple
 
 LOGGER = logging.getLogger(__name__)
 
@@ -55,10 +54,6 @@ CLOCK_TICK_MICROS = 1500
 # A packet can be used before its line is read. One further ahead than this has
 # no line: FFmpeg strips the times of a stream that jumped by 10 s, for good.
 UNLISTED_SECONDS = 1.0
-# How far apart two connections can place the same packet. A connection that
-# is still starting is seconds off; that only matters if a packet occurs twice.
-MATCH_SECONDS = 6.0
-MATCH_REPEATED_SECONDS = 0.5
 
 _MUXER_ARGS = (
     "-f", "fifo",
@@ -70,17 +65,9 @@ _MUXER_ARGS = (
     "-format_opts", "flush_packets=1",
 )
 _TIME_BASE = re.compile(rb"#tb (\d+): (\d+)/(\d+)\s*$")
-_PACKET = re.compile(rb"\s*(\d+),\s*(-?\d+),\s*(-?\d+),\s*-?\d+,\s*(\d+),\s*(0x[0-9a-f]+)(.*)$")
+_PACKET = re.compile(rb"\s*(\d+),\s*-?\d+,\s*(-?\d+),\s*-?\d+,\s*\d+,\s*0x[0-9a-f]+(.*)$")
 _FLAGS = re.compile(rb", F=0x([0-9A-Fa-f]+)")
 _NO_PTS = -(2**63)
-
-
-class Packet(NamedTuple):
-    micros: int  # presentation time on FFmpeg's output clock
-    key: bool
-    size: int
-    checksum: bytes
-    arrival: float  # time.monotonic()
 
 
 def media_micros(ticks: int, numerator: int, denominator: int) -> int:
@@ -225,13 +212,11 @@ class PacketReport:
 
     The first pipe lists video and is followed for as long as FFmpeg runs.
     ``audio`` adds a second one, which only tells where the audio starts.
-    ``keep_seconds`` remembers that many seconds of packets.
     """
 
-    def __init__(self, name: str, *, audio: bool = False, keep_seconds: float = 0.0) -> None:
+    def __init__(self, name: str, *, audio: bool = False) -> None:
         self.name = name
         self.audio = audio
-        self.keep_seconds = keep_seconds
         self.clock = ArrivalClock()
         self.first_arrival: float | None = None
         self.last_arrival: float | None = None
@@ -239,9 +224,6 @@ class PacketReport:
         self.first_key_micros: int | None = None
         self.first_audio_micros: int | None = None
         self._ready = threading.Condition()
-        self._packets: deque[Packet] = deque()
-        self._by_time: dict[int, Packet] = {}
-        self._by_content: dict[tuple[int, bytes], deque[Packet]] = {}
         self._thread: threading.Thread | None = None
         self._pipes = [_Pipe()]
         if audio:
@@ -299,7 +281,7 @@ class PacketReport:
                         for line in lines:
                             self._note(line, arrival, pipe)
                         self._ready.notify_all()
-                if not self.keep_seconds and self._settled():
+                if self._settled():
                     # Only the clock is wanted. A few looks a second find the
                     # earliest packets as well as one wake-up per packet.
                     time.sleep(READ_INTERVAL_SECONDS)
@@ -322,7 +304,7 @@ class PacketReport:
         match = _PACKET.match(line)
         if match is None:
             return
-        stream, ticks = int(match[1]), int(match[3])
+        stream, ticks = int(match[1]), int(match[2])
         base = pipe.time_bases.get(stream)
         if base is None or ticks == _NO_PTS:
             return
@@ -332,9 +314,8 @@ class PacketReport:
                 self.first_audio_micros = micros
             return
         # The field is left out for a plain keyframe. Its lowest bit marks one.
-        flags = _FLAGS.search(match[6])
+        flags = _FLAGS.search(match[3])
         key = flags is None or bool(int(flags[1], 16) & 1)
-        packet = Packet(micros, key, int(match[4]), match[5], arrival)
         if self.first_arrival is None:
             self.first_arrival = arrival
         self.last_arrival = arrival
@@ -342,23 +323,6 @@ class PacketReport:
         if key and self.first_key_micros is None:
             self.first_key_micros = micros
         self.clock.observe(arrival, micros)
-        if self.keep_seconds:
-            self._keep(packet)
-
-    def _keep(self, packet: Packet) -> None:
-        self._packets.append(packet)
-        # Some cameras send two frames with one timestamp. FFmpeg's frame
-        # selection keeps the first, so the first packet owns the time.
-        self._by_time.setdefault(packet.micros, packet)
-        self._by_content.setdefault((packet.size, packet.checksum), deque()).append(packet)
-        while self._packets and packet.arrival - self._packets[0].arrival > self.keep_seconds:
-            old = self._packets.popleft()
-            if self._by_time.get(old.micros) is old:
-                del self._by_time[old.micros]
-            same = self._by_content[(old.size, old.checksum)]
-            same.popleft()
-            if not same:
-                del self._by_content[(old.size, old.checksum)]
 
     def _settled(self) -> bool:
         return self.first_arrival is not None and time.monotonic() - self.first_arrival > START_SECONDS
@@ -376,28 +340,6 @@ class PacketReport:
         if zero is None or self.last_micros is None or micros - self.last_micros > UNLISTED_SECONDS * 1e6:
             return None
         return zero + micros / 1e6
-
-    def packet_at(self, micros: int, timeout: float = 0.0) -> Packet | None:
-        """The packet behind a decoded frame. Its line can trail the frame briefly."""
-        with self._ready:
-            if timeout > 0 and self._thread is not None:
-                self._ready.wait_for(lambda: micros in self._by_time, timeout)
-            return self._by_time.get(micros)
-
-    def find(self, size: int, checksum: bytes, near: float) -> Packet | None:
-        """The packet another connection received too, for its clock at ``near``.
-
-        Times are compared by the streams' clocks, not by when either process
-        got round to reading.
-        """
-        with self._ready:
-            same = self._by_content.get((size, checksum))
-            zero = self.clock.zero
-            if not same or zero is None:
-                return None
-            nearest = min(same, key=lambda packet: abs(zero + packet.micros / 1e6 - near))
-            limit = MATCH_SECONDS if len(same) == 1 else MATCH_REPEATED_SECONDS
-            return nearest if abs(zero + nearest.micros / 1e6 - near) <= limit else None
 
     def recording_start(self, *, seen: float, final: bool) -> tuple[float, float] | None | bool:
         """(media zero on the monotonic clock, seconds from there to the first file's start).

@@ -30,8 +30,8 @@ from survng.app.recording_process.segments import SegmentPublisher
 HEADER = b"#software: Lavf\n#tb 0: 1/90000\n#media_type 0: video\n#tb 1: 1/16000\n"
 
 
-def _report(keep_seconds: float = 0.0, audio: bool = False) -> PacketReport:
-    report = PacketReport("test", keep_seconds=keep_seconds, audio=audio)
+def _report(audio: bool = False) -> PacketReport:
+    report = PacketReport("test", audio=audio)
     report.abandon()  # these tests feed lines directly
     return report
 
@@ -48,8 +48,8 @@ def _line(pts: int, size: int = 100, checksum: str = "0x1", *, stream: int = 0, 
 # --- Reading the list ---------------------------------------------------------
 
 
-def test_lines_give_time_identity_and_the_first_written_packets():
-    report = _report(keep_seconds=60, audio=True)
+def test_lines_give_the_clock_and_the_first_written_packets():
+    report = _report(audio=True)
     _feed(report, HEADER, 0.0)
     _feed(report, HEADER, 0.0, pipe=1)
     _feed(report, _line(9000, 10, "0xa"), 100.0)
@@ -57,9 +57,7 @@ def test_lines_give_time_identity_and_the_first_written_packets():
     _feed(report, _line(0, key=True) + _line(8000, stream=1, key=True), 90.0, pipe=1)
     assert report.first_key_micros == 2_000_000
     assert report.first_audio_micros == 500_000
-    assert report.packet_at(100_000).size == 10
-    found = report.find(20, b"0xb", 102.0)
-    assert (found.micros, found.key, found.arrival) == (2_000_000, True, 102.0)
+    assert (report.last_micros, report.last_arrival) == (2_000_000, 102.0)
     assert report.zero() == pytest.approx(99.9)
 
 
@@ -68,17 +66,17 @@ def test_lines_give_time_identity_and_the_first_written_packets():
     b"0, -9223372036854775808, -9223372036854775808, 1, 2, 0x1", b"7, 1, 1, 1, 2, 0x1",
 ])
 def test_unusable_lines_are_ignored(line):
-    report = _report(keep_seconds=60)
+    report = _report()
     _feed(report, HEADER, 0.0)
     report._note(line, 5.0)
-    assert report.zero() is None and not report._packets
+    assert report.zero() is None and report.last_micros is None
 
 
 def test_side_data_fields_after_the_checksum_do_not_hide_a_packet():
-    report = _report(keep_seconds=60)
+    report = _report()
     _feed(report, HEADER, 0.0)
     report._note(b"0, 0, 0, 1, 42, 0xabc, S=1, Quality stats, 8, 0x05ec00be", 5.0)
-    assert report.find(42, b"0xabc", 5.0).key
+    assert report.first_key_micros == 0
 
 
 @pytest.mark.parametrize(("flags", "key"), [("", True), (", F=0x0", False), (", F=0x1", True), (", F=0x3", True), (", F=0x2", False)])
@@ -87,38 +85,6 @@ def test_a_damaged_keyframe_is_still_a_keyframe(flags, key):
     _feed(report, HEADER, 0.0)
     report._note(b"0, 90000, 90000, 1, 42, 0xabc" + flags.encode(), 5.0)
     assert (report.first_key_micros is not None) is key
-
-
-def test_the_first_of_two_packets_with_one_timestamp_owns_the_frame():
-    report = _report(keep_seconds=60)
-    _feed(report, HEADER, 0.0)
-    _feed(report, _line(9000, 1, "0x1") + _line(9000, 2, "0x2"), 1.0)
-    assert report.packet_at(100_000).size == 1
-    assert report.find(2, b"0x2", 1.0).micros == 100_000
-
-
-def test_identical_packets_are_told_apart_by_the_stream_clock():
-    report = _report(keep_seconds=60)
-    _feed(report, HEADER, 0.0)
-    _feed(report, _line(0, 7, "0x7"), 10.0)
-    # A connection still starting may be seconds off. One candidate is enough.
-    assert report.find(7, b"0x7", 14.0).micros == 0
-    assert report.find(7, b"0x7", 17.0) is None
-    # Read late by this process: that must not matter.
-    _feed(report, _line(900000, 7, "0x7"), 21.5)
-    assert report.find(7, b"0x7", 10.4).micros == 0
-    assert report.find(7, b"0x7", 19.8).micros == 10_000_000
-    assert report.find(7, b"0x7", 14.0) is None
-
-
-def test_old_packets_are_forgotten_everywhere():
-    report = _report(keep_seconds=5)
-    _feed(report, HEADER, 0.0)
-    for second in range(20):
-        _feed(report, _line(second * 90000, 7, "0x7"), float(second))
-    assert len(report._packets) == len(report._by_time) == 6
-    assert [len(same) for same in report._by_content.values()] == [6]
-    assert report.packet_at(0) is None
 
 
 # --- The clock ----------------------------------------------------------------
