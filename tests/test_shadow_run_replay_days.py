@@ -88,7 +88,7 @@ def _argv(host, *extra):
             "--recording-index", str(host["index"]),
             "--out-dir", str(host["out"]), "--window", "12:00-12:01", "--calibration-day", DAY.isoformat(),
             "--socket", str(host["data"] / "missing.sock"), "--gate-camera", "gate", "--no-hw-decode",
-            "--max-hours-per-day", "100000", *extra]
+            "--max-hours-per-day", "100000", "--min-calibration-pairs", "5", "--stability-moments", "10", *extra]
 
 
 def _digests(root):
@@ -112,6 +112,11 @@ def test_the_batch_calibrates_replays_every_variant_and_packs_one_tgz(host, caps
     assert calibration["stored_sweeps"]["replay_matched_share"] == 1.0
     assert calibration["stored_sweeps"]["looks"]["share"] == 1.0  # the pass mark: looks agree
     assert set(calibration["luck"]["runs"]) == {"+0.0 s", "+0.2 s", "-0.2 s"} and "spread" in calibration["luck"]
+    assert set(calibration["luck"]["self_agreement"]) == {"+0.2 s", "-0.2 s"}
+    stability = calibration["stability"]
+    assert stability["moments"] >= 1 and {"time", "jitter"} <= set(stability["zoom"])
+    assert stability["main_closeup"]["missing_frames"] >= 1  # no main-stream recording in this index: said so
+    assert stability["live_region_overlap"].startswith("not recoverable")
     assert "replayed_sweeps" in calibration and calibration["motion_flag_agreement"] is not None
     day = results / DAY.isoformat()
     tables = json.loads((day / "tables.json").read_text())
@@ -322,7 +327,7 @@ def test_a_failed_calibration_stops_the_batch_unless_told_to_continue(host, monk
         "luck": {"runs": {}, "spread": {"parts": 1, "sounds": 1, "missed_labelled": 0, "shadow_only": 1}}})
     assert rd.main(_argv(host, "--skip-closeups")) == 3
     log = (host["out"] / "progress.log").read_text()
-    assert "stopping: calibration failed" in log and "looks agree 8/10 (0.8)" in log
+    assert "stopping: calibration failed" in log and "normal pass agrees 8/10 (0.8)" in log
     (results,) = (host["out"] / "results").iterdir()
     assert not (results / DAY.isoformat()).exists()
     assert rd.main(_argv(host, "--skip-closeups", "--continue-uncalibrated")) == 0
@@ -351,10 +356,36 @@ def test_looks_are_paired_within_0_3_s_and_agree_on_strong_kinds():
 
     live = [look(0, ("person", 0.8)), look(1, ("car", 0.9)), look(2), look(5, ("person", 0.5))]
     replay = [look(0.1, ("person", 0.7)), look(1.2, ("person", 0.6)), look(2.05, ("person", 0.3)), look(9)]
-    result = rd.look_agreement(live, replay, settings)
-    # pairs: 0/0.1 agree; 1/1.2 differ (car vs person); 2/2.05 agree (0.3 is below strong); 5 and 9 unpaired
-    assert (result["pairs"], result["agree"], result["live_only"], result["replay_only"]) == (3, 2, 1, 1)
-    assert result["share"] == round(2 / 3, 3) and result["per_camera"]["door"]["pairs"] == 3
+    result = rd.look_agreement(live, replay, settings, min_pairs=1)
+    # pairs: 0/0.1 agree; 1/1.2 differ (car vs person); 2/2.05 both saw nothing strong (left out of the
+    # pass mark); 5 and 9 found no pair within 0.3 s
+    assert (result["pairs"], result["agree"], result["live_only"], result["replay_only"]) == (2, 1, 1, 1)
+    assert result["share"] == 0.5 and result["overall"]["pairs"] == 3 and result["overall"]["agree"] == 2
+    assert result["normal_pass_disagreements"][0]["live_saw"] == ["vehicle"]
+    assert result["normal_pass_disagreements"][0]["replay_saw"] == ["person"]
+
+
+def test_a_blind_replay_fails_calibration():
+    settings = ShadowSettings()
+    live = [{"camera": "door", "t": T0 + i, "status": "ok",
+             "detections": [{"label": "person", "confidence": 0.8, "reporting": True}] if i % 10 == 0 else []}
+            for i in range(600)]
+    blind = [{"camera": "door", "t": T0 + i + 0.01, "status": "ok", "detections": []} for i in range(600)]
+    result = rd.look_agreement(live, blind, settings)
+    assert result["overall"]["share"] == 0.9  # mostly empty looks: easy to agree on
+    assert result["share"] == 0.0 and result["pairs"] == 60 and result["enough_pairs"]  # the pass mark fails
+    assert result["camera_warnings"]
+
+
+def test_the_zoomed_pass_is_measured_apart_from_the_normal_pass():
+    settings = ShadowSettings()
+    live = [{"camera": "door", "t": T0, "status": "ok", "crop": True,
+             "detections": [{"label": "person", "confidence": 0.8, "reporting": True, "found_by": "full"},
+                            {"label": "dog", "confidence": 0.6, "reporting": True, "found_by": "crop"}]}]
+    replay = [{"camera": "door", "t": T0 + 0.05, "status": "ok", "crop": True,
+               "detections": [{"label": "person", "confidence": 0.7, "reporting": True, "found_by": "full"}]}]
+    result = rd.look_agreement(live, replay, settings, min_pairs=1)
+    assert result["normal"]["agree"] == 1 and result["zoom"] == {"pairs": 1, "agree": 0, "share": 0.0}
 
 
 def test_parts_are_covered_both_ways_with_splits_and_merges():
@@ -419,3 +450,33 @@ def test_an_error_is_written_to_the_logs_and_the_run_can_be_resumed(host, monkey
     errors = (host["out"] / "errors.log").read_text()
     assert "RuntimeError: decoder vanished" in errors and "Traceback" in errors
     assert "stopped on an error: RuntimeError: decoder vanished" in (host["out"] / "progress.log").read_text()
+
+
+def test_the_stability_check_tells_a_steady_second_pass_from_an_unsteady_one():
+    from types import SimpleNamespace
+
+    from survng.app.shadow_run.motion_replay import MotionSample, MotionTrack
+
+    track = MotionTrack("door", True, [MotionSample(T0, "qualified", True, (0.4, 0.2, 0.6, 0.8), True)])
+    frame = np.zeros((360, 640, 3), np.uint8)
+
+    def runner(detect):
+        return SimpleNamespace(settings=ShadowSettings(), args=SimpleNamespace(stability_moments=10),
+                               frame_at=lambda camera, t: (t, frame),
+                               main_frame_at=lambda camera, t: (t, np.zeros((1080, 1920, 3), np.uint8)),
+                               detect=detect)
+
+    looks = [{"camera": "door", "t": T0 + 0.5, "crop": True}]
+    steady = rd.pass_stability(runner(lambda image: [{"label": "person", "confidence": 0.8}]), looks, {"door": track})
+    assert steady["zoom"]["time"]["share"] == 1.0 and steady["zoom"]["jitter"]["share"] == 1.0
+    assert steady["main_closeup"]["jitter"]["share"] == 1.0
+    ys, xs = np.mgrid[0:360, 0:640]
+    frame[:] = ((xs + 3 * ys) % 256)[..., None]  # every position looks different
+    seen = {}
+
+    def fussy(image):  # sees a person only in exactly the region it saw first
+        first = seen.setdefault("first", (image.shape[:2], int(image[0, 0, 0])))
+        return [{"label": "person", "confidence": 0.8}] if (image.shape[:2], int(image[0, 0, 0])) == first else []
+
+    unsteady = rd.pass_stability(runner(fussy), looks, {"door": track})
+    assert unsteady["zoom"]["jitter"]["share"] < 0.5
