@@ -25,7 +25,6 @@ import numpy as np
 import cv2
 
 from .config import SemanticSearchConfig
-from .event_store.gallery import CLASSIFIER_GALLERY_SQL
 from .event_store.incident_priority import LEVELS as PRIORITY_LEVELS
 from .incident_utils import event_snapshot_path
 from . import semantic_changes as changes
@@ -713,16 +712,8 @@ class SemanticIndex:
                 if not self._event_matches(connection, expected_event):
                     return 0
             if expected_observation is not None:
-                if expected_observation.get("gallery_image_id"):
-                    # Media may have expired or been superseded during encoding.
-                    row = connection.execute(
-                        "select g.snapshot_path, o.payload_json " + CLASSIFIER_GALLERY_SQL +
-                        "and g.id=? and g.event_id=? and o.id=?",
-                        (expected_observation["gallery_image_id"], expected_observation["event_id"],
-                         expected_observation["id"])).fetchone()
-                else:
-                    row = connection.execute("select snapshot_path,payload_json from scene_observations where id=?",
-                                             (expected_observation["id"],)).fetchone()
+                row = connection.execute("select snapshot_path,payload_json from scene_observations where id=?",
+                                         (expected_observation["id"],)).fetchone()
                 if row is None or any(row[key] != expected_observation[key] for key in ("snapshot_path", "payload_json")):
                     return 0
             connection.executemany(
@@ -4805,16 +4796,20 @@ class SemanticSearchService(DisabledSemanticSearch):
                 and (str(observation["id"]), str(observation.get("snapshot_path") or "")) not in skipped
                 for observation in self._scene_observations(event_id)
             )
-        current_media = {(str(row["id"]), str(row.get("snapshot_path") or "")): row
-                         for row in media(event_id)}
-        if indexed - current_media.keys():
+        current_media = {
+            (str(row["id"]), str(row.get("snapshot_path") or ""))
+            for row in media(event_id)
+        }
+        if indexed - current_media:
             return True
-        missing = {key[0]: row for key, row in current_media.items() if key not in indexed and key not in skipped}
+        missing = [
+            observation_id for observation_id, path in current_media
+            if (observation_id, path) not in indexed and (observation_id, path) not in skipped
+        ]
         if not missing:
             return False
-        for observation in payloads(list(missing)):
-            source = missing[str(observation["id"])]
-            if self._indexable_scene_observation({**observation, **source}):
+        for observation in payloads(missing):
+            if self._indexable_scene_observation(observation):
                 return True
         return False
 
@@ -4826,8 +4821,7 @@ class SemanticSearchService(DisabledSemanticSearch):
             return False
         return bool(
             isinstance(item, dict) and item.get("label") and observation.get("snapshot_path")
-            and (item.get("snapshot_visible") is not False or observation.get("gallery_image_id"))
-            and semantic_object_bbox(item) is not None
+            and item.get("snapshot_visible") is not False and semantic_object_bbox(item) is not None
         )
 
     def _scene_observations(self, event_id: int):
@@ -4838,16 +4832,16 @@ class SemanticSearchService(DisabledSemanticSearch):
         while True:
             rows = getter(event_id=event_id, after_id=after_id, limit=100)
             for observation in rows:
-                if self._indexable_scene_observation(observation):
+                try:
+                    item = json.loads(observation["payload_json"])
+                except (TypeError, ValueError):
+                    continue
+                if (isinstance(item, dict) and item.get("label") and observation.get("snapshot_path")
+                        and item.get("snapshot_visible") is not False and semantic_object_bbox(item) is not None):
                     yield observation
             if len(rows) < 100:
-                break
+                return
             after_id = str(rows[-1]["id"])
-        gallery = getattr(self._event_store, "classifier_gallery_observations", None)
-        if callable(gallery):
-            for observation in gallery(event_id):
-                if self._indexable_scene_observation(observation):
-                    yield observation
 
     def _index_scene_observations(self, event: dict[str, Any], *, historical: bool = False) -> int:
         """Retain independently addressable crops within the existing worker budget."""
@@ -4931,11 +4925,6 @@ class SemanticSearchService(DisabledSemanticSearch):
                     )
                 continue
             height, width = frame.shape[:2]
-            if observation.get("gallery_image_id") and (width, height) != (
-                item.get("detection_frame_width"), item.get("detection_frame_height")
-            ):
-                skipped_keys.add(identity_key)
-                continue
             x1, y1, x2, y2 = semantic_object_bbox(item)
             source_width = positive_dimension(item.get("detection_frame_width"), width)
             source_height = positive_dimension(item.get("detection_frame_height"), height)
@@ -4967,13 +4956,7 @@ class SemanticSearchService(DisabledSemanticSearch):
         return written
 
     def index_event(self, event: dict[str, Any]) -> int:
-        try:
-            written = self._index_current_event(event)
-        except SemanticMediaUnavailable:
-            # A missing historical cover says nothing about the independently
-            # retained detector images. Index them, then keep the cover retry.
-            self._index_scene_observations(event, historical=True)
-            raise
+        written = self._index_current_event(event)
         revision = event.get("_semantic_revision")
         # Both the live queue and historical backfill need a durable retry
         # when a retained scene image is missing. Direct tools remain best effort.
