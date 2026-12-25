@@ -522,7 +522,7 @@ class MotionRuntimeService:
     def submit_frame(
         self,
         image: Any,
-        captured_at_monotonic: float,
+        received_at_monotonic: float,
         captured_at_epoch: float,
         *,
         capture_sequence: int = 0,
@@ -534,7 +534,7 @@ class MotionRuntimeService:
             return
         self.analysis.submit_frame(
             image,
-            captured_at_monotonic,
+            received_at_monotonic,
             stop_event,
             captured_at_epoch,
             capture_sequence=capture_sequence,

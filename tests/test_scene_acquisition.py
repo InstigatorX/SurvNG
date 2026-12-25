@@ -267,7 +267,7 @@ def test_empty_live_discovery_is_successful_analysis(tmp_path):
 @pytest.mark.parametrize('changes', [
     {'captured_at_epoch': 990}, {'captured_at_epoch': 1005}, {'sequence': 0},
     {'capture_generation': 0}, {'camera_generation': 0}, {'source': 'main'},
-    {'captured_at_monotonic': float('nan')}, {'captured_at_epoch': float('nan')},
+    {'received_at_monotonic': float('nan')}, {'captured_at_epoch': float('nan')},
 ])
 def test_discovery_rejects_stale_or_invalid_live_evidence(changes):
     from dataclasses import replace

@@ -265,7 +265,7 @@ def _submit_and_preprocess(
     service._preprocess_frame(
         submitted.image,
         submitted.captured_at_epoch,
-        captured_at_monotonic=submitted.captured_at_monotonic,
+        received_at_monotonic=submitted.received_at_monotonic,
         capture_sequence=submitted.capture_sequence,
         capture_generation=submitted.capture_generation,
         lifecycle_generation=submitted.lifecycle_generation,
@@ -346,7 +346,7 @@ def test_detection_image_never_returns_a_frame_inference_rejects(
     analysis = np.zeros((180, 320, 3), dtype=np.uint8)
     source = np.zeros((360, 640, 3), dtype=np.uint8)
     frame = MotionEvidenceFrame(
-        image=analysis, captured_at_epoch=1.0, captured_at_monotonic=1.0, sequence=1,
+        image=analysis, captured_at_epoch=1.0, received_at_monotonic=1.0, sequence=1,
         capture_generation=1, lifecycle_generation=1, source_image=source,
     )
     assert frame.detection_image is source
@@ -375,7 +375,7 @@ def test_evidence_frame_selection_is_nearest_and_generation_bounded() -> None:
     service._preprocess_frame(
         submitted.image,
         submitted.captured_at_epoch,
-        captured_at_monotonic=submitted.captured_at_monotonic,
+        received_at_monotonic=submitted.received_at_monotonic,
         capture_sequence=submitted.capture_sequence,
         capture_generation=submitted.capture_generation,
         lifecycle_generation=submitted.lifecycle_generation,
@@ -394,7 +394,7 @@ def test_evidence_frame_selection_is_nearest_and_generation_bounded() -> None:
     service._preprocess_frame(
         submitted.image,
         submitted.captured_at_epoch,
-        captured_at_monotonic=submitted.captured_at_monotonic,
+        received_at_monotonic=submitted.received_at_monotonic,
         capture_sequence=submitted.capture_sequence,
         capture_generation=submitted.capture_generation,
         lifecycle_generation=submitted.lifecycle_generation,
@@ -728,7 +728,7 @@ def test_a_notice_is_matched_to_frames_by_when_both_were_received() -> None:
         received = index * 0.2
         assert service._preprocess_frame(
             np.zeros((90, 160, 3), dtype=np.uint8), wall + received - 0.7,
-            captured_at_monotonic=now + received,
+            received_at_monotonic=now + received,
         )
     assert service.first_captured_since_receipt(wall + 0.3) == pytest.approx(wall - 0.3)
     assert service.first_captured_since_receipt(wall - 5) == pytest.approx(wall - 0.7)

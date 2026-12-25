@@ -933,10 +933,10 @@ class CapturedFrame:
 
     source: str
     image: np.ndarray
-    # When the camera's video arrived.
+    # When the camera's video arrived: the time of what the picture shows.
     captured_at_epoch: float
-    # When this process had the decoded frame, 0.3 to 1 s later.
-    captured_at_monotonic: float
+    # When this process had the decoded frame, 0.3 to 1 s later: how fresh it is.
+    received_at_monotonic: float
     captured_at_iso: str
     width: int
     height: int
@@ -1055,7 +1055,7 @@ class LatestFrameObserver:
                 started = self._monotonic_clock()
                 wait_ms = max(
                     0.0,
-                    (started - frame.captured_at_monotonic) * 1000.0,
+                    (started - frame.received_at_monotonic) * 1000.0,
                 )
                 error: BaseException | None = None
                 try:
@@ -1270,7 +1270,7 @@ class CameraCaptureService:
         now = self._monotonic_clock()
         with self._lock:
             frame = self._frames.get(source)
-            if frame is None or now - frame.captured_at_monotonic > self.stale_seconds:
+            if frame is None or now - frame.received_at_monotonic > self.stale_seconds:
                 return None
         # Published frames are immutable, so retaining the frame reference is
         # safe while the potentially large writable copy happens without
@@ -1283,7 +1283,7 @@ class CameraCaptureService:
             source=frame.source,
             image=copied_image,
             captured_at_epoch=frame.captured_at_epoch,
-            captured_at_monotonic=frame.captured_at_monotonic,
+            received_at_monotonic=frame.received_at_monotonic,
             captured_at_iso=frame.captured_at_iso,
             width=frame.width,
             height=frame.height,
@@ -1417,10 +1417,10 @@ class CameraCaptureService:
                 "live_frame_at": live.captured_at_iso if live is not None else "",
                 "main_frame_at": main.captured_at_iso if main is not None else "",
                 "live_frame_monotonic": (
-                    live.captured_at_monotonic if live is not None else None
+                    live.received_at_monotonic if live is not None else None
                 ),
                 "main_frame_monotonic": (
-                    main.captured_at_monotonic if main is not None else None
+                    main.received_at_monotonic if main is not None else None
                 ),
                 "last_error": self._last_live_error,
                 "main_error": self._errors.get("main", ""),
@@ -1453,7 +1453,7 @@ class CameraCaptureService:
             frame = self._frames.get(source)
             return bool(
                 frame is not None
-                and now - frame.captured_at_monotonic <= self.stale_seconds
+                and now - frame.received_at_monotonic <= self.stale_seconds
             )
 
     def source_is_idle(self, source: str) -> bool:
@@ -1691,10 +1691,10 @@ class CameraCaptureService:
         captured_at: float | None = None,
     ) -> bool:
         captured_at_epoch = self._wall_clock()
-        captured_at_monotonic = self._monotonic_clock()
+        received_at_monotonic = self._monotonic_clock()
         delay = 0.0
         if captured_at is not None:
-            delay = max(0.0, captured_at_monotonic - captured_at)
+            delay = max(0.0, received_at_monotonic - captured_at)
             captured_at_epoch -= delay
         captured_at_iso = datetime.fromtimestamp(
             captured_at_epoch, timezone.utc
@@ -1726,7 +1726,7 @@ class CameraCaptureService:
                 source=source,
                 image=stored_image,
                 captured_at_epoch=captured_at_epoch,
-                captured_at_monotonic=captured_at_monotonic,
+                received_at_monotonic=received_at_monotonic,
                 captured_at_iso=captured_at_iso,
                 width=int(image.shape[1]),
                 height=int(image.shape[0]),
@@ -1738,7 +1738,7 @@ class CameraCaptureService:
                 "width": frame.width,
                 "height": frame.height,
             }
-            self._frame_times[source].append(captured_at_monotonic)
+            self._frame_times[source].append(received_at_monotonic)
             self._stats[source]["frames_received"] += 1
             self._stats[source]["frame_transfer_count"] += 1
             self._stats[source]["frame_transfer_bytes"] += int(stored_image.nbytes)

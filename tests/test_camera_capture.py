@@ -181,7 +181,7 @@ def test_a_frame_carries_when_its_video_arrived_and_when_it_was_received() -> No
     image = np.zeros((2, 2, 3), dtype=np.uint8)
     assert service._publish_frame("live", image, None, 49.25)
     frame = service.latest("live")
-    assert (frame.captured_at_epoch, frame.captured_at_monotonic) == (999.25, 50.0)
+    assert (frame.captured_at_epoch, frame.received_at_monotonic) == (999.25, 50.0)
     assert frame.captured_at_iso == "1970-01-01T00:16:39.250000+00:00"
     stats = service.status()["capture_stats"]["live"]
     assert (stats["capture_delay_last_ms"], stats["frames_timed_by_packet"]) == (750.0, 1)

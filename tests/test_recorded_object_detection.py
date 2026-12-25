@@ -2175,7 +2175,7 @@ class RecordedObjectConsensusTest(unittest.TestCase):
             timestamped_live_frame_provider=lambda: TimestampedLiveFrame(
                 frame=frame,
                 captured_at_epoch=event_epoch + 19.5,
-                captured_at_monotonic=time.monotonic() - 0.2,
+                received_at_monotonic=time.monotonic() - 0.2,
                 sequence=1,
                 camera_generation=1,
                 capture_generation=1,
@@ -2238,7 +2238,7 @@ class RecordedObjectConsensusTest(unittest.TestCase):
             timestamped_live_frame_provider=lambda: TimestampedLiveFrame(
                 frame=latest,
                 captured_at_epoch=event_epoch + 1.0,
-                captured_at_monotonic=1.0,
+                received_at_monotonic=1.0,
                 sequence=9,
                 camera_generation=4,
                 capture_generation=8,
@@ -2246,7 +2246,7 @@ class RecordedObjectConsensusTest(unittest.TestCase):
             timestamped_evidence_frame_provider=lambda token: TimestampedLiveFrame(
                 frame=evidence,
                 captured_at_epoch=float(token["evidence_frame_at_epoch"]),
-                captured_at_monotonic=time.monotonic() - 0.2,
+                received_at_monotonic=time.monotonic() - 0.2,
                 sequence=int(token["evidence_frame_sequence"]),
                 camera_generation=int(token["evidence_lifecycle_generation"]),
                 capture_generation=int(token["evidence_capture_generation"]),
@@ -2352,7 +2352,7 @@ class RecordedObjectConsensusTest(unittest.TestCase):
             timestamped_live_frame_provider=lambda: TimestampedLiveFrame(
                 frame=np.zeros((20, 20, 3), dtype=np.uint8),
                 captured_at_epoch=event_epoch + 10.0,
-                captured_at_monotonic=time.monotonic() - 0.2,
+                received_at_monotonic=time.monotonic() - 0.2,
                 sequence=1,
                 camera_generation=1,
                 capture_generation=1,
@@ -2387,7 +2387,7 @@ class RecordedObjectConsensusTest(unittest.TestCase):
                     timestamped_live_frame_provider=lambda: TimestampedLiveFrame(
                         frame=np.zeros((20, 20, 3), dtype=np.uint8),
                         captured_at_epoch=time.time() - captured_ago,
-                        captured_at_monotonic=time.monotonic() - received_ago,
+                        received_at_monotonic=time.monotonic() - received_ago,
                         sequence=7, camera_generation=2, capture_generation=3,
                     ),
                 )
@@ -2414,7 +2414,7 @@ class RecordedObjectConsensusTest(unittest.TestCase):
             timestamped_live_frame_provider=lambda: TimestampedLiveFrame(
                 frame=np.zeros((20, 20, 3), dtype=np.uint8),
                 captured_at_epoch=float("nan"),
-                captured_at_monotonic=1.0,
+                received_at_monotonic=1.0,
                 sequence=7,
                 camera_generation=2,
                 capture_generation=3,
@@ -2471,7 +2471,7 @@ class RecordedObjectConsensusTest(unittest.TestCase):
             timestamped_live_frame_provider=lambda: TimestampedLiveFrame(
                 frame=np.zeros((20, 20, 3), dtype=np.uint8),
                 captured_at_epoch=time.time(),
-                captured_at_monotonic=time.monotonic(),
+                received_at_monotonic=time.monotonic(),
                 sequence=7,
                 camera_generation=2,
                 capture_generation=3,
@@ -2548,7 +2548,7 @@ class RecordedObjectConsensusTest(unittest.TestCase):
                 )
                 sample = TimestampedLiveFrame(
                     frame=frame, captured_at_epoch=event_at.timestamp(),
-                    captured_at_monotonic=time.monotonic(), sequence=7,
+                    received_at_monotonic=time.monotonic(), sequence=7,
                     camera_generation=2, capture_generation=3, geometry_trusted=trusted,
                 )
                 backend = RecordedMotionObjectDetector(
@@ -2608,7 +2608,7 @@ class RecordedObjectConsensusTest(unittest.TestCase):
             timestamped_live_frame_provider=lambda: TimestampedLiveFrame(
                 frame=frame,
                 captured_at_epoch=event_epoch,
-                captured_at_monotonic=time.monotonic() - 0.2,
+                received_at_monotonic=time.monotonic() - 0.2,
                 sequence=1,
                 camera_generation=1,
                 capture_generation=1,
@@ -2651,7 +2651,7 @@ class RecordedObjectConsensusTest(unittest.TestCase):
             timestamped_live_frame_provider=lambda: TimestampedLiveFrame(
                 frame=frame,
                 captured_at_epoch=event_epoch + 20.0,
-                captured_at_monotonic=10.0,
+                received_at_monotonic=10.0,
                 sequence=7,
                 camera_generation=2,
                 capture_generation=3,

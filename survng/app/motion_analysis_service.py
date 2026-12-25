@@ -116,7 +116,7 @@ class MotionFrameSubmission:
 
     image: np.ndarray
     captured_at_epoch: float
-    captured_at_monotonic: float
+    received_at_monotonic: float
     sequence: int = 0
     capture_sequence: int = 0
     capture_generation: int = 0
@@ -135,7 +135,7 @@ class MotionEvidenceFrame:
 
     image: np.ndarray
     captured_at_epoch: float
-    captured_at_monotonic: float
+    received_at_monotonic: float
     sequence: int
     capture_generation: int
     lifecycle_generation: int
@@ -469,7 +469,7 @@ class MotionAnalysisService:
             MotionFrameSubmission(
                 image=safe_frame,
                 captured_at_epoch=frame_epoch,
-                captured_at_monotonic=frame_clock,
+                received_at_monotonic=frame_clock,
                 sequence=sequence,
                 capture_sequence=capture_sequence,
                 capture_generation=capture_generation,
@@ -553,7 +553,7 @@ class MotionAnalysisService:
         frame: np.ndarray,
         frame_epoch: float,
         *,
-        captured_at_monotonic: float = 0.0,
+        received_at_monotonic: float = 0.0,
         capture_sequence: int = 0,
         capture_generation: int = 0,
         lifecycle_generation: int = 0,
@@ -601,8 +601,8 @@ class MotionAnalysisService:
             processed.setflags(write=False)
         preprocess_ms = max(0.0, (time.monotonic() - preprocess_started) * 1000.0)
         received_epoch = (
-            time.time() - (time.monotonic() - captured_at_monotonic)
-            if captured_at_monotonic > 0.0
+            time.time() - (time.monotonic() - received_at_monotonic)
+            if received_at_monotonic > 0.0
             else frame_epoch
         )
         with self._telemetry_lock:
@@ -637,7 +637,7 @@ class MotionAnalysisService:
             self.evidence_frames.append(MotionEvidenceFrame(
                 image=resized,
                 captured_at_epoch=frame_epoch,
-                captured_at_monotonic=captured_at_monotonic,
+                received_at_monotonic=received_at_monotonic,
                 sequence=capture_sequence,
                 capture_generation=capture_generation,
                 lifecycle_generation=lifecycle_generation,
@@ -1063,7 +1063,7 @@ class MotionAnalysisService:
                 if work is None or self._stopping():
                     return
                 handoff_ms = (
-                    (time.monotonic() - work.captured_at_monotonic) * 1000.0
+                    (time.monotonic() - work.received_at_monotonic) * 1000.0
                     if isinstance(work, MotionFrameSubmission)
                     else (time.time() - work) * 1000.0
                 )
@@ -1076,7 +1076,7 @@ class MotionAnalysisService:
                     prepared = self._preprocess_frame(
                         work.image,
                         work.captured_at_epoch,
-                        captured_at_monotonic=work.captured_at_monotonic,
+                        received_at_monotonic=work.received_at_monotonic,
                         capture_sequence=work.capture_sequence,
                         capture_generation=work.capture_generation,
                         lifecycle_generation=work.lifecycle_generation,

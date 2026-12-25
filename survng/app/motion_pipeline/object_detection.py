@@ -251,7 +251,7 @@ class TimestampedLiveFrame:
 
     frame: Frame
     captured_at_epoch: float
-    captured_at_monotonic: float
+    received_at_monotonic: float
     sequence: int
     camera_generation: int
     capture_generation: int
@@ -814,7 +814,7 @@ class RecordedMotionObjectDetector:
     @staticmethod
     def _live_frame_is_fresh(sample: TimestampedLiveFrame, capture_age: float) -> bool:
         return (
-            time.monotonic() - sample.captured_at_monotonic <= FAST_LIVE_FRAME_MAX_AGE_SECONDS
+            time.monotonic() - sample.received_at_monotonic <= FAST_LIVE_FRAME_MAX_AGE_SECONDS
             and capture_age <= FAST_LIVE_FRAME_MAX_CAPTURE_AGE_SECONDS
         )
 
@@ -839,7 +839,7 @@ class RecordedMotionObjectDetector:
         if not (
             sample.source == "live" and sample.sequence > 0
             and sample.camera_generation > 0 and sample.capture_generation > 0
-            and math.isfinite(captured) and math.isfinite(sample.captured_at_monotonic)
+            and math.isfinite(captured) and math.isfinite(sample.received_at_monotonic)
             and age >= -FAST_LIVE_FRAME_FUTURE_TOLERANCE_SECONDS
             and (retained or self._live_frame_is_fresh(sample, age))
             and abs(captured - event_at.timestamp()) <= RECORDED_LIVE_FALLBACK_EVENT_TOLERANCE_SECONDS
@@ -930,7 +930,7 @@ class RecordedMotionObjectDetector:
             and sequence > 0
             and generation > 0
             and capture_generation > 0
-            and math.isfinite(float(sample.captured_at_monotonic))
+            and math.isfinite(float(sample.received_at_monotonic))
         )
         if not math.isfinite(float(captured_at)) or not provenance_valid:
             return self._result(
@@ -1733,7 +1733,7 @@ class RecordedMotionObjectDetector:
             and fallback_sample.sequence > 0
             and fallback_sample.camera_generation > 0
             and fallback_sample.capture_generation > 0
-            and math.isfinite(float(fallback_sample.captured_at_monotonic))
+            and math.isfinite(float(fallback_sample.received_at_monotonic))
             and math.isfinite(float(fallback_sample.captured_at_epoch))
             and abs(float(fallback_sample.captured_at_epoch) - event_epoch)
             <= RECORDED_LIVE_FALLBACK_EVENT_TOLERANCE_SECONDS

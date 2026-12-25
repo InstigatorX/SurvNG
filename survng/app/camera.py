@@ -1110,7 +1110,7 @@ class CameraWorker:
                     lifecycle_generation = self.runtime_state.generation
                 self.motion_runtime.submit_frame(
                     frame.image,
-                    frame.captured_at_monotonic,
+                    frame.received_at_monotonic,
                     frame.captured_at_epoch,
                     capture_sequence=frame.sequence,
                     capture_generation=frame.generation,
@@ -1119,7 +1119,7 @@ class CameraWorker:
                 detector_config = self.motion_object_detector.detector.config
                 discovery_interval = detector_config.scene_discovery_interval_seconds
                 discovery_heartbeat = detector_config.scene_discovery_heartbeat_seconds
-                since_discovery = frame.captured_at_monotonic - self._last_scene_discovery_at
+                since_discovery = frame.received_at_monotonic - self._last_scene_discovery_at
                 if (
                     detector_config.scene_discovery_enabled
                     and (
@@ -1132,12 +1132,12 @@ class CameraWorker:
                         )
                     )
                 ):
-                    self._last_scene_discovery_at = frame.captured_at_monotonic
+                    self._last_scene_discovery_at = frame.received_at_monotonic
                     self._last_scene_discovery_epoch = frame.captured_at_epoch
                     height, width = frame.image.shape[:2]
                     self.motion_object_detector.remember_scene_frame(TimestampedLiveFrame(
                         frame=frame.image, captured_at_epoch=frame.captured_at_epoch,
-                        captured_at_monotonic=frame.captured_at_monotonic,
+                        received_at_monotonic=frame.received_at_monotonic,
                         sequence=frame.sequence, camera_generation=lifecycle_generation,
                         capture_generation=frame.generation, source=frame.source,
                         geometry_trusted=bool(self._effective_spatial_alignment.get("reliable", False)),
@@ -1167,7 +1167,7 @@ class CameraWorker:
         return TimestampedLiveFrame(
             frame=frame.image,
             captured_at_epoch=frame.captured_at_epoch,
-            captured_at_monotonic=frame.captured_at_monotonic,
+            received_at_monotonic=frame.received_at_monotonic,
             sequence=frame.sequence,
             camera_generation=generation,
             capture_generation=frame.generation,
@@ -1211,7 +1211,7 @@ class CameraWorker:
         return TimestampedLiveFrame(
             frame=image,
             captured_at_epoch=selected.captured_at_epoch,
-            captured_at_monotonic=selected.captured_at_monotonic,
+            received_at_monotonic=selected.received_at_monotonic,
             sequence=selected.sequence,
             camera_generation=selected.lifecycle_generation,
             capture_generation=selected.capture_generation,
