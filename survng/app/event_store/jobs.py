@@ -714,7 +714,6 @@ class EventStoreJobsMixin:
                 ),
             )
             if cursor.rowcount:
-                self._hold_behind_waiting_check(conn, job_id)
                 return "queued"
             existing = conn.execute(
                 "select id, camera_id, dedupe_key, payload_json "
@@ -901,58 +900,24 @@ class EventStoreJobsMixin:
             return result
 
     @staticmethod
-    def _hold_behind_waiting_check(conn: sqlite3.Connection, job_id: str) -> None:
-        """Keep later checks of a route watch from overtaking one that must run again.
-
-        They share one incident, so the check that ran first would decide where
-        it starts and the earlier one would be discarded. That one waits for a
-        retry, or to look again at all of its recording. A check that already
-        has its result and only failed to store it holds nothing back. Nor does
-        one that paused for later footage: it has seen nobody so far. The time
-        held does not count against a check's freshness.
-        """
-        held_until = 0.0
-        for check in EventStoreJobsMixin._queued_checks_of_same_watch(conn, job_id):
-            if check["available_at"] < held_until:
-                conn.execute(
-                    "update detection_jobs set available_at = ?, "
-                    "payload_json = json_set(payload_json, '$.evidence_ready_epoch', ?) where id = ?",
-                    (held_until, held_until, check["id"]),
-                )
-            elif check["runs_again"]:
-                held_until = check["available_at"]
-
-    @staticmethod
     def _refresh_checks_that_waited(conn: sqlite3.Connection, job_id: str) -> None:
         """Count the freshness of a watch's due checks from when the one before let go.
 
-        Taking them in order made them wait for it, however long it ran.
+        One worker takes them in turn, so they waited for it, however long it ran.
         """
-        now = time.time()
-        for check in EventStoreJobsMixin._queued_checks_of_same_watch(conn, job_id):
-            if check["id"] != job_id and check["available_at"] <= now:
-                conn.execute(
-                    "update detection_jobs set "
-                    "payload_json = json_set(payload_json, '$.evidence_ready_epoch', ?) where id = ?",
-                    (now, check["id"]),
-                )
-
-    @staticmethod
-    def _queued_checks_of_same_watch(conn: sqlite3.Connection, job_id: str) -> list[sqlite3.Row]:
-        """The undecided queued checks of a job's route watch, in the order asked."""
         job = conn.execute(
             "select camera_id, dedupe_key, payload_json from detection_jobs where id = ?", (job_id,),
         ).fetchone()
         watch = route_watch_of_check(str(job["dedupe_key"]), str(job["payload_json"]))
         if watch is None:
-            return []
-        return conn.execute(
-            "select id, available_at, (last_error != '' "
-            "or json_type(payload_json, '$.qualification.evidence_sampling') = 'object') as runs_again "
-            f"from detection_jobs where camera_id = ? and state = 'queued' and {_ROUTE_WATCH_KEYS_SQL} "
-            f"and {_WITHOUT_RESULT_SQL} order by created_at asc, id asc",
-            (job["camera_id"], *_route_watch_keys(watch)),
-        ).fetchall()
+            return
+        now = time.time()
+        conn.execute(
+            "update detection_jobs set payload_json = json_set(payload_json, '$.evidence_ready_epoch', ?) "
+            "where camera_id = ? and state = 'queued' and available_at <= ? and id != ? "
+            f"and {_ROUTE_WATCH_KEYS_SQL} and {_WITHOUT_RESULT_SQL}",
+            (now, job["camera_id"], now, job_id, *_route_watch_keys(watch)),
+        )
 
     @staticmethod
     def _first_due_check_of_route_watch(
@@ -1144,7 +1109,6 @@ class EventStoreJobsMixin:
             )
             if cursor.rowcount == 1:
                 self._refresh_checks_that_waited(conn, job_id)
-                self._hold_behind_waiting_check(conn, job_id)
             return cursor.rowcount == 1
 
     def retry_detection_job(
@@ -1194,8 +1158,6 @@ class EventStoreJobsMixin:
                     (available_at, job_id),
                 )
                 self._refresh_checks_that_waited(conn, job_id)
-                if retry:
-                    self._hold_behind_waiting_check(conn, job_id)
             return retry if cursor.rowcount == 1 else None
 
     def failed_speech_looks(self, camera_id: str, *, limit: int = 100) -> list[dict[str, Any]]:
