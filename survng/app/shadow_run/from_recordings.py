@@ -514,7 +514,8 @@ class CameraReplay:
                  motion: Any | None = None, crop_source: str = "zoom",
                  main_frames: Callable[[str, float], tuple[float, np.ndarray] | None] | None = None,
                  lookback_on_hit: tuple[float, ...] = (),
-                 detections_cache: dict[tuple, Any] | None = None, look_shift_s: float = 0.0) -> None:
+                 detections_cache: dict[tuple, Any] | None = None, look_shift_s: float = 0.0,
+                 checkpoint: Callable[[], None] | None = None) -> None:
         self.camera = camera
         self.settings = settings
         self.replay = replay
@@ -552,6 +553,7 @@ class CameraReplay:
         self.detections_cache = detections_cache
         # Calibration's luck measure: every look a little later or earlier than planned.
         self.look_shift_s = look_shift_s
+        self.checkpoint = checkpoint  # called after each look (a replay may save its progress)
         self.crop_left = 0
         self.passes = 0  # detector passes actually run (cache hits excluded)
         self.decodes = 0  # frames fetched from the recording (cache hits excluded)
@@ -750,6 +752,8 @@ class CameraReplay:
                     self._look(PlannedLook(now, now + offset, self.camera, RING, "sweep_followup"), now)
         if self.engine.stretch_open(self.camera) is None and not self.engine.window_active(self.camera):
             self.crop_left = 0
+        if self.checkpoint is not None:
+            self.checkpoint()
         record = look.to_record()
         record["type"] = "look"
         if look.crop:
