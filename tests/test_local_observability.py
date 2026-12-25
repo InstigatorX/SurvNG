@@ -201,20 +201,15 @@ def test_device_gate_is_allowlisted() -> None:
     assert secret not in json.dumps(detector)
 
 
-def test_the_detection_stream_is_reported_without_free_text() -> None:
+def test_live_frame_times_are_reported_without_free_text() -> None:
     from survng.app.local_observability import _camera_snapshot
 
     secret = "rtsp://viewer:secret@camera/main"
-    live = _camera_snapshot({
-        "detection_stream": {"stream": "small", "reason": "decoding", "main_retry_seconds": 42.0, "url": secret},
-        "capture_stats": {"live": {"stream_switches": 3, "frames_timed_by_recording": 7, "note": secret}},
-    })["live_frames"]
-    assert (live["stream"], live["main_unavailable"], live["main_retry_seconds"]) == ("small", "decoding", 42.0)
-    assert (live["stream_switches"], live["timed_by_recording"], live["timed_by_packet"]) == (3, 7, 0)
-    assert secret not in json.dumps(live)
-    hostile = _camera_snapshot({"detection_stream": {"stream": secret, "reason": secret}})["live_frames"]
-    assert secret not in json.dumps(hostile)
-    assert _camera_snapshot({})["live_frames"]["stream"] == ""
+    live = _camera_snapshot({"capture_stats": {"live": {
+        "frames_received": 9, "frames_timed_by_packet": 7, "capture_delay_last_ms": 412.5, "note": secret,
+    }}})["live_frames"]
+    assert live == {"received": 9, "timed_by_packet": 7, "out_of_order": 0, "capture_delay_ms": 412.5}
+    assert _camera_snapshot({})["live_frames"]["received"] == 0
 
 
 def test_runtime_status_log_tail_is_bounded_allowlisted_and_redacted() -> None:

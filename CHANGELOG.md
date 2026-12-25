@@ -12,12 +12,6 @@
   the decoded picture reached SurvNG, 0.3 to 1 second later and by a varying
   amount. Live and recorded sightings of the same moment now carry nearly the
   same time.
-- **Detection can read the main stream.** A camera's two streams have separate
-  clocks, so live and recorded times of one moment never match exactly.
-  **Detect on main stream** (Admin → Cameras, off by default) runs motion
-  analysis and live checks on the recorded stream and gives each frame the
-  recorded time of the identical video packet. It needs hardware decoding and
-  goes back to the sub stream when that fails.
 - **A live sighting joins the recorded object it shows.** Only the first look
   of a recorded track was compared with live sightings, so something that
   moved often appeared twice in an incident. The recorded frame nearest to the
