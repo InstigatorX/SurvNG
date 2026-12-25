@@ -66,7 +66,7 @@ def host(tmp_path, monkeypatch):
     config_path.write_text(json.dumps(config.model_dump(mode="json")))
     monkeypatch.setattr(rd.Runner, "_detector", lambda self: _bright_person)
     # The "live" store for the calibration day: the same recordings looked at by the live planner.
-    frames = fr.RecordingFrames(index, "ffmpeg", {}, fr.ReplaySettings())
+    frames = fr.SequentialFrames(index, "ffmpeg", {}, fr.ReplaySettings())  # as the batch reads them
     inputs = []
     for camera in ("door", "gate"):
         sim = fr.CameraReplay(camera, ShadowSettings(), fr.ReplaySettings(looks_per_minute=10**6),
@@ -74,6 +74,7 @@ def host(tmp_path, monkeypatch):
                               fr.CameraFacts(), frames.frame_at, _bright_person, lambda: True, inputs.append,
                               sleep=lambda s: None)
         sim.run(T0, T0 + 60)
+    frames.close()
     inputs = sorted((r for r in inputs if r["type"] in ("look", "trigger")), key=lambda r: r["t"])
     store = ShadowStore(data / "database")
     store.write(replay_engine(inputs, ShadowSettings()).records)
@@ -108,6 +109,8 @@ def test_the_batch_calibrates_replays_every_variant_and_packs_one_tgz(host, caps
     assert calibration["live"]["parts"] >= 1
     assert calibration["stored_sweeps"]["matched_share"] == 1.0 and calibration["calibrated"] is True
     assert calibration["stored_sweeps"]["replay_matched_share"] == 1.0
+    assert calibration["stored_sweeps"]["looks"]["share"] == 1.0  # the pass mark: looks agree
+    assert set(calibration["luck"]["runs"]) == {"+0.0 s", "+0.2 s", "-0.2 s"} and "spread" in calibration["luck"]
     assert "replayed_sweeps" in calibration and calibration["motion_flag_agreement"] is not None
     day = results / DAY.isoformat()
     tables = json.loads((day / "tables.json").read_text())
@@ -309,17 +312,16 @@ def test_calibrate_only_runs_the_calibration_day_and_stops(host):
 
 
 def test_a_failed_calibration_stops_the_batch_unless_told_to_continue(host, monkeypatch):
+    run = {"calibrated": False, "why": "looks agree on 80%", "frames": {},
+           "looks": {"agree": 8, "pairs": 10, "share": 0.8, "live_only": 1, "replay_only": 2},
+           "coverage": {"live_covered": 4, "live_parts": 6, "replay_covered": 4, "replay_parts": 4,
+                        "splits": [], "merges": []}}
     monkeypatch.setattr(rd, "calibrate", lambda runner, day: {
-        "calibrated": False, "why": "67% of live parts matched",
-        "stored_sweeps": {"calibrated": False, "why": "67%", "matched": 4, "live": 6, "replay": 4,
-                          "matched_by_slack_only": 0, "opened_difference_median_s": 1.0,
-                          "opened_difference_p90_s": 2.0, "frames": {}},
-        "replayed_sweeps": {"calibrated": False, "why": "67%", "matched": 4, "live": 6, "replay": 4,
-                            "matched_by_slack_only": 0, "opened_difference_median_s": 1.0,
-                            "opened_difference_p90_s": 2.0, "frames": {}}})
+        "calibrated": False, "why": "looks agree on 80%", "stored_sweeps": run, "replayed_sweeps": run,
+        "luck": {"runs": {}, "spread": {"parts": 1, "sounds": 1, "missed_labelled": 0, "shadow_only": 1}}})
     assert rd.main(_argv(host, "--skip-closeups")) == 3
     log = (host["out"] / "progress.log").read_text()
-    assert "stopping: calibration failed" in log and "4/6 live parts matched" in log
+    assert "stopping: calibration failed" in log and "looks agree 8/10 (0.8)" in log
     (results,) = (host["out"] / "results").iterdir()
     assert not (results / DAY.isoformat()).exists()
     assert rd.main(_argv(host, "--skip-closeups", "--continue-uncalibrated")) == 0
@@ -337,3 +339,59 @@ def test_only_live_detail_shows_both_sides_looks_around_a_missed_part():
     detail = rd.only_live_detail(live_parts, [], live_looks, replay_looks, T0 + 3600, settings)
     assert len(detail) == 1 and detail[0]["live_looks"][0]["seen"] == ["person 0.80"]
     assert detail[0]["replay_looks"][0]["seen"] == [] and detail[0]["replay_looks"][0]["motion"] is False
+
+
+def test_looks_are_paired_within_0_3_s_and_agree_on_strong_kinds():
+    settings = ShadowSettings()
+
+    def look(t, *kinds, camera="door"):
+        return {"camera": camera, "t": T0 + t, "status": "ok",
+                "detections": [{"label": k, "confidence": c, "reporting": True} for k, c in kinds]}
+
+    live = [look(0, ("person", 0.8)), look(1, ("car", 0.9)), look(2), look(5, ("person", 0.5))]
+    replay = [look(0.1, ("person", 0.7)), look(1.2, ("person", 0.6)), look(2.05, ("person", 0.3)), look(9)]
+    result = rd.look_agreement(live, replay, settings)
+    # pairs: 0/0.1 agree; 1/1.2 differ (car vs person); 2/2.05 agree (0.3 is below strong); 5 and 9 unpaired
+    assert (result["pairs"], result["agree"], result["live_only"], result["replay_only"]) == (3, 2, 1, 1)
+    assert result["share"] == round(2 / 3, 3) and result["per_camera"]["door"]["pairs"] == 3
+
+
+def test_parts_are_covered_both_ways_with_splits_and_merges():
+    live = [{"camera": "door", "opened_t": T0, "closed_t": T0 + 74, "kinds": {"person": {}}},
+            {"camera": "door", "opened_t": T0 + 82, "closed_t": T0 + 280, "kinds": {"person": {}}},
+            {"camera": "gate", "opened_t": T0, "closed_t": T0 + 10, "kinds": {"vehicle": {}}}]
+    replay = [{"camera": "door", "opened_t": T0, "closed_t": T0 + 277, "kinds": {"person": {}}},
+              {"camera": "gate", "opened_t": T0, "closed_t": T0 + 10, "kinds": {"person": {}}}]  # other kind
+    result = rd.part_coverage(live, replay, T0 + 3600)
+    assert (result["live_covered"], result["replay_covered"]) == (2, 1)
+    assert len(result["merges"]) == 1 and result["merges"][0]["of"] == 2 and not result["splits"]
+    assert result["live_not_covered"][0]["camera"] == "gate"
+
+
+def test_differences_within_the_luck_spread_are_marked():
+    current = {"parts": 10, "sounds": 8, "missed_labelled": 2, "shadow_only": 3}
+    variant = {"parts": 11, "sounds": 12, "missed_labelled": 2, "shadow_only": 3}
+    marks = rd.within_luck(variant, current, {"parts": 1, "sounds": 2, "missed_labelled": 0, "shadow_only": 0})
+    assert marks == {"parts": True, "sounds": False, "missed_labelled": True, "shadow_only": True}
+    table = rd.render_tables({"2026-12-20": {"run": "k", "note": "n", "calibrated": True, "why": "",
+                                             "luck_spread": {"parts": 1},
+                                             "variants": {"current": current, "x": {**variant, "within_luck": marks}}}})
+    assert "11~" in table and "luck spread" in table
+
+
+def test_every_look_can_be_shifted_for_the_luck_measure():
+    def run(shift):
+        asked = []
+
+        def frame_at(camera, t):
+            asked.append(t)
+            return t, np.zeros((360, 640, 3), np.uint8)
+
+        sim = fr.CameraReplay("door", ShadowSettings(sweep_enabled=False), fr.ReplaySettings(),
+                              [fr.Input(T0, "trigger", "x")], fr.CameraFacts(), frame_at, lambda image: [],
+                              lambda: True, lambda r: None, sleep=lambda s: None, clock=lambda: 0.0, look_shift_s=shift)
+        sim.run(T0 - 1, T0 + 10)
+        return asked
+
+    base, later = run(0.0), run(0.2)
+    assert len(base) == len(later) == 8 and all(abs(b + 0.2 - a) < 1e-6 for a, b in zip(later, base))
