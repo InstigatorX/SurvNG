@@ -88,6 +88,7 @@ from .security import redact_secret_text
 from .telemetry_store import TelemetryStore
 from .speech import SpeechLifecycle
 from .speech.attach import ATTACH_PAD_SECONDS
+from .zone_occupancy import ZoneOccupancyBook
 
 
 LOGGER = logging.getLogger("uvicorn.error")
@@ -344,6 +345,7 @@ class AppManager:
             ),
         )
         self.state_events = StateEventBroker()
+        self.zone_occupancy = ZoneOccupancyBook()
         self.activity_events = ActivityEventBus(self._publish_activity_transition)
         self.homekit = HomeKitService(config, self.media_sessions, self.media_session_generation,
             lambda camera_id: self.camera_fleet.camera_enabled(camera_id),
@@ -1766,8 +1768,6 @@ class AppManager:
         ]
 
     def _publish_zone_occupancy(self, payload: dict) -> None:
-        from .zone_occupancy import zone_occupancy_snapshot
-
         camera_id = str(payload.get("camera_id") or "")
         camera = next((item for item in self.config.cameras if item.id == camera_id), None)
         if camera is None:
@@ -1775,11 +1775,9 @@ class AppManager:
         heartbeat = float(getattr(
             self.config.detector, "scene_discovery_heartbeat_seconds", 120.0,
         ) or 120.0)
-        self.state_events.publish("zone_occupancy", zone_occupancy_snapshot(
-            camera,
-            payload,
-            fail_safe_seconds=heartbeat * 2,
-        ))
+        snapshot = self.zone_occupancy.observe(camera, payload, fail_safe_seconds=heartbeat * 2)
+        if snapshot is not None:
+            self.state_events.publish("zone_occupancy", snapshot)
 
     def incident_notification_allowed(self, payload: dict) -> bool:
         if not self.config.integration_notifications.enabled or payload.get("historical"):
