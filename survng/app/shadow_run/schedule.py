@@ -77,6 +77,27 @@ class LookPlanner:
         queue.sort()
         return len(added)
 
+    def sweep_lookback(self, camera: str, t: float) -> list[PlannedLook]:
+        """Recorded frames before a sweep at ``t`` (sweep_followups_s below zero), to look at first.
+
+        Empty with the default setting, so the live sweep is unchanged.
+        """
+        return [PlannedLook(t, t + offset, camera, RING, "sweep_followup")
+                for offset in sorted(self.settings.sweep_followups_s) if offset < 0]
+
+    def on_empty_sweep(self, camera: str, t: float) -> int:
+        """A sweep at ``t`` found nothing: plan looks at sweep_followups_s above zero. Returns how many.
+
+        Adds nothing with the default (empty) setting.
+        """
+        added = [PlannedLook(t + offset, t + offset, camera, LIVE, "sweep_followup")
+                 for offset in sorted(self.settings.sweep_followups_s) if offset > 0]
+        if added:
+            queue = self.pending.setdefault(camera, [])
+            queue.extend(added)
+            queue.sort()
+        return len(added)
+
     def due(self, camera: str, now: float, *, stretch_opened_t: float | None, cpu: bool) -> list[PlannedLook]:
         """Looks due on ``camera`` now, in order."""
         s = self.settings

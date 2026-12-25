@@ -506,6 +506,22 @@ class ShadowRunConfig(BaseModel):
     thresholds: dict[str, float] = Field(default_factory=dict)
 
 
+class IncidentRecordsConfig(BaseModel):
+    """Incident records and the daily review page (clean-slate incident design). Off by default.
+
+    Requires ``shadow_run.enabled``: records are built from what the shadow run
+    produces, in their own ``incident-records.sqlite3`` file. When off: no
+    file, no writes, no routes, no page. Nothing today's system does changes;
+    Keep stores the mark and the recording spans it would pin, and pins none.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = False
+    # Optional overrides of named thresholds from incident_records/settings.py.
+    thresholds: dict[str, float] = Field(default_factory=dict)
+
+
 class DatabaseRetentionConfig(BaseModel):
     """Age out working data that no incident or retained evidence depends on.
 
@@ -1356,6 +1372,7 @@ class AppConfig(BaseModel):
     retention: RecordingRetentionConfig = Field(default_factory=RecordingRetentionConfig)
     database_retention: DatabaseRetentionConfig = Field(default_factory=DatabaseRetentionConfig)
     shadow_run: ShadowRunConfig = Field(default_factory=ShadowRunConfig)
+    incident_records: IncidentRecordsConfig = Field(default_factory=IncidentRecordsConfig)
     motion_qualification: MotionQualificationConfig = Field(default_factory=MotionQualificationConfig)
     audit_ai: AuditAiConfig = Field(default_factory=AuditAiConfig)
     system_review: SystemReviewConfig = Field(default_factory=SystemReviewConfig)
@@ -1365,6 +1382,12 @@ class AppConfig(BaseModel):
     speech: SpeechConfig = Field(default_factory=SpeechConfig)
     detector: DetectorConfig = Field(default_factory=DetectorConfig)
     cameras: list[CameraConfig] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def validate_incident_records(self) -> "AppConfig":
+        if self.incident_records.enabled and not self.shadow_run.enabled:
+            raise ValueError("incident_records.enabled requires shadow_run.enabled")
+        return self
 
     @model_validator(mode="after")
     def validate_homekit(self) -> "AppConfig":

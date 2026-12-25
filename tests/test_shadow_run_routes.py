@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import json
 import asyncio
+import sqlite3
 import importlib.util
 import sys
 import threading
 import time
-from datetime import date, datetime
+from contextlib import closing
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -554,3 +556,132 @@ def test_cards_and_pairing_date_from_first_sight_and_keep_the_decision_time(tmp_
     pairs = client.get("/api/shadow-run/pairs", params={"day": "2026-12-18"}).json()["pairs"]
     shadow_side = next(side for pair in pairs for side in pair["shadow"])
     assert shadow_side["start"] == pytest.approx(t0)  # paired from first sight
+
+
+# ------------------------------------------------------------- daily collection
+def _collection_dir(tmp_path, morning_labels=("person",)):
+    directory = tmp_path / "database"
+    directory.mkdir()
+    store = replay_into_store(FIXTURE.inputs(DAY), directory, ShadowSettings(), synthetic_pictures=False)
+    main_db = directory / "survng.sqlite3"
+    today = FIXTURE.today(DAY)
+    FIXTURE.write_main_db(main_db, today)
+    only_today = [row for row in today if row[0] == "incident-fixture-morning"]
+    with closing(sqlite3.connect(main_db)) as conn:
+        conn.executescript("create table events (id integer primary key, camera_id text, kind text, objects_json text);"
+                           "create table scene_event_membership (event_id integer primary key, episode_id text);")
+        episodes = conn.execute("select id, incident_id from scene_episodes").fetchall()
+        for n, (episode, incident) in enumerate(episodes):
+            objects = [] if incident != "incident-fixture-morning" else [
+                {"label": label, "confidence": 0.8} for label in morning_labels]
+            conn.execute("insert into events values (?,?,?,?)", (n + 1, "x", "motion", json.dumps(objects)))
+            conn.execute("insert into scene_event_membership values (?,?)", (n + 1, episode))
+        conn.commit()
+    return directory, store, only_today
+
+
+def test_the_daily_collection_is_one_read_only_tgz(tmp_path, monkeypatch):
+    import hashlib
+    import tarfile
+
+    from survng.app.shadow_run import collect
+
+    directory, store, only_today = _collection_dir(tmp_path)
+    pairs = _client((directory, store, directory / "survng.sqlite3"))[0].get(
+        f"/api/shadow-run/pairs?day={DAY.isoformat()}").json()["pairs"]
+    marked = next(p for p in pairs if p["class"] == "both")
+    store.set_verdict(marked["key"], "false", "the person was a shadow")
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({"shadow_run": {"enabled": True}, "cameras": [
+        {"id": "driveway", "name": "Driveway", "stream_url": "rtsp://user:secret@example.invalid/a"},
+        {"id": "front_door", "name": "Front door", "stream_url": "rtsp://user:secret@example.invalid/b"}]}))
+    before = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in directory.glob("*.sqlite3")}
+    out = tmp_path / "day.tgz"
+    monkeypatch.setattr(collect, "socket_status", lambda socket: {"available": False, "reason": "test"})
+    assert collect.main(["--day", DAY.isoformat(), "--config", str(config), "--database-dir", str(directory),
+                         "--out", str(out)]) == 0
+    # Read-only: the databases are byte for byte what they were.
+    assert {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in directory.glob("*.sqlite3")} == before
+    with tarfile.open(out) as archive:
+        files = {m.name.split("/", 1)[1]: archive.extractfile(m).read().decode() for m in archive.getmembers()}
+    assert set(files) >= {"parts.tsv", "shadow_only.tsv", "missed.tsv", "motion_only.tsv", "sounds.tsv", "delays.tsv",
+                          "verdicts.tsv", "replay_incidents.txt", "replay_summary.json", "report.md", "status.json",
+                          "day.json", "pairs.json", "looks.jsonl", "README.txt"}
+    everything = "".join(files.values())
+    assert "secret" not in everything and "rtsp://" not in everything  # no stream URLs or credentials
+    assert not any(name.endswith((".jpg", ".png")) for name in files)
+    # Today's labelled part only today's system had is "missed", with the reason; motion-only parts are apart.
+    assert "incident-fixture-morning" in files["missed.tsv"] and "person" in files["missed.tsv"]
+    assert "no_input" in files["missed.tsv"] or "nothing_seen" in files["missed.tsv"] or "rules_not_met" in files["missed.tsv"]
+    assert "incident-fixture-morning" not in files["motion_only.tsv"]
+    assert "motion only" in files["parts.tsv"]
+    assert "the person was a shadow" in files["verdicts.tsv"] and "the person was a shadow" in files["parts.tsv"]
+    assert files["sounds.tsv"].count("\n") > 1 and files["delays.tsv"].count("\n") > 1
+    assert json.loads(files["replay_summary.json"])["inputs"] == len(files["looks.jsonl"].splitlines())
+    assert files["report.md"].startswith("#")
+
+
+def test_the_collection_defaults_to_yesterday(tmp_path, monkeypatch):
+    from survng.app.shadow_run import collect
+
+    seen = {}
+    monkeypatch.setattr(collect, "collect", lambda directory, day, config, **kw: seen.setdefault("day", day) and {})
+    config = tmp_path / "config.json"
+    config.write_text("{}")
+    collect.main(["--config", str(config), "--out", str(tmp_path / "x.tgz")])
+    assert seen["day"] == date.today() - timedelta(days=1)
+
+
+def test_a_motion_only_part_only_today_had_is_listed_apart_not_as_missed(tmp_path, monkeypatch):
+    import tarfile
+
+    from survng.app.shadow_run import collect
+
+    directory, _store, _ = _collection_dir(tmp_path, morning_labels=())
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({"shadow_run": {"enabled": True}}))
+    monkeypatch.setattr(collect, "socket_status", lambda socket: {"available": False, "reason": "test"})
+    out = tmp_path / "day.tgz"
+    collect.main(["--day", DAY.isoformat(), "--config", str(config), "--database-dir", str(directory), "--out", str(out)])
+    with tarfile.open(out) as archive:
+        files = {m.name.split("/", 1)[1]: archive.extractfile(m).read().decode() for m in archive.getmembers()}
+    assert "incident-fixture-morning" in files["motion_only.tsv"]
+    assert files["missed.tsv"].count("\n") == 1  # the header only
+
+
+def test_the_collection_includes_the_shadow_run_status_from_the_socket(tmp_path, monkeypatch):
+    import tarfile
+
+    from survng.app.shadow_run import collect
+
+    directory, _store, _ = _collection_dir(tmp_path)
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({"shadow_run": {"enabled": True}}))
+    asked = []
+
+    def status(path, *, timeout):
+        asked.append(path)
+        return {"generated_at": "2026-12-19T00:00:00Z", "shadow_run": {"running": True, "cameras": 2}}
+
+    monkeypatch.setattr(collect, "request_runtime_status", status)
+    out = tmp_path / "day.tgz"
+    collect.main(["--day", DAY.isoformat(), "--config", str(config), "--database-dir", str(directory),
+                  "--socket", str(tmp_path / "obs.sock"), "--out", str(out)])
+    with tarfile.open(out) as archive:
+        member = next(m for m in archive.getmembers() if m.name.endswith("/status.json"))
+        body = json.loads(archive.extractfile(member).read())
+    assert asked == [tmp_path / "obs.sock"]
+    assert body == {"available": True, "shadow_run": {"running": True, "cameras": 2}, "at": "2026-12-19T00:00:00Z"}
+
+    def refused(path, *, timeout):
+        raise PermissionError("not the service user")
+
+    monkeypatch.setattr(collect, "request_runtime_status", refused)
+    assert collect.socket_status(None) == {"available": False, "reason": "PermissionError"}
+
+    def broken(path, *, timeout):
+        raise ImportError("a bug, not an unavailable socket")
+
+    monkeypatch.setattr(collect, "request_runtime_status", broken)
+    with pytest.raises(ImportError):
+        collect.socket_status(None)

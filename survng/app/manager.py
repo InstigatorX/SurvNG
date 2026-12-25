@@ -507,10 +507,13 @@ class AppManager:
             self.telemetry, self.recorder.index_path, self.media_storage.volume_gate().store.path,
             self.database_write_lock,
             # The shadow run's file is monitored only while the shadow run is on.
-            optional=(
-                {"shadow": self.database_dir / "shadow-run.sqlite3"}
-                if getattr(getattr(config, "shadow_run", None), "enabled", False) else None
-            ),
+            optional={
+                **({"shadow": self.database_dir / "shadow-run.sqlite3"}
+                   if getattr(getattr(config, "shadow_run", None), "enabled", False) else {}),
+                # Incident records: monitored only while incident_records is on.
+                **({"records": self.database_dir / "incident-records.sqlite3"}
+                   if getattr(getattr(config, "incident_records", None), "enabled", False) else {}),
+            } or None,
         )
         self.runtime_monitor = ApplicationRuntimeMonitor(
             sample_database_sizes=self.database_health.sample_sizes,
@@ -798,7 +801,21 @@ class AppManager:
 
             record: dict[str, Any] = dict(settings_config.thresholds)
             record["pictures_enabled"] = bool(settings_config.pictures)
-            runtime = ShadowRuntime(self, ShadowSettings.from_record(record))
+            shadow_settings = ShadowSettings.from_record(record)
+            records = None
+            records_config = getattr(self.config, "incident_records", None)
+            if records_config is not None and records_config.enabled:
+                try:
+                    from .incident_records.service import IncidentRecords
+                    from .incident_records.settings import RecordSettings
+
+                    records = IncidentRecords(
+                        self.database_dir, RecordSettings.from_record(dict(records_config.thresholds)),
+                        shadow_settings=shadow_settings,
+                    )
+                except Exception as error:
+                    LOGGER.warning("Incident records did not start: %s", type(error).__name__)
+            runtime = ShadowRuntime(self, shadow_settings, records=records)
             runtime.start()
             self.shadow_run = runtime
         except Exception as error:

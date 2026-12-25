@@ -221,6 +221,54 @@ SHADOW_RUN_COMPARE_SCHEMA = (
     "note text not null default '', updated_t real not null)",
 )
 
+# Incident records (clean-slate incident design): built from the shadow run's
+# output, in their own file. Marks (Done/Keep) are the owner's and survive
+# rebuilds; everything else is derived.
+INCIDENT_RECORDS_SCHEMA = (
+    "create table if not exists record_incidents (id text primary key, follow_on_of text, "
+    "movement integer not null default 0, start_t real not null, end_t real, state text not null, "
+    "cameras_json text not null, kinds_json text not null, cover_picture_id integer, "
+    "last_sound_n integer not null default 0, presses integer not null default 0, "
+    "revision integer not null default 1, mark text not null default '', marked_t real, "
+    "updated_t real not null)",
+    "create index if not exists record_incidents_time on record_incidents(start_t)",
+    "create index if not exists record_incidents_follow_on on record_incidents(follow_on_of)",
+    "create table if not exists record_stretches (id text primary key, incident_id text not null, "
+    "camera text not null, start_t real not null, end_t real, state text not null, kinds_json text not null, "
+    "start_facts_json text not null, end_facts_json text not null, zones_json text not null, "
+    "fact_line text not null, flags_json text not null, presses integer not null default 0, "
+    "follow_on integer not null default 0)",
+    "create index if not exists record_stretches_incident on record_stretches(incident_id)",
+    "create table if not exists record_pictures (id integer primary key, stretch_id text not null, "
+    "incident_id text not null, camera text not null, n integer not null, role text not null, t real not null, "
+    "width integer not null, height integer not null, light text not null, path text, "
+    "detections_json text not null, kept_path text)",
+    "create index if not exists record_pictures_incident on record_pictures(incident_id)",
+    "create table if not exists record_sounds (incident_id text not null, n integer not null, t real not null, "
+    "causes_json text not null, primary key (incident_id, n)) without rowid",
+    "create table if not exists record_keep_spans (incident_id text not null, camera text not null, "
+    "start_t real not null, end_t real not null, why text not null, "
+    "primary key (incident_id, camera, start_t)) without rowid",
+    "create table if not exists record_gaps (camera text not null, start_t real not null, end_t real, "
+    "reason text not null, primary key (camera, start_t)) without rowid",
+    "create table if not exists record_staying (camera text not null, kind text not null, start_t real not null, "
+    "end_t real, primary key (camera, kind, start_t)) without rowid",
+    "create table if not exists record_state (key text primary key, value text not null)",
+)
+
+INCIDENT_RECORDS_REQUIRED = (
+    ("record_incidents", "id follow_on_of movement start_t end_t state cameras_json kinds_json cover_picture_id "
+     "last_sound_n presses revision mark marked_t updated_t"),
+    ("record_stretches", "id incident_id camera start_t end_t state kinds_json start_facts_json end_facts_json "
+     "zones_json fact_line flags_json presses follow_on"),
+    ("record_pictures", "id stretch_id incident_id camera n role t width height light path detections_json kept_path"),
+    ("record_sounds", "incident_id n t causes_json"),
+    ("record_keep_spans", "incident_id camera start_t end_t why"),
+    ("record_gaps", "camera start_t end_t reason"),
+    ("record_staying", "camera kind start_t end_t"),
+    ("record_state", "key value"),
+)
+
 _SPEECH_FTS = Migration("rebuild and verify transcript search", sql=speech_fts.REPAIR)
 
 MIGRATIONS: dict[str, tuple[Migration, ...]] = {
@@ -320,6 +368,8 @@ MIGRATIONS: dict[str, tuple[Migration, ...]] = {
             additions=(("shadow_verdicts", "members_json", "text not null default '[]'"),),
         ),
     ),
+    # Incident records (clean-slate incident design, records step).
+    "records": (Migration("incident records", sql=INCIDENT_RECORDS_SCHEMA),),
     "telemetry": (_baseline(
         ("camera_metric_buckets", "camera_id sampled_at resolution_minutes expected available live_fps "
          "main_fps capture_interruptions ema_frames_sampled ema_frames_superseded ema_credible_episodes "
@@ -457,6 +507,7 @@ _ADOPTED_REQUIREMENTS = {
     ("telemetry", 1): (("telemetry_metadata", "key value"),),
     ("telemetry", 2): (("database_file_sizes", "hour domain size_bytes"),),
     ("shadow", 1): SHADOW_RUN_REQUIRED,
+    ("records", 1): INCIDENT_RECORDS_REQUIRED,
     ("shadow", 2): (
         ("shadow_pictures", "id stretch_id camera slot key reason t seq source width height light detections_json "
          "path bytes written_t"),
