@@ -28,6 +28,8 @@ BEST_COVER_SETTLE_SECONDS = 45.0
 BEST_COVER_MAX_AGE_SECONDS = 3600.0
 BEST_COVER_JOB_DEADLINE_SECONDS = 1800.0
 BEST_COVER_MAX_ATTEMPTS = 3
+# A job that made way for incident work is offered again after this long.
+BEST_COVER_DEFER_SECONDS = 5.0
 # A fully framed cover is replaced only by a materially larger, still sharp
 # view.
 BEST_COVER_MIN_EDGE_CLEARANCE = 0.01
@@ -269,8 +271,7 @@ class EventStoreBestCoverMixin:
                 (*params, reason[:200], raw, now, int(event_id), lease_owner),
             ).rowcount == 1
 
-    def defer_best_cover(self, event_id: int, *, lease_owner: str, reason: str,
-                         delay_seconds: float = 5.0) -> bool:
+    def defer_best_cover(self, event_id: int, *, lease_owner: str, reason: str) -> bool:
         """Yield a live lease to security work without charging an attempt."""
         now = time.time()
         with self._lock, self._connect() as conn:
@@ -278,7 +279,7 @@ class EventStoreBestCoverMixin:
                 "update event_best_cover_jobs set attempts=max(0,attempts-1),available_at_epoch=?,reason=?,"
                 "lease_owner='',lease_expires_at_epoch=null,updated_at=? "
                 "where event_id=? and state='pending' and lease_owner=? and lease_expires_at_epoch>?",
-                (now + max(0.0, delay_seconds), reason[:200], now, int(event_id), lease_owner, now),
+                (now + BEST_COVER_DEFER_SECONDS, reason[:200], now, int(event_id), lease_owner, now),
             ).rowcount == 1
 
     def promote_best_cover(

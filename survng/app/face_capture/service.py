@@ -683,16 +683,13 @@ class FaceCaptureService:
 
 
 def _people(inference: Any, config: Any, frame: Any) -> list[tuple[float, float, float, float]]:
-    from ..inference_runtime.types import InferenceShed, InferenceUnavailable
+    from ..inference_runtime.types import InferenceUnavailable
     from ..motion_pipeline.object_detection import _box
 
     objects = inference.detect_enrichment(
         frame, confidence_threshold=float(config.event_candidate_confidence_threshold),
     )
     for item in objects:
-        if isinstance(item, dict) and item.get("status") == "inference_deferred":
-            # Shed for incident work: no answer is not "no people".
-            raise InferenceShed(str(item.get("error") or "person detection deferred"))
         if isinstance(item, dict) and item.get("status") == "detector_unavailable":
             raise InferenceUnavailable(str(item.get("error") or "person detection unavailable"))
     return [
