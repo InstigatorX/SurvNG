@@ -415,6 +415,13 @@ class FaceCaptureStore:
         with self._connect() as connection:
             return [int(row[0]) for row in connection.execute("select event_id from face_capture_events")]
 
+    def finished_event_ids(self, max_attempts: int) -> set[int]:
+        """Events that are done, or out of attempts, with the current capture version."""
+        with self._connect() as connection:
+            return {int(row[0]) for row in connection.execute(
+                "select event_id from face_capture_events where capture_version >= ?"
+                " and not (state = 'failed' and attempts < ?)", (CAPTURE_VERSION, int(max_attempts)))}
+
     def forget_events(self, event_ids: Iterable[int]) -> int:
         """Remove events (gone from the event store) and their faces and crops."""
         ids = [int(i) for i in event_ids]

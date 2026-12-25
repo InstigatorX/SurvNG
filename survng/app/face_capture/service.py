@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 import sqlite3
+import sys
 import threading
 import time
 import urllib.parse
@@ -64,6 +65,8 @@ FULL_SCAN_SECONDS = 3600.0
 PRUNE_INTERVAL_SECONDS = 6 * 3600.0
 CROP_RETRY_SECONDS = 60.0
 ERROR_LOG_INTERVAL_SECONDS = 300.0
+# How long the People page's count of waiting events is reused: it polls.
+BACKLOG_SECONDS = 60.0
 # A deferred event (inference shed, worker timed out or unavailable) waits
 # this long, doubling per deferral, so one event cannot hold the queue.
 DEFER_BASE_SECONDS = IDLE_SECONDS
@@ -128,6 +131,7 @@ class FaceCaptureService:
         self.failed = 0
         self.last_event_id: int | None = None
         self.last_error = ""
+        self._backlog: tuple[float, dict[str, Any]] | None = None
 
     # Lifecycle -----------------------------------------------------------
 
@@ -668,6 +672,28 @@ class FaceCaptureService:
         if gone:
             removed = self.store.forget_events(gone)
             LOGGER.info("face capture forgot %d events removed from the event store", removed)
+
+    def backlog(self, now: datetime | None = None) -> dict[str, Any]:
+        """How many person events are due and still to be searched, and the oldest one's time.
+
+        Only events the catch-up window reaches: older ones are never searched.
+        """
+        stamp = time.monotonic()
+        if self._backlog is not None and stamp - self._backlog[0] < BACKLOG_SECONDS:
+            return self._backlog[1]
+        now = now or datetime.now(timezone.utc)
+        since = now - timedelta(hours=float(self._config().detector.face_capture_backfill_hours))
+        latest_created, settled_epoch = self._settle(now)
+        finished = self.store.finished_event_ids(MAX_ATTEMPTS)
+        with self._events_connection() as connection:
+            due = [epoch for _, _, epoch, _ in person_events(
+                connection, since=since.isoformat(),
+                until=datetime.fromtimestamp(latest_created, timezone.utc).isoformat(),
+                limit=sys.maxsize, skip=finished,
+            ) if epoch <= settled_epoch]
+        result = {"events": len(due), "oldest_epoch": min(due, default=None)}
+        self._backlog = (stamp, result)
+        return result
 
     def status(self) -> dict[str, Any]:
         return {

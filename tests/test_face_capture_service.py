@@ -353,6 +353,30 @@ def test_after_a_full_scan_only_newer_events_are_read_but_waiting_ones_are_kept(
     assert service._scan_floor == 2
 
 
+def test_the_backlog_counts_only_due_events_that_still_need_a_search(tmp_path):
+    service = _service(tmp_path, [
+        (1, "gate", _person_event(), _at(60 * 30)),  # older than the catch-up window: never searched
+        (2, "gate", _person_event(), _at(300)),
+        (3, "gate", _person_event(), _at(200)),  # failed once: tried again
+        (4, "gate", _person_event(), _at(100)),  # done
+        (5, "gate", _person_event(), _at(90)),  # out of attempts
+        (6, "gate", _person_event(consensus=False), _at(80)),
+        (7, "gate", _person_event(), _at(0.5)),  # recordings not settled yet: not behind
+    ])
+    service.store.record(event_id=4, camera_id="gate", event_epoch=0.0, result=CaptureResult(), embedding_model="m", seconds=1.0)
+    for event_id in (3, 5, 5, 5):
+        service.store.record_failure(event_id=event_id, camera_id="gate", event_epoch=0.0, error="x")
+    assert service.backlog(NOW) == {"events": 2, "oldest_epoch": (NOW - timedelta(minutes=300)).timestamp()}
+    # The page polls: the count is reused for a while, then read again.
+    service.store.record(event_id=2, camera_id="gate", event_epoch=0.0, result=CaptureResult(), embedding_model="m", seconds=1.0)
+    assert service.backlog(NOW)["events"] == 2
+    service._backlog = None
+    assert service.backlog(NOW)["events"] == 1
+    service.store.record(event_id=3, camera_id="gate", event_epoch=0.0, result=CaptureResult(), embedding_model="m", seconds=1.0)
+    service._backlog = None
+    assert service.backlog(NOW) == {"events": 0, "oldest_epoch": None}
+
+
 def test_a_crop_that_cannot_be_written_leaves_no_files_behind(tmp_path):
     store = FaceCaptureStore(tmp_path)
     good = CapturedFace(track=0, offset=0.0, box=(0, 0, 8, 8), landmarks=[], confidence=0.9, norm=20.0,
