@@ -73,7 +73,8 @@ try {
   // The category must still cover types absent from the selected camera or priority.
   assert.ok((await address(dayLinks.first())).get("activity_labels").split(",").includes("deliverytruck"));
   await page.locator("button.activity-kpi").filter({ hasText: "Incidents" }).click();
-  const lastBar = page.locator(".activity-chart .bar").last().locator("a");
+  // The latest day with incidents: today has none yet early in the morning.
+  const lastBar = page.locator(".activity-chart .bar").filter({ has: page.locator("a") }).last().locator("a");
   const day = (await address(dayLinks.last())).get("day");
   assert.match(day, /^\d{4}-\d\d-\d\d$/);
   const listed = page.waitForRequest((request) => request.url().includes("/api/incidents/search") && request.url().includes("priority="));
