@@ -1546,7 +1546,8 @@ def run(args: argparse.Namespace) -> int:
         body["waited_for_live_s"] = round(runner.admission.day_waited_s, 1)
         body["stages_s"] = {k: round(v, 1) for k, v in runner.stages.items()}
         body["stages_s"]["wall"] = round(time.monotonic() - day_started, 1)
-        log(f"{day.isoformat()} stages: " + ", ".join(f"{k} {v:.0f} s" for k, v in body["stages_s"].items())
+        log(f"{day.isoformat()} stages: " + ", ".join(f"{k} {v:.0f}" + ("" if k.endswith("_calls") else " s")
+                                                     for k, v in body["stages_s"].items())
             + f", waiting for live {body['waited_for_live_s']:.0f} s")
         (results / day.isoformat()).mkdir(parents=True, exist_ok=True)
         (results / day.isoformat() / "tables.json").write_text(json.dumps(body, indent=1, default=str))
