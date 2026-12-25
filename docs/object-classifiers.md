@@ -61,9 +61,7 @@ first within each group.
 Classifier search starts with visible, matching observation hits. It
 prefers an unanswered object with a usable crop, keeping search order
 within that group. A different matching object always keeps its own
-score. Extra gallery pictures can improve the chosen object's crops without
-competing for search result slots. Ordinary Smart Search does not return
-these extra pictures as standalone results.
+score.
 
 The **named** counts show automatic predictions before manual tags. Each
 object counts toward at most one class per classifier. Conflicting predictions
