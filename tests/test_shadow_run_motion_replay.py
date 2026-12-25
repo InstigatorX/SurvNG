@@ -91,6 +91,7 @@ def test_a_recorded_day_is_analysed_once_and_cached(tmp_path):
     assert lefts == sorted(lefts) and min(s.t for s in boxes) >= T0 + 4  # it follows the box, from when it enters
     again = mr.motion_pass(camera, motion, rows, T0, T0 + 10, tmp_path / "motion", "2026-12-20", log=logs.append)
     assert again.samples == track.samples and "from cache" in logs[-1]
+    assert track.seconds is not None and again.seconds == track.seconds  # the cost it took, not the cache read
     # A motion setting change is a different cache entry, analysed afresh.
     camera2, motion2 = _camera_and_config(sample_fps=4.0)
     mr.motion_pass(camera2, motion2, rows, T0, T0 + 10, tmp_path / "motion", "2026-12-20", log=logs.append)

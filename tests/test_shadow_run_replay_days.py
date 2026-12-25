@@ -562,3 +562,12 @@ def test_a_long_variant_saves_its_detections_every_half_hour(tmp_path):
     runner.cache_saved["door"] = __import__("time").monotonic()
     rd.Runner.checkpoint(runner, "door")
     assert saved == ["door"]
+
+
+def test_timing_twice_in_one_out_dir_reports_the_same_motion_cost(host):
+    assert rd.main(_argv(host, "--skip-closeups", "--motion-workers", "1")) == 0
+    assert rd.main(_argv(host, "--skip-closeups", "--motion-workers", "2")) == 0  # measured again: hour cached
+    state = json.loads((host["out"] / "state.json").read_text())
+    (run,) = state["runs"].values()
+    motion = [t["motion_s_per_recorded_hour"] for t in run["timing"].values()]
+    assert len(motion) == 2 and motion[0] > 0 and motion[0] == motion[1]

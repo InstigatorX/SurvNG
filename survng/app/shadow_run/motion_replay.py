@@ -165,6 +165,9 @@ class MotionTrack:
     samples: list[MotionSample] = field(default_factory=list)
     gaps: list[tuple[float, float]] = field(default_factory=list)
     covered: list[tuple[float, float]] = field(default_factory=list)
+    # How long the analysis took when it was made (from the cache's completion line when loaded),
+    # so a timing that finds the hour cached still reports its real cost. Not compared or written here.
+    seconds: float | None = field(default=None, compare=False)
 
     def __post_init__(self) -> None:
         self.samples.sort(key=lambda s: s.t)
@@ -208,15 +211,17 @@ class MotionTrack:
         it = iter(lines)
         head = json.loads(next(it))
         samples = []
+        seconds = None
         for line in it:
             item = json.loads(line)
             if isinstance(item, dict):
-                continue  # the completion marker
+                seconds = item.get("seconds")  # the completion marker
+                continue
             t, reason, accepted, region, change = item
             samples.append(MotionSample(float(t), str(reason), bool(accepted),
                                         tuple(region) if region else None, bool(change)))
         return cls(head["camera"], bool(head["continuous"]), samples, [tuple(g) for g in head.get("gaps", [])],
-                   [tuple(c) for c in head.get("covered", [])])
+                   [tuple(c) for c in head.get("covered", [])], float(seconds) if seconds is not None else None)
 
 
 def cache_key(camera: Any, motion_config: Any, day: str, rows: list[dict[str, Any]]) -> str:
@@ -403,7 +408,7 @@ def motion_pass(camera: Any, motion_config: Any, rows: list[dict[str, Any]], sta
         gaps = [g for part in parts for g in part[1]]
         covered = [c for part in parts for c in part[2]]
         continuous = parts[0][3] if parts else True
-    track = MotionTrack(camera.id, continuous, samples, gaps, covered)
+    track = MotionTrack(camera.id, continuous, samples, gaps, covered, round(time.monotonic() - started, 1))
     tmp = cached.with_suffix(".tmp")
     with gzip.open(tmp, "wt") as handle:
         for line in track.to_lines():

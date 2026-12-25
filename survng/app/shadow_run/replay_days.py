@@ -673,6 +673,14 @@ class Runner:
                                    "missing_ring_frames": sim.missing_ring_frames}
         return records, list(sim.engine.records), sim.passes
 
+    def each_camera(self, work: Callable[[str], Any]) -> dict[str, Any]:
+        """work(camera) for every camera side by side (threads; the detector is one call at a time)."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=max(1, len(self.cameras))) as pool:
+            futures = {camera: pool.submit(work, camera) for camera in self.cameras}
+            return {camera: future.result() for camera, future in futures.items()}
+
     def run_variants(self, camera: str, start: float, end: float, inputs: list[Any],
                      sweep_times: list[float] | None, track: MotionTrack | None, cache: dict,
                      variants: Iterable[Variant] = VARIANTS) -> dict[str, list[dict[str, Any]]]:
@@ -981,16 +989,16 @@ def calibrate(runner: Runner, day: date) -> dict[str, Any]:
         total += 1
     out["motion_flag_agreement"] = round(agree / total, 3) if total else None
     for label, sweeps in (("stored_sweeps", stored_sweeps), ("replayed_sweeps", None)):
-        per_camera = {}
-        engines: list[dict[str, Any]] = []
-        passes = 0
-        for camera in runner.cameras:
-            records, engine_records, n = runner.run_variant(
-                VARIANTS[0], camera, start, end, inputs.get(camera, []),
-                None if sweeps is None else sweeps.get(camera, []), tracks[camera], caches[camera])
-            per_camera[camera] = records
-            engines += engine_records
-            passes += n
+        # The cameras side by side, as on a day (and as the projection assumes).
+        def calibration_run(camera: str, sweeps: dict[str, list[float]] | None = sweeps) -> Any:
+            return runner.run_variant(VARIANTS[0], camera, start, end, inputs.get(camera, []),
+                                      None if sweeps is None else sweeps.get(camera, []), tracks[camera],
+                                      caches[camera])
+
+        runs = runner.each_camera(calibration_run)
+        per_camera = {camera: runs[camera][0] for camera in runner.cameras}
+        engines: list[dict[str, Any]] = [r for camera in runner.cameras for r in runs[camera][1]]
+        passes = sum(runs[camera][2] for camera in runner.cameras)
         merged, looks = _merge_cameras(per_camera, runner.settings)
         replay_parts = stretch_rows(merged)
         match = match_parts(live_parts, replay_parts, end)
@@ -1191,11 +1199,13 @@ def luck(runner: Runner, day: date, start: float, end: float, inputs: dict[str, 
     looks_by_shift: dict[float, list[dict[str, Any]]] = {}
     caches = caches if caches is not None else {}
     for shift in (0.0, LUCK_SHIFT_S, -LUCK_SHIFT_S):
-        per_camera = {}
         for camera in runner.cameras:
-            per_camera[camera] = runner.run_variant(VARIANTS[0], camera, start, end, inputs.get(camera, []),
-                                                    sweeps.get(camera, []), tracks[camera],
-                                                    caches.setdefault(camera, {}), look_shift_s=shift)[0]
+            caches.setdefault(camera, {})
+        def luck_run(camera: str, shift: float = shift) -> list[dict[str, Any]]:
+            return runner.run_variant(VARIANTS[0], camera, start, end, inputs.get(camera, []),
+                                      sweeps.get(camera, []), tracks[camera], caches[camera], look_shift_s=shift)[0]
+
+        per_camera = runner.each_camera(luck_run)
         merged, looks = _merge_cameras(per_camera, runner.settings)
         looks_by_shift[shift] = [r for r in looks if r.get("type") == "look"]
         table = day_table(merged, today, runner.gate, end, 0, None)
@@ -1292,7 +1302,10 @@ def timing(runner: Runner, day: date, days: int) -> dict[str, Any]:
         tracks[camera] = motion_pass(runner.by_id[camera], runner.config.motion_qualification, rows, start, end,
                                      runner.out / "timing-cache", f"timing-{day.isoformat()}", runner.ffmpeg,
                                      chunks=runner.args.motion_workers, warmup_s=runner.args.motion_warmup_s)
-    motion_wall = time.monotonic() - began
+    # The analysis time stored with each track: the same whether the hour was analysed now or found in
+    # timing-cache from an earlier run (the cameras are analysed one after the other, as on a day).
+    motion_wall = sum(track.seconds if track.seconds is not None else 0.0 for track in tracks.values()) \
+        or (time.monotonic() - began)
     inputs, _src, _stored = runner.day_inputs(day, start, end)
     caches: dict[str, dict] = {}
     variants = day_variants(runner.args.full_variants)
