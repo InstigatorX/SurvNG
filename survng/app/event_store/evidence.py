@@ -59,6 +59,11 @@ class EventStoreEvidenceMixin:
                 create unique index if not exists idx_event_gallery_outbox_revision
                     on event_evidence_outbox(event_id,evidence_revision,kind)
                     where kind='gallery_updated';
+                -- Test builds of this branch queued a kind that nothing reads
+                -- now. Left in, it would hold up the rows around it for good.
+                drop index if exists idx_event_classifier_gallery_revision;
+                drop index if exists idx_event_evidence_unpaused;
+                delete from event_evidence_outbox where kind='classifier_gallery_updated';
                 create table if not exists event_evidence_attempts (
                     id integer primary key autoincrement,
                     event_id integer not null references events(id) on delete cascade,
