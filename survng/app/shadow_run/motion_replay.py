@@ -40,7 +40,7 @@ import numpy as np
 
 from .model import clamp_box
 
-MOTION_CACHE_VERSION = 1
+MOTION_CACHE_VERSION = 2  # 2: frames on the segment grid (GRID_S)
 # A recording gap at least this long resets the analysis (live restarts the
 # camera worker's motion state after a stall).
 GAP_RESET_S = 3.0
@@ -261,13 +261,71 @@ def decode_scaled(ffmpeg: str, path: Path, start_s: float, end_s: float, fps: fl
         process.wait()
 
 
+# Decoding starts on this grid from each segment's start, so a chunk that starts part-way
+# sees the same frames and analysis times as one pass through the day (every sample
+# interval and analysis period in use divides it).
+GRID_S = 6.0
+
+
+def _analyse(camera: Any, motion_config: Any, rows: list[dict[str, Any]], start: float, end: float,
+             keep_from: float, ffmpeg: str, registry: Any | None = None,
+             decode: Callable[..., Iterator[tuple[float, np.ndarray]]] = decode_scaled,
+             ) -> tuple[list[MotionSample], list[tuple[float, float]], list[tuple[float, float]], bool]:
+    """Motion samples for [keep_from, end), analysed from ``start`` (earlier for a warm-up)."""
+    from ..recording_media import mp4_video_dimensions, recording_video_lead
+
+    live = LiveMotion(build_qualification(camera, motion_config, registry), motion_config.sample_fps)
+    samples: list[MotionSample] = []
+    gaps: list[tuple[float, float]] = []
+    covered: list[tuple[float, float]] = []
+    previous_end: float | None = None
+    for row in rows:
+        seg_start = float(row["start_epoch"])
+        seg_end = float(row.get("end_epoch") or seg_start + float(row.get("duration_seconds") or 0))
+        a, b = max(start, seg_start), min(end, seg_end)
+        if b - a <= 0.2:
+            continue
+        a = seg_start + int((a - seg_start) // GRID_S) * GRID_S
+        if previous_end is not None and a - previous_end >= GAP_RESET_S:
+            if a > keep_from:
+                gaps.append((round(max(previous_end, keep_from), 3), round(a, 3)))
+            live.reset()
+        path = Path(row["path"])
+        size = mp4_video_dimensions(path)
+        if size is None:
+            if b > keep_from:
+                gaps.append((round(max(a, keep_from), 3), round(b, 3)))
+            continue
+        lead = recording_video_lead(row)
+        for local_t, frame in decode(ffmpeg, path, lead + a - seg_start, lead + b - seg_start,
+                                     motion_config.sample_fps, live.width, size):
+            sample = live.feed(seg_start + local_t - lead, frame)
+            if sample is not None and keep_from <= sample.t < end:
+                samples.append(sample)
+        if b > keep_from:
+            covered.append((round(max(a, keep_from), 3), round(b, 3)))
+        previous_end = b
+    return samples, gaps, covered, live.continuous
+
+
+def _analyse_chunk(job: dict[str, Any]) -> tuple[list[MotionSample], list, list, bool]:
+    """A worker process's chunk (settings passed as plain data)."""
+    from ..config import CameraConfig, MotionQualificationConfig
+
+    return _analyse(CameraConfig.model_validate(job["camera"]),
+                    MotionQualificationConfig.model_validate(job["motion"]), job["rows"], job["start"], job["end"],
+                    job["keep_from"], job["ffmpeg"])
+
+
 def motion_pass(camera: Any, motion_config: Any, rows: list[dict[str, Any]], start: float, end: float,
                 cache_dir: Path, day: str, ffmpeg: str = "ffmpeg", *, log: Callable[[str], None] = lambda s: None,
                 registry: Any | None = None, decode: Callable[..., Iterator[tuple[float, np.ndarray]]] = decode_scaled,
-                ) -> MotionTrack:
-    """The camera's motion for [start, end) from these recording rows, cached once per camera-day."""
-    from ..recording_media import mp4_video_dimensions, recording_video_lead
+                chunks: int = 1, warmup_s: float = 120.0) -> MotionTrack:
+    """The camera's motion for [start, end) from these recording rows, cached once per camera-day.
 
+    With chunks > 1 the span is split across that many processes; each chunk starts warmup_s
+    early (on the same frame grid) and keeps only its own range.
+    """
     cache_dir.mkdir(parents=True, exist_ok=True)
     key = cache_key(camera, motion_config, day, rows)
     cached = cache_dir / f"{camera.id}-{day}-{key}.jsonl.gz"
@@ -277,41 +335,34 @@ def motion_pass(camera: Any, motion_config: Any, rows: list[dict[str, Any]], sta
         if lines and lines[-1].startswith("{") and json.loads(lines[-1]).get("done"):
             log(f"{camera.id} {day}: motion from cache")
             return MotionTrack.from_lines(lines)
-    live = LiveMotion(build_qualification(camera, motion_config, registry), motion_config.sample_fps)
-    samples: list[MotionSample] = []
-    gaps: list[tuple[float, float]] = []
-    covered: list[tuple[float, float]] = []
-    previous_end: float | None = None
     started = time.monotonic()
-    for row in rows:
-        seg_start = float(row["start_epoch"])
-        seg_end = float(row.get("end_epoch") or seg_start + float(row.get("duration_seconds") or 0))
-        a, b = max(start, seg_start), min(end, seg_end)
-        if b - a <= 0.2:
-            continue
-        if previous_end is not None and a - previous_end >= GAP_RESET_S:
-            gaps.append((round(previous_end, 3), round(a, 3)))
-            live.reset()
-        path = Path(row["path"])
-        size = mp4_video_dimensions(path)
-        if size is None:
-            gaps.append((round(a, 3), round(b, 3)))
-            continue
-        lead = recording_video_lead(row)
-        for local_t, frame in decode(ffmpeg, path, lead + a - seg_start, lead + b - seg_start,
-                                     motion_config.sample_fps, live.width, size):
-            sample = live.feed(seg_start + local_t - lead, frame)
-            if sample is not None:
-                samples.append(sample)
-        covered.append((round(a, 3), round(b, 3)))
-        previous_end = b
-    track = MotionTrack(camera.id, live.continuous, samples, gaps, covered)
+    if chunks <= 1:
+        samples, gaps, covered, continuous = _analyse(camera, motion_config, rows, start, end, start, ffmpeg,
+                                                      registry, decode)
+    else:
+        from concurrent.futures import ProcessPoolExecutor
+
+        bounds = [start + (end - start) * i / chunks for i in range(chunks + 1)]
+        jobs = [{"camera": camera.model_dump(mode="json"), "motion": motion_config.model_dump(mode="json"),
+                 "rows": rows, "start": max(start, bounds[i] - warmup_s) if i else start, "end": bounds[i + 1],
+                 "keep_from": bounds[i], "ffmpeg": ffmpeg} for i in range(chunks)]
+        import multiprocessing
+
+        # Spawned, not forked: the replay has decoder threads running.
+        with ProcessPoolExecutor(max_workers=chunks, mp_context=multiprocessing.get_context("spawn")) as pool:
+            parts = list(pool.map(_analyse_chunk, jobs))
+        samples = [s for part in parts for s in part[0]]
+        gaps = [g for part in parts for g in part[1]]
+        covered = [c for part in parts for c in part[2]]
+        continuous = parts[0][3] if parts else True
+    track = MotionTrack(camera.id, continuous, samples, gaps, covered)
     tmp = cached.with_suffix(".tmp")
     with gzip.open(tmp, "wt") as handle:
         for line in track.to_lines():
             handle.write(line + "\n")
-        handle.write(json.dumps({"done": True, "seconds": round(time.monotonic() - started, 1)}) + "\n")
+        handle.write(json.dumps({"done": True, "seconds": round(time.monotonic() - started, 1),
+                                 "chunks": chunks}) + "\n")
     tmp.replace(cached)
     log(f"{camera.id} {day}: motion analysed in {time.monotonic() - started:.0f} s "
-        f"({len(samples)} analyses, {len(gaps)} gaps)")
+        f"({len(samples)} analyses, {len(gaps)} gaps, {chunks} chunk(s))")
     return track

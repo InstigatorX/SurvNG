@@ -53,7 +53,9 @@ import shutil
 import sqlite3
 import statistics
 import tarfile
+import threading
 import time
+from collections import defaultdict
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -66,6 +68,7 @@ from .from_recordings import (
     CameraReplay,
     RecordingFrames,
     ReplaySettings,
+    SequentialFrames,
     _ro,
     continuous_from_shadow,
     inputs_from_events,
@@ -542,13 +545,44 @@ class Runner:
         widths = widths_from_shadow(self.shadow_path)
         ffmpeg = config.ffmpeg_path or "ffmpeg"
         self.ffmpeg = ffmpeg
-        self.frames = RecordingFrames(args.recording_index, ffmpeg, widths, self.replay, hardware=hardware)
+        # Looks move forward through a day: one decoder per camera streams on (SequentialFrames).
+        self.frames = SequentialFrames(args.recording_index, ffmpeg, widths, self.replay, hardware=hardware)
+        # Main-stream frames only at the moment a close-up needs one.
         main_replay = ReplaySettings(default_width=args.main_width, frame_tolerance_s=self.replay.frame_tolerance_s,
-                                     decode_ahead_s=2.0)
+                                     decode_ahead_s=0.25)
         self.main_frames = RecordingFrames(args.recording_index, ffmpeg, {}, main_replay, hardware=hardware,
                                            sources=("main",))
         self.admission = BriefAdmission(args.socket, args.max_wait_s, log)
-        self.detect = self._detector()
+        self.stages: dict[str, float] = defaultdict(float)
+        self._detect_lock = threading.Lock()
+        self.last_stats: dict[str, dict[str, Any]] = {}
+        self._raw_detect = self._detector()
+
+    def detect(self, image: Any) -> list[dict[str, Any]]:
+        """The detector, one call at a time (cameras run side by side), timed."""
+        with self._detect_lock:
+            began = time.monotonic()
+            try:
+                return self._raw_detect(image)
+            finally:
+                self.stages["detector_s"] += time.monotonic() - began
+
+    def close(self) -> None:
+        self.frames.close()
+
+    def frame_at(self, camera: str, t: float) -> Any:
+        began = time.monotonic()
+        try:
+            return self.frames.frame_at(camera, t)
+        finally:
+            self.stages["decode_s"] += time.monotonic() - began
+
+    def main_frame_at(self, camera: str, t: float) -> Any:
+        began = time.monotonic()
+        try:
+            return self.main_frames.frame_at(camera, t)
+        finally:
+            self.stages["main_decode_s"] += time.monotonic() - began
 
     def _detector(self) -> Callable[[Any], list[dict[str, Any]]]:
         from ..detector import OpenVinoDetector
@@ -564,8 +598,13 @@ class Runner:
 
     def motion(self, camera: str, day: date, start: float, end: float) -> MotionTrack:
         rows = self.frames._rows(camera, start, end)
-        return motion_pass(self.by_id[camera], self.config.motion_qualification, rows, start, end,
-                           self.out / "motion-cache", day.isoformat(), self.ffmpeg, log=self.log)
+        began = time.monotonic()
+        try:
+            return motion_pass(self.by_id[camera], self.config.motion_qualification, rows, start, end,
+                               self.out / "motion-cache", day.isoformat(), self.ffmpeg, log=self.log,
+                               chunks=self.args.motion_workers, warmup_s=self.args.motion_warmup_s)
+        finally:
+            self.stages["motion_s"] += time.monotonic() - began
 
     def run_variant(self, variant: Variant, camera: str, start: float, end: float, inputs: list[Any],
                     sweep_times: list[float] | None, track: MotionTrack | None,
@@ -573,12 +612,34 @@ class Runner:
         """(the inputs it produced: looks and triggers; that camera's engine records; detector passes run)."""
         records: list[dict[str, Any]] = []
         settings = ShadowSettings.from_record({**self.settings.as_record(), "sweep_followups_s": list(variant.followups)})
-        sim = CameraReplay(camera, settings, self.replay, inputs, self.facts[camera], self.frames.frame_at,
+        sim = CameraReplay(camera, settings, self.replay, inputs, self.facts[camera], self.frame_at,
                            self.detect, self.admission, records.append, sweep_times=sweep_times, motion=track,
-                           crop_source=variant.crop_source, main_frames=self.main_frames.frame_at,
+                           crop_source=variant.crop_source, main_frames=self.main_frame_at,
                            lookback_on_hit=variant.lookback_on_hit, detections_cache=cache)
         sim.run(start, end)
+        self.last_stats[camera] = {"frame_offsets": sim.frame_offsets, "missing_frames": sim.missing_frames,
+                                   "missing_ring_frames": sim.missing_ring_frames}
         return records, list(sim.engine.records), sim.passes
+
+    def run_variants(self, camera: str, start: float, end: float, inputs: list[Any],
+                     sweep_times: list[float] | None, track: MotionTrack | None, cache: dict,
+                     variants: Iterable[Variant] = VARIANTS) -> dict[str, list[dict[str, Any]]]:
+        """Every variant on one camera, in order, sharing the camera's detections."""
+        return {variant.name: self.run_variant(variant, camera, start, end, inputs, sweep_times, track, cache)[0]
+                for variant in variants}
+
+    def all_cameras(self, start: float, end: float, inputs: dict[str, list[Any]],
+                    sweeps: dict[str, list[float]] | None, tracks: dict[str, Any],
+                    caches: dict[str, dict], variants: Iterable[Variant] = VARIANTS) -> dict[str, dict[str, list]]:
+        """The cameras side by side (one thread each; the detector is shared, one call at a time)."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        variants = list(variants)
+        with ThreadPoolExecutor(max_workers=max(1, len(self.cameras))) as pool:
+            futures = {camera: pool.submit(self.run_variants, camera, start, end, inputs.get(camera, []),
+                                           None if sweeps is None else sweeps.get(camera, []), tracks.get(camera),
+                                           caches.setdefault(camera, {}), variants) for camera in self.cameras}
+            return {camera: future.result() for camera, future in futures.items()}
 
     def day_inputs(self, day: date, start: float, end: float) -> tuple[dict[str, list[Any]], str, bool]:
         stored = inputs_from_shadow(self.shadow_path, start, end, self.cameras)
@@ -667,7 +728,19 @@ def calibrate(runner: Runner, day: date) -> dict[str, Any]:
             engines += engine_records
             passes += n
         merged, looks = _merge_cameras(per_camera, runner.settings)
-        match = match_parts(live_parts, stretch_rows(merged), end)
+        replay_parts = stretch_rows(merged)
+        match = match_parts(live_parts, replay_parts, end)
+        offsets = sorted(abs(o) for stats in runner.last_stats.values() for o in stats["frame_offsets"])
+        match["frames"] = {
+            "offset_median_s": round(statistics.median(offsets), 3) if offsets else None,
+            "offset_p90_s": round(offsets[int(0.9 * (len(offsets) - 1))], 3) if offsets else None,
+            "offset_max_s": round(offsets[-1], 3) if offsets else None,
+            "looks_without_a_recorded_frame": sum(s["missing_frames"] for s in runner.last_stats.values()),
+            "ring_looks_without_a_recorded_frame": sum(s["missing_ring_frames"] for s in runner.last_stats.values()),
+        }
+        if label == "stored_sweeps":
+            out["only_live_detail"] = only_live_detail(live_parts, replay_parts, live_looks,
+                                                       [r for r in looks if r.get("type") == "look"], end, runner.settings)
         out[label] = {**match, "sounds": sum(1 for r in merged if r["type"] == "sound"),
                       "zoomed_passes": sum(1 for r in looks if r.get("type") == "look" and r.get("crop")),
                       "sweeps": sum(1 for r in engines if r.get("type") == "window" and r.get("outcome") == "sweep"),
@@ -686,6 +759,37 @@ def calibrate(runner: Runner, day: date) -> dict[str, Any]:
     return out
 
 
+def _look_line(look: dict[str, Any], settings: ShadowSettings) -> dict[str, Any]:
+    found = sorted({f"{settings.kind_of(d.get('label', '')) or d.get('label')} {float(d['confidence']):.2f}"
+                    f"{' zoom' if d.get('found_by') == 'crop' else ''}"
+                    for d in look.get("detections") or ()
+                    if float(d.get("confidence") or 0) >= settings.floor_confidence})
+    return {"t": datetime.fromtimestamp(float(look["t"])).strftime("%H:%M:%S.%f")[:-4], "source": look.get("source"),
+            "motion": bool(look.get("motion")), "crop": bool(look.get("crop")), "seen": found}
+
+
+def only_live_detail(live_parts: list[dict[str, Any]], replay_parts: list[dict[str, Any]],
+                     live_looks: list[dict[str, Any]], replay_looks: list[dict[str, Any]], day_end: float,
+                     settings: ShadowSettings) -> list[dict[str, Any]]:
+    """For each part only live had: live's looks beside what the replay looked at, around it."""
+    matched = match_parts(live_parts, replay_parts, day_end)
+    missing = {(p["camera"], p["opened"]) for p in matched["only_live_parts"]}
+    out = []
+    for part in live_parts:
+        if (part["camera"], _clock(part["opened_t"])) not in missing:
+            continue
+        a, b = float(part.get("seen_t") or part["opened_t"]) - 10, _end(part, day_end) + 10
+        out.append({
+            "camera": part["camera"], "opened": _clock(part["opened_t"]), "rule": part.get("open_rule"),
+            "kinds": sorted(part.get("kinds") or {}),
+            "live_looks": [_look_line(r, settings) for r in live_looks
+                           if r["camera"] == part["camera"] and a <= float(r["t"]) <= b][:60],
+            "replay_looks": [_look_line(r, settings) for r in replay_looks
+                             if r["camera"] == part["camera"] and a <= float(r["t"]) <= b][:60],
+        })
+    return out
+
+
 def verdict(calibration: dict[str, Any] | None, stored: bool) -> tuple[bool, str]:
     """(calibrated, why) for a day: the stored-sweeps verdict with a shadow store, else the replayed-sweeps one."""
     if not calibration:
@@ -698,31 +802,36 @@ def verdict(calibration: dict[str, Any] | None, stored: bool) -> tuple[bool, str
 
 
 def timing(runner: Runner, day: date, days: int) -> dict[str, Any]:
-    """One recorded hour per camera: motion analysis and looks, and the projected total."""
+    """Up to one recorded hour, done exactly as a day is (motion in chunks, every variant, cameras side
+    by side), with the time per stage, scaled per recorded hour, and the projected total."""
     start, end = span(day, runner.args.window)
     if not runner.args.window:
         start += 12 * 3600
     end = min(end, start + 3600)
-    per_camera = {}
-    total = 0.0
+    hours = max(1e-9, (end - start) / 3600)
+    runner.stages.clear()
+    began = time.monotonic()
+    tracks = {}
     for camera in runner.cameras:
-        began = time.monotonic()
         rows = runner.frames._rows(camera, start, end)
-        track = motion_pass(runner.by_id[camera], runner.config.motion_qualification, rows, start, end,
-                            runner.out / "timing-cache", f"timing-{day.isoformat()}", runner.ffmpeg)
-        motion_s = time.monotonic() - began
-        began = time.monotonic()
-        inputs, _src, _stored = runner.day_inputs(day, start, end)
-        # With the motion just analysed, so change-driven sweeps and the second pass are counted.
-        runner.run_variant(VARIANTS[0], camera, start, end, inputs.get(camera, []), None, track, {})
-        looks_s = time.monotonic() - began
-        per_camera[camera] = {"motion_s_per_hour": round(motion_s, 1), "looks_s_per_hour": round(looks_s, 1)}
-        total += motion_s + looks_s * 2.5  # the other variants mostly reuse cached detections
+        tracks[camera] = motion_pass(runner.by_id[camera], runner.config.motion_qualification, rows, start, end,
+                                     runner.out / "timing-cache", f"timing-{day.isoformat()}", runner.ffmpeg,
+                                     chunks=runner.args.motion_workers, warmup_s=runner.args.motion_warmup_s)
+    motion_wall = time.monotonic() - began
+    inputs, _src, _stored = runner.day_inputs(day, start, end)
+    began = time.monotonic()
+    # With the motion just analysed, so change-driven sweeps and the second pass are counted.
+    runner.all_cameras(start, end, inputs, None, tracks, {})
+    variants_wall = time.monotonic() - began
+    per_hour = (motion_wall + variants_wall) / hours
     hours_per_day = (span(day, runner.args.window)[1] - span(day, runner.args.window)[0]) / 3600
-    projected_h = total / max(1e-9, (end - start) / 3600) * hours_per_day * days / 3600
-    return {"hour": f"{_clock(start)}-{_clock(end)} on {day.isoformat()}", "cameras": per_camera,
-            "projected_hours_for_all_days": round(projected_h, 1), "days": days,
-            "note": "measured on one hour; days with more activity take longer"}
+    return {"measured": f"{_clock(start)}-{_clock(end)} on {day.isoformat()} ({hours * 60:.0f} recorded min)",
+            "motion_s_per_recorded_hour": round(motion_wall / hours, 1),
+            "variants_s_per_recorded_hour": round(variants_wall / hours, 1),
+            "stages_s_per_recorded_hour": {k: round(v / hours, 1) for k, v in runner.stages.items()},
+            "hours_per_recorded_day": round(per_hour * 24 / 3600, 2),
+            "projected_hours_for_all_days": round(per_hour * hours_per_day * days / 3600, 1), "days": days,
+            "note": "all cameras and variants as a day runs them; busier periods take longer"}
 
 
 def run(args: argparse.Namespace) -> int:
@@ -767,10 +876,11 @@ def run(args: argparse.Namespace) -> int:
         state_path.with_suffix(".tmp").write_text(json.dumps(state, indent=1))
         state_path.with_suffix(".tmp").replace(state_path)
 
-    if "timing" not in state:
+    if "timing" not in state and not args.calibrate_only:
         state["timing"] = timing(runner, days[0], len(days))
         save_state()
-    log(f"timing: {json.dumps(state['timing'])}")
+    if "timing" in state:
+        log(f"timing: {json.dumps(state['timing'])}")
     calibration = run_state.get("calibration")
     if calibration is None and days[0] == args.calibration_day:
         log(f"calibration on {args.calibration_day.isoformat()}: replaying from recordings")
@@ -778,21 +888,40 @@ def run(args: argparse.Namespace) -> int:
         run_state["calibration"] = calibration
         save_state()
         (results / "calibration.json").write_text(json.dumps(calibration, indent=1, default=str))
+    if calibration:
+        for label in ("stored_sweeps", "replayed_sweeps"):
+            run = calibration.get(label)
+            if run:
+                log(f"calibration {label}: {run['matched']}/{run['live']} live parts matched, "
+                    f"{run['matched']}/{run['replay']} replayed parts matched, by slack only "
+                    f"{run['matched_by_slack_only']}, opened difference median {run['opened_difference_median_s']} s "
+                    f"p90 {run['opened_difference_p90_s']} s, frames {run.get('frames')}: "
+                    + ("calibrated" if run["calibrated"] else "NOT calibrated"))
+    if args.calibrate_only:
+        runner.close()
+        log(f"calibration only: {results / 'calibration.json'}")
+        return 0 if calibration and calibration.get("calibrated") else 3
+    if not (calibration and calibration.get("calibrated")) and not args.continue_uncalibrated:
+        runner.close()
+        log("stopping: calibration failed or did not run ("
+            + ((calibration or {}).get("why") or "no calibration") + "). "
+            "Look at calibration.json (only_live_detail), or rerun with --continue-uncalibrated.")
+        return 3
     if "closeups" not in run_state and not args.skip_closeups:
         # Before the other days: these recordings expire soonest.
         from .closeups import Closeups, render, run_groups
 
         log("close-ups: main stream versus the zoomed pass")
-        tracks: dict[tuple[str, date], Any] = {}
+        closeup_tracks: dict[tuple[str, date], Any] = {}
 
         def motion_for(camera: str, day: date) -> Any:
             if camera not in runner.by_id:
                 return None
-            if (camera, day) not in tracks:
+            if (camera, day) not in closeup_tracks:
                 start, end = day_bounds(day)
-                tracks[(camera, day)] = runner.motion(camera, day, start, end) \
+                closeup_tracks[(camera, day)] = runner.motion(camera, day, start, end) \
                     if runner.frames._rows(camera, start, end) else None
-            return tracks[(camera, day)]
+            return closeup_tracks[(camera, day)]
 
         def save(result: dict[str, Any]) -> None:
             (results / "closeups.json").write_text(json.dumps(result, indent=1, default=str))
@@ -818,6 +947,7 @@ def run(args: argparse.Namespace) -> int:
         note = f"triggers from {source}; today = {today_build(day, today)}"
         runner.admission.day_waited_s = 0.0
         log(f"day {number}/{len(days)} {day.isoformat()}: {note}")
+        runner.stages.clear()
         tracks = {camera: runner.motion(camera, day, start, end) for camera in runner.cameras}
         caches: dict[str, dict] = {}
         cache_files: dict[str, Path] = {}
@@ -834,13 +964,9 @@ def run(args: argparse.Namespace) -> int:
                                 "gaps": {c: tracks[c].gaps for c in tracks}}
         looks_by_variant: dict[str, list[dict[str, Any]]] = {}
         records_by_variant: dict[str, list[dict[str, Any]]] = {}
+        by_camera = runner.all_cameras(start, end, inputs, sweeps, tracks, caches)
         for variant in VARIANTS:
-            per_camera = {}
-            for camera in runner.cameras:
-                records, _engine, _passes = runner.run_variant(
-                    variant, camera, start, end, inputs.get(camera, []),
-                    None if sweeps is None else sweeps.get(camera, []), tracks[camera], caches[camera])
-                per_camera[camera] = records
+            per_camera = {camera: by_camera[camera][variant.name] for camera in runner.cameras}
             merged, looks = _merge_cameras(per_camera, runner.settings)
             # Cached detections make later variants' own passes small: count what each would cost alone.
             alone = sum(1 for r in looks if r.get("type") == "look") + \
@@ -858,6 +984,10 @@ def run(args: argparse.Namespace) -> int:
         for camera, cache in caches.items():
             save_detections(cache_files[camera], cache)
         body["waited_for_live_s"] = round(runner.admission.day_waited_s, 1)
+        body["stages_s"] = {k: round(v, 1) for k, v in runner.stages.items()}
+        body["stages_s"]["wall"] = round(time.monotonic() - day_started, 1)
+        log(f"{day.isoformat()} stages: " + ", ".join(f"{k} {v:.0f} s" for k, v in body["stages_s"].items())
+            + f", waiting for live {body['waited_for_live_s']:.0f} s")
         (results / day.isoformat()).mkdir(parents=True, exist_ok=True)
         (results / day.isoformat() / "tables.json").write_text(json.dumps(body, indent=1, default=str))
         run_state["done"][day.isoformat()] = body
@@ -869,6 +999,7 @@ def run(args: argparse.Namespace) -> int:
             f"{len(days) - finished} days left, about {left:.1f} h")
         (results / "tables.txt").write_text(render_tables(run_state["done"]))
     (results / "tables.txt").write_text(render_tables(run_state["done"]))
+    runner.close()
     target = out / "replay-results.tgz"
     pack(results, target)
     log(f"finished: {target} (copy it out with: docker cp survng:{target} .)")
@@ -892,9 +1023,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-hw-decode", dest="hw_decode", action="store_false")
     parser.add_argument("--looks-per-minute", type=int, default=1_000_000, help="cap on detector passes (default none)")
     parser.add_argument("--max-wait-s", type=float, default=15.0, help="longest wait for live security work")
+    parser.add_argument("--motion-workers", type=int, default=max(1, min(8, (os.cpu_count() or 2))),
+                        help="processes for motion analysis (a camera-day is split into this many chunks)")
+    parser.add_argument("--motion-warmup-s", type=float, default=120.0,
+                        help="each motion chunk starts this early to warm up (results are the same as one pass)")
     parser.add_argument("--main-width", type=int, default=1920, help="main-stream width read for close-ups")
     parser.add_argument("--socket", type=Path)
     parser.add_argument("--skip-closeups", action="store_true", help="leave out the main-stream close-up groups")
+    parser.add_argument("--calibrate-only", action="store_true",
+                        help="only the calibration day, current rules, no other variants or close-ups")
+    parser.add_argument("--continue-uncalibrated", action="store_true",
+                        help="go on to the other days even if calibration fails")
     parser.add_argument("--min-free-gb", type=float, default=2.0)
     parser.add_argument("--min-free-share", type=float, default=0.02)
     args = parser.parse_args(argv)

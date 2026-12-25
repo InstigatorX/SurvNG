@@ -103,3 +103,17 @@ def test_a_recording_gap_resets_the_analysis_and_is_listed(tmp_path):
     track = mr.motion_pass(camera, motion, rows, T0, T0 + 14, tmp_path / "motion", "2026-12-20")
     assert track.gaps == [(round(T0 + 4, 3), round(T0 + 10, 3))]
     assert not any(T0 + 4.5 < s.t < T0 + 10 for s in track.samples)
+
+
+def test_chunks_with_a_warm_up_give_the_same_boxes_and_change_times_as_one_pass(tmp_path):
+    path = tmp_path / "long.mp4"
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=c=0x3c3c3c:s=640x360:r=10:d=180",
+                    "-f", "lavfi", "-i", "color=c=0xdcdcdc:s=60x200:r=10:d=180", "-filter_complex",
+                    "[0][1]overlay=x='if(between(mod(t,60),40,46),50+(mod(t,60)-40)*90,-200)':y=100",
+                    "-c:v", "libx264", "-g", "20", "-pix_fmt", "yuv420p", str(path)], check=True)
+    rows = [{"path": str(path), "source": "live", "start_epoch": T0, "duration_seconds": 180.0, "end_epoch": T0 + 180}]
+    camera, motion = _camera_and_config()
+    one = mr.motion_pass(camera, motion, rows, T0, T0 + 180, tmp_path / "one", "d")
+    split = mr.motion_pass(camera, motion, rows, T0, T0 + 180, tmp_path / "split", "d", chunks=3, warmup_s=30.0)
+    assert len(one.samples) > 200 and sum(1 for s in one.samples if s.region) >= 15
+    assert split.samples == one.samples  # boxes, reasons and change times, including across chunk boundaries

@@ -528,6 +528,7 @@ def test_each_picture_is_detected_once_across_variants():
             first = len(calls)
         else:
             assert len(calls) == first and sim.passes == 0  # the same pictures: no new detector passes
+            assert sim.decodes == 0  # nor any decoding: the frame's time, size and light are cached too
 
 
 def test_the_main_stream_close_up_crops_the_same_region_from_the_main_frame():
@@ -583,3 +584,19 @@ def test_change_driven_sweeps_are_checked_from_the_interval_on_a_continuous_came
                           clock=lambda: 0.0, motion=quiet)
     sim.run(T0, T0 + 3600)
     assert len(_sweeps(sim)) == 30
+
+
+def test_the_sequential_reader_gives_the_same_frames_with_far_fewer_decoder_starts(tmp_path):
+    index = _recording(tmp_path)
+    windows = fr.RecordingFrames(index, "ffmpeg", {"door": 640}, fr.ReplaySettings())
+    sequential = fr.SequentialFrames(index, "ffmpeg", {"door": 640}, fr.ReplaySettings())
+    times = [T0 + x for x in (0.0, 0.5, 1.0, 3.0, 5.0, 8.0, 9.0, 9.5, 8.6, 2.0, 7.3)]
+    try:
+        for t in times:
+            a, b = windows.frame_at("door", t), sequential.frame_at("door", t)
+            assert b is not None and abs(b[0] - t) <= abs(a[0] - t) + 1e-6  # at least as near to the look time
+            if abs(a[0] - b[0]) < 1e-6:
+                assert np.array_equal(a[1], b[1])  # the same frame, the same pixels
+        assert sequential.decoder_starts < windows.decoded_runs
+    finally:
+        sequential.close()
