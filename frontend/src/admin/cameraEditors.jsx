@@ -21,7 +21,6 @@ export function defaultCamera(cameras, seed = {}) {
     record: seed.record ?? true,
     record_sub: seed.record_sub ?? false,
     recording_fragmented: seed.recording_fragmented ?? false,
-    detect_main_stream: seed.detect_main_stream ?? false,
     retention: {
       main_days: seed.retention?.main_days ?? null,
       live_days: seed.retention?.live_days ?? null,
@@ -98,7 +97,6 @@ function SecretUrlInput({ id, value, onChange }) {
 }
 
 export function CameraStreamsEditor({ camera, onChange }) {
-  const hasSubStream = Boolean(camera.live_stream_url) && camera.live_stream_url !== camera.stream_url;
   return <section className="sub-panel camera-stream-panel" aria-labelledby={`camera-stream-title-${camera.id}`}>
     <h3 id={`camera-stream-title-${camera.id}`} className="section-heading-with-icon"><Camera size={16} />Streams</h3>
     <div className="field-row stream-field-row camera-stream-url-fields">
@@ -118,9 +116,6 @@ export function CameraStreamsEditor({ camera, onChange }) {
       </div>
       <div className="stream-field">
         <label className="stream-record-toggle" title="Same files and segment length; each segment stays readable while it is being written and after an unclean stop. Applies to new segments. Saving this reloads all cameras, like changing Record."><input type="checkbox" checked={camera.recording_fragmented || false} onChange={(event) => onChange(["recording_fragmented"], event.target.checked)} /> Fragmented recording segments</label>
-      </div>
-      <div className="stream-field">
-        <label className="stream-record-toggle" title={hasSubStream ? "Detection reads the recorded stream, decoded by the graphics chip, so live and recorded sightings carry the same time. It uses the sub stream when that fails. Saving this reloads all cameras, like changing Record." : "Needs a separate Live/Sub Stream URL."}><input type="checkbox" checked={camera.detect_main_stream || false} disabled={!hasSubStream && !camera.detect_main_stream} onChange={(event) => onChange(["detect_main_stream"], event.target.checked)} /> Detect on main stream</label>
       </div>
     </div>
   </section>;

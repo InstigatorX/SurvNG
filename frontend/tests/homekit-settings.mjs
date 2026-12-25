@@ -246,8 +246,6 @@ try {
   await page.getByRole("alert").waitFor();
   mode = "ready";
   await page.getByRole("alert").waitFor({ state: "hidden" });
-  await page.getByRole("checkbox", { name: "Detect on main stream" }).check();
-  assert.equal(JSON.parse(await page.getByTestId("config").textContent()).cameras[0].detect_main_stream, true);
   await page.setViewportSize({ width: 390, height: 844 });
   await page.getByRole("button", { name: "Pair with Apple Home" }).click();
   await page.getByRole("img", { name: "HomeKit pairing QR for Porch" }).waitFor();
@@ -258,7 +256,6 @@ try {
   await page.screenshot({ path: "/tmp/survng-homekit-admin-mobile.png", fullPage: true });
   await page.getByRole("button", { name: "Show Yard" }).click();
   assert.equal(await page.getByText("123-45-679", { exact: true }).count(), 0, "switching cameras hides pairing material");
-  assert.ok(await page.getByRole("checkbox", { name: "Detect on main stream" }).isDisabled(), "a camera without a sub stream already detects on main");
   await page.getByRole("checkbox", { name: "Enable HomeKit for this camera" }).check();
   const edited = JSON.parse(await page.getByTestId("config").textContent());
   assert.equal(edited.cameras[1].homekit.enabled, true, "the selected camera receives the HomeKit update");
