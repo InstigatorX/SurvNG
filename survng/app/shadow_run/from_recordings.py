@@ -398,6 +398,93 @@ class RecordingFrames:
         return best
 
 
+class SequentialFrames(RecordingFrames):
+    """RecordingFrames for a replay that moves forward through a day: one decoder per camera
+    streams on through the segment (a few seconds kept behind it for ring looks), instead of a
+    new decode from the keyframe for every look window. It restarts only when the next look is
+    further ahead than seek_gap_s (seeking is then cheaper than decoding through), moves to
+    another file, or goes back beyond what is kept. Same frames as RecordingFrames."""
+
+    def __init__(self, *args: Any, keep_s: float = 3.0, seek_gap_s: float = 15.0, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.keep_s = keep_s
+        self.seek_gap_s = seek_gap_s
+        self._streams: dict[str, dict[str, Any]] = {}
+        self.decoder_starts = 0
+
+    def _open(self, camera: str, t: float) -> dict[str, Any] | None:
+        from ..recording_frame_runs import stream_frames
+        from ..recording_media import mp4_video_dimensions, recording_video_lead
+
+        old = self._streams.pop(camera, None)
+        if old is not None:
+            old["frames"].close()
+        tolerance = self.settings.frame_tolerance_s
+        for row in self._rows(camera, t - tolerance, t + tolerance):
+            segment_start = float(row["start_epoch"])
+            segment_end = float(row.get("end_epoch") or segment_start + float(row.get("duration_seconds") or 0))
+            if not (segment_start - tolerance <= t <= segment_end + tolerance):
+                continue
+            path = Path(row["path"])
+            size = mp4_video_dimensions(path)
+            if size is None:
+                self.errors.append(f"{camera}: {path.name} has no video size")
+                continue
+            width = self.widths.get(camera) or self.settings.default_width
+            scale = min(1.0, width / size[0])
+            target = (max(2, int(round(size[0] * scale / 2)) * 2), max(2, int(round(size[1] * scale / 2)) * 2))
+            lead = recording_video_lead(row)
+            local_start = max(0.0, t - tolerance - segment_start)
+            frames = stream_frames(self.ffmpeg, path, lead + local_start, lead + (segment_end - segment_start),
+                                   size=target, hardware_acceleration=self.hardware, consumer="shadow_replay")
+            self.decoder_starts += 1
+            self.decoded_runs += 1
+            stream = {"frames": frames, "start": segment_start, "lead": lead, "end": segment_end, "buffer": [],
+                      "done": False, "path": path}
+            self._streams[camera] = stream
+            return stream
+        return None
+
+    def frame_at(self, camera: str, t: float) -> tuple[float, np.ndarray] | None:
+        from ..recording_frame_runs import FrameRunError
+
+        tolerance = self.settings.frame_tolerance_s
+        stream = self._streams.get(camera)
+        buffer = stream["buffer"] if stream else []
+        newest = buffer[-1][0] if buffer else None
+        if (stream is None or t > stream["end"] + tolerance or (buffer and t < buffer[0][0] - tolerance)
+                or (newest is not None and t - newest > self.seek_gap_s)
+                or (stream["done"] and (newest is None or t > newest + tolerance))):
+            stream = self._open(camera, t)
+            if stream is None:
+                return None
+            buffer = stream["buffer"]
+        try:
+            while not stream["done"] and (not buffer or buffer[-1][0] < t + tolerance):
+                item = next(stream["frames"], None)
+                if item is None:
+                    stream["done"] = True
+                    break
+                pts, frame = item
+                if pts is None:
+                    continue
+                buffer.append((stream["start"] + (pts - stream["lead"]), np.array(frame)))
+                while buffer and buffer[0][0] < buffer[-1][0] - self.keep_s:
+                    buffer.pop(0)
+        except (FrameRunError, OSError) as error:
+            self.errors.append(f"{camera}: {stream['path'].name}: {type(error).__name__}")
+            stream["done"] = True
+        best = min(buffer, key=lambda item: abs(item[0] - t), default=None)
+        if best is None or abs(best[0] - t) > tolerance:
+            return None
+        return best
+
+    def close(self) -> None:
+        for stream in self._streams.values():
+            stream["frames"].close()
+        self._streams.clear()
+
+
 # ------------------------------------------------------------- simulation
 # How late a live sweep time may still be run by the replay (its step is 0.25 s).
 SWEEP_TIME_TOLERANCE_S = 1.0
@@ -425,7 +512,7 @@ class CameraReplay:
                  motion: Any | None = None, crop_source: str = "zoom",
                  main_frames: Callable[[str, float], tuple[float, np.ndarray] | None] | None = None,
                  lookback_on_hit: tuple[float, ...] = (),
-                 detections_cache: dict[tuple, list[dict[str, Any]] | None] | None = None) -> None:
+                 detections_cache: dict[tuple, Any] | None = None) -> None:
         self.camera = camera
         self.settings = settings
         self.replay = replay
@@ -463,6 +550,12 @@ class CameraReplay:
         self.detections_cache = detections_cache
         self.crop_left = 0
         self.passes = 0  # detector passes actually run (cache hits excluded)
+        self.decodes = 0  # frames fetched from the recording (cache hits excluded)
+        # Calibration evidence: how far each look's frame was from the time it looked for,
+        # and looks with no recorded frame within frame_tolerance_s.
+        self.frame_offsets: list[float] = []
+        self.missing_frames = 0
+        self.missing_ring_frames = 0
         self.crop_passes = 0
 
     # The live sweep rule, with the change signal replaced by facts.continuous.
@@ -508,7 +601,7 @@ class CameraReplay:
         self.engine.trigger(self.camera, t, source)
         self.emit({"type": "trigger", "camera": self.camera, "t": round(t, 3), "source": source})
 
-    def _detect_cached(self, key: tuple, image: Callable[[], np.ndarray | None]) -> list[dict[str, Any]] | None:
+    def _detect_cached(self, key: tuple, image: Callable[[], np.ndarray | None]) -> Any:
         """One detector pass per picture and region, shared across variants through detections_cache."""
         cache = self.detections_cache
         if cache is not None and key in cache:
@@ -536,12 +629,15 @@ class CameraReplay:
             return bool(interpret_motion_region(box, self.facts.policy).get("establishment_eligible")), box
         return True, box
 
-    def _build_look(self, plan: PlannedLook, frame_t: float, image: np.ndarray) -> Look:
-        """A look as the live runtime makes it (_run_look): the normal pass, then the second pass if due."""
+    def _build_look(self, plan: PlannedLook, frame_t: float, width: int, height: int, light: str,
+                    image: Callable[[], np.ndarray | None]) -> Look:
+        """A look as the live runtime makes it (_run_look): the normal pass, then the second pass if due.
+
+        ``image`` decodes the frame only when a detection it needs is not cached yet.
+        """
         s = self.settings
-        height, width = image.shape[:2]
         key = (self.camera, round(frame_t, 3))
-        objects = self._detect_cached(key + ("full",), lambda: image) or []
+        objects = self._detect_cached(key + ("full",), image) or []
         detections = zoned_detections(objects, s, width, height, self.facts.policy, self.facts.trusted,
                                       0, 0, width, height)
         motion, box = self._motion(frame_t)
@@ -551,17 +647,17 @@ class CameraReplay:
         crop_allowed = plan.reason not in ("sweep", "sweep_followup") or s.sweep_crop_pass
         force = self.crop_left > 0 and self.engine.stretch_open(self.camera) is None
         if self.crop_source != "none" and crop_allowed and box is not None and (not kinds_found or force):
-            source: np.ndarray | None = image
-            if self.crop_source == "main":
-                found = self.main_frames(self.camera, frame_t) if self.main_frames is not None else None
-                source = found[1] if found is not None else None
-            if source is not None:
-                full_h, full_w = source.shape[:2]
+            size, source = self._crop_source(frame_t, width, height, image)
+            if size is not None:
+                full_w, full_h = size
                 region = _crop_region(box, full_w, full_h, s.crop_margin)
                 if region is not None:
                     x1, y1, x2, y2 = region
-                    crop_objects = self._detect_cached(key + (self.crop_source, region),
-                                                       lambda: source[y1:y2, x1:x2])
+
+                    def crop_picture() -> np.ndarray | None:
+                        picture = source()
+                        return None if picture is None else picture[y1:y2, x1:x2]
+                    crop_objects = self._detect_cached(key + (self.crop_source, region), crop_picture)
                     crop = True
                     self.crop_passes += 1
                     if crop_objects is not None:
@@ -575,8 +671,32 @@ class CameraReplay:
         elif force:
             self.crop_left = max(0, self.crop_left - 1)
         return Look(camera=self.camera, t=round(frame_t, 3), seq=int(round(frame_t * 100)), stream="recording",
-                    status=LOOK_OK, source=plan.kind, width=width, height=height, light=frame_light(image),
+                    status=LOOK_OK, source=plan.kind, width=width, height=height, light=light,
                     detections=tuple(detections), motion=motion, crop=crop)
+
+    def _crop_source(self, frame_t: float, width: int, height: int, image: Callable[[], np.ndarray | None]
+                     ) -> tuple[tuple[int, int] | None, Callable[[], np.ndarray | None]]:
+        """The second pass's picture: its size, and how to get its pixels (only if the crop is not cached)."""
+        if self.crop_source != "main":
+            return (width, height), image
+        cache = self.detections_cache
+        key = (self.camera, round(frame_t, 3), "frame:main")
+        found_holder: dict[str, Any] = {}
+
+        def fetch() -> np.ndarray | None:
+            if "found" not in found_holder:
+                found_holder["found"] = self.main_frames(self.camera, frame_t) if self.main_frames else None
+            found = found_holder["found"]
+            return None if found is None else found[1]
+
+        if cache is not None and key in cache:
+            size = cache[key]
+        else:
+            picture = fetch()
+            size = None if picture is None else [picture.shape[1], picture.shape[0]]
+            if cache is not None:
+                cache[key] = size
+        return (tuple(size) if size else None), fetch
 
     def _sweep_hit(self, look: Look) -> bool:
         s = self.settings
@@ -584,14 +704,39 @@ class CameraReplay:
 
     def _look(self, plan: PlannedLook, now: float) -> None:
         target = plan.target_t if plan.kind == RING else now
-        found = self.frames(self.camera, target)
-        if found is None:
+        # The frame's facts (its time, size and light) are cached with the detections, so a
+        # variant that finds everything cached decodes nothing.
+        cache = self.detections_cache
+        meta_key = (self.camera, round(target, 3), f"frame:{plan.kind}")
+        holder: dict[str, Any] = {}
+
+        def fetch() -> tuple[float, np.ndarray] | None:
+            if "found" not in holder:
+                holder["found"] = self.frames(self.camera, target)
+                self.decodes += 1
+            return holder["found"]
+
+        if cache is not None and meta_key in cache:
+            meta = cache[meta_key]
+        else:
+            found = fetch()
+            meta = None if found is None else [found[0], found[1].shape[1], found[1].shape[0], frame_light(found[1])]
+            if cache is not None:
+                cache[meta_key] = meta
+        if meta is None:
             if plan.kind == RING:
+                self.missing_ring_frames += 1
                 return  # as live: a missing ring frame is skipped
+            self.missing_frames += 1
             look = Look(camera=self.camera, t=now, seq=int(round(now * 100)), stream="recording", status=LOOK_FAILED)
         else:
-            frame_t, image = found
-            look = self._build_look(plan, frame_t, image)
+            self.frame_offsets.append(float(meta[0]) - target)
+            frame_t, width, height, light = meta
+
+            def image() -> np.ndarray | None:
+                found = fetch()
+                return None if found is None else found[1]
+            look = self._build_look(plan, float(frame_t), int(width), int(height), str(light), image)
             self.looks += 1
             if plan.reason == "sweep" and self.lookback_on_hit and self._sweep_hit(look) \
                     and self.engine.stretch_open(self.camera) is None and not self.engine.window_active(self.camera):

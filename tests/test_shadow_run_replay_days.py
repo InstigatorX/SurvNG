@@ -296,3 +296,44 @@ def test_waiting_for_live_work_has_an_overall_budget(monkeypatch):
     assert admission.waited_s <= 0.10 * now[0] + 0.5  # never more than about a tenth of the time
     assert admission.day_waited_s == admission.waited_s
     assert any("10% of the elapsed time" in line for line in logs)
+
+
+def test_calibrate_only_runs_the_calibration_day_and_stops(host):
+    assert rd.main(_argv(host, "--calibrate-only")) == 0
+    (results,) = (host["out"] / "results").iterdir()
+    calibration = json.loads((results / "calibration.json").read_text())
+    frames = calibration["stored_sweeps"]["frames"]
+    assert frames["looks_without_a_recorded_frame"] == 0 and frames["offset_max_s"] <= 0.75
+    assert not (results / DAY.isoformat()).exists()  # no variants, no days
+    assert "calibration only" in (host["out"] / "progress.log").read_text()
+
+
+def test_a_failed_calibration_stops_the_batch_unless_told_to_continue(host, monkeypatch):
+    monkeypatch.setattr(rd, "calibrate", lambda runner, day: {
+        "calibrated": False, "why": "67% of live parts matched",
+        "stored_sweeps": {"calibrated": False, "why": "67%", "matched": 4, "live": 6, "replay": 4,
+                          "matched_by_slack_only": 0, "opened_difference_median_s": 1.0,
+                          "opened_difference_p90_s": 2.0, "frames": {}},
+        "replayed_sweeps": {"calibrated": False, "why": "67%", "matched": 4, "live": 6, "replay": 4,
+                            "matched_by_slack_only": 0, "opened_difference_median_s": 1.0,
+                            "opened_difference_p90_s": 2.0, "frames": {}}})
+    assert rd.main(_argv(host, "--skip-closeups")) == 3
+    log = (host["out"] / "progress.log").read_text()
+    assert "stopping: calibration failed" in log and "4/6 live parts matched" in log
+    (results,) = (host["out"] / "results").iterdir()
+    assert not (results / DAY.isoformat()).exists()
+    assert rd.main(_argv(host, "--skip-closeups", "--continue-uncalibrated")) == 0
+    tables = json.loads((results / DAY.isoformat() / "tables.json").read_text())
+    assert tables["calibrated"] is False and "stages_s" in tables
+
+
+def test_only_live_detail_shows_both_sides_looks_around_a_missed_part():
+    settings = ShadowSettings()
+    live_parts = [{"camera": "door", "opened_t": T0, "seen_t": T0 - 1, "closed_t": T0 + 20, "open_rule": "two strong",
+                   "kinds": {"person": {}}}]
+    live_looks = [{"camera": "door", "t": T0, "source": "live", "motion": True, "crop": False,
+                   "detections": [{"label": "person", "confidence": 0.8}]}]
+    replay_looks = [{"camera": "door", "t": T0 + 0.4, "source": "live", "motion": False, "crop": False, "detections": []}]
+    detail = rd.only_live_detail(live_parts, [], live_looks, replay_looks, T0 + 3600, settings)
+    assert len(detail) == 1 and detail[0]["live_looks"][0]["seen"] == ["person 0.80"]
+    assert detail[0]["replay_looks"][0]["seen"] == [] and detail[0]["replay_looks"][0]["motion"] is False
