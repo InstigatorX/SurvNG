@@ -28,6 +28,9 @@
   finished, and events older than the look-back (24 hours by default) were
   never searched. The search now waits a moment and offers the same frame
   again. Incident detection still goes first.
+  Other checks in the background, such as confirming an object seen in a
+  periodic look, now wait up to 0.65 seconds for their turn instead of giving
+  up, so the face search does not crowd them out.
 - **Docker images for v3.1.** `ghcr.io/instigatorx/survng:v3.1-intel` and
   `v3.1-model-installer` are published when the `v3.1` branch changes. The
   Docker guide installs them; `v3.0-` tags still follow the `v3.0` branch.

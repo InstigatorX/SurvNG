@@ -230,8 +230,10 @@ class InferenceSupervisor:
         interactive = workload is InferenceWorkload.INTERACTIVE
         if (interactive or not waiters) and route.reserve(self._optional_object_workers):
             return True
-        # Keep interactive probes and preemptible evidence jobs opportunistic.
-        if interactive or optional_evidence_work_active():
+        # Interactive probes stay opportunistic. Evidence jobs take their turn:
+        # face search asks again and again, so a job that gave up at once here
+        # would hardly ever get one.
+        if interactive:
             return False
 
         stats = self._optional_queue_stats
