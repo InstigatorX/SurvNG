@@ -405,7 +405,9 @@ class SequentialFrames(RecordingFrames):
     further ahead than seek_gap_s (seeking is then cheaper than decoding through), moves to
     another file, or goes back beyond what is kept. Same frames as RecordingFrames."""
 
-    def __init__(self, *args: Any, keep_s: float = 3.0, seek_gap_s: float = 15.0, **kwargs: Any) -> None:
+    # A jump to the next look of more than seek_gap_s seeks (decoding from the keyframe before it)
+    # rather than decoding through: sweeps 10 s apart would otherwise decode every frame of the day.
+    def __init__(self, *args: Any, keep_s: float = 3.0, seek_gap_s: float = 3.0, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self.keep_s = keep_s
         self.seek_gap_s = seek_gap_s
