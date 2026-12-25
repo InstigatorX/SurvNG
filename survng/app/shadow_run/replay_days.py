@@ -47,12 +47,15 @@ from __future__ import annotations
 import argparse
 import bisect
 import gzip
+import logging
+import traceback
 import hashlib
 import json
 import os
 import shutil
 import sqlite3
 import statistics
+import sys
 import tarfile
 import threading
 import time
@@ -1015,6 +1018,15 @@ def run(args: argparse.Namespace) -> int:
         save_state()
     if "timing" in state:
         log(f"timing: {json.dumps(state['timing'])}")
+        per_day = float(state["timing"].get("hours_per_recorded_day") or 0.0)
+        log(f"projection: {per_day:.1f} h per recorded day, about "
+            f"{state['timing'].get('projected_hours_for_all_days')} h for {len(days)} day(s)")
+        if per_day > args.max_hours_per_day and not args.allow_slow and not args.calibrate_only:
+            runner.close()
+            log(f"stopping: {per_day:.1f} h per recorded day is over {args.max_hours_per_day:g} h, so the run would "
+                f"take about {per_day * len(days):.0f} h. Nothing else was started. Rerun with --allow-slow to go "
+                "ahead anyway.")
+            return 4
     calibration = run_state.get("calibration")
     if calibration is None and days[0] == args.calibration_day:
         log(f"calibration on {args.calibration_day.isoformat()}: replaying from recordings")
@@ -1180,12 +1192,40 @@ def main(argv: list[str] | None = None) -> int:
                         help="go on to the other days even if calibration fails")
     parser.add_argument("--min-free-gb", type=float, default=2.0)
     parser.add_argument("--min-free-share", type=float, default=0.02)
+    parser.add_argument("--max-hours-per-day", type=float, default=3.0,
+                        help="stop before the days if the projection is over this many hours per recorded day")
+    parser.add_argument("--allow-slow", action="store_true", help="go ahead even if the projection is over the limit")
     args = parser.parse_args(argv)
     try:
         os.nice(10)
     except OSError:
         pass
-    return run(args)
+    # Detached (docker exec -d) there is no terminal: every warning, library log and error goes to
+    # errors.log beside progress.log, and a crash is also noted in progress.log.
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    errors = (args.out_dir / "errors.log").open("a", buffering=1)
+    previous_stderr = sys.stderr
+    sys.stderr = errors
+    handler = logging.StreamHandler(errors)
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    root = logging.getLogger()
+    root.addHandler(handler)
+    if root.level > logging.WARNING or root.level == logging.NOTSET:
+        root.setLevel(logging.WARNING)
+    try:
+        return run(args)
+    except Exception:
+        text = traceback.format_exc()
+        errors.write(f"{datetime.now().isoformat(timespec='seconds')} the run stopped on an error:\n{text}\n")
+        with (args.out_dir / "progress.log").open("a") as progress:
+            progress.write(f"{datetime.now().strftime('%H:%M:%S')} stopped on an error: "
+                           f"{text.strip().splitlines()[-1]} (details in {args.out_dir / 'errors.log'}); "
+                           "rerun the same command to resume\n")
+        return 1
+    finally:
+        root.removeHandler(handler)
+        sys.stderr = previous_stderr
+        errors.close()
 
 
 if __name__ == "__main__":
