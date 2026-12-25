@@ -507,3 +507,27 @@ def test_the_clock_offset_between_live_and_recorded_frames_is_measured():
     result = rd.clock_offset(runner, live, samples=5)
     assert result["overall"]["n"] == 5 and result["overall"]["median_s"] == pytest.approx(0.3)
     assert result["per_camera"]["gate"]["median_s"] == pytest.approx(0.3)
+
+
+def test_an_old_or_empty_timing_is_measured_again_never_taken_as_under_the_limit(host, monkeypatch):
+    out = host["out"]
+    out.mkdir(parents=True, exist_ok=True)
+    # The previous build stored a timing without hours per recorded day, outside any run.
+    (out / "state.json").write_text(json.dumps({"timing": {"projected_hours_for_all_days": 64.9}}))
+    calls = []
+
+    def measured(hours):
+        def timing(runner, day, days):
+            calls.append(hours)
+            return {"hours_per_recorded_day": hours, "projected_hours_for_all_days": hours}
+        return timing
+
+    monkeypatch.setattr(rd, "timing", measured(0.0))  # unknown
+    assert rd.main(_argv(host, "--skip-closeups")) == 4
+    assert calls == [0.0] and "could not be measured" in (out / "progress.log").read_text()
+    monkeypatch.setattr(rd, "timing", measured(1.5))
+    assert rd.main(_argv(host, "--skip-closeups")) == 0
+    assert calls == [0.0, 1.5]  # measured again: the empty one was not kept as a result
+    assert rd.main(_argv(host, "--skip-closeups", "--motion-workers", "3")) == 0
+    assert calls == [0.0, 1.5, 1.5]  # another worker count is measured again
+    assert "projection: 1.5 h per recorded day" in (out / "progress.log").read_text()
