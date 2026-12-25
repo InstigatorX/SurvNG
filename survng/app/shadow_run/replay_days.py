@@ -66,6 +66,8 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
+import numpy as np
+
 from .engine import replay as replay_engine
 from .from_recordings import (
     CameraFacts,
@@ -722,17 +724,26 @@ LUCK_SHIFT_S = 0.2
 LUCK_METRICS = ("parts", "sounds", "missed_labelled", "shadow_only")
 
 
-def _strong_kinds(look: dict[str, Any], settings: ShadowSettings) -> frozenset[str]:
+NORMAL_MIN_PAIRS = 50
+CAMERA_WARN_SHARE = 0.90
+
+
+def _found_by(det: dict[str, Any], look: dict[str, Any]) -> str:
+    """found_by as recorded; for older looks without it, every detection on a crop look counts as crop."""
+    return str(det.get("found_by") or ("crop" if look.get("crop") else "full"))
+
+
+def _strong_kinds(look: dict[str, Any], settings: ShadowSettings, found_by: str | None = None) -> frozenset[str]:
     return frozenset(kind for d in look.get("detections") or ()
                      if (kind := settings.kind_of(d.get("label", ""))) and d.get("reporting", True)
-                     and float(d.get("confidence") or 0) >= settings.strong_confidence)
+                     and float(d.get("confidence") or 0) >= settings.strong_confidence
+                     and (found_by is None or _found_by(d, look) == found_by))
 
 
-def look_agreement(live_looks: list[dict[str, Any]], replay_looks: list[dict[str, Any]],
-                   settings: ShadowSettings, within: float = LOOK_PAIR_S) -> dict[str, Any]:
-    """Live and replayed looks paired one to one within ``within`` s (nearest first), per camera:
-    the share of pairs that saw the same kinds at strong_confidence or more."""
-    per_camera: dict[str, dict[str, Any]] = {}
+def pair_looks(live_looks: list[dict[str, Any]], replay_looks: list[dict[str, Any]],
+               within: float = LOOK_PAIR_S) -> dict[str, dict[str, Any]]:
+    """Per camera: live and replayed looks paired one to one within ``within`` s, nearest first."""
+    out: dict[str, dict[str, Any]] = {}
     for camera in sorted({r["camera"] for r in live_looks} | {r["camera"] for r in replay_looks}):
         live = sorted((r for r in live_looks if r["camera"] == camera and r.get("status", "ok") == "ok"),
                       key=lambda r: float(r["t"]))
@@ -750,26 +761,83 @@ def look_agreement(live_looks: list[dict[str, Any]], replay_looks: list[dict[str
         candidates.sort()
         used_live: set[int] = set()
         used_replay: set[int] = set()
-        agree = pairs = 0
-        offsets = []
-        for gap, i, j in candidates:
+        pairs = []
+        for _gap, i, j in candidates:
             if i in used_live or j in used_replay:
                 continue
             used_live.add(i)
             used_replay.add(j)
-            pairs += 1
-            offsets.append(float(replay[j]["t"]) - float(live[i]["t"]))
-            agree += int(_strong_kinds(live[i], settings) == _strong_kinds(replay[j], settings))
-        per_camera[camera] = {"pairs": pairs, "agree": agree, "share": round(agree / pairs, 3) if pairs else None,
-                              "live_only": len(live) - pairs, "replay_only": len(replay) - pairs,
-                              "offset_median_s": round(statistics.median(offsets), 3) if offsets else None}
-    pairs = sum(c["pairs"] for c in per_camera.values())
-    agree = sum(c["agree"] for c in per_camera.values())
-    return {"share": round(agree / pairs, 3) if pairs else None, "pairs": pairs, "agree": agree,
-            "live_only": sum(c["live_only"] for c in per_camera.values()),
-            "replay_only": sum(c["replay_only"] for c in per_camera.values()),
-            "unpaired": sum(c["live_only"] + c["replay_only"] for c in per_camera.values()),
-            "per_camera": per_camera}
+            pairs.append((live[i], replay[j]))
+        out[camera] = {"pairs": pairs, "live_only": len(live) - len(pairs), "replay_only": len(replay) - len(pairs)}
+    return out
+
+
+def _measure(pairs: list[tuple[dict, dict]], settings: ShadowSettings, found_by: str | None,
+             both_ran_crop: bool = False, nonempty: bool = True) -> dict[str, Any]:
+    considered = agree = 0
+    for a, b in pairs:
+        if both_ran_crop and not (a.get("crop") and b.get("crop")):
+            continue
+        ka, kb = _strong_kinds(a, settings, found_by), _strong_kinds(b, settings, found_by)
+        if nonempty and not (ka or kb):
+            continue
+        considered += 1
+        agree += int(ka == kb)
+    return {"pairs": considered, "agree": agree, "share": round(agree / considered, 3) if considered else None}
+
+
+def look_agreement(live_looks: list[dict[str, Any]], replay_looks: list[dict[str, Any]],
+                   settings: ShadowSettings, within: float = LOOK_PAIR_S,
+                   min_pairs: int = NORMAL_MIN_PAIRS) -> dict[str, Any]:
+    """Live and replayed looks paired one to one within ``within`` s, compared three ways:
+
+    - normal: the normal (full-frame) pass's strong kinds, on pairs where either side saw something:
+      the pass mark (95 %, at least NORMAL_MIN_PAIRS such pairs);
+    - zoom: the zoomed pass's strong kinds, on pairs where both ran it and either saw something:
+      reported, no pass mark;
+    - overall: every pair, all kinds; for information only (mostly empty looks on both sides).
+    """
+    paired = pair_looks(live_looks, replay_looks, within)
+    per_camera: dict[str, Any] = {}
+    every: list[tuple[dict, dict]] = []
+    disagreements = []
+    for camera, item in paired.items():
+        pairs = item["pairs"]
+        every += pairs
+        offsets = [float(b["t"]) - float(a["t"]) for a, b in pairs]
+        per_camera[camera] = {
+            "normal": _measure(pairs, settings, "full"), "zoom": _measure(pairs, settings, "crop", both_ran_crop=True),
+            "overall": _measure(pairs, settings, None, nonempty=False),
+            "live_only": item["live_only"], "replay_only": item["replay_only"],
+            "offset_median_s": round(statistics.median(offsets), 3) if offsets else None}
+        for a, b in pairs:
+            ka, kb = _strong_kinds(a, settings, "full"), _strong_kinds(b, settings, "full")
+            if ka != kb:
+                disagreements.append({"type": "normal_pass_disagreement", "camera": camera,
+                                      "live_frame_t": _clock_ms(a["t"]), "replay_frame_t": _clock_ms(b["t"]),
+                                      "gap_s": round(float(b["t"]) - float(a["t"]), 3),
+                                      "live_saw": sorted(ka), "replay_saw": sorted(kb),
+                                      "live_width": a.get("width"), "replay_width": b.get("width"),
+                                      "live": _look_line(a, settings), "replay": _look_line(b, settings)})
+    normal = _measure(every, settings, "full")
+    warnings = [f"{camera}: normal pass agrees on {c['normal']['share']:.0%} ({c['normal']['agree']}/"
+                f"{c['normal']['pairs']})" for camera, c in per_camera.items()
+                if c["normal"]["share"] is not None and c["normal"]["share"] < CAMERA_WARN_SHARE]
+    overall = _measure(every, settings, None, nonempty=False)
+    return {
+        "normal": normal, "zoom": _measure(every, settings, "crop", both_ran_crop=True),
+        "overall": {**overall, "note": "information only: mostly empty looks on both sides"},
+        "share": normal["share"], "pairs": normal["pairs"], "agree": normal["agree"],
+        "enough_pairs": normal["pairs"] >= min_pairs, "min_pairs": min_pairs, "camera_warnings": warnings,
+        "live_only": sum(c["live_only"] for c in per_camera.values()),
+        "replay_only": sum(c["replay_only"] for c in per_camera.values()),
+        "unpaired": sum(c["live_only"] + c["replay_only"] for c in per_camera.values()),
+        "per_camera": per_camera, "normal_pass_disagreements": disagreements[:200],
+    }
+
+
+def _clock_ms(t: Any) -> str:
+    return datetime.fromtimestamp(float(t)).strftime("%H:%M:%S.%f")[:-4]
 
 
 def part_coverage(live_parts: list[dict[str, Any]], replay_parts: list[dict[str, Any]],
@@ -849,11 +917,14 @@ def calibrate(runner: Runner, day: date) -> dict[str, Any]:
             "ring_looks_without_a_recorded_frame": sum(s["missing_ring_frames"] for s in runner.last_stats.values()),
         }
         replay_looks = [r for r in looks if r.get("type") == "look"]
-        match["looks"] = look_agreement(live_looks, replay_looks, runner.settings)
+        match["looks"] = look_agreement(live_looks, replay_looks, runner.settings,
+                                        min_pairs=runner.args.min_calibration_pairs)
         match["coverage"] = part_coverage(live_parts, replay_parts, end)
         if label == "stored_sweeps":
             out["only_live_detail"] = only_live_detail(live_parts, replay_parts, live_looks, replay_looks, end,
-                                                       runner.settings)
+                                                       runner.settings) + match["looks"]["normal_pass_disagreements"]
+            out["stability"] = pass_stability(runner, replay_looks, tracks)
+            out["clock_offset"] = clock_offset(runner, live_looks)
         out[label] = {**match, "sounds": sum(1 for r in merged if r["type"] == "sound"),
                       "zoomed_passes": sum(1 for r in looks if r.get("type") == "look" and r.get("crop")),
                       "sweeps": sum(1 for r in engines if r.get("type") == "window" and r.get("outcome") == "sweep"),
@@ -863,17 +934,164 @@ def calibrate(runner: Runner, day: date) -> dict[str, Any]:
     # Days with a shadow store use the stored-sweeps verdict, days without one the replayed one.
     for label in ("stored_sweeps", "replayed_sweeps"):
         run = out[label]
-        share = run["looks"]["share"]
-        ok = share is not None and share >= CALIBRATED_SHARE
+        looks = run["looks"]
+        share = looks["share"]
+        ok = bool(looks["enough_pairs"] and share is not None and share >= CALIBRATED_SHARE)
         run["calibrated"] = ok
-        run["why"] = "" if ok else (
-            f"looks agree on {share:.0%} (needs {CALIBRATED_SHARE:.0%}); "
-            f"{run['looks']['live_only']} live and {run['looks']['replay_only']} replayed looks found no pair"
-            if share is not None else "no looks could be paired")
+        if ok:
+            run["why"] = ""
+        elif not looks["enough_pairs"]:
+            run["why"] = (f"too few to judge: {looks['pairs']} pairs where either side's normal pass saw "
+                          f"something (needs {looks['min_pairs']})")
+        else:
+            run["why"] = (f"the normal pass agrees on {share:.0%} of {looks['pairs']} pairs where either side saw "
+                          f"something (needs {CALIBRATED_SHARE:.0%})")
     out["calibrated"] = out["stored_sweeps"]["calibrated"]
     out["why"] = out["stored_sweeps"]["why"]
     out["luck"] = luck(runner, day, start, end, inputs, stored_sweeps, tracks)
     return out
+
+
+JITTERS = ((4, 0, 1.0), (-4, 0, 1.0), (0, 4, 1.0), (0, -4, 1.0), (0, 0, 1.05), (0, 0, 0.95))  # px at 640 wide
+
+
+def _raw_strong(objects: list[dict[str, Any]] | None, settings: ShadowSettings) -> frozenset[str]:
+    """Strong kinds straight from the detector (no zone rule: the same region is compared with itself)."""
+    return frozenset(kind for o in objects or () if (kind := settings.kind_of(str(o.get("label") or "")))
+                     and float(o.get("confidence") or 0) >= settings.strong_confidence)
+
+
+def _jitter(region: tuple[int, int, int, int], dx: float, dy: float, scale: float, width: int,
+            height: int) -> tuple[int, int, int, int]:
+    x1, y1, x2, y2 = region
+    cx, cy = (x1 + x2) / 2 + dx, (y1 + y2) / 2 + dy
+    hw, hh = (x2 - x1) * scale / 2, (y2 - y1) * scale / 2
+    return (max(0, int(cx - hw)), max(0, int(cy - hh)), min(width, int(cx + hw + 0.999)),
+            min(height, int(cy + hh + 0.999)))
+
+
+def pass_stability(runner: Runner, replay_looks: list[dict[str, Any]], tracks: dict[str, Any]) -> dict[str, Any]:
+    """Is the second pass itself steady? At moments where the replay ran the zoomed pass: the same region
+    0.2 s earlier and later, and the region moved by a few pixels or scaled 5 % either way, for the zoomed
+    pass (sub-stream) and the main-stream close-up alike. Agreement counts pairs where either saw something."""
+    from .runtime import _crop_region
+
+    settings = runner.settings
+    moments = sorted((r for r in replay_looks if r.get("crop")), key=lambda r: (r["camera"], float(r["t"])))
+    n = runner.args.stability_moments
+    if len(moments) > n:
+        step = len(moments) / n
+        moments = [moments[int(i * step)] for i in range(n)]
+    tally: dict[str, dict[str, Any]] = {name: {"time": [0, 0], "jitter": [0, 0], "missing_frames": 0}
+                                        for name in ("zoom", "main_closeup")}
+    skipped = 0
+
+    def record(name: str, check: str, base: frozenset[str], other: frozenset[str]) -> None:
+        if base or other:
+            tally[name][check][0] += 1
+            tally[name][check][1] += int(base == other)
+
+    for look in moments:
+        camera, t = look["camera"], float(look["t"])
+        track = tracks.get(camera)
+        box = track.motion_box(t, settings.motion_max_age_s) if track is not None else None
+        if box is None:
+            skipped += 1
+            continue
+        for name, reader in (("zoom", runner.frame_at), ("main_closeup", runner.main_frame_at)):
+            before = reader(camera, t - LUCK_SHIFT_S)
+            found = reader(camera, t)
+            after = reader(camera, t + LUCK_SHIFT_S)
+            if found is None:
+                tally[name]["missing_frames"] += 1
+                continue
+            image = found[1]
+            height, width = image.shape[:2]
+            region = _crop_region(box, width, height, settings.crop_margin)
+            if region is None:
+                continue
+
+            def kinds(picture: Any, r: tuple[int, int, int, int]) -> frozenset[str]:
+                x1, y1, x2, y2 = r
+                return _raw_strong(runner.detect(np.ascontiguousarray(picture[y1:y2, x1:x2])), settings)
+
+            base = kinds(image, region)
+            for other in (before, after):
+                if other is not None and other[1].shape[:2] == image.shape[:2]:
+                    record(name, "time", base, kinds(other[1], region))
+            for dx, dy, scale in JITTERS:
+                moved = _jitter(region, dx * width / 640, dy * width / 640, scale, width, height)
+                if moved[2] - moved[0] >= 16 and moved[3] - moved[1] >= 16:
+                    record(name, "jitter", base, kinds(image, moved))
+
+    def share(pair: list[int]) -> dict[str, Any]:
+        return {"pairs": pair[0], "agree": pair[1], "share": round(pair[1] / pair[0], 3) if pair[0] else None}
+
+    return {
+        "moments": len(moments), "skipped_no_motion_box": skipped, "shift_s": LUCK_SHIFT_S,
+        "jitter": "4 px each way (at 640 px wide, scaled to the frame) and 5 % larger or smaller",
+        **{name: {"time": share(t["time"]), "jitter": share(t["jitter"]), "missing_frames": t["missing_frames"]}
+           for name, t in tally.items()},
+        "live_region_overlap": ("not recoverable: live stores only that a look ran the zoomed pass and what it "
+                                "found, not the motion box or the crop region"),
+        "note": "kinds straight from the detector at strong confidence, without the zone rule",
+    }
+
+
+def _iou(a: tuple[float, ...], b: tuple[float, ...]) -> float:
+    ix = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
+    iy = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+    inter = ix * iy
+    union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
+    return inter / union if union > 0 else 0.0
+
+
+def clock_offset(runner: Runner, live_looks: list[dict[str, Any]], samples: int = 30,
+                 reach_s: float = 1.0, step_s: float = 0.1) -> dict[str, Any]:
+    """Which recorded frame matches a live frame? For live looks with one strong normal-pass box, the
+    recorded frames from reach_s before to reach_s after: the offset whose box overlaps live's most.
+    Live stamps a frame when it arrives; the recording by its own clock, so they can slip apart."""
+    settings = runner.settings
+    chosen = []
+    for look in sorted(live_looks, key=lambda r: (r["camera"], float(r["t"]))):
+        boxes = [d for d in look.get("detections") or () if _found_by(d, look) == "full"
+                 and float(d.get("confidence") or 0) >= settings.strong_confidence and settings.kind_of(d.get("label", ""))]
+        if look.get("status", "ok") == "ok" and len(boxes) == 1 and boxes[0].get("box"):
+            chosen.append((look, boxes[0]))
+    if len(chosen) > samples:
+        step = len(chosen) / samples
+        chosen = [chosen[int(i * step)] for i in range(samples)]
+    found: dict[str, list[float]] = {}
+    steps = int(round(reach_s / step_s))
+    for look, det in chosen:
+        kind = settings.kind_of(det["label"])
+        live_box = tuple(float(v) for v in det["box"])
+        best = (0.0, None)
+        for k in range(-steps, steps + 1):
+            frame = runner.frame_at(look["camera"], float(look["t"]) + k * step_s)
+            if frame is None:
+                continue
+            height, width = frame[1].shape[:2]
+            for o in runner.detect(frame[1]):
+                if settings.kind_of(str(o.get("label") or "")) != kind:
+                    continue
+                b = o["box"]
+                overlap = _iou(live_box, (b["x1"] / width, b["y1"] / height, b["x2"] / width, b["y2"] / height))
+                if overlap > best[0]:
+                    best = (overlap, frame[0] - float(look["t"]))
+        if best[1] is not None and best[0] >= 0.3:
+            found.setdefault(look["camera"], []).append(round(best[1], 2))
+
+    def summary(values: list[float]) -> dict[str, Any]:
+        values = sorted(values)
+        return {"n": len(values), "median_s": statistics.median(values) if values else None,
+                "p25_s": values[len(values) // 4] if values else None,
+                "p75_s": values[(3 * len(values)) // 4] if values else None}
+
+    return {"overall": summary([v for vs in found.values() for v in vs]),
+            "per_camera": {camera: summary(vs) for camera, vs in found.items()}, "looked_at": len(chosen),
+            "note": ("recorded frame time minus live frame time where the boxes overlap best; a steady non-zero "
+                     "median is a timestamp slip between live capture and the recording")}
 
 
 def luck(runner: Runner, day: date, start: float, end: float, inputs: dict[str, list[Any]],
@@ -882,17 +1100,27 @@ def luck(runner: Runner, day: date, start: float, end: float, inputs: dict[str, 
     looking a fraction of a second apart differ this much, so smaller differences are noise."""
     today = today_parts(runner.main_db, start, end)
     rows = {}
+    looks_by_shift: dict[float, list[dict[str, Any]]] = {}
     cache: dict[tuple, Any] = {}
     for shift in (0.0, LUCK_SHIFT_S, -LUCK_SHIFT_S):
         per_camera = {}
         for camera in runner.cameras:
             per_camera[camera] = runner.run_variant(VARIANTS[0], camera, start, end, inputs.get(camera, []),
                                                     sweeps.get(camera, []), tracks[camera], cache, look_shift_s=shift)[0]
-        merged, _looks = _merge_cameras(per_camera, runner.settings)
+        merged, looks = _merge_cameras(per_camera, runner.settings)
+        looks_by_shift[shift] = [r for r in looks if r.get("type") == "look"]
         table = day_table(merged, today, runner.gate, end, 0, None)
         rows[f"{shift:+.1f} s"] = {m: table[m] for m in LUCK_METRICS}
     spread = {m: max(r[m] for r in rows.values()) - min(r[m] for r in rows.values()) for m in LUCK_METRICS}
-    return {"runs": rows, "spread": spread, "shift_s": LUCK_SHIFT_S}
+    # The replay against itself 0.2 s apart: how steady each pass is from look timing alone.
+    self_agreement = {}
+    for shift in (LUCK_SHIFT_S, -LUCK_SHIFT_S):
+        pairs = [p for item in pair_looks(looks_by_shift[0.0], looks_by_shift[shift], LOOK_PAIR_S + 0.05).values()
+                 for p in item["pairs"]]
+        self_agreement[f"{shift:+.1f} s"] = {
+            "normal": _measure(pairs, runner.settings, "full"),
+            "zoom": _measure(pairs, runner.settings, "crop", both_ran_crop=True)}
+    return {"runs": rows, "spread": spread, "shift_s": LUCK_SHIFT_S, "self_agreement": self_agreement}
 
 
 def _look_line(look: dict[str, Any], settings: ShadowSettings) -> dict[str, Any]:
@@ -1040,13 +1268,23 @@ def run(args: argparse.Namespace) -> int:
             if run:
                 looks = run.get("looks") or {}
                 coverage = run.get("coverage") or {}
-                log(f"calibration {label}: looks agree {looks.get('agree')}/{looks.get('pairs')} "
-                    f"({looks.get('share')}), live only {looks.get('live_only')}, replay only "
+                zoom = looks.get("zoom") or {}
+                overall = looks.get("overall") or {}
+                log(f"calibration {label}: normal pass agrees {looks.get('agree')}/{looks.get('pairs')} "
+                    f"({looks.get('share')}) where either saw something (the pass mark); zoomed pass "
+                    f"{zoom.get('agree')}/{zoom.get('pairs')} ({zoom.get('share')}), no pass mark; all looks "
+                    f"{overall.get('agree')}/{overall.get('pairs')} (mostly empty, information only); "
+                    f"camera warnings {looks.get('camera_warnings') or 'none'}; live only {looks.get('live_only')}, "
+                    f"replay only "
                     f"{looks.get('replay_only')}; parts covered live {coverage.get('live_covered')}/"
                     f"{coverage.get('live_parts')}, replay {coverage.get('replay_covered')}/"
                     f"{coverage.get('replay_parts')}, splits {len(coverage.get('splits') or [])}, merges "
                     f"{len(coverage.get('merges') or [])}; frames {run.get('frames')}: "
                     + ("calibrated" if run["calibrated"] else "NOT calibrated"))
+        if calibration.get("clock_offset"):
+            log(f"recorded versus live frame time: {json.dumps(calibration['clock_offset'])}")
+        if calibration.get("stability"):
+            log(f"stability of the second pass: {json.dumps(calibration['stability'])}")
         if calibration.get("luck"):
             log(f"luck spread (looks {LUCK_SHIFT_S} s later or earlier): {json.dumps(calibration['luck'])}")
     if args.calibrate_only:
@@ -1192,6 +1430,10 @@ def main(argv: list[str] | None = None) -> int:
                         help="go on to the other days even if calibration fails")
     parser.add_argument("--min-free-gb", type=float, default=2.0)
     parser.add_argument("--min-free-share", type=float, default=0.02)
+    parser.add_argument("--min-calibration-pairs", type=int, default=NORMAL_MIN_PAIRS,
+                        help="pairs where either side's normal pass saw something, needed to judge calibration")
+    parser.add_argument("--stability-moments", type=int, default=120,
+                        help="moments for the zoomed-pass and close-up stability checks")
     parser.add_argument("--max-hours-per-day", type=float, default=3.0,
                         help="stop before the days if the projection is over this many hours per recorded day")
     parser.add_argument("--allow-slow", action="store_true", help="go ahead even if the projection is over the limit")
