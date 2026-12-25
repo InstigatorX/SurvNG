@@ -25,6 +25,7 @@ import {
   Radar,
   ScanFace,
   Siren,
+  Sparkles,
   Truck,
   UserRound,
   X,
@@ -114,7 +115,8 @@ export function IncidentObjectBadges({ labels, incident = null }) {
   </>;
 }
 
-// The class belongs to the incident. The cover can show a different vehicle.
+// The class belongs to the incident. The cover can show a different vehicle,
+// so the badge's label and the incident page say whose name it is and how it came.
 function incidentClassNames(incident) {
   const entries = incident.incident_classifications ?? incident.scene_objects?.flatMap((item) => item.classifications || []) ?? [];
   const names = new Map();
@@ -129,9 +131,9 @@ function IncidentClassBadge({ classes, description }) {
   if (!classes.length) return null;
   const label = `In this incident, ${description}`;
   return <span className="pill incident-class-badge" title={label} aria-label={label}>
-    <span>Incident · </span><b>{classes[0].label}</b>
-    {classes[0].status !== "confirmed" && <span> · auto</span>}
-    {classes.length > 1 && <span> +{classes.length - 1}</span>}
+    <b>{classes[0].label}</b>
+    {classes[0].status !== "confirmed" && <Sparkles size={11} aria-hidden="true" />}
+    {classes.length > 1 && <span>+{classes.length - 1}</span>}
   </span>;
 }
 

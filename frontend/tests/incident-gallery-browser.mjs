@@ -34,7 +34,7 @@ const incidents = Array.from({ length: TOTAL }, (_, index) => {
   return { id: `incident-${index}`, incident_id: `incident-${index}`, revision: 1, camera_id: camera, camera_ids: [camera], created_at: at, start_at: at, end_at: at,
     incident_classifications: index === 1 ? [{ value: "delivery:ups", label: "UPS", status: "automatic" }]
       : index === 2 ? [{ value: "delivery:fedex", label: "FedEx", status: "confirmed" }]
-      : index === 5 ? [{ value: "delivery:local", label: "Regional parcel and freight delivery service", status: "automatic" }] : [],
+      : index === 5 ? [{ value: "delivery:local", label: "Regional parcel and freight delivery and collection service", status: "automatic" }] : [],
     duration_seconds: 20, representative_event_id: 1000 + index, event_ids: [1000 + index], review_verdict: index === 1 ? "reviewed" : index === 2 ? "keep" : null, image_version: `v${index}`, labels, has_objects: true, zones: ["Entry"], snapshot_path: "cover.webp",
     objects: labels.map((label) => ({ label, confidence: index % 2 ? .9 : .6, box: { x1: 300, y1: 200, x2: 600, y2: 600 }, detection_frame_width: 1280, detection_frame_height: 720 })) };
 });
@@ -131,9 +131,14 @@ try {
   assert.equal(await first.locator(".incident-hud-where b").innerText(), "Front Door");
   assert.match(await first.locator(".incident-hud-where time").innerText(), /^[A-Z][a-z]{2} \d{1,2}, \d{1,2}:\d{2}(am|pm)$/);
   assert.equal(await first.locator(".incident-hud-objects .pill").count(), 1);
-  assert.equal(await tiles.nth(1).locator(".incident-class-badge").textContent(), "Incident · UPS · auto");
+  // The name, with a mark when SurvNG chose it; the tooltip says it in full.
+  const automatic = tiles.nth(1).locator(".incident-class-badge");
+  assert.equal(await automatic.textContent(), "UPS");
+  assert.ok(await automatic.locator("svg").isVisible());
+  assert.equal(await automatic.getAttribute("title"), "In this incident, UPS · auto");
   assert.match(await tiles.nth(1).locator(".live-activity-select").getAttribute("aria-label"), /in this incident, UPS/);
-  assert.equal(await tiles.nth(2).locator(".incident-class-badge").textContent(), "Incident · FedEx");
+  assert.equal(await tiles.nth(2).locator(".incident-class-badge").textContent(), "FedEx");
+  assert.equal(await tiles.nth(2).locator(".incident-class-badge svg").count(), 0);
   assert.ok(await tiles.nth(2).locator(".object-icon-pill[aria-label='car']").isVisible());
   const hud = await first.locator(".incident-hud-where").boundingBox();
   const icons = await first.locator(".incident-hud-objects").boundingBox();
@@ -464,13 +469,13 @@ try {
   assert.equal(await phone.locator(".incident-pager").count(), 0, "no pages on the phone either");
   assert.equal(await phoneTiles.first().locator(".incident-hud-where b").innerText(), "Front Door");
   assert.equal(await phoneTiles.first().locator(".live-activity-copy").count(), 0);
-  assert.equal(await phoneTiles.nth(1).locator(".incident-class-badge").textContent(), "Incident · UPS · auto");
+  assert.equal(await phoneTiles.nth(1).locator(".incident-class-badge").textContent(), "UPS");
   const longName = phoneTiles.nth(5).locator(".incident-class-badge");
   assert.ok(await longName.evaluate((pill) => {
     const name = pill.querySelector("b");
     return name.scrollWidth > name.clientWidth && name.clientWidth > 0 &&
       pill.lastElementChild.getBoundingClientRect().right <= pill.getBoundingClientRect().right;
-  }), "a long name truncates before the automatic status");
+  }), "a long name truncates before the automatic mark");
   assert.ok(await phone.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "nothing overflows sideways");
   const phoneTile = await phoneTiles.first().boundingBox();
   const phoneMark = await phoneTiles.first().locator(".incident-hud-review").boundingBox();

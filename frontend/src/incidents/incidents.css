@@ -729,6 +729,7 @@
 
 .pill.incident-class-badge {
   display: inline-flex;
+  align-items: center;
   min-width: 0;
   gap: 3px;
   white-space: nowrap;
@@ -739,6 +740,10 @@
 .pill.incident-class-badge b {
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.pill.incident-class-badge > :not(b) {
+  flex: none;
 }
 
 .incident-hud-objects:has(.incident-class-badge) {

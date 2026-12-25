@@ -4,14 +4,14 @@
 
 - **Incident cards show classifier names.** A card carries the names a
   classifier gave in that incident, such as the carrier of a delivery vehicle,
-  marked **auto** until someone confirms them. The name belongs to the
+  with a small mark until someone confirms them. The name belongs to the
   incident, so the cover can show another vehicle. Cards refresh when a name
   changes.
 - **The Classifier page shows the pictures that a tag trains on.** Search,
   review and tagging now prefer the same ones: main-stream crops that are large
-  enough, then the largest. Each picture shows its stream and size. When search
-  has to offer another matching object of an incident, it is marked **Alternate
-  match** and starts unticked.
+  enough, then the largest. Each picture shows its stream and size. Search
+  shows the best match of an incident that has no answer yet. In the API,
+  `POST /api/object-classifiers/{key}/search` replaces `/visits`.
 - **Recordings start at the right time.** A new recording was named after the
   moment FFmpeg opened its first file, which is 1 to 5 seconds after the video
   arrived. The recorder worked that off at 50 ms a minute, so times were wrong
@@ -57,6 +57,9 @@
   Other checks in the background, such as confirming an object seen in a
   periodic look, now wait up to 0.65 seconds for their turn instead of giving
   up, so the face search does not crowd them out.
+- **The People page says when the face search is behind.** The status line
+  shows how many person events are waiting and, once the oldest has waited an
+  hour, how old it is.
 - **Docker images for v3.1.** `ghcr.io/instigatorx/survng:v3.1-intel` and
   `v3.1-model-installer` are published when the `v3.1` branch changes. The
   Docker guide installs them; `v3.0-` tags still follow the `v3.0` branch.
