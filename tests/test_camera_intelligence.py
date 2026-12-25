@@ -16,6 +16,7 @@ from survng.app.config import AppConfig
 from survng.app.intelligence_routes import (
     CameraIntelligenceApplyRequest,
     CameraIntelligenceFollowupRequest,
+    IntelligenceService,
 )
 
 
@@ -325,6 +326,29 @@ class CameraIntelligenceTest(unittest.TestCase):
             "camera-effectiveness-gate",
         )
         thread.start.assert_called_once_with()
+
+    def test_motion_already_covered_by_an_incident_is_not_a_possible_miss(self):
+        def audit(number, category, reason, object_detected):
+            return {"id": number, "category": category, "reason": reason,
+                    "object_detected": object_detected, "created_at": None}
+
+        covered = "route_target_already_admitted"
+        events = Mock()
+        events.motion_audits.return_value = ([
+            audit(1, "active_followup", covered, None),
+            audit(2, "visual_backup", covered, None),
+            audit(3, "qualification", covered, 0),
+            audit(4, "active_followup", "no_eligible_object", 0),
+        ], 4)
+        events.list_scene_incidents.return_value = []
+
+        samples, considered = IntelligenceService._camera_intelligence_candidates(
+            Mock(), SimpleNamespace(id="gate"), SimpleNamespace(events=events),
+            hours=1.0, record_limit=10, image_limit=10,
+        )
+
+        self.assertEqual(considered, 1)
+        self.assertEqual([(item["record_id"], item["category"]) for item in samples], [(4, "possible_miss")])
 
 
 if __name__ == "__main__":

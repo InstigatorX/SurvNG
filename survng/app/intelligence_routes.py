@@ -482,6 +482,9 @@ class IntelligenceService:
             linked_event_id = int(audit.get('event_id') or 0)
             if linked_event_id and linked_event_id in incident_event_ids:
                 continue
+            if audit.get('reason') == 'route_target_already_admitted':
+                # Its route watch has an incident, which is reviewed itself.
+                continue
             if audit.get('category') == 'visual_backup':
                 category = 'visual_backup'
             elif audit.get('category') == 'active_followup':

@@ -18,6 +18,7 @@ from ..main_database import (
     startup_recovery_guard,
     startup_recovery_pending,
 )
+from ..motion_topics import motion_trigger_kind
 from ..schema_migrations import migrate_schema, preflight_owner_schema, preflight_schema
 from . import motion_history
 
@@ -130,9 +131,14 @@ def detection_job_occurrence_equivalent(
     """Whether two refinement payloads represent one durable occurrence.
 
     Route-watch delivery is keyed by its stable ``route:...`` intent.  The
-    same watch can qualify more than once while runtime cleanup catches up,
-    so its later capture timestamp is enrichment rather than a new physical
-    occurrence.  All non-route occurrence fields must still agree.
+    same watch can qualify more than once while runtime cleanup catches up.
+    A decision batch takes its topic and time from its earliest trigger
+    (for example an active follow-up that coalesced with the route trigger),
+    while route provenance supplies the durable identity.  A later
+    qualification of the same watch therefore can carry a different
+    adaptive (EMA) topic and capture time without being a new physical
+    occurrence.  Camera, manual, speech and doorbell topics, and the
+    admission requirements, must still agree.
     """
     existing = _detection_job_occurrence(existing_payload)
     candidate = _detection_job_occurrence(payload)
@@ -145,11 +151,40 @@ def detection_job_occurrence_equivalent(
         or existing_intent != candidate_intent
     ):
         return False
+    if existing["topic"] != candidate["topic"] and not (
+        motion_trigger_kind(existing["topic"]).is_ema
+        and motion_trigger_kind(candidate["topic"]).is_ema
+    ):
+        return False
+    presentation = {"event_at", "topic"}
     return {
-        key: value for key, value in existing.items() if key != "event_at"
+        key: value for key, value in existing.items() if key not in presentation
     } == {
-        key: value for key, value in candidate.items() if key != "event_at"
+        key: value for key, value in candidate.items() if key not in presentation
     }
+
+
+# One watch's plain key and its suffixed ones. ';' follows ':', so the range
+# leaves out a watch whose number merely starts the same.
+_ROUTE_WATCH_KEYS_SQL = "(dedupe_key = ? or (dedupe_key > ? and dedupe_key < ?))"
+
+_WITHOUT_RESULT_SQL = "json_type(payload_json, '$.refined_outcome') is not 'object'"
+
+
+def _route_watch_keys(watch_key: str) -> tuple[str, str, str]:
+    return watch_key, f"{watch_key}:", f"{watch_key};"
+
+
+def route_watch_of_check(dedupe_key: str, payload_json: str | dict[str, Any]) -> str | None:
+    """The key shared by every recorded check of a job's route watch, if it has one."""
+    if not dedupe_key.startswith("intent:route:"):
+        return None
+    try:
+        payload = json.loads(payload_json) if isinstance(payload_json, str) else payload_json
+        look = str(payload.get("look") or "")
+    except (AttributeError, TypeError, ValueError):
+        return None
+    return dedupe_key.removesuffix(look) if look else dedupe_key
 
 
 def _motion_trigger_occurrence(payload: dict[str, Any]) -> dict[str, Any]:
@@ -679,6 +714,7 @@ class EventStoreJobsMixin:
                 ),
             )
             if cursor.rowcount:
+                self._hold_behind_waiting_check(conn, job_id)
                 return "queued"
             existing = conn.execute(
                 "select id, camera_id, dedupe_key, payload_json "
@@ -705,6 +741,31 @@ class EventStoreJobsMixin:
                     "detection job identity collision with different occurrence"
                 )
             return "coalesced"
+
+    def route_watch_checks(self, camera_id: str, watch_key: str) -> list[dict[str, Any]]:
+        """What each recorded check of one route watch covers, in the order asked."""
+        with self._connect_jobs() as conn:
+            rows = conn.execute(
+                "select state, json_extract(payload_json, '$.look') as look, "
+                "json_extract(payload_json, '$.covers') as covers, "
+                "json_extract(payload_json, '$.topic') as topic, "
+                "json_extract(payload_json, '$.require_eligible_object') as eligible, "
+                "json_extract(payload_json, '$.require_motion_correlation') as correlation "
+                f"from detection_jobs where camera_id = ? and {_ROUTE_WATCH_KEYS_SQL} "
+                "order by created_at asc, id asc",
+                (camera_id, *_route_watch_keys(watch_key)),
+            ).fetchall()
+        return [
+            {
+                "state": str(row["state"]),
+                "look": str(row["look"] or ""),
+                "covers": json.loads(row["covers"]) if row["covers"] else None,
+                "topic": str(row["topic"] or ""),
+                "require_eligible_object": bool(row["eligible"]),
+                "require_motion_correlation": bool(row["correlation"]),
+            }
+            for row in rows
+        ]
 
     def has_due_detection_job(self, camera_id: str) -> bool:
         """Read-only priority check for optional work yielding to durable retries."""
@@ -820,6 +881,8 @@ class EventStoreJobsMixin:
                     "created_at desc, id desc limit 1",
                     (camera_id, now),
                 ).fetchone()
+                if row is not None:
+                    row = self._first_due_check_of_route_watch(conn, row, now)
             if row is None:
                 return None
             conn.execute(
@@ -836,6 +899,79 @@ class EventStoreJobsMixin:
             result["attempts"] = int(row["attempts"]) + 1
             result["payload"] = json.loads(str(row["payload_json"]))
             return result
+
+    @staticmethod
+    def _hold_behind_waiting_check(conn: sqlite3.Connection, job_id: str) -> None:
+        """Keep later checks of a route watch from overtaking one that must run again.
+
+        They share one incident, so the check that ran first would decide where
+        it starts and the earlier one would be discarded. That one waits for a
+        retry, or to look again at all of its recording. A check that already
+        has its result and only failed to store it holds nothing back. Nor does
+        one that paused for later footage: it has seen nobody so far. The time
+        held does not count against a check's freshness.
+        """
+        held_until = 0.0
+        for check in EventStoreJobsMixin._queued_checks_of_same_watch(conn, job_id):
+            if check["available_at"] < held_until:
+                conn.execute(
+                    "update detection_jobs set available_at = ?, "
+                    "payload_json = json_set(payload_json, '$.evidence_ready_epoch', ?) where id = ?",
+                    (held_until, held_until, check["id"]),
+                )
+            elif check["runs_again"]:
+                held_until = check["available_at"]
+
+    @staticmethod
+    def _refresh_checks_that_waited(conn: sqlite3.Connection, job_id: str) -> None:
+        """Count the freshness of a watch's due checks from when the one before let go.
+
+        Taking them in order made them wait for it, however long it ran.
+        """
+        now = time.time()
+        for check in EventStoreJobsMixin._queued_checks_of_same_watch(conn, job_id):
+            if check["id"] != job_id and check["available_at"] <= now:
+                conn.execute(
+                    "update detection_jobs set "
+                    "payload_json = json_set(payload_json, '$.evidence_ready_epoch', ?) where id = ?",
+                    (now, check["id"]),
+                )
+
+    @staticmethod
+    def _queued_checks_of_same_watch(conn: sqlite3.Connection, job_id: str) -> list[sqlite3.Row]:
+        """The undecided queued checks of a job's route watch, in the order asked."""
+        job = conn.execute(
+            "select camera_id, dedupe_key, payload_json from detection_jobs where id = ?", (job_id,),
+        ).fetchone()
+        watch = route_watch_of_check(str(job["dedupe_key"]), str(job["payload_json"]))
+        if watch is None:
+            return []
+        return conn.execute(
+            "select id, available_at, (last_error != '' "
+            "or json_type(payload_json, '$.qualification.evidence_sampling') = 'object') as runs_again "
+            f"from detection_jobs where camera_id = ? and state = 'queued' and {_ROUTE_WATCH_KEYS_SQL} "
+            f"and {_WITHOUT_RESULT_SQL} order by created_at asc, id asc",
+            (job["camera_id"], *_route_watch_keys(watch)),
+        ).fetchall()
+
+    @staticmethod
+    def _first_due_check_of_route_watch(
+        conn: sqlite3.Connection, row: sqlite3.Row, now: float,
+    ) -> sqlite3.Row:
+        """Take the checks of one route watch in the order they were asked for.
+
+        They share one incident, which starts at the check that finds it. Newest
+        first, as between unrelated jobs, would start it at the later motion.
+        """
+        watch = route_watch_of_check(str(row["dedupe_key"]), str(row["payload_json"]))
+        if watch is None:
+            return row
+        return conn.execute(
+            "select * from detection_jobs where camera_id = ? and state = 'queued' "
+            f"and available_at <= ? and {_ROUTE_WATCH_KEYS_SQL} and {_WITHOUT_RESULT_SQL} "
+            "order by created_at asc, id asc limit 1",
+            (row["camera_id"], now, *_route_watch_keys(watch)),
+        ).fetchone() or row
 
     def expire_stale_detection_jobs(
         self,
@@ -950,6 +1086,8 @@ class EventStoreJobsMixin:
                 "where id = ? and state = 'running' and (lease_owner = ? or ? = '')",
                 (event_id, now_iso, job_id, lease_owner, lease_owner),
             )
+            if cursor.rowcount > 0:
+                self._refresh_checks_that_waited(conn, job_id)
             return cursor.rowcount > 0
 
     def checkpoint_detection_job(
@@ -1004,6 +1142,9 @@ class EventStoreJobsMixin:
                     datetime.now(timezone.utc).isoformat(), job_id, lease_owner,
                 ),
             )
+            if cursor.rowcount == 1:
+                self._refresh_checks_that_waited(conn, job_id)
+                self._hold_behind_waiting_check(conn, job_id)
             return cursor.rowcount == 1
 
     def retry_detection_job(
@@ -1027,6 +1168,7 @@ class EventStoreJobsMixin:
             if row is None:
                 return None
             retry = int(row["attempts"]) < maximum_attempts
+            available_at = time.time() + max(0.0, retry_delay_seconds)
             cursor = conn.execute(
                 "update detection_jobs set state = ?, available_at = ?, "
                 "lease_expires_at = null, lease_owner = '', last_error = ?, updated_at = ? "
@@ -1034,7 +1176,7 @@ class EventStoreJobsMixin:
                 "and (lease_owner = ? or ? = '')",
                 (
                     "queued" if retry else "failed",
-                    time.time() + max(0.0, retry_delay_seconds),
+                    available_at,
                     str(error)[:1000],
                     now_iso,
                     job_id,
@@ -1042,6 +1184,18 @@ class EventStoreJobsMixin:
                     lease_owner,
                 ),
             )
+            if cursor.rowcount == 1:
+                # Later motion relies on a second look, so one that failed
+                # slowly gets its retry instead of expiring first.
+                conn.execute(
+                    "update detection_jobs set "
+                    "payload_json = json_set(payload_json, '$.evidence_ready_epoch', ?) where id = ? "
+                    "and json_extract(payload_json, '$.qualification.evidence_sampling.second_look') = 1",
+                    (available_at, job_id),
+                )
+                self._refresh_checks_that_waited(conn, job_id)
+                if retry:
+                    self._hold_behind_waiting_check(conn, job_id)
             return retry if cursor.rowcount == 1 else None
 
     def failed_speech_looks(self, camera_id: str, *, limit: int = 100) -> list[dict[str, Any]]:

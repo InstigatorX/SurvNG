@@ -17,6 +17,12 @@ from .ema_v2 import MotionEpisodeController
 StatCallback = Callable[[str], None]
 TerminalRetryCallback = Callable[["MotionTriggerBatch"], None]
 
+# A route trigger shares a decision with triggers from up to 5 s before it to 1 s
+# after it. A recorded check samples from 1 s before its trigger and answers for
+# at least 5 s after it; see RECORDED_LOOK_MINIMUM_SECONDS.
+ROUTE_TRIGGER_SHARED_SECONDS = 5.0
+ROUTE_TRIGGER_SHARED_EARLIER_SECONDS = 1.0
+
 
 class MotionTriggerStore(Protocol):
     def enqueue_motion_trigger(self, *, job_id: str, camera_id: str, payload: dict[str, Any]) -> bool: ...
@@ -282,6 +288,22 @@ class MotionTriggerBatch:
         return self.triggers[index]
 
 
+def _starts_own_route_decision(trigger: MotionTrigger, triggers: list[MotionTrigger]) -> bool:
+    """Whether a route trigger is too far from a burst to share its decision.
+
+    A decision looks at the footage around one of its triggers. After a busy
+    spell, or for a watch that opened late, that can miss the motion the watch
+    asked about.
+    """
+    watch = trigger.prequalified.features.get("route_detection_watch") if trigger.prequalified else None
+    return bool(watch) and not all(
+        -ROUTE_TRIGGER_SHARED_EARLIER_SECONDS
+        <= (trigger.event_at - item.event_at).total_seconds()
+        <= ROUTE_TRIGGER_SHARED_SECONDS
+        for item in triggers
+    )
+
+
 class MotionEventCoordinator:
     """Owns motion trigger admission, coalescing state, and retry scheduling.
 
@@ -458,6 +480,16 @@ class MotionEventCoordinator:
                 job_id, lease_owner=self._lease_owner
             )
 
+    def release_postponed(self) -> None:
+        """On stop, return a trigger that was kept for a decision of its own."""
+        if self.durable_store is None:
+            return
+        with self._lock:
+            postponed = tuple(self.retry_batches)
+            self.retry_batches.clear()
+        if postponed:
+            self.release_deliveries(MotionTriggerBatch(postponed))
+
     def retry_queue_depth(self) -> int:
         with self._lock:
             return len(self.retry_batches)
@@ -507,6 +539,11 @@ class MotionEventCoordinator:
                     str(claimed["id"]),
                     retry_count=max(0, int(claimed.get("attempts") or 1) - 1),
                 )
+            if _starts_own_route_decision(item, triggers):
+                # It keeps its claim and is the very next one decided.
+                with self._lock:
+                    self.retry_batches.appendleft(item)
+                break
             triggers.append(item)
             quiet_deadline = min(hard_deadline, time.monotonic() + quiet_seconds)
         return MotionTriggerBatch(tuple(triggers))

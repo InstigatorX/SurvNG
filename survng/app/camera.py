@@ -425,6 +425,9 @@ class CameraWorker:
             evidence_ready_at=getattr(
                 self.motion_object_detector, "recorded_evidence_ready_at", None,
             ),
+            recorded_look_covers=getattr(
+                self.motion_object_detector, "recorded_look_covers", None,
+            ),
             refinement_store=motion_decision_handler_factory.events,
             best_cover_pass=self._build_best_cover_pass(
                 motion_decision_handler_factory.events, detector_factory, establishment_zones,

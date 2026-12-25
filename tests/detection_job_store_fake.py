@@ -16,6 +16,7 @@ from survng.app.event_store.jobs import (
     DETECTION_COMPLETION_JOB_MAXIMUM_AGE_SECONDS,
     DETECTION_JOB_MAXIMUM_AGE_SECONDS,
     detection_job_occurrence_equivalent,
+    route_watch_of_check,
 )
 
 
@@ -65,7 +66,47 @@ class MemoryDetectionJobStore:
                 "lease_owner": "",
                 "lease_expires_at": None,
             }
+            self._hold_behind_waiting_check(self._jobs[job_id])
             return "queued"
+
+    def _queued_checks_of_same_watch(self, job):
+        watch = route_watch_of_check(job["dedupe_key"], job["payload"])
+        return [
+            check for check in sorted(self._jobs.values(), key=lambda item: item["created_at_monotonic"])
+            if watch is not None and check["camera_id"] == job["camera_id"] and check["state"] == "queued"
+            and route_watch_of_check(check["dedupe_key"], check["payload"]) == watch
+            and not isinstance(check["payload"].get("refined_outcome"), dict)
+        ]
+
+    def _hold_behind_waiting_check(self, job):
+        held_until = 0.0
+        for check in self._queued_checks_of_same_watch(job):
+            if check["available_at"] < held_until:
+                check["available_at"] = check["ready_at_monotonic"] = held_until
+            elif check.get("last_error") or (check["payload"].get("qualification") or {}).get("evidence_sampling"):
+                held_until = check["available_at"]
+
+    def _refresh_checks_that_waited(self, job):
+        now = time.monotonic()
+        for check in self._queued_checks_of_same_watch(job):
+            if check is not job and check["available_at"] <= now:
+                check["ready_at_monotonic"] = now
+
+    def route_watch_checks(self, camera_id, watch_key):
+        with self._lock:
+            return [
+                {
+                    "state": job["state"],
+                    "look": str(job["payload"].get("look") or ""),
+                    "covers": job["payload"].get("covers"),
+                    "topic": str(job["payload"].get("topic") or ""),
+                    "require_eligible_object": bool(job["payload"].get("require_eligible_object")),
+                    "require_motion_correlation": bool(job["payload"].get("require_motion_correlation")),
+                }
+                for job in sorted(self._jobs.values(), key=lambda item: item["created_at_monotonic"])
+                if job["camera_id"] == camera_id
+                and route_watch_of_check(job["dedupe_key"], job["payload"]) == watch_key
+            ]
 
     def claim_detection_job(
         self,
@@ -124,6 +165,17 @@ class MemoryDetectionJobStore:
                 job = min(queued, key=claim_rank, default=None)
                 if job is None:
                     return None
+                watch = route_watch_of_check(job["dedupe_key"], job["payload"])
+                if watch is not None:
+                    job = min(
+                        (
+                            candidate for candidate in queued
+                            if route_watch_of_check(candidate["dedupe_key"], candidate["payload"]) == watch
+                            and not isinstance(candidate["payload"].get("refined_outcome"), dict)
+                        ),
+                        key=lambda item: float(item["created_at_monotonic"]),
+                        default=job,
+                    )
             job["state"] = "running"
             job["attempts"] += 1
             job["lease_owner"] = str(lease_owner or "")
@@ -206,6 +258,7 @@ class MemoryDetectionJobStore:
             job["event_id"] = event_id
             job["lease_owner"] = ""
             job["lease_expires_at"] = None
+            self._refresh_checks_that_waited(job)
             return True
 
     def checkpoint_detection_job(self, job_id, payload, *, lease_owner=""):
@@ -237,7 +290,9 @@ class MemoryDetectionJobStore:
             ready = time.monotonic() + delay
             job.update(state="queued", attempts=max(0, job["attempts"] - 1),
                        payload=copy.deepcopy(payload), available_at=ready,
-                       ready_at_monotonic=ready, lease_expires_at=None, lease_owner="")
+                       ready_at_monotonic=ready, lease_expires_at=None, lease_owner="", last_error="")
+            self._refresh_checks_that_waited(job)
+            self._hold_behind_waiting_check(job)
             return True
 
     def retry_detection_job(
@@ -256,6 +311,12 @@ class MemoryDetectionJobStore:
             job["available_at"] = time.monotonic() + retry_delay_seconds
             job["lease_owner"] = ""
             job["lease_expires_at"] = None
+            sampling = (job["payload"].get("qualification") or {}).get("evidence_sampling") or {}
+            if sampling.get("second_look"):
+                job["ready_at_monotonic"] = job["available_at"]
+            self._refresh_checks_that_waited(job)
+            if retry:
+                self._hold_behind_waiting_check(job)
             return retry
 
     def cancel_queued_detection_jobs(self, camera_id, *, reason="detection_disabled"):
