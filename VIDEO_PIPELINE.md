@@ -626,8 +626,9 @@ With multiple workers, enrichment leaves the first worker available for
 incidents. When the remaining workers are busy, up to 16 enrichment callers
 can wait in arrival order for up to 650 ms. Waiting callers hold no device
 reservation. Incident requests take priority over these callers, and new
-optional calls defer while an incident is waiting or active. Interactive probes
-and preemptible evidence jobs skip the wait. Each admitted optional request
+optional calls defer while an incident is waiting or active. Preemptible
+evidence jobs wait in the same line, so the face search cannot crowd out scene
+verification. Interactive probes skip the wait. Each admitted optional request
 reserves one worker. A failed peer can hand the request to another free worker
 while no incident is waiting. The local device gate snapshot reports queue
 depth, expiry, overflow, cancellation, lifecycle interruptions and priority
