@@ -379,6 +379,11 @@ def test_recorder_recognizes_its_own_generation_template_only(tmp_path):
     recorder = Recorder("ffmpeg", tmp_path)
     camera = recorder._camera_dir("gate")
     template = f".survng-{'a'*32}/%09d.mp4"
+    legacy = (
+        r"-map 0:v:0 -map 0:a:0? -c copy -copyinkf:v -bsf:v noise=drop=eq(pts\,nopts)+eq(dts\,nopts) "
+        "-t 12 -f fifo -fifo_format framecrc -queue_size 600 -drop_pkts_on_overflow 1 -attempt_recovery 1 "
+        "-recover_any_error 1 -format_opts flush_packets=1 pipe:24"
+    )
     ps = (
         f"101 ffmpeg -f segment {camera}/{template}\n"
         f"102 ffmpeg -f segment {camera}/.survng-other/%09d.mp4\n"
@@ -386,11 +391,13 @@ def test_recorder_recognizes_its_own_generation_template_only(tmp_path):
         f"104 ffmpeg -f segment {camera.parent}/live/{template}\n"
         f"105 ffmpeg -f segment {camera}/{template} {' '.join(Recorder._report_args(23))}\n"
         f"108 ffmpeg -f segment {camera}/{template} {' '.join(Recorder._report_args(23, 24))}\n"
+        f"109 ffmpeg -f segment {camera}/{template} {' '.join(Recorder._report_args(23))} {legacy}\n"
+        f"110 ffmpeg -f segment {camera}/{template} {' '.join(Recorder._report_args(23))} {legacy} extra\n"
         f"106 ffmpeg -f segment {camera}/{template} {' '.join(Recorder._report_args(23))} extra\n"
         f"107 ffmpeg -f segment {camera}/{template} -f null pipe:23\n"
     )
     with patch("subprocess.check_output", return_value=ps):
-        assert recorder._owned_ffmpeg_recorders({("gate", "main")}) == {("gate", "main"): [101, 105, 108]}
+        assert recorder._owned_ffmpeg_recorders({("gate", "main")}) == {("gate", "main"): [101, 105, 108, 109]}
 
 
 def test_startup_recovers_a_disabled_stream_on_the_previous_disk_only_after_verification(tmp_path):

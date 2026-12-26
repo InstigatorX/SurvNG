@@ -23,6 +23,7 @@ from ..packet_report import (
     PacketReport,
     packet_report_args,
     packet_reports_supported,
+    recorder_report_pattern,
 )
 from ..recording_ownership import recording_locks
 from ..security import redact_secret_text
@@ -262,7 +263,7 @@ class Recorder(RecordingIndexMixin):
             publisher.correct = lambda *args: self._store_segment_timing(camera.id, source, *args)
             output = str(publisher.directory).replace("%", "%%") + "/" + OUTPUT
             if packet_reports_supported(self.ffmpeg_path):
-                report = PacketReport(f"{camera.id}-{source}", audio=bool(audio_args))
+                report = PacketReport(f"{camera.id}-{source}", audio=bool(audio_args), recording_since=time.monotonic())
                 publisher.report = report
             command = [
                 self.ffmpeg_path,
@@ -323,6 +324,7 @@ class Recorder(RecordingIndexMixin):
             keeper.stage = publisher.directory
             keeper.published_paths = publisher.published_paths
             keeper.closed_starts = publisher.closed_starts
+            keeper.uncertain_start = publisher.uncertain_start
             keeper.drain_timings = publisher.drain_timings
             keeper.settled_sequence_limit = publisher.settled_sequence_limit
             keeper.start()
@@ -911,10 +913,7 @@ class Recorder(RecordingIndexMixin):
         # A camera ID is not an installation boundary. Match the terminal output
         # under an exact configured root and current stream layout. Only our own
         # packet report may follow it.
-        reports = "|".join(
-            re.escape(" ".join(self._report_args(*fds))).replace("pipe:FD", r"pipe:\d+")
-            for fds in (("FD",), ("FD", "FD"))
-        )
+        reports = recorder_report_pattern()
         outputs = {
             key: [
                 re.compile(

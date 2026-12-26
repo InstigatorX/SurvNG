@@ -14,8 +14,9 @@ each video line back until audio arrives, for up to 10 seconds if a camera
 announces audio but sends none. What an audio recording starts with comes from
 a second list.
 
-A camera that sends B-frames is listed by when they are shown, which FFmpeg's
-own cut times trail by the reordering delay. Names are off by that much.
+For recordings, decode timestamps follow packet delivery. The segment muxer
+shifts negative initial decode timestamps to zero. Apply that same shift
+to presentation timestamps before matching them to the cut journal.
 """
 
 from __future__ import annotations
@@ -30,6 +31,8 @@ import subprocess
 import threading
 import time
 from collections import deque
+from concurrent.futures import Future
+from typing import Literal, NamedTuple
 
 LOGGER = logging.getLogger(__name__)
 
@@ -51,6 +54,9 @@ CLOCK_SLOW_RISE_SECONDS = 0.1
 CLOCK_HELD_PACKETS = 5
 CLOCK_HELD_SECONDS = 0.5
 CLOCK_TICK_MICROS = 1500
+# Ignore normal frame rounding and small timing fluctuations.
+CUT_GAP_SECONDS = 0.1
+CUT_GAP_MICROS = round(CUT_GAP_SECONDS * 1e6)
 # A packet can be used before its line is read. One further ahead than this has
 # no line: FFmpeg strips the times of a stream that jumped by 10 s, for good.
 UNLISTED_SECONDS = 1.0
@@ -62,10 +68,9 @@ _MUXER_ARGS = (
     "-drop_pkts_on_overflow", "1",
     "-attempt_recovery", "1",
     "-recover_any_error", "1",
-    "-format_opts", "flush_packets=1",
 )
 _TIME_BASE = re.compile(rb"#tb (\d+): (\d+)/(\d+)\s*$")
-_PACKET = re.compile(rb"\s*(\d+),\s*-?\d+,\s*(-?\d+),\s*-?\d+,\s*\d+,\s*0x[0-9a-f]+(.*)$")
+_PACKET = re.compile(rb"\s*(\d+),\s*(-?\d+),\s*(-?\d+),\s*(-?\d+),\s*\d+,\s*0x[0-9a-f]+(.*)$")
 _FLAGS = re.compile(rb", F=0x([0-9A-Fa-f]+)")
 _NO_PTS = -(2**63)
 
@@ -78,26 +83,50 @@ def media_micros(ticks: int, numerator: int, denominator: int) -> int:
 def packet_report_args(fd: int | str, *, audio: bool = False) -> list[str]:
     """The extra output. It must be FFmpeg's last, after the real one.
 
-    ``audio`` lists audio as well, for the first seconds only.
+    ``audio`` lists just the first audio packets. Keep a video mapping so
+    a silent input always has an output stream. Discard that video before
+    muxing. The FIFO and inner muxer interleave by default, so flush the
+    first audio packet once a second arrives, even with no video packets.
 
     ``-copyinkf`` lists packets before the first keyframe as well: the clock
     then settles without waiting for one. A packet without a time would end
     FFmpeg here and is left out. The recorder's own repair for those, ``setts``,
     holds every packet until the next one and would make all lines a frame late.
     """
+    if audio:
+        return [
+            "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy",
+            "-bsf:v", "noise=drop=1", "-frames:a", "2", "-t", str(START_SECONDS),
+            "-max_interleave_delta", "1", *_MUXER_ARGS,
+            "-format_opts", "flush_packets=1:max_interleave_delta=1", f"pipe:{fd}",
+        ]
     return [
         "-map", "0:v:0",
-        *(("-map", "0:a:0?") if audio else ()),
         "-c", "copy",
         "-copyinkf:v",
         "-bsf:v", "noise=drop=eq(pts\\,nopts)+eq(dts\\,nopts)",
-        *(("-t", str(START_SECONDS)) if audio else ()),
-        *_MUXER_ARGS,
+        *_MUXER_ARGS, "-format_opts", "flush_packets=1",
         f"pipe:{fd}",
     ]
 
 
-_supported: dict[str, bool] = {}
+def recorder_report_pattern() -> str:
+    """Exact report endings for recovering a surviving v1 or v2 recorder."""
+    video = packet_report_args("FD")
+    # A v1 writer still owns its generation until stopped. Its second
+    # report mapped both video and audio for twelve seconds.
+    legacy = [
+        "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy", "-copyinkf:v",
+        "-bsf:v", "noise=drop=eq(pts\\,nopts)+eq(dts\\,nopts)", "-t", "12",
+        *_MUXER_ARGS, "-format_opts", "flush_packets=1", "pipe:FD",
+    ]
+    return "|".join(
+        re.escape(" ".join(video + suffix)).replace("pipe:FD", r"pipe:\d+")
+        for suffix in ([], packet_report_args("FD", audio=True), legacy)
+    )
+
+
+_supported: dict[str, Future[bool]] = {}
 _supported_lock = threading.Lock()
 
 
@@ -105,26 +134,42 @@ def packet_reports_supported(ffmpeg_path: str) -> bool:
     """Whether this FFmpeg has all the parts. Without them it would not start."""
     key = ffmpeg_path or "ffmpeg"
     with _supported_lock:
-        if key in _supported:
-            return _supported[key]
+        pending = _supported.get(key)
+        if pending is None:
+            result: Future[bool] = Future()
+            _supported[key] = result
+    if pending is not None:
+        return pending.result()
     try:
-        muxers, options = (
-            subprocess.run(
-                [key, "-hide_banner", *listing],
-                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                text=True, timeout=5, check=False,
-            ).stdout or ""
-            for listing in (["-muxers"], ["-h", "bsf=noise"])
-        )
+        supported = _probe_packet_reports(key)
     except (OSError, subprocess.TimeoutExpired):
-        # Not remembered: a busy moment must not disable this until a restart.
+        # Share a transient failure with the concurrent callers only.
+        result.set_result(False)
+        with _supported_lock:
+            del _supported[key]
         return False
+    except BaseException as error:
+        result.set_exception(error)
+        with _supported_lock:
+            del _supported[key]
+        raise
+    result.set_result(supported)
+    return supported
+
+
+def _probe_packet_reports(key: str) -> bool:
+    muxers, options = (
+        subprocess.run(
+            [key, "-hide_banner", *listing],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, timeout=5, check=False,
+        ).stdout or ""
+        for listing in (["-muxers"], ["-h", "bsf=noise"])
+    )
     names = {fields[1] for line in muxers.splitlines() if len(fields := line.split(None, 2)) >= 2}
     supported = {"fifo", "framecrc"} <= names and "-drop" in options.split()
     if not supported:
         LOGGER.warning("FFmpeg cannot list packets; frame and recording times use the local clock at hand-over")
-    with _supported_lock:
-        _supported[key] = supported
     return supported
 
 
@@ -207,14 +252,25 @@ class _Pipe:
             self.read_fd = -1
 
 
+class _PacketGap(NamedTuple):
+    previous: int
+    current: int
+    key: bool
+    zero_before: float | None
+    skipped: int
+    observed_before: bool
+
+
 class PacketReport:
     """Owns the report pipes: their write ends until FFmpeg starts, then a reader.
 
     The first pipe lists video and is followed for as long as FFmpeg runs.
     ``audio`` adds a second one, which only tells where the audio starts.
+    ``recording_since`` is the earliest possible recording time, on the
+    monotonic clock. Only segment writers need the history of gaps.
     """
 
-    def __init__(self, name: str, *, audio: bool = False) -> None:
+    def __init__(self, name: str, *, audio: bool = False, recording_since: float | None = None) -> None:
         self.name = name
         self.audio = audio
         self.clock = ArrivalClock()
@@ -223,6 +279,13 @@ class PacketReport:
         self.last_micros: int | None = None
         self.first_key_micros: int | None = None
         self.first_audio_micros: int | None = None
+        # Preserve both sides of a clock step for late or batched cuts.
+        self._recording_since = recording_since
+        self.uncertain_start = False
+        self._gaps: deque[_PacketGap] = deque(maxlen=64)
+        self._next_dts: int | None = None
+        self._decode_shift = 0
+        self._csv_shift = 0
         self._ready = threading.Condition()
         self._thread: threading.Thread | None = None
         self._pipes = [_Pipe()]
@@ -304,7 +367,7 @@ class PacketReport:
         match = _PACKET.match(line)
         if match is None:
             return
-        stream, ticks = int(match[1]), int(match[2])
+        stream, ticks = int(match[1]), int(match[3])
         base = pipe.time_bases.get(stream)
         if base is None or ticks == _NO_PTS:
             return
@@ -314,15 +377,35 @@ class PacketReport:
                 self.first_audio_micros = micros
             return
         # The field is left out for a plain keyframe. Its lowest bit marks one.
-        flags = _FLAGS.search(match[3])
+        flags = _FLAGS.search(match[5])
         key = flags is None or bool(int(flags[1], 16) & 1)
         if self.first_arrival is None:
             self.first_arrival = arrival
+        observed = micros
+        if self._recording_since is not None:
+            # Decode order is monotone even when a P-frame arrives ahead of
+            # its B-frames. Only packets from the first keyframe onward
+            # contribute to the muxer's nonnegative timestamp adjustment.
+            decode_ticks = int(match[2])
+            if decode_ticks == _NO_PTS:
+                return
+            dts = media_micros(decode_ticks, *base)
+            if self._next_dts is None:
+                self._decode_shift = max(0, -dts)
+            elif dts - self._next_dts > CUT_GAP_MICROS and self.last_micros is not None:
+                self._gaps.append(_PacketGap(
+                    self.last_micros, micros, key, self.clock.zero, dts - self._next_dts,
+                    self.last_arrival is not None and self.last_arrival - self.first_arrival >= CUT_GAP_SECONDS,
+                ))
+            self._next_dts = dts + max(0, media_micros(int(match[4]), *base))
+            if key and self.first_key_micros is None:
+                self._csv_shift = max(0, -dts)
+            observed = dts + self._decode_shift
         self.last_arrival = arrival
         self.last_micros = micros if self.last_micros is None else max(self.last_micros, micros)
         if key and self.first_key_micros is None:
             self.first_key_micros = micros
-        self.clock.observe(arrival, micros)
+        self.clock.observe(arrival, observed)
 
     def _settled(self) -> bool:
         return self.first_arrival is not None and time.monotonic() - self.first_arrival > START_SECONDS
@@ -341,7 +424,45 @@ class PacketReport:
             return None
         return zero + micros / 1e6
 
-    def recording_start(self, *, seen: float, final: bool) -> tuple[float, float] | None | bool:
+    def recording_cut(self, end: float, previous_end: float) -> tuple[float, float, bool] | None:
+        """Media zero, successor start and whether a timestamp gap intervened.
+
+        The segment muxer includes the last packet's duration in its end.
+        A jump between that packet and the next keyframe leaves the end in
+        the gap. Never apply the new packet clock to that earlier timestamp.
+        """
+        if self._recording_since is None:
+            return None
+        with self._ready:
+            micros = round(end * 1e6) - self._csv_shift
+            previous_micros = round(previous_end * 1e6) - self._csv_shift
+            if (self._thread is not None and self.last_micros is not None
+                    and 0 < micros - self.last_micros <= UNLISTED_SECONDS * 1e6):
+                # The recorder and the report have independent FIFO writers.
+                self._ready.wait_for(
+                    lambda: self.last_micros is not None and self.last_micros >= micros,
+                    timeout=READ_INTERVAL_SECONDS * 2,
+                )
+            zero = self.clock.zero
+            if zero is None or self.last_micros is None or micros - self.last_micros > UNLISTED_SECONDS * 1e6:
+                return None
+            shift = self._csv_shift / 1e6
+            for gap in reversed(self._gaps):
+                if gap.previous >= micros:
+                    # Startup probing or a stalled disk can leave multiple
+                    # cuts ready at once. Never retime one with a later jump.
+                    if gap.zero_before is not None:
+                        zero = gap.zero_before
+                    continue
+                if gap.current <= previous_micros:
+                    break
+                if gap.key and gap.current - micros > CUT_GAP_MICROS:
+                    return zero - shift, (gap.current + self._csv_shift) / 1e6, True
+                if gap.current <= micros:
+                    return zero - shift, end, True
+            return zero - shift, end, False
+
+    def recording_start(self, *, seen: float, final: bool) -> tuple[float, float] | None | Literal[False]:
         """(media zero on the monotonic clock, seconds from there to the first file's start).
 
         ``None`` asks the caller to look again shortly. ``False`` means the
@@ -364,5 +485,22 @@ class PacketReport:
                     return None
                 if not known and now - seen < START_UNKNOWN_SECONDS:
                     return None
-            origin = min(known, default=0) / 1e6
-        return (zero, origin) if math.isfinite(zero) else False
+            first = min(known, default=0)
+            origin = first / 1e6
+            if self._recording_since is not None:
+                for gap in reversed(self._gaps):
+                    if gap.current <= first:
+                        break
+                    if gap.zero_before is None or gap.zero_before - zero <= CUT_GAP_SECONDS:
+                        continue
+                    # An existing packet clock distinguishes a true outage
+                    # from a timestamp jump, including a mixture of both.
+                    # If the entire prefix arrived in one probe burst and
+                    # both timelines fit, neither is evidence for a seek.
+                    if (not gap.observed_before and zero + origin >= self._recording_since
+                            and gap.previous > first):
+                        self.uncertain_start = True
+                    if gap.previous > first or zero + origin < self._recording_since:
+                        zero = min(gap.zero_before, zero + gap.skipped / 1e6)
+            shift = self._csv_shift / 1e6
+        return (zero - shift, origin + shift) if math.isfinite(zero) else False

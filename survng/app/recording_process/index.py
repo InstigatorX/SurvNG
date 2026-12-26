@@ -472,10 +472,13 @@ class RecordingIndexMixin:
                     (camera_id, source, start_epoch, end_epoch),
                 ).fetchall()
             rows = [self._bound_recording_availability(dict(row)) for row in indexed]
+            with self._lock:
+                uncertain = self._uncertain_start_locked((camera_id, source))
             return [
                 row
                 for row in rows
-                if float(row["end_epoch"]) > start_epoch
+                if (not uncertain or row["path"] != uncertain)
+                and float(row["end_epoch"]) > start_epoch
                 and float(row["start_epoch"]) < end_epoch
             ]
 
@@ -1450,7 +1453,18 @@ class RecordingIndexMixin:
                     results[path] = (path, start, duration)
                 return
 
+    def _uncertain_start_locked(self, key: RecorderKey) -> str | None:
+        item = self.processes.get(key)
+        uncertain = getattr(item[2], "uncertain_start", None) if item else None
+        return str(uncertain[0]) if isinstance(uncertain, deque) and uncertain else None
+
     def _closed_cut_result_locked(self, key: RecorderKey, path: Path) -> tuple[Path, float, float] | None:
+        # The MP4 can be valid even when the initial packet burst left
+        # the wall-clock origin unknowable. A duration probe cannot recover
+        # that clock. Use the same zero-coverage result for open and previous
+        # reads, without treating the file as corrupt or deleting it.
+        if self._uncertain_start_locked(key) == str(path):
+            return path, 0.0, 0.0
         first = self._first_cut_results.get(key)
         if first and first[0] == path:
             return first
@@ -3131,6 +3145,10 @@ class RecordingIndexMixin:
                 (camera_id, source, epoch, epoch + horizon),
             ).fetchone()
         if previous is None or following is None:
+            return None
+        with self._lock:
+            uncertain = self._uncertain_start_locked((camera_id, source))
+        if uncertain in (previous["path"], following["path"]):
             return None
         earlier_start = float(previous["start_epoch"])
         earlier = self._bound_recording_availability(dict(previous))
