@@ -1003,6 +1003,9 @@ async function viewerToolsChecks(width) {
   for (const withData of [false, true]) {
     const page = await browser.newPage({ viewport: { width, height: 900 }, hasTouch: true });
     page.setDefaultTimeout(10000);
+    // An hour after the incident: Find similar searches the last 30 days
+    // first only while the sighting is inside them.
+    await page.clock.setFixedTime((BASE + 3600) * 1000);
     const errors = [], posts = [], relatedRequests = [], traceRequests = [], visualSearches = [], chats = [];
     page.on("pageerror", (error) => errors.push(error.message));
     const incident = storyIncident();
