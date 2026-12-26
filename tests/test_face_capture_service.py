@@ -353,6 +353,26 @@ def test_after_a_full_scan_only_newer_events_are_read_but_waiting_ones_are_kept(
     assert service._scan_floor == 2
 
 
+def test_backlog_shares_one_refresh_and_looks_up_only_window_pages(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    monkeypatch.setattr(service_module, "CANDIDATE_BATCH", 2)
+    service = _service(tmp_path, [(i, "gate", _person_event(), _at(i * 10)) for i in range(1, 6)]
+                       + [(99, "gate", _person_event(), _at(1500))])
+    pages = []
+    attempts = service.store.attempts
+
+    def lookup(ids):
+        pages.append(list(ids))
+        return attempts(pages[-1])
+
+    monkeypatch.setattr(service.store, "attempts", lookup)
+    with ThreadPoolExecutor(max_workers=6) as callers:
+        results = list(callers.map(service.backlog, [NOW] * 6))
+    assert results == [{"events": 5, "oldest_epoch": (NOW - timedelta(minutes=50)).timestamp()}] * 6
+    assert pages == [[5, 4], [3, 2], [1]]
+
+
 def test_the_backlog_counts_only_due_events_that_still_need_a_search(tmp_path):
     service = _service(tmp_path, [
         (1, "gate", _person_event(), _at(60 * 30)),  # older than the catch-up window: never searched
@@ -421,7 +441,6 @@ def _searchable_service(tmp_path, monkeypatch, inference):
     """A service whose one event has ten sub-stream and main-stream frames of a person."""
     service = _service(tmp_path, [(1, "gate", _person_event(), _at(30))])
     service._inference = lambda: inference
-    monkeypatch.setattr(service_module, "REFUSED_FRAME_RETRY_SECONDS", 0.001)
 
     def frames(*args, **kwargs):
         return lambda start, end: ((start + step * (end - start) / 10, np.zeros((200, 200, 3), np.uint8))
@@ -433,36 +452,26 @@ def _searchable_service(tmp_path, monkeypatch, inference):
 
 
 class _BusyDevice:
-    """The real inference gate with stand-in models.
+    """Real admission with stand-in workers. An incident starts between answers."""
 
-    Incident inference takes the device after every answer and lets go once it
-    has turned ``refusals`` offers away. The gate itself decides how a refusal
-    is reported, which differs between the detector and the face models.
-    """
-
-    def __init__(self, monkeypatch, refusals=0):
+    def __init__(self, monkeypatch, busy=False):
         self.supervisor = InferenceSupervisor(
             DetectorConfig(enabled=False, face_capture_enabled=True, object_worker_count=1))
         self.answered = {"detect": 0, "capture_faces": 0}
-        self.refused = 0
-        enter, leave = self.supervisor._enter_device_workload, self.supervisor._leave_device_workload
-        turned_away = 0
+        self.waiting = threading.Event()
+        self.busy = busy
+        gate = self.supervisor._device_condition
+        wait = gate.wait
+        leave = self.supervisor._leave_device_workload
 
-        def offered(workload, **kwargs):
-            nonlocal turned_away
-            admitted = enter(workload, **kwargs)
-            if not admitted:
-                self.refused += 1
-                turned_away += 1
-                if turned_away == refusals:
-                    turned_away = 0
-                    leave(InferenceWorkload.INCIDENT_INITIAL)
-            return admitted
+        def waiting(timeout=None):
+            self.waiting.set()
+            return wait(timeout)
 
         def left(workload, route=None):
             leave(workload, route)
-            if refusals:
-                assert enter(InferenceWorkload.INCIDENT_INITIAL)
+            if self.busy and workload is InferenceWorkload.ENRICHMENT:
+                assert self.supervisor._enter_device_workload(InferenceWorkload.INCIDENT_INITIAL)
 
         def answer(operation, **kwargs):
             self.answered[operation] += 1
@@ -471,53 +480,124 @@ class _BusyDevice:
             return [{"box": (10.0, 10.0, 70.0, 80.0), "landmarks": [[20.0, 20.0]] * 5, "confidence": 0.9,
                      "norm": 17.0, "embedding": np.ones(512, np.float32)}]
 
-        monkeypatch.setattr(self.supervisor, "_enter_device_workload", offered)
+        monkeypatch.setattr(gate, "wait", waiting)
         monkeypatch.setattr(self.supervisor, "_leave_device_workload", left)
         for worker in (*self.supervisor._object_workers, self.supervisor._face):
             monkeypatch.setattr(worker, "request", answer)
 
+    def release(self):
+        self.supervisor._leave_device_workload(InferenceWorkload.INCIDENT_INITIAL)
 
-def test_frames_refused_for_incident_work_are_offered_again_not_the_whole_event(tmp_path, monkeypatch):
+
+def test_a_busy_device_resumes_the_frame_on_notification_without_rejections(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
     kept, answered = {}, {}
-    for name, refusals in (("idle", 0), ("busy", 2)):
+    for name in ("idle", "busy"):
         (tmp_path / name).mkdir()
-        device = _BusyDevice(monkeypatch, refusals)
+        device = _BusyDevice(monkeypatch, busy=name == "busy")
         service = _searchable_service(tmp_path / name, monkeypatch, device.supervisor)
-        assert service.capture(*service.next_event(NOW)) > 0
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            capture = pool.submit(service.capture, *service.next_event(NOW))
+            while not capture.done():
+                if device.waiting.wait(0.05):
+                    device.waiting.clear()
+                    device.release()
+            assert capture.result() > 0
         assert service.store.attempts([1])[1][:2] == ("done", 1)
         kept[name] = [(face["track"], face["offset_seconds"], face["norm"]) for face in service.store.faces(1)]
         answered[name] = device.answered
     assert kept["busy"] == kept["idle"]
-    # Every frame was searched once: nothing already answered was thrown away.
     assert answered["busy"] == answered["idle"]
     assert min(answered["busy"].values()) > 1
-    # Every answer but the first was preceded by two refusals.
-    assert device.refused == 2 * (sum(answered["busy"].values()) - 1)
+    status = device.supervisor.workload_status()
+    assert status["enrichment_sources"]["face_capture"]["rejected"] == 0
+    assert status["classes"]["enrichment"]["waited"] == sum(answered["busy"].values()) - 1
+    assert status["classes"]["enrichment"]["blocked_ms"] > 0
 
 
-def test_a_frame_refused_for_too_long_sets_the_event_aside_without_an_attempt(tmp_path, monkeypatch):
-    device = _BusyDevice(monkeypatch, refusals=10**9)
+def test_capacity_wait_is_cumulative_and_another_event_gets_a_turn(tmp_path, monkeypatch):
+    from survng.app.inference_runtime import supervisor as runtime
+
+    device = _BusyDevice(monkeypatch, busy=True)
     service = _searchable_service(tmp_path, monkeypatch, device.supervisor)
-    monkeypatch.setattr(service_module, "REFUSED_FRAME_LIMIT_SECONDS", 0.05)
-    assert service.capture(*service.next_event(NOW)) is None
-    assert device.refused > 1
+    with sqlite3.connect(service._events_db_path) as conn:
+        conn.execute("insert into events values (?,?,?,?)", (2, "gate", _person_event(), _at(20)))
+    gate = device.supervisor._device_condition
+    elapsed = 0.0
+
+    def release_after_delay(timeout):
+        nonlocal elapsed
+        elapsed += min(timeout, 0.04)
+        if timeout > 0.04:
+            gate.release()
+            try:
+                device.release()
+            finally:
+                gate.acquire()
+
+    monkeypatch.setattr(runtime, "time", SimpleNamespace(monotonic=lambda: elapsed))
+    monkeypatch.setattr(gate, "wait", release_after_delay)
+    monkeypatch.setattr(service_module, "CAPTURE_WAIT_SECONDS", 0.10)
+    assert service.run_once(NOW) is False
+    assert elapsed == pytest.approx(0.10)
+    assert sum(device.answered.values()) == 3
+    assert service.store.attempts([2]) == {}
+    assert service.next_event(NOW)[0] == 1
+    device.busy = False
+    device.release()
+    assert service.run_once(NOW)
+    assert service.store.attempts([1])[1][0] == "done"
+    # On resumption, completed frames do not need inference again.
+    first = device.answered.copy()
+    service._deferred.clear()
+    with sqlite3.connect(service._events_db_path) as conn:
+        conn.execute("insert into events values (?,?,?,?)", (3, "gate", _person_event(), _at(10)))
+    # A constant stream of fresh events must not starve the checkpoint.
+    assert service.run_once(NOW)
+    assert service.store.attempts([2])[2][0] == "done"
+    assert service.next_event(NOW)[0] == 3
+    assert device.answered["capture_faces"] == 2 * (first["capture_faces"] - 1)
+
+
+def test_a_cancelled_seed_cannot_resume_an_old_checkpoint(tmp_path, monkeypatch):
+    device = _BusyDevice(monkeypatch, busy=True)
+    service = _searchable_service(tmp_path, monkeypatch, device.supervisor)
+    monkeypatch.setattr(service_module, "CAPTURE_WAIT_SECONDS", 0.01)
+    with sqlite3.connect(service._events_db_path) as conn:
+        conn.execute("update events set created_at=?", (_at(1500),))
+    seed = service.store.create_seed(start_epoch=NOW.timestamp() - 2 * 86400,
+                                     end_epoch=NOW.timestamp(), cameras=["gate"], total=1)
+    assert not service.run_once(NOW)
+    assert service._paused is not None
+    service.store.set_seed_state(seed, "cancelled")
+    service._deferred.clear()
+    assert not service.run_once(NOW)
+    assert service._paused is None
     assert service.store.attempts([1]) == {}
-    assert service._deferred[1][0] == 0  # held for later, not counted toward failure
 
 
-def test_stopping_does_not_wait_for_a_refused_frame(tmp_path, monkeypatch):
-    device = _BusyDevice(monkeypatch, refusals=10**9)
+def test_saturation_sets_the_event_aside_without_an_attempt(tmp_path, monkeypatch):
+    device = _BusyDevice(monkeypatch, busy=True)
     service = _searchable_service(tmp_path, monkeypatch, device.supervisor)
-    monkeypatch.setattr(service_module, "REFUSED_FRAME_RETRY_SECONDS", 30.0)
+    monkeypatch.setattr(service_module, "CAPTURE_WAIT_SECONDS", 0.05)
+    assert service.capture(*service.next_event(NOW)) is None
+    status = device.supervisor.workload_status()
+    assert status["enrichment_sources"]["face_capture"]["rejected"] == 1
+    assert status["classes"]["enrichment"]["waited"] == 1
+    assert service.store.attempts([1]) == {}
+    assert service._deferred[1][0] == 0
+
+
+def test_stopping_interrupts_an_admission_wait(tmp_path, monkeypatch):
+    device = _BusyDevice(monkeypatch, busy=True)
+    service = _searchable_service(tmp_path, monkeypatch, device.supervisor)
     outcome = []
     thread = threading.Thread(target=lambda: outcome.append(service.capture(*service.next_event(NOW))))
     thread.start()
-    deadline = time.monotonic() + 10.0
-    while not device.refused and time.monotonic() < deadline:
-        time.sleep(0.01)
-    assert device.refused == 1
+    assert device.waiting.wait(5)
     service._stop.set()
-    thread.join(10.0)
+    thread.join(2)
     assert not thread.is_alive() and outcome == [None]
     assert service.store.attempts([1]) == {} and 1 not in service._deferred
 

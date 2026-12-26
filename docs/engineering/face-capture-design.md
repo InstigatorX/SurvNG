@@ -46,15 +46,19 @@ visit (priority 4) and the People screen.
 
 ### 1. A deferred capture job, outside refinement
 
-Face capture becomes its own job, queued when an event's incident decision is
-persisted with a confirmed person, and run later at `InferenceWorkload.ENRICHMENT`
-priority under the existing recorded-decode budget. It uses the existing leased
-detection-job queue (`event_store/jobs.py`: enqueue, claim, checkpoint, retry)
-with a new job kind, so it inherits leases, retries and restart recovery.
-Inference and decoding run inside `evidence_work.cancellable_evidence_work`, so
-incident work can preempt it. A frame that incident inference turns away is offered
-again every 0.1 s, with the decoder paused; an event is set aside and started
-over later only when one frame is refused for 60 s.
+The face capture service pages through settled person events and consults the
+capture store for attempts. A single worker runs both passes at enrichment
+priority under the shared recorded-decode budget. The inference supervisor
+wakes requests when a worker becomes available. Incident detection has
+priority and the optional object queue reserves peers in arrival order.
+
+All model calls in one attempt share 60 seconds of capacity waiting. When
+that budget runs out, capture releases the decoder and lets other events
+run without counting a failed attempt. The service retains one in-memory
+checkpoint of completed frames and bounded candidate crops. Resumption
+checks the recording index, visit coverage and capture inputs again. A new
+manager or changed inputs start a clean attempt. Only a complete result is
+persisted. The People page shares a cached, paged count of unfinished events.
 
 `_refine_face_evidence` and the face part of `_detect_objects` are removed from
 refinement once the job is live; refinement then spends nothing on faces.

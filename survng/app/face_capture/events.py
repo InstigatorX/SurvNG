@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Collection
 from datetime import datetime, timezone
 from typing import Any
 
@@ -52,19 +51,21 @@ def person_events(
     limit: int = 200,
     before_id: int | None = None,
     after_id: int | None = None,
-    skip: Collection[int] = (),
+    event_id: int | None = None,
 ) -> list[tuple[int, str, float, dict[str, Any]]]:
     """Recorded person events created in ``[since, until]``, newest first.
 
     ``before_id`` continues a listing below the last id it returned;
-    ``after_id`` leaves out events at or below an id already finished, and
-    ``skip`` the listed ones, before their objects are parsed.
+    ``after_id`` leaves out events at or below an id already finished.
     """
     query = (
         "select id, camera_id, objects_json, created_at from events"
         " where created_at >= ? and created_at <= ? and objects_json like '%\"person\"%'"
     )
     args: list[Any] = [since, until]
+    if event_id is not None:
+        query += " and id = ?"
+        args.append(int(event_id))
     if before_id is not None:
         query += " and id < ?"
         args.append(int(before_id))
@@ -77,8 +78,6 @@ def person_events(
     query += " order by id desc"
     found = []
     for event_id, camera_id, objects_json, created_at in connection.execute(query, args):
-        if event_id in skip:
-            continue
         try:
             objects = json.loads(objects_json or "[]")
         except ValueError:
