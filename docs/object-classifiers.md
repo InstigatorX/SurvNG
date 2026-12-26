@@ -58,6 +58,11 @@ The Classifier page shows main-stream pictures first among visible crops that
 meet the minimum size. Tags use the same source preference, with larger crops
 first within each group.
 
+Classifier search starts with visible, matching observation hits. It
+prefers an unanswered object with a usable crop, keeping search order
+within that group. A different matching object always keeps its own
+score.
+
 The **named** counts show automatic predictions before manual tags. Each
 object counts toward at most one class per classifier. Conflicting predictions
 from the preferred source count toward none.
@@ -111,7 +116,11 @@ ships no carrier artwork. Every write is admin-only.
 - **MQTT.** A live incident is published again when an object's class
   arrives, and `events/object_class` carries `assigned` or `cleared` for live
   incidents (ended less than 30 minutes ago). It is best-effort.
-- Notification rules are unchanged; the class only rides in the payload.
+- **Cards and notifications.** Cards include incident-wide
+  `incident_classifications` and keep the detector labels. Public snapshot
+  links preserve the selected observation when a retained photo is the
+  cover. Retaining an extra picture by itself does not send a notification.
+  A new name follows the existing live update rules above.
 
 ## API
 

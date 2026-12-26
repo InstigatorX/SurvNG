@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import {
   IGNORED, addProgressSample, classifierSections, countdownText, liveStatus, trainingBar, visitCrops, defaultSelection, hitObservationIds, nextStatusPoll, notLabel, progressChips, remainingSeconds,
-  mergeVisitPages, selectedObjectIds, tickedText, timeLeftText, trainingStatusLine, visitErrors, visitObjectIds, visitState, withoutAnswered, withoutTagged,
+  mergeVisitPages, retainedSelection, selectedObjectIds, tickedText, timeLeftText, trainingStatusLine, visitErrors, visitObjectIds, visitState, withoutAnswered, withoutTagged,
 } from "../src/classifierPage.mjs";
 
 const CLASSES = [{ key: "ups", label: "UPS" }, { key: "fedex", label: "FedEx" }];
@@ -40,6 +40,15 @@ const visits = [
   { incident_id: "i2", objects: [object({ object_id: "c", tag: "ups" })] },
 ];
 assert.deepEqual([...defaultSelection(visits)], ["i1"]);
+const alternate = { ...visits[0], alternate_match: true };
+assert.deepEqual([...defaultSelection([alternate])], []);
+assert.match(tickedText([alternate]), /Alternate matches start unticked/);
+const selected = new Set(["i1"]);
+assert.deepEqual([...retainedSelection(visits, [alternate], selected)], []);
+assert.deepEqual([...retainedSelection([alternate], [alternate], selected)], ["i1"]);
+assert.deepEqual([...retainedSelection(visits, visits, selected)], ["i1"]);
+assert.deepEqual([...retainedSelection(visits, [{ ...visits[0], objects: [object({ object_id: "different" })] }], selected)], []);
+assert.deepEqual([...retainedSelection(visits, [{ ...visits[0], objects: visits[0].objects.slice(1) }], selected)], []);
 assert.deepEqual(selectedObjectIds(visits, new Set(["i1", "i2"])), ["a", "b", "c"]);
 assert.deepEqual(withoutTagged(visits, ["a", "b"]).map((visit) => visit.incident_id), ["i2"]);
 assert.deepEqual(withoutTagged(visits, ["a"]).map((visit) => visit.incident_id), ["i1", "i2"]);

@@ -95,6 +95,10 @@ assert.deepEqual(received, [{
   data: { id: "gate", running: true },
   id: "abc:8",
 }]);
+resumedSource.emit("object_class_update", { incident_id: "incident-42" }, "abc:9");
+assert.deepEqual(received.pop(), {
+  type: "object_class_update", data: { incident_id: "incident-42" }, id: "abc:9",
+});
 resumedSource.emit("identity_update", { event_id: 42, person_id: 7 }, "abc:9");
 assert.deepEqual(received.at(-1), {
   type: "identity_update",

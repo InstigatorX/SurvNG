@@ -1601,7 +1601,11 @@ class EventStoreSceneMixin:
         # evidence per object. The canonical detail owns per-frame history.
         for subject in payload.get("scene_objects",[]):
             evidence=subject["observations"]
-            subject["observations"]=[max(evidence,key=lambda o:(o.get("snapshot_available",False),o.get("confidence",0)))] if evidence else []
+            subject["observations"] = [max(evidence, key=lambda o: (
+                o.get("snapshot_available", False),
+                bool(o.get("snapshot_available") and o.get("frame_source") == "recorded_main"),
+                o.get("confidence", 0),
+            ))] if evidence else []
         return payload
 
     @staticmethod
@@ -1803,6 +1807,7 @@ class EventStoreSceneMixin:
                 payload.update(
                     representative_event_id=cover["event_id"], camera_id=cover["camera_id"],
                     evidence_revision=int(cover_event["evidence_revision"] or 0),
+                    scene_media_revision=int(cover_event["scene_media_revision"] or 0),
                     created_at=cover_event["created_at"], snapshot_path="available",
                     snapshot_observation_id=cover["id"], snapshot_captured_at=_iso(cover["captured_epoch"]),
                     snapshot_url=f"/api/incidents/observations/{cover['id']}/snapshot",
@@ -2430,6 +2435,9 @@ class EventStoreSceneMixin:
                                           event_type=event_type,object_label=object_label,zone=zone,min_confidence=min_confidence,review=review,object_class=object_class,priority=priority,
                                           activity_labels=activity_labels,exclude_daylight=exclude_daylight,incident_ids=incident_ids)
         with self._scene_filter_reader() as conn:
+            # Keep the filter, revision, cover and names on one snapshot while
+            # classifiers and operator corrections can update the same page.
+            conn.execute("begin")
             ids=[row[0] for row in conn.execute(
                 "select i.id from scene_incidents i where "+where+" order by i.start_epoch desc,i.id limit ? offset ?",
                 (*args,max(1,min(int(limit),1000)),max(0,int(offset))))]
@@ -2489,12 +2497,20 @@ class EventStoreSceneMixin:
                 ) where rank=1 or (cover_subject and priority_rank>=0)
             """, ids).fetchall()
             cover_rows = [row for row in ranked_images if row["rank"] == 1]
-            recorded_rows=conn.execute(
+            # Collect only the inputs to the naming rule (named crops and all
+            # manual decisions) during the existing per-page resolution scan.
+            observation_summary=conn.execute(
                 "select p.incident_id,max(coalesce(cast(json_extract(o.payload_json,'$.detection_frame_width') as integer),0)*"
-                "coalesce(cast(json_extract(o.payload_json,'$.detection_frame_height') as integer),0)) pixels "
+                "coalesce(cast(json_extract(o.payload_json,'$.detection_frame_height') as integer),0)) "
+                "filter (where json_extract(o.payload_json,'$.frame_source')='recorded_main' and "
+                + _DISPLAY_CONFIDENCE_SQL + ") pixels, "
+                "json_group_array(json_array(o.object_id,o.id)) filter (where ("
+                "exists(select 1 from object_crop_classes r where r.observation_id=o.id and r.class_key!='') "
+                "or exists(select 1 from object_classifier_samples t where t.observation_id=o.id)) "
+                "and " + _DISPLAY_CONFIDENCE_SQL + ") classified "
                 "from scene_observations o join scene_episodes p on p.id=o.episode_id "
-                f"where p.incident_id in ({placeholders}) and json_extract(o.payload_json,'$.frame_source')='recorded_main' "
-                "and " + _DISPLAY_CONFIDENCE_SQL + " group by p.incident_id", ids).fetchall()
+                f"where p.incident_id in ({placeholders}) group by p.incident_id", ids).fetchall()
+            classes_by = self.incident_card_classifications(conn, observation_summary)
             observation_rows=[]
             if cover_rows:
                 clauses=" or ".join("(p.incident_id=? and o.snapshot_path=?)" for _ in cover_rows)
@@ -2528,7 +2544,7 @@ class EventStoreSceneMixin:
         observations_by={}
         for row in observation_rows:
             observations_by.setdefault(row["incident_id"], []).append(row)
-        recorded_pixels_by={row["incident_id"]:int(row["pixels"] or 0) for row in recorded_rows}
+        recorded_pixels_by={row["incident_id"]:int(row["pixels"] or 0) for row in observation_summary}
         cards=[]
         for incident_id in ids:
             incident=incidents.get(incident_id)
@@ -2536,6 +2552,7 @@ class EventStoreSceneMixin:
                 continue
             members=events_by.get(incident_id, [])
             labels=sorted(labels_by.get(incident_id, ()))
+            classifications = classes_by.get(incident_id, [])
             cover_priorities = _event_cover_priorities(members, images_by.get(incident_id, []))
             best_id,captured_by=self._card_cover_choice(members,_event_row,_best_incident_event,cover_priorities)
             representative=next(
@@ -2603,6 +2620,8 @@ class EventStoreSceneMixin:
                 "_cover_file":cover_file,
                 **({"snapshot_captured_at":snapshot_captured_at} if snapshot_captured_at else {}),
                 "labels":labels,
+                "incident_classifications": classifications,
+                "object_classes": [item["value"] for item in classifications],
                 "zones":sorted(zones_by.get(incident_id, ())),
                 "has_objects":bool(labels),
                 "kind":kind_by.get(incident_id) or ("object" if labels else "motion"),

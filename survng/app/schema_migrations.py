@@ -218,6 +218,11 @@ MIGRATIONS: dict[str, tuple[Migration, ...]] = {
             "drop table main.scene_analysis_jobs",
             "delete from survng_metadata where key='scene_analysis_retired'",
         )),
+        Migration("retire obsolete classifier gallery requests", sql=(
+            "delete from event_evidence_outbox where kind='classifier_gallery_updated'",
+            "drop index if exists idx_event_classifier_gallery_revision",
+            "drop index if exists idx_event_evidence_unpaused",
+        )),
     ),
     "jobs": (_baseline(
         ("detection_jobs", "id camera_id dedupe_key payload_json state attempts available_at "

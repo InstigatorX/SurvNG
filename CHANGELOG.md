@@ -26,6 +26,16 @@
 - **Slow verification and cover work keeps its claim.** Work that ran longer
   than its 60-second claim was refused when it finished ("lease expired").
   Claims are now renewed while the work is active.
+- **Incident cards show classifier names.** A card carries the names a
+  classifier gave in that incident, such as the carrier of a delivery vehicle,
+  marked **auto** until someone confirms them. The name belongs to the
+  incident, so the cover can show another vehicle. Cards refresh when a name
+  changes.
+- **The Classifier page shows the pictures that a tag trains on.** Search,
+  review and tagging now prefer the same ones: main-stream crops that are large
+  enough, then the largest. Each picture shows its stream and size. When search
+  has to offer another matching object of an incident, it is marked **Alternate
+  match** and starts unticked.
 - **Docker images for v3.1.** `ghcr.io/instigatorx/survng:v3.1-intel` and
   `v3.1-model-installer` are published when the `v3.1` branch changes. The
   Docker guide installs them; `v3.0-` tags still follow the `v3.0` branch.

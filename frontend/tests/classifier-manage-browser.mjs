@@ -51,8 +51,14 @@ async function open(viewport = { width: 1440, height: 900 }) {
     if (method !== "GET") sent.push({ method, path, body });
     if (path === "/api/auth/session") return route.fulfill({ json: { enabled: false } });
     if (path === "/api/semantic-search/status") return route.fulfill({ json: {} });
-    if (path === "/api/semantic-search") return route.fulfill({ json: { results: [1, 2, 3].map((n) => ({ evidence: { observation_id: `observation-${n}`, object_label: body.object_labels?.[0] } })) } });
-    if (path.startsWith("/api/object-classifiers/crops/")) return route.fulfill({ status: 404, body: "" });
+    if (path === "/api/semantic-search") return route.fulfill({ json: { results: [1, 2, 3].map((n) => ({
+      incident_id: `visit-${n}`,
+      evidence: { observation_id: `observation-${n}`, object_label: body.object_labels?.[0],
+        alternate_match: body.query === "delivery truck" },
+    })) } });
+    if (path.startsWith("/api/object-classifiers/crops/")) return route.fulfill({
+      contentType: "image/svg+xml", body: '<svg xmlns="http://www.w3.org/2000/svg" width="248" height="95"><rect width="248" height="95" fill="#224"/></svg>',
+    });
     if (path === "/api/object-classifiers") {
       if (method === "POST") {
         const created = classifier({ ...body, classes: body.classes.map((item) => klass(item.key, item.label, item.prompts, { visits: 0, samples: 0 })) });
@@ -70,7 +76,13 @@ async function open(viewport = { width: 1440, height: 900 }) {
     if (!rest && method === "DELETE") { store.delete(item.key); return route.fulfill({ json: { removed: item.key } }); }
     if (rest === "/status") return route.fulfill({ json: { named: Object.fromEntries(item.classes.map((entry) => [entry.key, 10])), trained_at: "2026-03-08T12:00:00Z", training_in: null, scoring: null } });
     if (rest.startsWith("/review") || rest.startsWith("/tagged") || rest.startsWith("/ignored")) return route.fulfill({ json: { total: 0, has_more: false, visits: [] } });
-    if (rest === "/visits") return route.fulfill({ json: { visits: [] } });
+    if (rest === "/visits") return route.fulfill({ json: { visits: [{
+      incident_id: "visit-1", start_epoch: 1798052449, camera_ids: ["drive"],
+      objects: [{ object_id: "car-1", crops: [
+        { observation_id: "observation-1", frame_source: "recorded_main", width: 248, height: 95 },
+        { observation_id: "observation-2", frame_source: "live_fast_path", width: 160, height: 74 },
+      ] }],
+    }] } });
     if (rest === "/classes" && method === "POST") {
       const known = item.classes.find((entry) => entry.key === body.key);
       const classes = known ? item.classes.map((entry) => (entry.key === body.key ? { ...entry, archived: false } : entry)) : [...item.classes, klass(body.key, body.label, body.prompts, { visits: 0 })];
@@ -89,6 +101,28 @@ const tab = (page, name) => page.getByRole("navigation", { name: "Classifier vie
 const last = (sent, method, path) => [...sent].reverse().find((item) => item.method === method && item.path === path);
 
 try {
+  for (const width of [1440, 390]) {
+    const { page, errors, sent } = await open({ width, height: 900 });
+    await tab(page, "Search").click();
+    const input = page.getByLabel("Smart Search", { exact: true });
+    await input.fill("pickup truck");
+    await page.locator(".classifier-search button[type=submit]").click();
+    const card = page.locator(".classifier-visit").first();
+    await card.waitFor();
+    assert.equal(last(sent, "POST", "/api/semantic-search").body.classifier_key, "delivery_vehicle");
+    assert.deepEqual(await card.locator(".classifier-crop small").allTextContents(), ["Main · 248 × 95", "Live · 160 × 74"]);
+    assert.equal(await card.locator("img").first().evaluate((img) => getComputedStyle(img).objectFit), "contain");
+    await card.getByRole("checkbox", { checked: true }).waitFor();
+    await input.fill("delivery truck");
+    await page.locator(".classifier-search button[type=submit]").click();
+    await card.getByText("Alternate match from this incident").waitFor();
+    await card.getByRole("checkbox", { checked: false }).waitFor();
+    assert.equal(await page.getByRole("toolbar", { name: "Selected visits" }).count(), 0);
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    assert.deepEqual(errors, []);
+    await page.close();
+  }
+
   // The list: every classifier, grouped by label, the one that is on chosen first.
   {
     const { page, errors, sent } = await open();

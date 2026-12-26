@@ -384,6 +384,44 @@ def test_metadata_row_does_not_stall_when_scene_media_advances(tmp_path):
     assert events.pending_evidence_updates() == []
 
 
+def test_a_queue_from_the_gallery_crop_test_builds_drains(tmp_path, monkeypatch):
+    from survng.app.event_store import EventStore
+
+    from survng.app.schema_migrations import MIGRATIONS
+
+    with monkeypatch.context() as previous:
+        previous.setitem(MIGRATIONS, "main", MIGRATIONS["main"][:7])
+        events = EventStore(tmp_path)
+    event = events.add_event(camera_id="gate", kind="motion", snapshot_path="", objects_json="[]")
+    with events._connect() as conn:
+        conn.execute("delete from event_evidence_outbox")
+        conn.execute("create index idx_event_evidence_unpaused on event_evidence_outbox(id) "
+                     "where kind!='classifier_gallery_updated'")
+        for kind in ("classifier_gallery_updated", "evidence_updated"):
+            conn.execute("insert into event_evidence_outbox(event_id,evidence_revision,kind,payload_json,created_at) "
+                         "values(?,1,?,'{}',0)", (event["id"], kind))
+    reopened = EventStore(tmp_path)
+    assert [row["kind"] for row in reopened.pending_evidence_updates()] == ["evidence_updated"]
+    statements = []
+    connect = EventStore._connect
+
+    def traced(store):
+        conn = connect(store)
+        conn.set_trace_callback(statements.append)
+        return conn
+
+    with patch.object(EventStore, "_connect", traced):
+        reopened = EventStore(tmp_path)
+    assert not any("classifier_gallery_updated" in sql or "idx_event_evidence_unpaused" in sql
+                   for sql in statements)
+    projection = EvidenceProjection(
+        reopened, lambda: SimpleNamespace(config=SimpleNamespace(enabled=False)), StateEventBroker(), lambda *_: None)
+    projection.run_once()
+    assert reopened.pending_evidence_updates() == []
+    with reopened._connect() as conn:
+        assert not conn.execute("select 1 from sqlite_master where name='idx_event_evidence_unpaused'").fetchone()
+
+
 def test_gallery_update_publishes_without_notifications_or_semantic_inference():
     events = Events([{'id':1,'event_id':7,'evidence_revision':2,'kind':'gallery_updated',
                      'payload':{'scene_media_revision':3,'notify':False}}])
