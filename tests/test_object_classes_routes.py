@@ -16,6 +16,7 @@ from fastapi.testclient import TestClient
 
 from survng.app.events import EventStore
 from survng.app.incident_queries import IncidentQueryDependencies, IncidentQueryService, create_incident_query_router
+from survng.app.manager_access import ManagerAccessCoordinator
 from survng.app.object_classes.model import SIGLIP2_GENERATION
 from survng.app.object_classes.routes import ObjectClassRouteDependencies, create_object_class_router
 from survng.app.object_classes.service import ObjectClassificationService
@@ -49,7 +50,10 @@ class ObjectClassRoutesTest(unittest.TestCase):
                 enabled=lambda: True, storage_dir=root, read_frame=lambda path: None),
         )
         app = FastAPI()
-        app.include_router(create_object_class_router(ObjectClassRouteDependencies(get_manager=lambda: self.manager)))
+        self.access = ManagerAccessCoordinator()
+        self.reload_lock = threading.RLock()
+        app.include_router(create_object_class_router(ObjectClassRouteDependencies(
+            get_manager=lambda: self.manager, manager_lock=self.reload_lock, manager_access=self.access)))
         app.include_router(create_incident_query_router(
             IncidentQueryDependencies(get_manager=lambda: self.manager, manager_lock=threading.RLock()), _Queries()).router)
         self.client = TestClient(app)
@@ -196,6 +200,39 @@ class ObjectClassRoutesTest(unittest.TestCase):
         self.manager.semantic_search.search_text.side_effect = RuntimeError("semantic search is unavailable")
         failed = self.client.post("/api/object-classifiers/delivery_vehicle/search", json={"query": "x"})
         self.assertEqual((failed.status_code, failed.json()["detail"]), (503, "semantic search is unavailable"))
+
+    def test_search_keeps_one_manager_until_visits_are_loaded(self):
+        entered, resume = threading.Event(), threading.Event()
+        responses = []
+
+        def encode(*args, **kwargs):
+            entered.set()
+            self.assertTrue(resume.wait(5))
+            return []
+
+        def hydrate(*args, **kwargs):
+            self.assertEqual(self.access.active_leases(self.manager), 1)
+            return {"visits": [], "hidden": 0}
+
+        self.manager.semantic_search.search_text.side_effect = encode
+        with patch.object(self.store, "object_class_search", side_effect=hydrate) as lookup:
+            thread = threading.Thread(target=lambda: responses.append(self.search()))
+            thread.start()
+            try:
+                self.assertTrue(entered.wait(5))
+                # Reload can acquire the lock, but must wait to retire the worker.
+                with self.reload_lock:
+                    self.assertFalse(self.access.wait_idle(self.manager, 0))
+                    resume.set()
+                    self.assertTrue(self.access.wait_idle(self.manager, 5))
+            finally:
+                resume.set()
+                thread.join(5)
+            self.assertEqual(responses[0].status_code, 200)
+            lookup.assert_called_once()
+        self.manager.semantic_search.search_text.side_effect = RuntimeError("encoder unavailable")
+        self.assertEqual(self.search().status_code, 503)
+        self.assertEqual(self.access.active_leases(self.manager), 0)
 
     def test_bulk_tag_visits_from_search_hits_then_list_and_clear(self):
         first, first_object, first_observations = self.add_car()

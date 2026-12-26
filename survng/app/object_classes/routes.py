@@ -19,6 +19,7 @@ from typing import Any, Literal
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from ..manager_access import ManagerAccessCoordinator, manager_generation_lease
 from .model import MIN_VISITS, OTHER, spec_from_rows, visit_count
 from .service import EDIT_REFRESH_DELAY_SECONDS, REFRESH_DELAY_SECONDS
 
@@ -75,6 +76,8 @@ _RESERVED_KEYS = frozenset({"crops"})
 @dataclass(frozen=True, slots=True)
 class ObjectClassRouteDependencies:
     get_manager: Callable[[], Any]
+    manager_lock: threading.RLock
+    manager_access: ManagerAccessCoordinator
 
 
 def _key(value: str) -> str:
@@ -347,7 +350,7 @@ def create_object_class_router(deps: ObjectClassRouteDependencies) -> APIRouter:
                     if request.ignored and active.events.object_class_tag(key, object_id) is not None:
                         published[place[0]] = tag_object_class(active, place[0], object_id, key, None, None, clear=True)
                     if not active.events.set_object_class_ignored(key, object_id, request.ignored):
-                        raise HTTPException(status_code=404, detail="classifier was not found")
+                        raise HTTPException(status_code=409, detail="object or classifier changed; refresh and try again")
                     done.append(object_id)
                 except HTTPException as exc:
                     failed.append({"object_id": object_id, "detail": str(exc.detail)})
@@ -363,23 +366,23 @@ def create_object_class_router(deps: ObjectClassRouteDependencies) -> APIRouter:
     @router.post("/api/object-classifiers/{key}/search")
     def search(key: str, request: SearchRequest) -> dict[str, Any]:
         """Visits Smart Search finds for a description that still need an answer."""
-        active = manager()
-        rows = {row["key"]: (row, classes) for row, classes in active.events.object_classifier_rows()}
-        if key not in rows:
-            raise HTTPException(status_code=404, detail="classifier was not found")
-        limit = min(request.limit, active.config.semantic_search.max_results)
-        try:
-            hits = active.semantic_search.search_text(
-                request.query, object_labels=list(spec_from_rows(*rows[key]).labels), start_at=request.start_at,
-                limit=limit * HITS_PER_VISIT, classifier_crops=True)
-        except (RuntimeError, ValueError) as exc:
-            raise HTTPException(status_code=503, detail=str(exc)) from exc
-        job = service(active)
-        result = active.events.object_class_search(
-            key, [hit.observation_id for hit in hits], limit, generation=job.generation if job else None)
-        if result is None:
-            raise HTTPException(status_code=404, detail="classifier was not found")
-        return result
+        with manager_generation_lease(deps.manager_access, deps.manager_lock, deps.get_manager) as active:
+            rows = {row["key"]: (row, classes) for row, classes in active.events.object_classifier_rows()}
+            if key not in rows:
+                raise HTTPException(status_code=404, detail="classifier was not found")
+            limit = min(request.limit, active.config.semantic_search.max_results)
+            try:
+                hits = active.semantic_search.search_text(
+                    request.query, object_labels=list(spec_from_rows(*rows[key]).labels), start_at=request.start_at,
+                    limit=limit * HITS_PER_VISIT, classifier_crops=True)
+            except (RuntimeError, ValueError) as exc:
+                raise HTTPException(status_code=503, detail=str(exc)) from exc
+            job = service(active)
+            result = active.events.object_class_search(
+                key, [hit.observation_id for hit in hits], limit, generation=job.generation if job else None)
+            if result is None:
+                raise HTTPException(status_code=404, detail="classifier was not found")
+            return result
 
     @router.post("/api/object-classifiers/{key}/tags")
     def bulk_tag(key: str, request: BulkTagRequest) -> dict[str, Any]:

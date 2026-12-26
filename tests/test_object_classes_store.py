@@ -865,6 +865,50 @@ class ObjectClassStoreTest(unittest.TestCase):
         self.result(main, OTHER)
         self.assertEqual(self.store.object_class_review("delivery_vehicle", 1, 0)["visits"][0]["hint"], "ups")
 
+    def test_class_visits_read_the_page_in_batches(self):
+        ids = [self.index_crops(self.add(n * 3600))[0] for n in range(100)]
+        traces = []
+        original = self.store._connect
+
+        def traced():
+            conn = original()
+            conn.set_trace_callback(traces.append)
+            return conn
+
+        counts = []
+        with patch.object(self.store, "_connect", traced):
+            for size in (1, 10, 100):
+                traces.clear()
+                visits = self.store.object_class_search("delivery_vehicle", ids[:size], generation=SIGLIP2_GENERATION)["visits"]
+                self.assertEqual(len(visits), size)
+                reads = [s for s in traces if s.lstrip().lower().startswith(("select", "with"))]
+                counts.append(len(reads))
+        # The same bounded page reads for one hit and for a full page.
+        self.assertEqual(counts, [counts[0]] * 3)
+        self.assertLess(counts[0], 20)
+
+    def test_expired_crop_cannot_take_the_last_search_slot(self):
+        first, other = self.index_crops(self.add(objects=[car(), car(400)]))
+        [next_hit] = self.index_crops(self.add(3600))
+        with sqlite3.connect(self.store.db_path) as conn:
+            conn.execute("delete from semantic_embeddings where observation_id=?", (first,))
+        self.assertEqual(self.search(first, next_hit, other, limit=1, generation=SIGLIP2_GENERATION),
+                         ([[self.owner(next_hit)]], 0))
+        self.assertEqual(self.search(first, other, next_hit, limit=1), ([[self.owner(other)]], 0))
+
+    def test_search_ranks_visits_by_the_best_unanswered_hit(self):
+        top, weak = self.index_crops(self.add(objects=[car(), car(400)]))
+        [better] = self.index_crops(self.add(3600))
+        self.assertTrue(self.store.set_object_class_ignored("delivery_vehicle", self.owner(top), True))
+        self.assertEqual(self.search(top, better, weak, limit=1), ([[self.owner(better)]], 0))
+        self.assertEqual(self.search(top, better, weak), ([[self.owner(better)], [self.owner(weak)]], 0))
+        # Missing hits and a repeated observation across a batch boundary
+        # do not change which vehicle has the strongest eligible hit.
+        missing = [f"missing-{n}" for n in range(500)]
+        self.assertEqual(self.search(top, *missing, top, better, weak, limit=1), ([[self.owner(better)]], 0))
+        # Fully answered visits count as hidden regardless of their rank.
+        self.assertEqual(self.search(better, top, limit=1), ([[self.owner(better)]], 1))
+
     def test_search_filters_unconfirmed_hidden_and_relabelled_hits_before_deduplication(self):
         events = [self.add(n * 3600) for n in range(4)]
         shown, faint, unconfirmed, changed = [self.index_crops(event)[0] for event in events]
@@ -1036,6 +1080,18 @@ class ObjectClassStoreTest(unittest.TestCase):
         self.assertEqual(review["total"], 1)
         visits = self.store.object_class_search("delivery_vehicle", self.observations(faint) + self.observations(shown))["visits"]
         self.assertEqual([v["incident_id"] for v in visits], [self.incident(shown)["id"]])
+
+    def test_ignore_cannot_overwrite_a_tag_added_after_the_last_read(self):
+        event = self.add()
+        [hit] = self.index_crops(event)
+        incident = self.incident(event)
+        obj = incident["scene_objects"][0]["id"]
+        self.assertIsNone(self.store.object_class_tag("delivery_vehicle", obj))
+        self.assertEqual(self.tag(incident, obj, "ups", [hit])[0], "ok")
+        self.assertFalse(self.store.set_object_class_ignored("delivery_vehicle", obj, True))
+        self.assertFalse(self.store.set_object_class_ignored("delivery_vehicle", "gone", True))
+        self.assertEqual(self.store.object_class_tag("delivery_vehicle", obj), "ups")
+        self.assertEqual(self.store.object_class_ignored_visits(), {})
 
     def test_ignored_objects_leave_the_review_queue_and_go_with_their_classifier(self):
         event = self.add()
