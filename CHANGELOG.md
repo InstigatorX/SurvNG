@@ -17,6 +17,12 @@
   and writes also no longer call back into Python while SQLite prepares them.
   Stored incidents are unchanged. An incident's revision advances once per
   batch of added context instead of once per frame.
+- **A live sighting joins the recorded object it shows.** Only the first look
+  of a recorded track was compared with live sightings, so something that
+  moved often appeared twice in an incident. The recorded frame nearest to the
+  live one now decides, within a quarter second. A live frame that was checked
+  twice no longer shows everything in it twice. Unclear matches and corrected
+  objects stay as they are, and stored incidents are not changed.
 - **Slow verification and cover work keeps its claim.** Work that ran longer
   than its 60-second claim was refused when it finished ("lease expired").
   Claims are now renewed while the work is active.

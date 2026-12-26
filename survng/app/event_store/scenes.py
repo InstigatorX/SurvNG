@@ -13,12 +13,14 @@ import uuid
 from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from functools import wraps
+from itertools import chain
 from datetime import datetime, timezone
 from .incident_priority import LEVELS as PRIORITY_LEVELS, REJECTED, activity_and_candidates, priority_fields
 from ..incident_utils import display_confidence as _display_confidence, incident_subject, portable_media_path
 from ..main_database import create_index_logged
 from ..perf_samples import ACQUISITION_PROFILE_FIELDS
 from ..scene_identity import observation_identity
+from .live_links import LINK_SECONDS, LIVE_SOURCES, RECORDED_SOURCE, SAME_FRAME_SECONDS, SAME_LOOK_OVERLAP, Look, live_links, same_live_look
 from .scene_acquisition import insert_rows, packed_rows
 from ..motion_topics import DOORBELL_TOPIC, SPEECH_TOPIC
 from ..scene_zone_admission import (
@@ -96,6 +98,29 @@ _DISPLAY_CONFIDENCE_SQL = (
 )
 
 
+class _Instants:
+    """Append-only time buckets. Break ties in original insertion order."""
+
+    def __init__(self, tolerance):
+        self.tolerance = tolerance
+        self.entries = []
+        self.buckets = {}
+
+    def add(self, captured, item):
+        slot = math.floor(captured / self.tolerance)
+        self.buckets.setdefault(slot, []).append(len(self.entries))
+        self.entries.append((captured, item))
+
+    def near(self, captured):
+        low = math.floor((captured - self.tolerance) / self.tolerance)
+        high = math.floor((captured + self.tolerance) / self.tolerance)
+        indices = chain.from_iterable(self.buckets.get(slot, ()) for slot in range(low, high + 1))
+        for index in sorted(indices):
+            at, item = self.entries[index]
+            if abs(at - captured) <= self.tolerance:
+                yield item
+
+
 class _ProjectedObservations:
     """What one projection already stored, read once and updated as it writes."""
 
@@ -132,16 +157,17 @@ class _ProjectedObservations:
                 self._subjects[row["object_id"]] = (row["association_locked"], row["label_override"])
         # Unlocked, unlabeled subjects seen at the instants of looks not stored
         # yet. The widened range lets the episode/time index seek.
-        self._instants = []
+        self._instants = _Instants(0.01)
         new = sorted({look[2] for look in looks if self.identity(look[4]) not in self._rows})
         if new:
-            self._instants = [dict(row) for row in conn.execute(
+            for row in conn.execute(
                 "select o.id,o.object_id,o.captured_epoch,o.payload_json,o.recording_path from scene_observations o "
                 "join scene_objects s on s.id=o.object_id where s.association_locked=0 and s.label_override is null "
                 "and o.rowid in (select n.rowid from json_each(?) t cross join scene_observations n "
                 "where n.episode_id=? and n.captured_epoch between t.value-0.02 and t.value+0.02)",
                 (_json(new), episode_id),
-            )]
+            ):
+                self._instants.add(row["captured_epoch"], dict(row))
 
     def identifiers(self):
         return list(self._rows)
@@ -161,11 +187,11 @@ class _ProjectedObservations:
         return subject if sighted else None
 
     def simultaneous(self, captured):
-        return [row for row in self._instants if abs(row["captured_epoch"]-captured) <= 0.01]
+        return self._instants.near(captured)
 
     def joined(self, retained, duplicate):
         """Repeat ``_scene_join_subjects``, which only joins unlocked, unlabeled subjects."""
-        for row in (*self._rows.values(), *self._instants):
+        for row in chain(self._rows.values(), (item for _, item in self._instants.entries)):
             if row["object_id"] == duplicate:
                 row["object_id"] = retained
         for track in self.tracks.values():
@@ -184,7 +210,7 @@ class _ProjectedObservations:
             "association_locked": locked, "label_override": label,
         }
         if not locked and label is None:
-            self._instants.append({"id": observation_id, "object_id": object_id, "captured_epoch": captured,
+            self._instants.add(captured, {"id": observation_id, "object_id": object_id, "captured_epoch": captured,
                                    "payload_json": payload, "recording_path": recording})
         if track_key:
             self.tracks.setdefault(track_key, [object_id, True])
@@ -892,9 +918,10 @@ class EventStoreSceneMixin:
             return False
         simultaneous=conn.execute(
             "select a.payload_json as left_payload,b.payload_json as right_payload "
-            "from scene_observations a join scene_observations b on b.object_id=? "
+            "from scene_observations a cross join scene_observations b on b.object_id=? "
+            "and b.captured_epoch between a.captured_epoch-0.01 and a.captured_epoch+0.01 "
             "and b.camera_id=a.camera_id and abs(b.captured_epoch-a.captured_epoch)<=0.01 "
-            "where a.object_id=?",(duplicate,retained)).fetchall()
+            "where a.object_id=?",(duplicate,retained))
         if any(_overlap(json.loads(pair["left_payload"]),json.loads(pair["right_payload"]))<0.5
                for pair in simultaneous):
             # A match that switches between simultaneous people must not turn
@@ -902,6 +929,15 @@ class EventStoreSceneMixin:
             return False
         conn.execute("update scene_observations set object_id=? where object_id=?",(retained,duplicate))
         conn.execute(JOIN_SUBJECT_ALIASES_SQL,(retained,duplicate))
+        # "Ignore this object" is kept per object, unlike tags. A tag ends it.
+        conn.execute("insert or ignore into object_classifier_ignored(classifier_id,object_id,created_at) "
+                     "select classifier_id,?,created_at from object_classifier_ignored where object_id=?", (retained, duplicate))
+        conn.execute("delete from object_classifier_ignored where object_id=?", (duplicate,))
+        # CROSS JOIN keeps SQLite on the merged object's observations instead of
+        # walking every sample of the classifier to find a matching tag.
+        conn.execute("delete from object_classifier_ignored as g where object_id=? and exists("
+                     "select 1 from scene_observations o cross join object_classifier_samples t on t.observation_id=o.id "
+                     "where o.object_id=g.object_id and t.classifier_id=g.classifier_id)", (retained,))
         return True
 
     @staticmethod
@@ -949,6 +985,74 @@ class EventStoreSceneMixin:
                 self._scene_join_subjects(conn,seen[row["source_id"]],object_id)
             else:
                 seen[row["source_id"]]=object_id
+
+    @staticmethod
+    def _scene_live_links(conn, episode_id, looks, known):
+        """``live_links`` for this batch and what is stored near it.
+
+        Decided before anything is stored, so the first look of a track already
+        finds its live look. A track or live look without an object goes by its
+        track key or observation id. A live frame may be checked twice: the
+        second look at a thing goes by the object of the first.
+        """
+        batch, movable, reconsider = [], set(), set()
+        batch_live = _Instants(SAME_FRAME_SECONDS)
+        for _, item, captured, track_key, source_id in looks:
+            observation_id = known.identity(source_id)
+            if known.get(observation_id):
+                continue
+            subject = (known.sighted_track(track_key) or track_key) if track_key else observation_id
+            look = Look(subject, captured, item)
+            if item.get("frame_source") == RECORDED_SOURCE:
+                reconsider.add(captured)
+            elif item.get("frame_source") in LIVE_SOURCES and not track_key:
+                stored = (Look(o["object_id"], o["captured_epoch"], json.loads(o["payload_json"]))
+                          for o in known.simultaneous(captured))
+                nearby = chain(stored, batch_live.near(captured))
+                first = next((other for other in nearby if same_live_look(look, other, _overlap)), None)
+                if first:
+                    look = Look(first.object_id, captured, item)
+                    # A second check may be the first trusted look at a stored
+                    # object. Reapply the same eligibility and history checks
+                    # as when a recorded frame arrives.
+                    if first.object_id not in movable and item.get("frame_geometry_trusted") is True:
+                        reconsider.add(captured)
+                else:
+                    movable.add(subject)
+            if item.get("frame_source") in LIVE_SOURCES:
+                batch_live.add(captured, look)
+            batch.append(look)
+        times = set()
+        near = ("select n.rowid from json_each(?) t cross join scene_observations n "
+                "where n.episode_id=? and n.captured_epoch between t.value-? and t.value+?")
+        if reconsider:
+            live = "json_extract({0}.payload_json,'$.frame_source') in (" + _sql_strings(LIVE_SOURCES) + ")"
+            # Each object once, however many looks it has. Live looks have no
+            # track, which the row holds before its payload.
+            for row in conn.execute(
+                "with near_live as materialized (select distinct l.object_id from scene_observations l "
+                "join scene_objects s on s.id=l.object_id where l.rowid in (" + near + " and n.track_key='') "
+                "and s.association_locked=0 and s.label_override is null and " + live.format("l") + "), "
+                "live_only as materialized (select v.object_id from near_live v where not exists("
+                "select 1 from scene_observations x where x.object_id=v.object_id "
+                "and (x.track_key!='' or not " + live.format("x") + "))) "
+                "select o.object_id,o.captured_epoch from live_only v "
+                "cross join scene_observations o on o.object_id=v.object_id",
+                (_json(sorted(reconsider)), episode_id, LINK_SECONDS, LINK_SECONDS),
+            ):
+                movable.add(row["object_id"])
+                times.add(row["captured_epoch"])
+        if not movable:
+            return {}, set()
+        times.update(look.captured for look in batch if look.object_id in movable)
+        batch.extend(Look(row["object_id"], row["captured_epoch"], json.loads(row["payload_json"])) for row in conn.execute(
+            "select o.object_id,o.captured_epoch,o.payload_json from scene_observations o where o.rowid in (" + near + ")",
+            (_json(sorted(times)), episode_id, LINK_SECONDS, LINK_SECONDS)))
+        links, apart = live_links(batch, movable, _overlap)
+        corrected = {row["id"] for row in conn.execute(
+            "select id from scene_objects where id in (select value from json_each(?)) "
+            "and (association_locked!=0 or label_override is not null)", (_json(sorted(set(links.values()))),))}
+        return {live: target for live, target in links.items() if target not in corrected}, apart
 
     @staticmethod
     def _scene_decision_row(observation_id, item, *, legacy=False):
@@ -1187,7 +1291,52 @@ class EventStoreSceneMixin:
             if not self._scene_join_subjects(conn, retained, duplicate):
                 return False
             known.joined(retained, duplicate)
+            if retained != duplicate:
+                merged[duplicate] = retained
             return True
+
+        # Tracks and live looks of this batch get their objects one by one.
+        links, apart = self._scene_live_links(conn, episode_id, looks, known)
+        unsettled, merged = {}, {}
+        for _, _, _, track_key, source_id in looks:
+            observation_id = known.identity(source_id)
+            if not known.get(observation_id) and not (track_key and known.sighted_track(track_key)):
+                unsettled[track_key or observation_id] = None
+
+        def settled(subject):
+            """Its object by now, or ``None``."""
+            subject = unsettled.get(subject, subject)
+            while subject in merged:
+                subject = merged[subject]
+            return subject
+
+        # Live-only objects whose recorded object is known but not stored yet.
+        waiting, promised = {}, {}
+        for live, target in links.items():
+            if not (settled(live) and settled(target)):
+                waiting.setdefault(target, []).append(live)
+                promised[settled(live)] = target
+            elif join(target, live):
+                changed = True
+
+        def not_one(subject, recorded, object_id):
+            """Whether the moment two were both seen says that they are not one.
+
+            It says more than a track's first or last look. An object that is
+            waiting for its track is not for another track either.
+            """
+            if object_id in promised and (recorded or (subject, promised[object_id]) in apart):
+                return True
+            return any(settled(target) == object_id if live == subject else target == subject and settled(live) == object_id
+                       for live, target in apart)
+
+        def recorded_place_fits(item, o):
+            """Whether a live look is not all that ties a track to a recorded object."""
+            if item.get("frame_source") != RECORDED_SOURCE or evidence(o).get("frame_source") not in LIVE_SOURCES:
+                return True
+            last = conn.execute("select id,payload_json from scene_observations where object_id=? and track_key!='' "
+                                "order by captured_epoch desc limit 1", (o["object_id"],)).fetchone()
+            return last is None or _overlap(item, evidence(last)) >= 0.65
 
         for index, item, captured, track_key, source_observation_id in looks:
             earliest = min(earliest, captured)
@@ -1221,10 +1370,12 @@ class EventStoreSceneMixin:
                 continue
             previous = known.sighted_track(track_key) if track_key else None
             shared=[o for o in known.simultaneous(captured)
-                    if evidence(o).get("label")==item["label"] and _overlap(item,evidence(o))>=0.95]
+                    if evidence(o).get("label")==item["label"] and _overlap(item,evidence(o))>=SAME_LOOK_OVERLAP]
             if shared:
                 store_pending()
-                shared=[o for o in shared if self._scene_same_source_frame(conn,o,item,evidence(o))]
+                look=Look(track_key or observation_id,captured,item)
+                shared=[o for o in shared if self._scene_same_source_frame(conn,o,item,evidence(o))
+                        or same_live_look(look,Look(o["object_id"],o["captured_epoch"],evidence(o)),_overlap)]
             shared_ids={o["object_id"] for o in shared}
             shared_ids.discard(previous)
             if len(shared_ids)==1:
@@ -1233,7 +1384,10 @@ class EventStoreSceneMixin:
                     previous=retained
                 elif join(retained,previous):
                     previous=retained
-            if previous is None:
+            subject = track_key or observation_id
+            if previous is None and subject in links:
+                previous = settled(links[subject])
+            elif previous is None:
                 store_pending()
                 window = 2 if activity else 45
                 nearby = conn.execute("select o.* from scene_observations o join scene_objects s on s.id=o.object_id "
@@ -1244,11 +1398,24 @@ class EventStoreSceneMixin:
                                       (episode_id,captured-window-0.01,captured+window+0.01,captured,window)).fetchall()
                 matches = [o for o in nearby if abs(o["captured_epoch"]-captured)>0.01
                            and evidence(o).get("label")==item["label"]
-                           and _overlap(item,evidence(o)) >= 0.65]
+                           and _overlap(item,evidence(o)) >= 0.65
+                           and not not_one(subject, item.get("frame_source") == RECORDED_SOURCE, o["object_id"])
+                           and recorded_place_fits(item, o)]
                 # Ambiguous association remains separate evidence.
                 if len({o["object_id"] for o in matches}) == 1:
                     previous = matches[0]["object_id"]
+            for live in waiting.pop(subject, ()):
+                live_object = settled(live)
+                promised.pop(live_object, None)
+                if live_object and previous is None:
+                    previous = live_object
+                elif live_object:
+                    join(previous, live_object)
             object_id = previous or "object-"+uuid.uuid4().hex
+            if subject in unsettled:
+                unsettled[subject] = object_id
+                if previous is None and subject in links:
+                    promised[object_id] = links[subject]
             if previous is None:
                 label = str(item.get("label") or "")
                 conn.execute("insert into scene_objects(id,episode_id,facet_label) values(?,?,?)",
