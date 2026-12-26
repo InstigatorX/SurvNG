@@ -5,6 +5,10 @@
 - **Adding an event no longer reads a camera's whole incident history.** With
   no incident open, the search for one read every past episode of that camera
   while other writers waited, and took longer as history grew.
+- **Linking a recognized face to an incident no longer reads every past
+  activity record.** The lookup had no index, so each accepted face could hold
+  the main database for a second or more, and longer as history grew. The
+  first start after the update builds the index once.
 - **Nightly cleanup and snapshot checks hold the main database less.** They
   read from disk before taking the write lock. Cleanup also starts with small
   batches and no longer waits for a disk sync to delete unlinked analysis
