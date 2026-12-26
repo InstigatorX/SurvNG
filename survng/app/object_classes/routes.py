@@ -344,7 +344,7 @@ def create_object_class_router(deps: ObjectClassRouteDependencies) -> APIRouter:
                     if request.ignored and active.events.object_class_tag(key, object_id) is not None:
                         published[place[0]] = tag_object_class(active, place[0], object_id, key, None, None, clear=True)
                     if not active.events.set_object_class_ignored(key, object_id, request.ignored):
-                        raise HTTPException(status_code=404, detail="classifier was not found")
+                        raise HTTPException(status_code=409, detail="object or classifier changed; refresh and try again")
                     done.append(object_id)
                 except HTTPException as exc:
                     failed.append({"object_id": object_id, "detail": str(exc.detail)})

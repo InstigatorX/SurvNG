@@ -1,12 +1,14 @@
 """A live-only object joins the recorded object seen in its place at that moment."""
 import json
 from datetime import datetime, timezone
+from itertools import permutations
 
 import pytest
 
 from survng.app.event_store.live_links import Look, live_links, same_live_look
 from survng.app.event_store.scenes import _overlap, _ProjectedObservations
 from survng.app.events import EventStore
+from survng.app.object_classes.model import SIGLIP2_GENERATION
 
 BASE = 1800000000
 
@@ -164,8 +166,55 @@ def test_an_ignored_object_stays_ignored(scene):
     assert scene.store.set_object_class_ignored("delivery_vehicle", live, True)
     scene.add(recorded[2:])
     (subject,) = scene.incident["scene_objects"]
+    assert subject["id"] != live
+    # The live ID survives as an empty alias after the join. Late actions
+    # against it must fail instead of writing an invisible decision.
+    assert not scene.store.set_object_class_ignored("delivery_vehicle", live, True)
+    assert not scene.store.set_object_class_ignored("delivery_vehicle", live, False)
     with scene.store._connect() as conn:
         assert [row[0] for row in conn.execute("select object_id from object_classifier_ignored")] == [subject["id"]]
+
+
+@pytest.mark.parametrize("tag_live", [True, False])
+def test_a_tag_clears_the_other_objects_ignore_in_either_direction(scene, tag_live):
+    recorded = track("R", PASSING)
+    scene.add([look(0, 100)], recorded[:2])
+    incident = scene.incident
+    live, main = sorted(incident["scene_objects"], key=lambda item: len(item["observations"]))
+    tagged, ignored = (live, main) if tag_live else (main, live)
+    assert scene.store.set_object_class_ignored("delivery_vehicle", ignored["id"], True)
+    samples = [{"observation_id": tagged["observations"][0]["id"], "camera_id": "yard",
+                "captured_epoch": BASE, "embedding_blob": b"example"}]
+    assert scene.store.tag_scene_object_class(
+        incident["id"], incident["revision"], tagged["id"], "delivery_vehicle", "ups", samples, SIGLIP2_GENERATION,
+    )[0] == "ok"
+    scene.add(recorded[2:])
+    merged = scene.incident
+    (subject,) = merged["scene_objects"]
+    assert scene.store.object_class_tag("delivery_vehicle", subject["id"]) == "ups"
+    assert scene.store.tag_scene_object_class(
+        merged["id"], merged["revision"], subject["id"], "delivery_vehicle", None, [], SIGLIP2_GENERATION,
+    )[0] == "ok"
+    assert scene.store.object_class_ignored_visits() == {}
+
+
+def test_join_skips_unrelated_classifier_history(scene):
+    scene.add([look(0, 100)], track("R", PASSING)[:2])
+    first, second = [obj["id"] for obj in scene.incident["scene_objects"]]
+    with scene.store._connect() as conn:
+        classifier = conn.execute("select id from object_classifiers where key='delivery_vehicle'").fetchone()[0]
+        conn.executemany("insert into object_classifier_ignored values(?, ?, 'now')",
+                         ((classifier, f"other-{i}") for i in range(5000)))
+        conn.execute("insert into object_classifier_ignored values(?, ?, 'now')", (classifier, first))
+        conn.execute("insert into object_classifier_samples(classifier_id, class_key, observation_id, camera_id, "
+                     "captured_epoch, model_fingerprint, preprocessing_fingerprint, embedding_blob, created_at) "
+                     "select classifier_id, 'ups', object_id, 'yard', 1, '', '', x'01', created_at from object_classifier_ignored")
+        # Neither a scan of all ignores nor a scan of every tag for this classifier.
+        steps = []
+        conn.set_progress_handler(lambda: steps.append(1), 100)
+        assert EventStore._scene_join_subjects(conn, first, second)
+        conn.set_progress_handler(None, 0)
+        assert len(steps) < 50
 
 
 def test_a_separated_sighting_stays_separate(scene):
@@ -228,7 +277,18 @@ def test_two_people_who_overlap_and_were_checked_twice_stay_two(scene, order):
     assert sorted(sorted(seen) for seen in scene.objects()) == [["R"] * 3 + ["live"] * 2, ["S"] * 3 + ["live"] * 2]
 
 
-@pytest.mark.parametrize("order", [["LMR"], ["MLR"], ["R", "LM"], ["L", "MR"], ["M", "LR"]], ids="-".join)
+@pytest.mark.parametrize("order", list(permutations("LMR")), ids="-".join)
+def test_second_look_at_edge_of_link_window_is_independent_of_arrival(scene, order):
+    parts = {
+        "L": [look(0, 100, frame_geometry_trusted=False)],
+        "M": [again(look(.0005, 100))],
+        "R": track("R", {-1: 0, -.5: 50, .25025: 102, .5: 150, 1: 200}),
+    }
+    scene.add(*(parts[name] for name in order))
+    assert [sorted(seen) for seen in scene.objects()] == [["R"] * 5 + ["live"] * 2]
+
+
+@pytest.mark.parametrize("order", [["LMR"], ["MLR"], ["R", "LM"], ["L", "MR"], ["M", "LR"], *permutations("LMR")], ids="-".join)
 def test_one_check_that_trusts_the_live_picture_is_enough(scene, order):
     parts = {"L": [look(0, 100, frame_geometry_trusted=False)], "M": [again(look(0, 100))], "R": track("R", PASSING)}
     scene.add(*(sum((parts[name] for name in batch), []) for batch in order))
@@ -340,6 +400,25 @@ def test_a_long_live_object_costs_no_more_per_look(scene):
     assert steps[400] < steps[100] * 8
 
 
+def test_unrelated_live_instants_do_not_compare_every_pair(scene, monkeypatch):
+    from survng.app.event_store import scenes
+
+    scene.add([look(0, 100)])
+    calls = 0
+
+    def compare(*args):
+        nonlocal calls
+        calls += 1
+        return same_live_look(*args)
+
+    monkeypatch.setattr(scenes, "same_live_look", compare)
+    batch = [(i, look(i / 2, 100), BASE + i / 2, "", f"hit-{i}") for i in range(1, 501)]
+    with scene.store._connect() as conn:
+        known = _ProjectedObservations(conn, scene.episode, batch)
+        EventStore._scene_live_links(conn, scene.episode, batch, known)
+    assert calls < len(batch)
+
+
 def test_alerts_of_both_events_name_the_one_object(scene):
     live = look(0, 100, alert_eligible=True, alert_reasons=[], zones=[])
     scene.add([live])
@@ -361,6 +440,30 @@ def links(*looks, movable=("L",)):
 
 def judged(*looks, movable=("L",)):
     return live_links([Look(object_id, payload["captured_at_epoch"], payload) for object_id, payload in looks], set(movable), _overlap)
+
+
+def test_matching_and_rival_checks_only_compare_local_frames():
+    class Instant(float):
+        comparisons = 0
+
+        def __sub__(self, other):
+            Instant.comparisons += 1
+            return float(self) - other
+
+    count = 500
+    looks = [Look(key, Instant(i), look(i, 100, track_key)) for i in range(count)
+             for key, track_key in [("L", ""), ("R", "r")]]
+    # The rival is seen on alternating frames, far away from this car.
+    looks.extend(Look("M", Instant(i), look(i, 400)) for i in range(0, count, 2))
+    assert live_links(looks, {"L"}, _overlap) == ({"L": "R"}, set())
+    assert Instant.comparisons < count * 10
+
+
+def test_equidistant_frames_keep_input_priority_even_when_received_out_of_order():
+    live = ("L", look(0, 100))
+    late, early = ("R", look(.25, 100, "r")), ("R", look(-.25, 350, "r"))
+    assert links(live, late, early) == {"L": "R"}
+    assert links(live, early, late) == {}
 
 
 def test_the_nearest_frame_of_an_object_decides():

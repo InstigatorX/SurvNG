@@ -865,6 +865,28 @@ class ObjectClassStoreTest(unittest.TestCase):
         self.result(main, OTHER)
         self.assertEqual(self.store.object_class_review("delivery_vehicle", 1, 0)["visits"][0]["hint"], "ups")
 
+    def test_class_visits_read_the_page_in_batches(self):
+        ids = [self.index_crops(self.add(n * 3600))[0] for n in range(100)]
+        traces = []
+        original = self.store._connect
+
+        def traced():
+            conn = original()
+            conn.set_trace_callback(traces.append)
+            return conn
+
+        counts = []
+        with patch.object(self.store, "_connect", traced):
+            for size in (1, 10, 100):
+                traces.clear()
+                visits = self.store.object_class_visits("delivery_vehicle", ids[:size], generation=SIGLIP2_GENERATION)
+                self.assertEqual(len(visits), size)
+                reads = [s for s in traces if s.lstrip().lower().startswith(("select", "with"))]
+                counts.append(len(reads))
+        # The same bounded page reads for one hit and for a full page.
+        self.assertEqual(counts, [counts[0]] * 3)
+        self.assertLess(counts[0], 20)
+
     def test_search_filters_unconfirmed_hidden_and_relabelled_hits_before_deduplication(self):
         events = [self.add(n * 3600) for n in range(4)]
         shown, faint, unconfirmed, changed = [self.index_crops(event)[0] for event in events]
@@ -879,6 +901,14 @@ class ObjectClassStoreTest(unittest.TestCase):
         self.assertEqual(self.store.classifier_search_observations(
             "delivery_vehicle", [shown, faint, unconfirmed, changed, "missing"]), {shown: False})
         self.assertIsNone(self.store.classifier_search_observations("missing", [shown]))
+
+    def test_classifier_search_omits_hits_without_retained_crops(self):
+        [missing] = self.index_crops(self.add())
+        [present] = self.index_crops(self.add(3600))
+        with sqlite3.connect(self.store.db_path) as conn:
+            conn.execute("delete from semantic_embeddings where observation_id=?", (missing,))
+        self.assertEqual(self.store.classifier_search_observations(
+            "delivery_vehicle", [missing, present], generation=SIGLIP2_GENERATION), {present: False})
 
     def test_classifier_search_only_falls_through_when_top_object_has_no_usable_picture(self):
         live = self.index_crops(self.add(objects=[car(frame_source="live_fast_path")]), side=32)[0]
@@ -1034,6 +1064,18 @@ class ObjectClassStoreTest(unittest.TestCase):
         self.assertEqual(review["total"], 1)
         visits = self.store.object_class_visits("delivery_vehicle", self.observations(faint) + self.observations(shown))
         self.assertEqual([v["incident_id"] for v in visits], [self.incident(shown)["id"]])
+
+    def test_ignore_cannot_overwrite_a_tag_added_after_the_last_read(self):
+        event = self.add()
+        [hit] = self.index_crops(event)
+        incident = self.incident(event)
+        obj = incident["scene_objects"][0]["id"]
+        self.assertIsNone(self.store.object_class_tag("delivery_vehicle", obj))
+        self.assertEqual(self.tag(incident, obj, "ups", [hit])[0], "ok")
+        self.assertFalse(self.store.set_object_class_ignored("delivery_vehicle", obj, True))
+        self.assertFalse(self.store.set_object_class_ignored("delivery_vehicle", "gone", True))
+        self.assertEqual(self.store.object_class_tag("delivery_vehicle", obj), "ups")
+        self.assertEqual(self.store.object_class_ignored_visits(), {})
 
     def test_ignored_objects_leave_the_review_queue_and_go_with_their_classifier(self):
         event = self.add()

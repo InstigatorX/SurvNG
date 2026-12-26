@@ -12,7 +12,9 @@ import math
 import time
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime, timezone
-from typing import Any
+from itertools import batched, groupby, islice
+from operator import itemgetter
+from typing import Any, NamedTuple
 
 from ..object_classes.model import (
     DELIVERY_CLASSES,
@@ -104,6 +106,8 @@ create table if not exists object_classifier_ignored (
   object_id text not null, created_at text not null,
   primary key (classifier_id, object_id)
 );
+-- A scene join reconciles only these objects, across all classifiers.
+create index if not exists object_classifier_ignored_object on object_classifier_ignored(object_id);
 """
 
 
@@ -221,6 +225,16 @@ def object_class_filter_sql(values: Sequence[str]) -> tuple[str, list[Any]]:
             classifier_key, class_key,                      # conflicting
         ])
     return "(" + " or ".join(clauses) + ")", args
+
+
+class _Answer(NamedTuple):
+    tag: str | None
+    ignored: bool
+
+    @property
+    def answered(self) -> bool:
+        # An empty tag is the explicit "other" answer.
+        return self.ignored or self.tag is not None
 
 
 class EventStoreObjectClassMixin:
@@ -572,32 +586,46 @@ class EventStoreObjectClassMixin:
                     "visits": self._class_visits(conn, k, classifier_key, groups, generation=generation)}
 
     @staticmethod
-    def _visit_hits(conn, observation_ids: Sequence[str], labels_json: str) -> dict[str, dict[str, str]]:
-        """Incident -> object -> first visible hit, in search rank order."""
+    def _object_answers(conn, classifier_id: int, object_ids: Iterable[str], *,
+                        labels_json: str | None = None) -> dict[str, _Answer]:
+        """Operator decisions for a page, optionally restricted to applicable labels."""
+        applicable = (f"and {_effective_label_sql('s')} in (select lower(value) from json_each(?))"
+                      if labels_json is not None else "")
+        args = () if labels_json is None else (labels_json,)
+        answers: dict[str, _Answer] = {}
+        for chunk in batched(object_ids, 500):
+            # Start from each object's observations, even for a classifier with
+            # many samples. Only the latest sample determines its manual tag.
+            rows = conn.execute(
+                "select s.id, (select t.class_key from scene_observations o "
+                "cross join object_classifier_samples t on t.observation_id=o.id "
+                "where o.object_id=s.id and t.classifier_id=? order by t.created_at desc, t.id desc limit 1) tag, "
+                "exists(select 1 from object_classifier_ignored g where g.classifier_id=? and g.object_id=s.id) ignored "
+                f"from scene_objects s where s.id in ({','.join('?' * len(chunk))}) {applicable}",
+                (classifier_id, classifier_id, *chunk, *args))
+            answers.update((row["id"], _Answer(row["tag"], bool(row["ignored"]))) for row in rows)
+        return answers
+
+    def _visit_hits(
+        self, conn, observation_ids: Sequence[str], classifier_id: int, labels_json: str,
+    ) -> tuple[dict[tuple[str, str], str], dict[str, _Answer]]:
+        """First visible hit for each (incident, object) pair, still in global search order."""
         ids = list(dict.fromkeys(observation_ids))
         places = {}
-        for start in range(0, len(ids), 500):
-            chunk = ids[start:start + 500]
+        for chunk in batched(ids, 500):
             for row in conn.execute(
                     "select o.id, o.object_id, p.incident_id from scene_observations o "
                     "join scene_episodes p on p.id=o.episode_id join scene_incidents i on i.id=p.incident_id "
                     f"where o.id in ({','.join('?' * len(chunk))}) and i.state!='unconfirmed' and {_display_sql('o')}", chunk):
                 places[row["id"]] = (row["incident_id"], row["object_id"])
-        # A long track may have dozens of hits. Resolve its label once.
-        object_ids = list({object_id for _, object_id in places.values()})
-        applicable = set()
-        for start in range(0, len(object_ids), 500):
-            chunk = object_ids[start:start + 500]
-            applicable.update(row[0] for row in conn.execute(
-                f"select s.id from scene_objects s where s.id in ({','.join('?' * len(chunk))}) "
-                f"and {_effective_label_sql('s')} in (select lower(value) from json_each(?))", (*chunk, labels_json)))
-        groups: dict[str, dict[str, str]] = {}
+        answers = self._object_answers(conn, classifier_id, {obj for _, obj in places.values()}, labels_json=labels_json)
+        hits: dict[tuple[str, str], str] = {}
         for observation_id in ids:
             if observation_id in places:
                 incident_id, object_id = places[observation_id]
-                if object_id in applicable:
-                    groups.setdefault(incident_id, {}).setdefault(object_id, observation_id)
-        return groups
+                if object_id in answers:
+                    hits.setdefault((incident_id, object_id), observation_id)
+        return hits, answers
 
     def classifier_search_observations(self, classifier_key: str, observation_ids: Sequence[str], *,
                                        generation: tuple[str, str] | None = None) -> dict[str, bool] | None:
@@ -613,28 +641,22 @@ class EventStoreObjectClassMixin:
                                       (classifier_key,)).fetchone()
             if classifier is None:
                 return None
-            groups = self._visit_hits(conn, observation_ids, classifier["labels_json"])
+            k = int(classifier["id"])
+            hits, answers = self._visit_hits(conn, observation_ids, k, classifier["labels_json"])
+            groups: dict[str, dict[str, str]] = {}
+            for (incident_id, object_id), hit in hits.items():
+                groups.setdefault(incident_id, {})[object_id] = hit
+            crops = self._visit_crops(conn, k, answers, 1, generation=generation)
             selected = {}
             for members in groups.values():
-                first = chosen = next(iter(members.values()))
-                if len(members) > 1:
-                    # The UI removes tagged and ignored matches. Never let one
-                    # hide a different, unanswered vehicle in the same visit.
-                    unanswered = None
-                    for object_id, hit in members.items():
-                        answered = conn.execute(
-                            "select 1 from object_classifier_ignored where classifier_id=? and object_id=? "
-                            "union all select 1 from scene_observations o join object_classifier_samples t "
-                            "on t.observation_id=o.id where o.object_id=? and +t.classifier_id=? limit 1",
-                            (classifier["id"], object_id, object_id, classifier["id"])).fetchone()
-                        if answered:
-                            continue
-                        unanswered = unanswered or hit
-                        crops = self._preferred_crops(conn, classifier["id"], object_id, 1, generation=generation)
-                        if crops and min(crops[0]["width"], crops[0]["height"]) >= classifier["min_side"]:
-                            unanswered = hit
-                            break
-                    chosen = unanswered or chosen
+                first = next(iter(members.values()))
+                available = [obj for obj in members if obj in crops]
+                if not available:
+                    continue
+                unanswered = [obj for obj in available if not answers[obj].answered]
+                usable = next((obj for obj in unanswered if obj in crops and
+                               min(crops[obj][0]["width"], crops[obj][0]["height"]) >= classifier["min_side"]), None)
+                chosen = members[usable or unanswered[0]] if unanswered else members[available[0]]
                 selected[chosen] = chosen != first
             return selected
 
@@ -646,14 +668,17 @@ class EventStoreObjectClassMixin:
             classifier = conn.execute("select id, labels_json from object_classifiers where key=?", (classifier_key,)).fetchone()
             if classifier is None:
                 return None
-            groups = self._visit_hits(conn, observation_ids, classifier["labels_json"])
-            return self._class_visits(conn, int(classifier["id"]), classifier_key,
-                                      [(visit, list(members)) for visit, members in groups.items()],
-                                      require_label=False, generation=generation)
+            k = int(classifier["id"])
+            hits, answers = self._visit_hits(conn, observation_ids, k, classifier["labels_json"])
+            groups: dict[str, list[str]] = {}
+            for incident_id, object_id in hits:
+                groups.setdefault(incident_id, []).append(object_id)
+            return self._class_visits(conn, k, classifier_key, list(groups.items()), answers=answers, generation=generation)
 
     def object_class_tagged(self, classifier_key: str, class_key: str, limit: int, offset: int) -> dict | None:
         """Visits with objects tagged ``class_key`` ("" = "Not any of these"), newest tag first."""
         with self._connect() as conn:
+            conn.execute("begin")
             classifier = conn.execute("select id from object_classifiers where key=?", (classifier_key,)).fetchone()
             if classifier is None:
                 return None
@@ -670,11 +695,12 @@ class EventStoreObjectClassMixin:
             groups = [(row["incident_id"], str(row["objects"]).split(",")) for row in page]
             # A tag stays listed after a label change, so it can still be removed.
             return {"total": int(total), "has_more": int(offset) + len(groups) < int(total),
-                    "visits": self._class_visits(conn, k, classifier_key, groups, require_label=False, saved_tags=True)}
+                    "visits": self._class_visits(conn, k, classifier_key, groups, saved_tags=True)}
 
     def object_class_ignored(self, classifier_key: str, limit: int, offset: int) -> dict | None:
         """Visits with objects the user chose to ignore (no tag, no training), newest first."""
         with self._connect() as conn:
+            conn.execute("begin")
             classifier = conn.execute("select id from object_classifiers where key=?", (classifier_key,)).fetchone()
             if classifier is None:
                 return None
@@ -692,7 +718,7 @@ class EventStoreObjectClassMixin:
                 "order by max(at) desc, incident_id limit ? offset ?", (k, int(limit), int(offset))).fetchall()
             groups = [(row["incident_id"], str(row["objects"]).split(",")) for row in page]
             return {"total": int(total), "has_more": int(offset) + len(groups) < int(total),
-                    "visits": self._class_visits(conn, k, classifier_key, groups, require_label=False)}
+                    "visits": self._class_visits(conn, k, classifier_key, groups)}
 
     def object_class_ignored_visits(self) -> dict[int, int]:
         """Visits with an ignored object, per classifier id: counted like
@@ -708,12 +734,19 @@ class EventStoreObjectClassMixin:
         return {int(row[0]): int(row[1]) for row in rows}
 
     def set_object_class_ignored(self, classifier_key: str, object_id: str, ignored: bool) -> bool:
-        """Ignore an object for one classifier (or stop); False if the classifier is unknown.
-
-        Ignoring does not touch tags: the caller clears them first.
-        """
+        """Reject a stale ignore request if the object disappeared or acquired a new tag."""
         with self._lock, self._connect() as conn:
-            classifier = conn.execute("select id from object_classifiers where key=?", (classifier_key,)).fetchone()
+            conn.execute("begin immediate")
+            # A merged object can survive as an alias with no observations.
+            # Also reject a tag added after the caller cleared the old answer.
+            classifier = conn.execute(
+                "select c.id from object_classifiers c where c.key=? "
+                "and exists(select 1 from scene_observations where object_id=?) "
+                "and (?=0 or not exists(select 1 from scene_observations o "
+                "cross join object_classifier_samples t on t.observation_id=o.id "
+                "where o.object_id=? and t.classifier_id=c.id))",
+                (classifier_key, object_id, int(ignored), object_id),
+            ).fetchone()
             if classifier is None:
                 return False
             if ignored:
@@ -758,102 +791,132 @@ class EventStoreObjectClassMixin:
         return {"image_path": row["image_path"], "bbox_json": row["bbox_json"]} if row else None
 
     def _class_visits(self, conn, classifier_id: int, classifier_key: str,
-                      groups: Sequence[tuple[str, Sequence[str]]], *, require_label: bool = True,
+                      groups: Sequence[tuple[str, Sequence[str]]], *, answers: Mapping[str, _Answer] | None = None,
                       generation: tuple[str, str] | None = None, saved_tags: bool = False) -> list[dict]:
+        """Hydrate a page on its selection snapshot, retaining the caller's visit and object order.
+
+        Review and search have already filtered by effective label. Tagged and
+        ignored lists deliberately include corrected objects so users can undo.
+        """
+        object_ids = list(dict.fromkeys(obj for _, members in groups for obj in members))
+        if not object_ids:
+            return []
+        incidents = self._visit_incidents(conn, classifier_id, (incident_id for incident_id, _ in groups))
+        if answers is None:
+            answers = self._object_answers(conn, classifier_id, object_ids)
+        crops = self._visit_crops(conn, classifier_id, object_ids, 4, generation=generation, saved_tags=saved_tags)
+        hints = self._visit_hints(conn, classifier_id, crops, generation)
+        classes = self._object_classes(conn, list(crops))
         visits = []
-        for incident_id, object_ids in groups:
-            incident = conn.execute("select start_epoch, end_epoch from scene_incidents where id=?",
-                                    (incident_id,)).fetchone()
+        for incident_id, members in groups:
+            incident = incidents.get(incident_id)
             if incident is None:
                 continue
-            applicable = [object_id for object_id in object_ids
-                          if not require_label or self._classifier_applies(conn, classifier_id, object_id)]
-            classes = self._object_classes(conn, applicable)
-            objects = []
-            for object_id in applicable:
-                crops = self._preferred_crops(conn, classifier_id, object_id, 4, generation=generation)
-                if not crops and saved_tags:
-                    # The operator can still see and undo a saved tag after
-                    # retention has removed the original frame and vector.
-                    crops = [dict(row) for row in conn.execute(
-                        "select o.id observation_id, o.camera_id, o.captured_epoch epoch, "
-                        "json_extract(o.payload_json,'$.frame_source') frame_source "
-                        "from scene_observations o join object_classifier_samples t on t.observation_id=o.id "
-                        "where o.object_id=? and +t.classifier_id=? and t.crop_jpeg is not null "
-                        f"order by {_main_stream_sql('o')} desc, t.id desc limit 4", (object_id, classifier_id))]
-                if not crops:
+            objects: list[dict[str, Any]] = []
+            for object_id in members:
+                if object_id not in crops:
                     continue
-                tag = conn.execute(
-                    "select t.class_key from object_classifier_samples t join scene_observations o on o.id=t.observation_id "
-                    "where o.object_id=? and +t.classifier_id=? order by t.created_at desc, t.id desc limit 1",
-                    (object_id, classifier_id)).fetchone()
-                hinted = conn.execute(
-                    "select r.hint_class, r.hint_score from object_crop_classes r join scene_observations o "
-                    "on o.id=r.observation_id where o.object_id=? and +r.classifier_id=? and r.hint_class!='' "
-                    "and r.hint_class in (select key from object_classifier_classes where classifier_id=? and archived=0) "
-                    f"{_CURRENT_HINT_SQL if generation else ''}"
-                    f"and {_display_sql('o')} order by {_main_stream_sql('o')} desc, r.hint_score desc limit 1",
-                    (object_id, classifier_id, classifier_id, *(generation or ()))).fetchone()
+                answer = answers[object_id]
+                hint, score = hints.get(object_id, (None, 0.0))
                 class_key, status = classes.get(object_id, {}).get(classifier_key, (None, None))
-                ignored = conn.execute("select 1 from object_classifier_ignored where classifier_id=? and object_id=?",
-                                       (classifier_id, object_id)).fetchone() is not None
                 objects.append({
-                    "object_id": object_id, "crops": crops,
-                    "tag": None if tag is None else str(tag[0]),
+                    "object_id": object_id, "crops": crops[object_id],
+                    "tag": answer.tag, "ignored": answer.ignored,
                     "class": class_key, "status": status,
-                    "hint": str(hinted[0]) if hinted else None,
-                    "hint_score": float(hinted[1]) if hinted else 0.0,
-                    "ignored": ignored,
+                    "hint": hint, "hint_score": score,
                 })
             if not objects:
                 continue
             best = max(objects, key=lambda item: item["hint_score"])
-            # Some object of the visit is tagged or ignored. It may be the same
-            # vehicle on another camera or a split track, or a different vehicle:
-            # nothing here tells them apart, so the page keeps the visit's
-            # unanswered objects but does not tick it for a bulk tag.
-            answered = conn.execute(
-                "select 1 from scene_episodes p join scene_observations o on o.episode_id=p.id "
-                "join object_classifier_samples t on t.observation_id=o.id where p.incident_id=? and +t.classifier_id=? "
-                "union all select 1 from object_classifier_ignored g join scene_observations o on o.object_id=g.object_id "
-                "join scene_episodes p on p.id=o.episode_id where g.classifier_id=? and p.incident_id=? limit 1",
-                (incident_id, classifier_id, classifier_id, incident_id)).fetchone() is not None
             visits.append({
                 "incident_id": incident_id,
                 "start_epoch": float(incident["start_epoch"]), "end_epoch": float(incident["end_epoch"]),
                 "camera_ids": sorted({crop["camera_id"] for item in objects for crop in item["crops"]}),
                 "hint": best["hint"], "hint_score": best["hint_score"],
-                "answered": answered,
+                "answered": bool(incident["answered"]),
                 "objects": objects,
             })
         return visits
 
     @staticmethod
-    def _preferred_crops(conn, classifier_id: int, object_id: str, count: int, *,
-                         generation: tuple[str, str] | None = None) -> list[dict]:
-        """Use the same label, size and source order as tagging, without loading vectors."""
+    def _visit_incidents(conn, classifier_id: int, incident_ids: Iterable[str]) -> dict:
+        # A tag or ignore on a different object in the visit prevents bulk
+        # selection, even when that object isn't shown among the search hits.
+        incidents: dict[str, Any] = {}
+        for chunk in batched(incident_ids, 500):
+            rows = conn.execute(
+                "select i.id, i.start_epoch, i.end_epoch, exists("
+                "select 1 from scene_episodes p join scene_observations o on o.episode_id=p.id "
+                "where p.incident_id=i.id and ("
+                "exists(select 1 from object_classifier_samples t where t.observation_id=o.id and t.classifier_id=?) "
+                "or exists(select 1 from object_classifier_ignored g where g.classifier_id=? and g.object_id=o.object_id)"
+                ")) answered "
+                f"from scene_incidents i where i.id in ({','.join('?' * len(chunk))})",
+                (classifier_id, classifier_id, *chunk))
+            incidents.update((row["id"], row) for row in rows)
+        return incidents
+
+    @staticmethod
+    def _visit_hints(conn, classifier_id: int, object_ids: Iterable[str],
+                     generation: tuple[str, str] | None) -> dict[str, tuple[str, float]]:
+        hints: dict[str, tuple[str, float]] = {}
+        for chunk in batched(object_ids, 500):
+            rows = conn.execute(
+                "select o.object_id, r.hint_class, r.hint_score from scene_observations o "
+                "cross join object_crop_classes r on r.observation_id=o.id "
+                f"where o.object_id in ({','.join('?' * len(chunk))}) and r.classifier_id=? and r.hint_class!='' "
+                "and r.hint_class in (select key from object_classifier_classes where classifier_id=? and archived=0) "
+                f"{_CURRENT_HINT_SQL if generation else ''}"
+                f"and {_display_sql('o')} order by o.object_id, {_main_stream_sql('o')} desc, r.hint_score desc",
+                (*chunk, classifier_id, classifier_id, *(generation or ())))
+            for row in rows:
+                hints.setdefault(row["object_id"], (str(row["hint_class"]), float(row["hint_score"])))
+        return hints
+
+    @staticmethod
+    def _visit_crops(conn, classifier_id: int, object_ids: Iterable[str], count: int, *,
+                     generation: tuple[str, str] | None = None, saved_tags: bool = False) -> dict[str, list[dict]]:
+        """Use tagging's label, size and source order, streaming one object's rows at a time."""
+        classifier = conn.execute("select min_side, labels_json from object_classifiers where id=?", (classifier_id,)).fetchone()
+        labels, min_side = json.loads(classifier["labels_json"]), int(classifier["min_side"])
         current = "and +e.model_fingerprint=? and +e.preprocessing_fingerprint=?" if generation else ""
-        rows = conn.execute(
-            "select o.id observation_id, o.camera_id, o.captured_epoch, e.bbox_json, e.object_label, "
-            "json_extract(o.payload_json,'$.frame_source') frame_source, "
-            f"{_main_stream_sql('o')} is_main, k.min_side, k.labels_json "
-            "from scene_observations o join semantic_embeddings e on e.observation_id=o.id "
-            "join object_classifiers k on k.id=? "
-            f"where o.object_id=? and e.source_kind='object_crop' and {_display_sql('o')} and {_RETAINED_CROP_SQL} {current}",
-            (classifier_id, object_id, *(generation or ()))).fetchall()
-        if not rows:
-            return []
-        ranked = _ranked_crops(rows, json.loads(rows[0]["labels_json"]), int(rows[0]["min_side"]))
-        chosen = {}
-        for row in ranked:
-            chosen.setdefault(row["observation_id"], {
-                "observation_id": row["observation_id"], "camera_id": row["camera_id"],
-                "epoch": float(row["captured_epoch"]), "frame_source": row["frame_source"],
-                "width": row["width"], "height": row["height"],
-            })
-            if len(chosen) >= count:
-                break
-        return list(chosen.values())
+        crops = {}
+        for chunk in batched(object_ids, 500):
+            rows = conn.execute(
+                "select o.object_id, o.id observation_id, o.camera_id, o.captured_epoch, e.bbox_json, e.object_label, "
+                "json_extract(o.payload_json,'$.frame_source') frame_source, "
+                f"{_main_stream_sql('o')} is_main from scene_observations o "
+                "cross join semantic_embeddings e on e.observation_id=o.id "
+                f"where o.object_id in ({','.join('?' * len(chunk))}) and e.source_kind='object_crop' "
+                f"and {_display_sql('o')} and {_RETAINED_CROP_SQL} {current} order by o.object_id",
+                (*chunk, *(generation or ())))
+            for object_id, images in groupby(rows, itemgetter("object_id")):
+                chosen: dict[str, dict] = {}
+                for row in _ranked_crops(images, labels, min_side):
+                    chosen.setdefault(row["observation_id"], {
+                        "observation_id": row["observation_id"], "camera_id": row["camera_id"],
+                        "epoch": float(row["captured_epoch"]), "frame_source": row["frame_source"],
+                        "width": row["width"], "height": row["height"],
+                    })
+                    if len(chosen) >= count:
+                        break
+                if chosen:
+                    crops[object_id] = list(chosen.values())
+            # Retention can remove the source vector and picture while a
+            # saved sample remains available to view and undo.
+            if saved_tags:
+                missing = [obj for obj in chunk if obj not in crops]
+                if not missing:
+                    continue
+                rows = conn.execute(
+                    "select o.object_id, o.id observation_id, o.camera_id, o.captured_epoch epoch, "
+                    "json_extract(o.payload_json,'$.frame_source') frame_source "
+                    "from scene_observations o cross join object_classifier_samples t on t.observation_id=o.id "
+                    f"where o.object_id in ({','.join('?' * len(missing))}) and t.classifier_id=? and t.crop_jpeg is not null "
+                    f"order by o.object_id, {_main_stream_sql('o')} desc, t.id desc", (*missing, classifier_id))
+                for object_id, samples in groupby(rows, itemgetter("object_id")):
+                    crops[object_id] = [{k: row[k] for k in row.keys() if k != "object_id"} for row in islice(samples, count)]
+        return crops
 
     @staticmethod
     def _classifier_applies(conn, classifier_id: int, object_id: str) -> bool:
@@ -1269,33 +1332,31 @@ class EventStoreObjectClassMixin:
         """object id -> classifier key -> (class key, status), by the read-time rule."""
         if not object_ids:
             return {}
-        observations: list[dict] = []
-        for start in range(0, len(object_ids), 500):
-            chunk = list(object_ids[start:start + 500])
-            observations.extend(dict(row) for row in conn.execute(
-                "select o.id, o.object_id, o.payload_json, s.label_override from scene_observations o "
-                f"join scene_objects s on s.id=o.object_id where o.object_id in ({','.join('?' * len(chunk))}) "
-                "order by o.captured_epoch, o.id", chunk))
+        # A page may contain long tracks. Keep only the IDs needed for class
+        # resolution and the first shown label. Drive the join from the time
+        # index so SQLite only needs to sort ties, not a page of raw payloads.
+        from .scenes import _display_confidence
         grouped: dict[str, list[dict]] = {}
         labels: dict[str, str] = {}
-        from .scenes import _display_confidence
-        first_labels: dict[str, str] = {}
-        for row in observations:
-            payload = json.loads(row["payload_json"])
-            label = str(row["label_override"] or payload.get("label") or "")
-            first_labels.setdefault(row["object_id"], label)
-            if _display_confidence(payload):
-                # The effective label (_effective_label_sql): the first shown observation's.
-                labels.setdefault(row["object_id"], label)
-                grouped.setdefault(row["object_id"], []).append(row)
-        for object_id, label in first_labels.items():
-            labels.setdefault(object_id, label)
+        for chunk in batched(object_ids, 500):
+            for row in conn.execute(
+                    "select o.id, o.object_id, o.payload_json, s.label_override from scene_observations o "
+                    f"cross join scene_objects s on s.id=o.object_id where o.object_id in ({','.join('?' * len(chunk))}) "
+                    "order by o.object_id, o.captured_epoch, o.id", chunk):
+                payload = json.loads(row["payload_json"])
+                if _display_confidence(payload):
+                    object_id = row["object_id"]
+                    labels.setdefault(object_id, str(row["label_override"] or payload.get("label") or ""))
+                    grouped.setdefault(object_id, []).append({"id": row["id"]})
         return self._resolve_object_classes(conn, grouped, labels)
 
     def _resolve_object_classes(
         self, conn, observations_by_object: Mapping[str, Sequence[Mapping[str, Any]]], labels: Mapping[str, str],
     ) -> dict[str, dict[str, tuple[str, str]]]:
-        classifiers = [dict(row) for row in conn.execute("select * from object_classifiers where enabled=1")]
+        classifiers = [
+            (int(row["id"]), str(row["key"]), {str(item).lower() for item in json.loads(row["labels_json"])})
+            for row in conn.execute("select id, key, labels_json from object_classifiers where enabled=1")
+        ]
         if not classifiers or not observations_by_object:
             return {}
         active = {(int(row[0]), str(row[1])) for row in conn.execute(
@@ -1317,21 +1378,21 @@ class EventStoreObjectClassMixin:
         result: dict[str, dict[str, tuple[str, str]]] = {}
         for object_id, rows in observations_by_object.items():
             label = str(labels.get(object_id) or "").lower()
-            for classifier in classifiers:
-                if label not in {str(item).lower() for item in json.loads(classifier["labels_json"])}:
+            for cid, classifier_key, applicable in classifiers:
+                if label not in applicable:
                     continue
-                cid = int(classifier["id"])
                 object_tags = [(created, key) for row in rows for c, key, created in tags.get(str(row["id"]), []) if c == cid]
                 # Retain all scores so a late main result, split or removal can
                 # change the choice without rescoring. Empty results never veto a name.
-                main, fallback = [], []
+                main: list[str] = []
+                fallback: list[str] = []
                 for row in rows:
                     for c, key, is_main in crops.get(str(row["id"]), []):
                         if c == cid:
                             (main if is_main else fallback).append(key)
                 resolved = resolve_object_class(object_tags, main or fallback)
                 if resolved is not None and (cid, resolved[0]) in active:
-                    result.setdefault(object_id, {})[str(classifier["key"])] = resolved
+                    result.setdefault(object_id, {})[classifier_key] = resolved
         return result
 
     def scene_object_classifications(
