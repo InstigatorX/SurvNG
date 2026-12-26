@@ -283,7 +283,9 @@ class EventStoreMotionIntelligenceMixin:
                     audit_id = int(existing["id"])
                     replaced_snapshot = str(existing["snapshot_path"] or "")
                     persisted_snapshot = snapshot_path or replaced_snapshot
-                    conn.execute(
+                    # A recorded result may commit before its live audit.
+                    # The provisional write must not replace that verdict.
+                    updated = conn.execute(
                         """
                         update motion_audits
                         set event_id = coalesce(?, event_id),
@@ -292,7 +294,10 @@ class EventStoreMotionIntelligenceMixin:
                             sensitivity = ?, score = ?, threshold = ?, reason = ?,
                             object_detected = ?, trigger_count = ?, features_json = ?,
                             category = ?
-                        where id = ?
+                        where id = ? and (
+                            ? or not json_valid(features_json)
+                            or json_extract(features_json, '$.late_object_refinement') is not 1
+                        )
                         """,
                         (
                             event_id,
@@ -310,8 +315,11 @@ class EventStoreMotionIntelligenceMixin:
                             features_json,
                             normalized_category,
                             audit_id,
+                            bool(compact_features.get("late_object_refinement")),
                         ),
                     )
+                    if not updated.rowcount:
+                        replaced_snapshot, persisted_snapshot = snapshot_path, replaced_snapshot
             elif audit_id is None and event_id is None:
                 existing = conn.execute(
                     """

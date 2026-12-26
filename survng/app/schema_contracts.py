@@ -88,7 +88,8 @@ _TABLES = {
     },
     "jobs": {
         "detection_jobs": Table("id", "id camera_id dedupe_key payload_json state lease_owner last_error created_at "
-                                "updated_at", "attempts event_id", "available_at lease_expires_at"),
+                                "updated_at route_watch_id route_policy", "attempts event_id",
+                                "available_at lease_expires_at requested_from requested_to sampled_from sampled_to released_at"),
         "motion_trigger_jobs": Table("id", "id camera_id payload_json state lease_owner last_error created_at updated_at",
                                      "attempts", "available_at lease_expires_at"),
         "route_watch_consumptions": Table("target_camera_id source_event_id", "target_camera_id consumed_at",

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import queue
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -24,6 +25,7 @@ from survng.app.motion_pipeline.decision_handler import (
     _categorically_excluded,
 )
 from survng.app.motion_pipeline.object_detection import RecordedDetectionResult
+from survng.app.motion_pipeline.recorded_evidence import SamplingFailure
 
 
 @pytest.mark.parametrize("fail_first", [False, True])
@@ -171,7 +173,7 @@ class _WatchedCamera:
     def __init__(self, tmp_path: Path, decision) -> None:
         self.store = EventStore(tmp_path)
         self.events = MotionEventCoordinator(
-            queue_size=4, retry_limit=2, camera_id="downstairs", durable_store=self.store,
+            queue_size=4, retry_limit=2, camera_id="downstairs", durable_store=self.store, recorded_window=_covers,
         )
         self.watches = RouteDetectionWatch([
             CameraTransitionRoute(from_camera="foyer", to_camera="downstairs"),
@@ -184,7 +186,7 @@ class _WatchedCamera:
         self.decision = decision
         self.incidents = MotionIncidentService(
             camera_id="downstairs", decision_processor=decision,
-            refinement_store=self.store, recorded_look_covers=_covers,
+            refinement_store=self.store,
         )
         qualification = Mock()
         qualification.settings.return_value = ("camera_rescue", "balanced", 320)
@@ -268,6 +270,14 @@ def _nothing_seen_live():
     return decision
 
 
+def _complete_negative_checks(camera: _WatchedCamera) -> list[datetime]:
+    camera.decision.refine.side_effect = lambda _topic, _message, at, q, **_: MotionDecisionOutcome(
+        None, "", False, rejection_reason="no_eligible_object", sampled_window=_covers(at, q),
+    )
+    _run_worker(camera)
+    return [call.args[2] for call in camera.decision.refine.call_args_list]
+
+
 def test_second_qualification_of_a_route_watch_joins_its_first_job(tmp_path: Path) -> None:
     # Downstairs 2026-12-24 13:35:51. An active follow-up opened the batch that
     # also held the route trigger, so the job was stored under the follow-up's
@@ -280,14 +290,16 @@ def test_second_qualification_of_a_route_watch_joins_its_first_job(tmp_path: Pat
     camera.route_motion(1.663)
     camera.decide("adaptive/visual_backup")
 
-    # The second qualification still gets its own live look, joins the recorded
-    # check already queued for this watch, and leaves no failed delivery behind.
+    # Each occurrence gets its own live look and durable request. Successful
+    # sampling of the first request avoids a second recording read.
+    assert _complete_negative_checks(camera) == [camera.at(1)]
     assert camera.decision.handle.call_count == 2
     assert camera.incidents.status()["refinements_coalesced"] == 1
     assert camera.store.motion_trigger_status("downstairs") == {}
     jobs = camera.jobs()
-    assert list(jobs) == [f"intent:{ROUTE_ID}"]
-    payload = jobs[f"intent:{ROUTE_ID}"]
+    payload, later = jobs.values()
+    assert later["refined_outcome"]["rejection_reason"] == "route_interval_already_sampled"
+    assert payload["qualification"]["detection_intent_id"] == ROUTE_ID
     assert payload["topic"] == "adaptive/active_followup"
     assert payload["event_at"] == camera.at(1.0).isoformat()
 
@@ -323,11 +335,10 @@ def test_a_camera_notice_beside_a_route_trigger_keeps_its_own_recorded_check(
     for step, seconds in zip((shared, alone) if notice_first else (alone, shared), (1.0, 2.0)):
         step(seconds)
 
+    assert len(_complete_negative_checks(camera)) == 2
     jobs = camera.jobs()
-    suffix = f":rules:00:topic:{topic}" if notice == "queued" else ":rules:00"
-    assert set(jobs) == {f"intent:{ROUTE_ID}", f"intent:{ROUTE_ID}{suffix}"}
-    assert jobs[f"intent:{ROUTE_ID}"]["require_eligible_object"] is True
-    assert jobs[f"intent:{ROUTE_ID}{suffix}"]["require_eligible_object"] is False
+    assert sorted(job["require_eligible_object"] for job in jobs.values()) == [False, True]
+    assert {job["qualification"]["detection_intent_id"] for job in jobs.values()} == {ROUTE_ID}
     assert camera.store.motion_trigger_status("downstairs") == {}
 
 
@@ -339,12 +350,7 @@ def test_motion_after_the_first_recorded_check_gets_its_own(tmp_path: Path) -> N
         camera.route_motion(seconds)
         camera.decide("adaptive/visual_backup")
 
-    jobs = camera.jobs()
-    assert {key: job["event_at"] for key, job in jobs.items()} == {
-        f"intent:{ROUTE_ID}": camera.at(1.0).isoformat(),
-        f"intent:{ROUTE_ID}:look:1": camera.at(15.0).isoformat(),
-        f"intent:{ROUTE_ID}:look:2": camera.at(27.0).isoformat(),
-    }
+    assert _complete_negative_checks(camera) == [camera.at(sec) for sec in (1.0, 15.0, 27.0)]
     assert camera.incidents.status()["refinements_coalesced"] == 2
 
 
@@ -361,11 +367,7 @@ def test_a_check_that_started_before_the_route_trigger_covers_less_of_the_watch(
         camera.route_motion(seconds)
         camera.decide("adaptive/visual_backup")
 
-    jobs = camera.jobs()
-    assert {key: job["event_at"] for key, job in jobs.items()} == {
-        f"intent:{ROUTE_ID}": camera.at(-2.0).isoformat(),
-        f"intent:{ROUTE_ID}:look:1": camera.at(6.0).isoformat(),
-    }
+    assert _complete_negative_checks(camera) == [camera.at(sec) for sec in (-2.0, 6.0)]
 
 
 def test_a_route_trigger_long_after_a_follow_up_is_decided_on_its_own(tmp_path: Path) -> None:
@@ -377,10 +379,9 @@ def test_a_route_trigger_long_after_a_follow_up_is_decided_on_its_own(tmp_path: 
     camera.decide("adaptive/active_followup")
     camera.decide("adaptive/visual_backup")
 
-    assert {key: job["event_at"] for key, job in camera.jobs().items()} == {
-        "intent:episode:request:2": camera.at(-14.0).isoformat(),
-        f"intent:{ROUTE_ID}": camera.at(0.5).isoformat(),
-    }
+    assert [job["event_at"] for job in camera.jobs().values()] == [
+        camera.at(sec).isoformat() for sec in (-14.0, 0.5)
+    ]
 
 
 def test_a_batch_joins_a_check_only_if_all_its_motion_was_sampled(tmp_path: Path) -> None:
@@ -393,10 +394,7 @@ def test_a_batch_joins_a_check_only_if_all_its_motion_was_sampled(tmp_path: Path
     camera.route_motion(12.5)
     camera.decide("adaptive/active_followup", "adaptive/visual_backup")
 
-    assert {key: job["event_at"] for key, job in camera.jobs().items()} == {
-        f"intent:{ROUTE_ID}": camera.at(10.0).isoformat(),
-        f"intent:{ROUTE_ID}:look:1": camera.at(8.0).isoformat(),
-    }
+    assert _complete_negative_checks(camera) == [camera.at(sec) for sec in (10.0, 8.0)]
 
 
 def test_a_check_that_never_ran_covers_nothing(tmp_path: Path) -> None:
@@ -408,7 +406,7 @@ def test_a_check_that_never_ran_covers_nothing(tmp_path: Path) -> None:
     camera.route_motion(3.0)
     camera.decide("adaptive/visual_backup")
 
-    assert list(camera.jobs()) == [f"intent:{ROUTE_ID}", f"intent:{ROUTE_ID}:look:1"]
+    assert len(camera.jobs()) == 2
 
 
 def test_one_incident_from_the_first_check_and_no_work_for_the_rest(tmp_path: Path) -> None:
@@ -498,7 +496,7 @@ def test_a_check_stopped_by_something_that_opens_no_incident_samples_the_rest(
     for seconds in (0.0, 5.0):
         camera.route_motion(seconds)
         camera.decide("adaptive/visual_backup")
-    assert len(camera.jobs()) == 1
+    assert len(camera.jobs()) == 2
     person = {
         "label": "person", "confidence": 0.9,
         "box": {"x1": 1, "y1": 1, "x2": 10, "y2": 10},
@@ -513,14 +511,17 @@ def test_a_check_stopped_by_something_that_opens_no_incident_samples_the_rest(
         looks.append(sampling)
         # The first look had to wait a minute for its recording.
         with camera.store._connect_jobs() as connection:
-            connection.execute("update detection_jobs set created_at = ?", (camera.at(-60.0).isoformat(),))
+            connection.execute("update detection_jobs set created_at = ? where state='running'",
+                               (camera.at(-60.0).isoformat(),))
         seen = [dict(parked), dict(person)] if sampling and second_look == "person" else [dict(parked)]
         if sampling and second_look == "missing":
-            return RecordedDetectionResult(None, [{"status": "no_recorded_frame"}], "", {})
+            return RecordedDetectionResult(None, [{"status": "no_recorded_frame"}], "", {},
+                                           sampling_failure=SamplingFailure.FILE_MISSING)
         return RecordedDetectionResult(
             np.zeros((20, 20, 3), dtype=np.uint8), seen, "", {},
             frame_captured_at_epoch=at.timestamp(), frame_source="recorded_main",
-            stopped_before=(12.5, time.time() - 45.0),
+            next_look=(lambda: (12.5, time.time() - 45.0)) if not sampling else None,
+            sampled_window=_covers(at, qualification) if sampling else None,
         )
 
     snapshots = Mock(return_value="")
@@ -529,10 +530,13 @@ def test_a_check_stopped_by_something_that_opens_no_incident_samples_the_rest(
     )
     _run_worker(camera)
 
-    assert looks == [None, {"minimum_last_offset_seconds": 12.5, "second_look": True}]
+    # An unavailable second look cannot consume the other request.
+    assert looks == [None, {"minimum_last_offset_seconds": 12.5, "second_look": True}] * (
+        2 if second_look == "missing" else 1
+    )
     assert snapshots.call_count == int(second_look != "missing")
     with camera.store._connect_jobs() as connection:
-        assert [row[0] for row in connection.execute("select state from detection_jobs")] == ["completed"]
+        assert [row[0] for row in connection.execute("select state from detection_jobs")] == ["completed"] * 2
     with camera.store._connect() as connection:
         assert connection.execute("select count(*) from events").fetchone()[0] == int(second_look == "person")
 
@@ -560,3 +564,256 @@ def test_a_second_look_that_failed_for_now_is_tried_again(tmp_path: Path, status
 
     # The recorded worker retries a check that comes back undecided.
     assert outcome.object_detected is None
+
+
+def test_backlogged_motion_keeps_each_occurrence_through_restart(tmp_path: Path) -> None:
+    camera = _WatchedCamera(tmp_path, _nothing_seen_live())
+    camera.route_motion(1)
+    first = camera.events.next_trigger(0.1)
+    assert first is not None
+    camera.route_motion(1)  # in-flight duplicate
+    camera.route_motion(16)
+    camera.route_motion(16)  # queued duplicate
+    camera.route_motion(25)
+    assert camera.store.motion_trigger_status("downstairs") == {"running": 1, "queued": 2}
+    camera.events.release_deliveries([first])
+    camera.events.clear()  # recover solely from SQLite
+    for _ in range(3):
+        camera.decide("adaptive/visual_backup")
+    jobs = list(camera.jobs().values())
+    assert [job["event_at"] for job in jobs] == [camera.at(sec).isoformat() for sec in (1, 16, 25)]
+    assert {job["qualification"]["detection_intent_id"] for job in jobs} == {ROUTE_ID}
+    assert len({job["qualification"]["route_occurrence_id"] for job in jobs}) == 3
+    assert camera.decision.handle.call_count == 3
+
+
+@pytest.mark.parametrize("parked,confirmed,offset", [
+    (True, True, 0), (False, True, 0), (False, False, 0), (False, True, 4), (False, True, 12),
+])
+def test_earlier_delayed_confirmation_extends_one_later_alert(
+    tmp_path: Path, parked: bool, confirmed: bool, offset: int,
+) -> None:
+    camera = _WatchedCamera(tmp_path, _nothing_seen_live())
+    for seconds in (1, 12):
+        camera.route_motion(seconds)
+        camera.decide("adaptive/visual_backup")
+    person = {
+        "label": "person", "confidence": 0.9, "incident_eligible": True,
+        "box": {"x1": 1, "y1": 1, "x2": 10, "y2": 10},
+        "detection_frame_width": 20, "detection_frame_height": 20,
+    }
+    looked = []
+    published = Mock()
+
+    def recorded(at, _qualification):
+        looked.append(at)
+        if len(looked) == 1 and not parked:
+            return RecordedDetectionResult(None, [{"status": "no_recorded_frame"}], "", {})
+        ignored = len(looked) == 1
+        obj = {**person, "label": "car", "incident_eligible": False,
+               "zone_admission_reason": "ignored_zone"} if ignored else dict(person)
+        if len(looked) == 3 and offset:
+            at = camera.at(1 + offset)
+            obj.update(temporal_consensus=True, temporal_first_observation_offset_seconds=float(offset),
+                       temporal_last_observation_offset_seconds=offset + 1.5)
+        unconfirmed = len(looked) == 3 and not confirmed
+        if unconfirmed:
+            obj.update(incident_eligible=False, temporal_consensus=False,
+                       incident_ineligible_reasons=["temporal_unconfirmed"], confidence_eligible=False)
+        observations = [
+            {**obj, "frame_source": "recorded_main", "frame_timestamp_exact": True,
+             "scene_track_key": "moving", "captured_at_epoch": at.timestamp() + i / 2,
+             "box": {"x1": 1 + i * 3, "x2": 10 + i * 3, "y1": 1, "y2": 10}}
+            for i in range(1 if unconfirmed else 4)
+        ]
+        return RecordedDetectionResult(
+            np.zeros((20, 20, 3), dtype=np.uint8),
+            [obj, {"status": "scene_observations", "observations": observations}], "", {},
+            frame_captured_at_epoch=at.timestamp(), frame_source="recorded_main", frame_timestamp_exact=True,
+            next_look=(lambda: (12.5, time.time() + 0.3)) if ignored else None,
+        )
+
+    camera.incidents.decision_processor = MotionDecisionHandler(
+        "downstairs", camera.store, recorded, lambda *_: "", json.dumps,
+        event_callback=published, route_admission_callback=camera.watches.consume_origin,
+        establishment_zone_policy=lambda: {"zones": [], "require_incident_zone": False},
+    )
+    _run_worker(camera)
+    assert looked == [camera.at(sec) for sec in (1, 12, 1)]
+    assert [args.args[0] for args in published.call_args_list].count("incident") == 1
+    with camera.store._connect() as conn:
+        event, = conn.execute("select id, created_at from events")
+        start = camera.at(min(1 + offset, 12) if confirmed else 12)
+        assert event["created_at"] == start.isoformat()
+        audits = conn.execute(
+            "select coalesce(event_id,related_event_id), object_detected from motion_audits order by created_at"
+        ).fetchall()
+        assert tuple(audits[1]) == (event["id"], 1)
+        if confirmed and 1 + offset < 12:
+            assert tuple(audits[0]) == (event["id"], 1)
+        else:
+            assert audits[0][1] != 1
+        assert [r[0] for r in conn.execute("select start_epoch from scene_incidents")] == [start.timestamp()]
+
+
+def test_queued_short_plan_does_not_absorb_later_motion(tmp_path: Path) -> None:
+    from tests.test_recorded_object_detection import RecordedBatchPolicyTest
+    camera = _WatchedCamera(tmp_path, _nothing_seen_live())
+    detector = RecordedBatchPolicyTest().backend(event_refinement_retry_seconds=0)
+    camera.events.recorded_window = detector.recorded_look_covers
+    camera.motion(1, "adaptive/active_followup", "episode:request:2")
+    camera.route_motion(5)
+    camera.decide("adaptive/active_followup")
+    camera.decide("adaptive/visual_backup")
+    assert len(camera.jobs()) == 2
+
+
+def test_route_job_completion_never_rewrites_sibling_payloads(tmp_path: Path) -> None:
+    camera = _WatchedCamera(tmp_path, _nothing_seen_live())
+    for sec in (1, 8, 15, 22, 29):
+        camera.route_motion(sec)
+        camera.decide("adaptive/visual_backup")
+    with camera.store._connect_jobs() as conn:
+        conn.execute("create trigger unchanged after update of payload_json on detection_jobs "
+                     "begin select raise(abort,'rewrote evidence payload'); end")
+    for _ in range(5):
+        job = camera.store.claim_detection_job("downstairs", lease_owner="test")
+        assert camera.store.complete_detection_job(job["id"], None, lease_owner="test")
+
+
+def test_exhausted_decode_stays_unknown_and_does_not_cover_a_later_request(tmp_path, monkeypatch) -> None:
+    camera = _WatchedCamera(tmp_path, _nothing_seen_live())
+    camera.route_motion(1)
+    camera.decide("adaptive/visual_backup")
+    recording = Mock(return_value=RecordedDetectionResult(
+        None, [{"status": "no_recorded_frame"}], "", {}, sampling_failure=SamplingFailure.TIMEOUT,
+    ))
+    camera.incidents.decision_processor = MotionDecisionHandler(
+        "downstairs", camera.store, recording, Mock(), json.dumps,
+    )
+    monkeypatch.setattr("survng.app.motion_incidents.REFINEMENT_MAXIMUM_ATTEMPTS", 2)
+    _run_worker(camera)
+    assert recording.call_count == 2
+    with camera.store._connect() as conn:
+        row, = conn.execute("select reason,object_detected from motion_audits")
+        assert tuple(row) == ("recording_decode_timeout", None)
+    with camera.store._connect_jobs() as conn:
+        row, = conn.execute("select requested_to,sampled_to from detection_jobs")
+        assert tuple(row) == (camera.at(1).timestamp(), None)
+    camera.incidents.decision_processor = camera.decision
+    camera.route_motion(2)
+    camera.decide("adaptive/visual_backup")
+    assert len(camera.jobs()) == 2
+
+
+def test_completed_checks_share_only_the_interval_observed(tmp_path: Path) -> None:
+    camera = _WatchedCamera(tmp_path, _nothing_seen_live())
+    camera.route_motion(1)
+    camera.decide("adaptive/visual_backup")
+    camera.decision.refine.return_value = MotionDecisionOutcome(
+        None, "", False, rejection_reason="no_eligible_object",
+        sampled_window=(camera.at(0).timestamp(), camera.at(3).timestamp()),
+    )
+    for sec in (2, 5):
+        camera.route_motion(sec)
+        camera.decide("adaptive/visual_backup")
+    _run_worker(camera)
+    assert [call.args[2] for call in camera.decision.refine.call_args_list] == [camera.at(sec) for sec in (1, 5)]
+
+
+def test_legacy_check_recovery_never_invents_a_sampled_window(tmp_path, monkeypatch) -> None:
+    from survng.app.schema_migrations import MIGRATIONS
+
+    with monkeypatch.context() as initial:
+        initial.setitem(MIGRATIONS, "jobs", MIGRATIONS["jobs"][:1])
+        store = EventStore(tmp_path)
+        with store._connect_jobs() as conn:
+            for state in ("queued", "failed"):
+                conn.execute(
+                    "insert into detection_jobs(id,camera_id,dedupe_key,payload_json,state,available_at,created_at,updated_at) "
+                    "values(?,?,?,?,?,?,?,?)",
+                    (state, "downstairs", "intent:" + ROUTE_ID + ":" + state, json.dumps({
+                        "qualification": {"detection_intent_id": ROUTE_ID},
+                        "covers": [0, 9999999999],
+                    }), state, 0, "2026-01-01", "2026-01-01"),
+                )
+    camera = _WatchedCamera(tmp_path, _nothing_seen_live())
+    with camera.store._connect_jobs() as conn:
+        row, = conn.execute("select route_watch_id,requested_from,sampled_from from detection_jobs where state='queued'")
+        assert tuple(row) == (ROUTE_ID, None, None)
+    camera.route_motion(1)
+    camera.decide("adaptive/visual_backup")
+    assert len(camera.jobs()) == 3
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_route_delivery_replay_after_result_preserves_one_decision(tmp_path, monkeypatch, interrupted):
+    camera = _WatchedCamera(tmp_path, _nothing_seen_live())
+    camera.route_motion(1)
+    if interrupted:
+        monkeypatch.setattr(camera.events, "complete_deliveries", lambda _: None)
+    camera.decide("adaptive/visual_backup")
+    assert _complete_negative_checks(camera) == [camera.at(1)]
+    if interrupted:
+        with camera.store._connect_jobs() as conn:
+            conn.execute("update motion_trigger_jobs set lease_expires_at=0")
+    camera.events = MotionEventCoordinator(
+        queue_size=4, retry_limit=2, camera_id="downstairs", durable_store=EventStore(tmp_path),
+    )
+    camera.route_motion(1)
+    with pytest.raises(queue.Empty):
+        camera.events.next_trigger(0.01)
+    assert camera.store.motion_trigger_status("downstairs") == {}
+    assert camera.decision.handle.call_count == 1
+    assert camera.decision.refine.call_count == 1
+    with camera.store._connect() as conn:
+        audit, = conn.execute("select decision_id,reason,object_detected from motion_audits")
+        assert tuple(audit) == (next(iter(camera.jobs().values()))["qualification"]["route_occurrence_id"],
+                                "no_eligible_object", 0)
+    with camera.store._connect_jobs() as conn:
+        receipt, = conn.execute("select state,payload_json from motion_trigger_jobs")
+        assert receipt["state"] == "completed"
+        assert "prequalified" not in json.loads(receipt["payload_json"])
+        conn.execute("update motion_trigger_jobs set updated_at='2020-01-01'")
+    camera.store.prune_detection_jobs(force=True)
+    with camera.store._connect_jobs() as conn:
+        assert not conn.execute("select 1 from motion_trigger_jobs").fetchall()
+
+
+@pytest.mark.parametrize("graceful", [False, True])
+def test_route_lease_can_be_reclaimed_after_shutdown(tmp_path, graceful):
+    camera = _WatchedCamera(tmp_path, _nothing_seen_live())
+    for seconds in (1, 12):
+        camera.route_motion(seconds)
+        camera.decide("adaptive/visual_backup")
+    job = camera.store.claim_detection_job("downstairs", lease_owner="before")
+    assert job
+    with camera.store._connect_jobs() as conn:
+        conn.execute("update detection_jobs set created_at=?, available_at=?, "
+                     "payload_json=json_set(payload_json, '$.evidence_ready_epoch', ?)",
+                     (camera.at(-61).isoformat(), time.time() - 61, time.time() - 61))
+        conn.execute("update detection_jobs set lease_expires_at=? where state='running'", (time.time() - 1,))
+    if graceful:
+        assert camera.store.defer_detection_job(job["id"], lease_owner="before")
+    reclaimed = EventStore(tmp_path).claim_detection_job("downstairs", lease_owner="after")
+    assert reclaimed
+    assert not camera.store.complete_detection_job(job["id"], None, lease_owner="before")
+    assert camera.store.complete_detection_job(reclaimed["id"], None, lease_owner="after")
+    sibling = camera.store.claim_detection_job("downstairs", lease_owner="after")
+    assert sibling and sibling["id"] != reclaimed["id"]
+    assert job["id"] in {reclaimed["id"], sibling["id"]}
+
+
+def test_route_receipt_expiry_is_bounded_and_skips_unfinished_triggers(tmp_path):
+    camera = _WatchedCamera(tmp_path, _nothing_seen_live())
+    for sec in (1, 12):
+        camera.route_motion(sec)
+        camera.decide("adaptive/visual_backup")
+    camera.route_motion(24)
+    with camera.store._connect_jobs() as conn:
+        conn.execute("update motion_trigger_jobs set updated_at='2020-01-01'")
+    camera.store.prune_detection_jobs(force=True, limit=1)
+    with camera.store._connect_jobs() as conn:
+        assert sorted(r[0] for r in conn.execute("select state from motion_trigger_jobs")) == ["completed", "queued"]
+    camera.store.prune_detection_jobs(force=True, limit=1)
+    assert camera.store.motion_trigger_status("downstairs") == {"queued": 1}

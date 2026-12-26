@@ -417,6 +417,7 @@ def test_coalesce_closes_at_first_route_and_preserves_remaining_fifo(
     store = EventStore(tmp_path) if durable else None
     events = MotionEventCoordinator(
         queue_size=8, retry_limit=2, camera_id="gate", durable_store=store,
+        recorded_window=lambda at, _: (at.timestamp() - 1.0, at.timestamp() + 5.0),
     )
     route_a, route_b = _trigger(2), _trigger(4)
     for trigger in (route_a, route_b):
@@ -467,6 +468,7 @@ def test_a_route_trigger_only_shares_a_decision_with_recent_triggers(
     store = EventStore(tmp_path) if durable else None
     events = MotionEventCoordinator(
         queue_size=8, retry_limit=2, camera_id="gate", durable_store=store,
+        recorded_window=lambda at, _: (at.timestamp() - 1.0, at.timestamp() + 5.0),
     )
     old, route, following = _trigger(1), _trigger(2), _trigger(3)
     old.message, route.message, following.message = "old", "route", "next"
@@ -496,6 +498,7 @@ def test_a_postponed_route_trigger_goes_back_to_the_store_on_stop(tmp_path: Path
     store = EventStore(tmp_path)
     events = MotionEventCoordinator(
         queue_size=8, retry_limit=2, camera_id="gate", durable_store=store,
+        recorded_window=lambda at, _: (at.timestamp() - 1.0, at.timestamp() + 5.0),
     )
     old, route = _trigger(1), _trigger(2)
     route.event_at = old.event_at + timedelta(seconds=30)

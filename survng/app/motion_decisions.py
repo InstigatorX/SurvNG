@@ -407,7 +407,7 @@ class MotionDecisionOrchestrator:
         decision_id = next(
             (item.decision_id for item in triggers if item.decision_id),
             "",
-        ) or uuid.uuid4().hex
+        ) or (batch.route_trigger.delivery_job_id if batch.route_trigger else "") or uuid.uuid4().hex
         for item in triggers:
             item.decision_id = decision_id
 
@@ -803,10 +803,13 @@ class MotionDecisionOrchestrator:
             }
             qualification["route_trigger_at_epoch"] = batch.route_trigger.event_at.timestamp()
             route_intent_id = (
-                batch.route_trigger.delivery_job_id or batch.route_trigger.detection_intent_id
+                batch.route_trigger.detection_intent_id or batch.route_trigger.delivery_job_id
             )
             if route_intent_id:
                 qualification["detection_intent_id"] = route_intent_id
+                qualification["route_occurrence_id"] = batch.route_trigger.delivery_identity()
+                times = [item.event_at.timestamp() for item in triggers]
+                qualification["route_requested_window"] = [min(times), max(times)]
         return qualification
 
     def _qualification_result(

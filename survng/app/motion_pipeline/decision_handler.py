@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import logging
 import math
 import time
@@ -14,6 +14,7 @@ from ..evidence_work import check_evidence_cancellation
 from ..object_activity import AttributionMode, ObjectActivityAttributor
 from ..motion_correlation import assess_motion_objects, motion_clearly_separate
 from .context import Frame
+from .recorded_evidence import SamplingFailure
 from .scene_evidence import scene_batches, scene_observation
 
 
@@ -49,6 +50,25 @@ def _route_origin(
     except (TypeError, ValueError):
         return None
     return (camera_id, event_id) if camera_id and event_id > 0 else None
+
+
+def _route_confirmation(event_at: datetime, eligible: list[dict[str, Any]]) -> datetime | None:
+    """A retry can move an alert back only to the first confirmed sighting."""
+    first = None
+    for obj in eligible:
+        if "temporal_first_confirmed_offset_seconds" in obj:
+            offset = obj["temporal_first_confirmed_offset_seconds"]
+            if offset is None:
+                continue
+        else:
+            epoch = obj.get("frame_captured_at_epoch")
+            if not obj.get("frame_timestamp_exact") or not isinstance(epoch, (int, float)) or not math.isfinite(epoch):
+                continue
+            offset = epoch - event_at.timestamp()
+        # Pre-roll can confirm presence at the trigger, never before it.
+        if first is None or offset < first:
+            first = offset
+    return event_at + timedelta(seconds=max(0.0, first)) if first is not None else None
 
 
 def motion_correlated_objects(
@@ -287,6 +307,7 @@ class MotionEventStore(Protocol):
         detection_intent_id: str | None = None,
         route_origin_camera_id: str | None = None,
         route_origin_event_id: int | None = None,
+        route_confirmation: datetime | None = None,
     ) -> dict[str, Any]:
         ...
 
@@ -346,6 +367,8 @@ class MotionDecisionOutcome:
     refinement_resume_at: float | None = None
     # ``evidence_sampling`` for the pass that follows, if it needs its own.
     refinement_resume_sampling: dict[str, Any] | None = None
+    sampled_window: tuple[float, float] | None = None
+    refinement_sampled_offsets: tuple[float, ...] = ()
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -454,10 +477,9 @@ class MotionDecisionHandler:
             if (
                 origin is not None
                 and callable(admitted)
-                and admitted(*origin, self.camera_id) is True
+                and admitted(*origin, self.camera_id, at_or_before=event_at) is True
             ):
-                # The watch has its one incident, so whatever this check found
-                # would be discarded. Settle it without reading the recording.
+                # This check cannot move the start of the incident earlier.
                 self._close_route_watch(origin)
                 return MotionDecisionOutcome(
                     event_id=None,
@@ -472,6 +494,7 @@ class MotionDecisionHandler:
             event_at,
             qualification,
             existing_event_id=existing_event_id,
+            recorded_check=True,
             require_eligible_object=require_eligible_object,
             require_motion_correlation=require_motion_correlation,
         )
@@ -501,6 +524,7 @@ class MotionDecisionHandler:
         require_eligible_object: bool = False,
         require_motion_correlation: bool = False,
         evidence_provider: MotionEvidenceDetectionProvider | None = None,
+        recorded_check: bool = False,
     ) -> MotionDecisionOutcome:
         detection_started = time.monotonic()
         detection_started_epoch = time.time()
@@ -560,6 +584,10 @@ class MotionDecisionHandler:
                 rejection_reason="refinement_resume_scheduled",
                 refinement_resume_stage=int(getattr(provider_result, "resume_stage", 0) or 0),
                 refinement_resume_at=float(resume_at),
+                refinement_sampled_offsets=(
+                    getattr(provider_result, "sampled_offsets", ())
+                    if qualification.get("route_requested_window") else ()
+                ),
             )
         frame, objects, recording_path = provider_result
         frame_captured_at_epoch = getattr(
@@ -639,10 +667,8 @@ class MotionDecisionHandler:
             max(0.0, (processed_at - normalized_event_at).total_seconds()),
             3,
         )
-        recording_missing = frame is None and any(
-            # A reason names a passing cause, such as a full decode budget.
-            item.get("status") == "no_recorded_frame" and not item.get("reason") for item in objects
-        )
+        failure = getattr(provider_result, "sampling_failure", None)
+        sampled_window = getattr(provider_result, "sampled_window", None)
         if frame is None:
             objects = [{"status": "no_recorded_frame"}, *[item for item in objects if item.get("status") == "scene_observations"]]
         processing_timing = {
@@ -652,21 +678,12 @@ class MotionDecisionHandler:
         }
 
         detection_completed = frame is not None and not detection_failure(objects)
-        sampling = qualification.get("evidence_sampling")
-        if (
-            recording_missing
-            and existing_event_id is None
-            and isinstance(sampling, dict)
-            and sampling.get("second_look")
-        ):
-            # Another try would not find the footage either, and the first look
-            # already found nothing that opens an incident.
+        route_probe = recorded_check and existing_event_id is None and _route_origin(qualification) is not None
+        if route_probe and require_eligible_object and not detection_completed:
             release_gallery_reservation()
             return MotionDecisionOutcome(
-                event_id=None,
-                snapshot_path="",
-                object_detected=False,
-                rejection_reason="no_eligible_object",
+                event_id=None, snapshot_path="", object_detected=None,
+                rejection_reason=str(failure or (SamplingFailure.NOT_READY if frame is None else SamplingFailure.INFERENCE)),
                 processing_timing=processing_timing,
             )
         scene_look = bool(
@@ -875,20 +892,20 @@ class MotionDecisionHandler:
             qualification["effective_accepted"] = bool(eligible_objects)
             qualification["would_suppress"] = not bool(eligible_objects)
 
-        stopped_before = getattr(provider_result, "stopped_before", None)
+        next_look = getattr(provider_result, "next_look", None)
         if (
-            stopped_before is not None
+            next_look is not None
             and qualification.get("refinement_split_allowed")
             and "evidence_sampling" not in qualification
             and existing_event_id is None
             and require_eligible_object
             and not requirement_evidence
-            and _route_origin(qualification) is not None
+            and route_probe
         ):
             # Sampling stopped at something that opens no incident, such as a
             # parked car, or ran out of time. Later motion of this watch relies
             # on the whole check, so look again once all of it can be read.
-            last_offset, ready_at = stopped_before
+            last_offset, ready_at = next_look()
             release_gallery_reservation()
             return MotionDecisionOutcome(
                 event_id=None,
@@ -901,6 +918,13 @@ class MotionDecisionHandler:
                     "minimum_last_offset_seconds": float(last_offset),
                     "second_look": True,
                 },
+            )
+
+        if route_probe and require_eligible_object and not requirement_evidence and failure:
+            release_gallery_reservation()
+            return MotionDecisionOutcome(
+                event_id=None, snapshot_path="", object_detected=None,
+                rejection_reason=str(failure), processing_timing=processing_timing,
             )
 
         check_evidence_cancellation()
@@ -1036,6 +1060,7 @@ class MotionDecisionHandler:
                 event_id=existing_event_id,
                 snapshot_path=snapshot_path,
                 object_detected=False if detection_completed else None,
+                sampled_window=sampled_window if route_probe and detection_completed else None,
                 detected_objects=tuple(eligible_objects),
                 rejection_reason=rejection_reason,
                 motion_correlation=correlation,
@@ -1077,6 +1102,11 @@ class MotionDecisionHandler:
                 route_origin_event_id=(
                     route_origin[1] if route_origin is not None else None
                 ),
+                # Provisional scene evidence can open a candidate but cannot
+                # move an already admitted incident to an earlier frame.
+                **({"route_confirmation": _route_confirmation(normalized_event_at, eligible_objects)} if (
+                    route_probe and detection_completed and requirement_evidence and eligible_objects
+                ) else {}),
             )
             event_id = int(event["id"])
             if event.get("snapshot_path") == "":
@@ -1128,6 +1158,11 @@ class MotionDecisionHandler:
             self._close_route_watch(route_origin)
         if route_admission_duplicate:
             release_gallery_reservation()
+            if event.get("route_start_extended"):
+                return MotionDecisionOutcome(
+                    event_id=event_id, snapshot_path="", object_detected=True,
+                    motion_correlation=correlation, processing_timing=processing_timing,
+                )
             return MotionDecisionOutcome(
                 # The canonical event belongs to the winning decision. Do not
                 # make this alternate job link its episode or audit to it.

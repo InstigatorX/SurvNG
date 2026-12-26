@@ -57,3 +57,18 @@ def test_decision_lookups_use_the_decision_index(tmp_path):
         for sql in lookups:
             plan = " ".join(row[-1] for row in conn.execute("explain query plan " + sql))
             assert "idx_motion_audits_decision" in plan, (sql, plan)
+
+
+@pytest.mark.parametrize("reason,detected", [("no_eligible_object", False), ("recording_decode_timeout", None)])
+def test_live_audit_arriving_after_recorded_result_never_downgrades_it(tmp_path, reason, detected):
+    store = EventStore(tmp_path)
+    base = dict(camera_id="gate", snapshot_path="", created_at="2026-09-12T12:00:00+00:00",
+                mode="camera_rescue", sensitivity="balanced", score=.8, threshold=.5,
+                trigger_count=1, category="visual_backup", decision_id="occurrence")
+    recorded = store.add_motion_audit(
+        **base, features={"late_object_refinement": True}, reason=reason, object_detected=detected,
+    )
+    late_live = store.add_motion_audit(
+        **base, features={}, reason="visual_backup_trigger", object_detected=False,
+    )
+    assert recorded == late_live

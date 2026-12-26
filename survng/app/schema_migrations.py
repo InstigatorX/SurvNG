@@ -218,6 +218,11 @@ MIGRATIONS: dict[str, tuple[Migration, ...]] = {
             "drop table main.scene_analysis_jobs",
             "delete from survng_metadata where key='scene_analysis_retired'",
         )),
+        Migration("retire obsolete classifier gallery requests", sql=(
+            "delete from event_evidence_outbox where kind='classifier_gallery_updated'",
+            "drop index if exists idx_event_classifier_gallery_revision",
+            "drop index if exists idx_event_evidence_unpaused",
+        )),
     ),
     "jobs": (_baseline(
         ("detection_jobs", "id camera_id dedupe_key payload_json state attempts available_at "
@@ -225,7 +230,29 @@ MIGRATIONS: dict[str, tuple[Migration, ...]] = {
         ("motion_trigger_jobs", "id camera_id payload_json state attempts available_at lease_expires_at "
          "lease_owner last_error created_at updated_at"),
         ("route_watch_consumptions", "target_camera_id source_event_id consumed_at"),
-    ),),
+    ), Migration("schedule route checks by watch and sampled interval",
+        additions=(
+            ("detection_jobs", "route_watch_id", "text"),
+            ("detection_jobs", "route_policy", "text"),
+            ("detection_jobs", "requested_from", "real"),
+            ("detection_jobs", "requested_to", "real"),
+            ("detection_jobs", "sampled_from", "real"),
+            ("detection_jobs", "sampled_to", "real"),
+            ("detection_jobs", "released_at", "real"),
+        ),
+        sql=(
+            # Existing checks retain ordering, but a legacy plan cannot prove coverage.
+            "update detection_jobs set route_watch_id=json_extract(payload_json, '$.qualification.detection_intent_id') "
+            "where state in ('queued','running') and json_valid(payload_json) "
+            "and json_extract(payload_json, '$.existing_event_id') is null "
+            "and json_extract(payload_json, '$.qualification.detection_intent_id') glob 'route:*'",
+            "create index if not exists idx_detection_jobs_watch on detection_jobs("
+            "camera_id,route_watch_id,coalesce(lease_expires_at,released_at)) "
+            "where route_watch_id is not null",
+            "create index if not exists idx_motion_trigger_receipts on motion_trigger_jobs(updated_at) "
+            "where state='completed'",
+        ),
+    )),
     "recordings": (_baseline(
         ("recordings", "path camera_id source name size_bytes modified_at start_epoch duration_seconds "
          "end_epoch playable health_error validated stream_fingerprint fingerprint_checked "

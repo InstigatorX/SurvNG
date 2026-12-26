@@ -1198,15 +1198,15 @@ def _age_recovery_job(store, job_id, age, *, expired_lease=False):
 
 
 def test_checks_of_one_route_watch_are_claimed_in_the_order_asked(recovery_store) -> None:
-    def enqueue(source_event_id, look=""):
-        job = replace(_recovery_job(f"route:gate:garage:{source_event_id}"), look=look)
+    def enqueue(source_event_id, occurrence):
+        job = _recovery_job(f"route:gate:garage:{source_event_id}")
+        job.qualification["route_occurrence_id"] = occurrence
         return _enqueue_recovery(recovery_store, job)
 
-    first = enqueue(1)
-    # A watch whose number merely starts the same is a different watch.
-    other = enqueue(12)
-    later = enqueue(1, ":look:1")
-    notice = enqueue(1, ":look:1:rules:00:topic:tns1:Rule/Motion")
+    first = enqueue(1, "first")
+    other = enqueue(12, "other")
+    later = enqueue(1, "later")
+    notice = enqueue(1, "notice")
     for position, job_id in enumerate((first, other, later, notice)):
         _age_recovery_job(recovery_store, job_id, 10 - position)
 
@@ -1226,7 +1226,7 @@ def test_checks_of_one_route_watch_are_claimed_in_the_order_asked(recovery_store
 def test_a_check_that_only_has_to_store_its_result_holds_nothing_back(recovery_store, retry_delay) -> None:
     job = _recovery_job("route:gate:garage:1")
     first = _enqueue_recovery(recovery_store, job)
-    later = _enqueue_recovery(recovery_store, replace(job, look=":look:1"))
+    later = _enqueue_recovery(recovery_store, replace(job, qualification={**job.qualification, "route_occurrence_id": "later"}))
     claimed = recovery_store.claim_detection_job("gate", lease_owner="worker")
     assert claimed["id"] == first
     decided = replace(job, refined_outcome=MotionDecisionOutcome(None, "", False))
@@ -1243,7 +1243,7 @@ def test_a_check_that_only_has_to_store_its_result_holds_nothing_back(recovery_s
 def test_a_check_that_retries_survives_a_long_later_one(recovery_store) -> None:
     job = _recovery_job("route:gate:garage:1")
     first = _enqueue_recovery(recovery_store, job)
-    later = _enqueue_recovery(recovery_store, replace(job, look=":look:1"))
+    later = _enqueue_recovery(recovery_store, replace(job, qualification={**job.qualification, "route_occurrence_id": "later"}))
 
     def claimed():
         found = recovery_store.claim_detection_job("gate", lease_owner="worker")
@@ -1269,7 +1269,7 @@ def test_a_check_that_waited_for_a_long_one_is_still_fresh(recovery_store, ends)
         return found["id"] if found is not None else None
 
     assert claimed() == first
-    later = _enqueue_recovery(recovery_store, replace(job, look=":look:1"))
+    later = _enqueue_recovery(recovery_store, replace(job, qualification={**job.qualification, "route_occurrence_id": "later"}))
     other_watch = _enqueue_recovery(recovery_store, _recovery_job("route:gate:garage:2"))
     # The first one sampled its whole plan on a busy system.
     for waiting in (later, other_watch):
@@ -1311,7 +1311,7 @@ def test_a_second_look_that_failed_slowly_is_retried_before_it_expires(recovery_
         job_id, "decode_budget_timeout", retry_delay_seconds=0.0, lease_owner="worker",
     )
 
-    assert claimed() == (job_id if second_look else None)
+    assert claimed() == job_id
 
 
 def _run_recovery_to_completion(store, *, before_start=None):

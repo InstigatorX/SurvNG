@@ -20,15 +20,18 @@ from .evidence_work import EvidenceWorkPreempted, cancellable_evidence_work
 from .event_store.jobs import (
     DETECTION_EVENT_JOB_MAXIMUM_AGE_SECONDS,
     DETECTION_JOB_MAXIMUM_AGE_SECONDS,
+    route_check_key,
+    route_watch_of_check,
 )
 from .event_store.scene_acquisition import SceneCandidateLeaseLost
 from .motion_pipeline.decision_handler import MotionDecisionOutcome
-from .motion_topics import motion_trigger_kind
+from .motion_pipeline.recorded_evidence import SamplingFailure
 from .perf_samples import RollingLatencySamples
 from .security import redact_secret_text
 
 
 LOGGER = logging.getLogger(__name__)
+REFINEMENT_MAXIMUM_ATTEMPTS = 5
 REFINEMENT_COMPLETION_RETRY_SECONDS = 2.0
 REFINEMENT_COMPLETION_MAXIMUM_ATTEMPTS = 2_147_483_647
 REFINEMENT_STORE_RETRY_SECONDS = 2.0
@@ -79,7 +82,6 @@ class DetectionJobStore(Protocol):
         event_maximum_age_seconds: float | None = None,
     ) -> int: ...
     def detection_job_status(self, camera_id: str) -> dict[str, int | float]: ...
-    def route_watch_checks(self, camera_id: str, watch_key: str) -> list[dict[str, Any]]: ...
     def pending_detection_job_ids(self, camera_id: str) -> set[str]: ...
 
     def refine(
@@ -133,6 +135,7 @@ def _outcome_payload(outcome: MotionDecisionOutcome) -> dict[str, Any]:
     return {
         **outcome.as_dict(),
         "detected_objects": list(outcome.detected_objects),
+        **({"sampled_window": outcome.sampled_window} if outcome.sampled_window else {}),
     }
 
 
@@ -158,20 +161,6 @@ def _outcome_from_payload(payload: dict[str, Any]) -> MotionDecisionOutcome:
     )
 
 
-def _route_rules(topic: str, require_eligible_object: bool, require_motion_correlation: bool) -> str:
-    """The admission rules of a route watch's recorded check, as a key suffix.
-
-    SurvNG's own motion is the usual case and has none. A camera notice in the
-    same batch is checked by other rules, so it cannot share that check.
-    """
-    rules = ""
-    if not (require_eligible_object and require_motion_correlation):
-        rules += f":rules:{int(require_eligible_object)}{int(require_motion_correlation)}"
-    if not motion_trigger_kind(topic).is_ema:
-        rules += f":topic:{topic}"
-    return rules
-
-
 @dataclass(frozen=True, slots=True)
 class _RefinementJob:
     topic: str
@@ -188,28 +177,23 @@ class _RefinementJob:
     # measured from here, not from admission, so segment closure is not
     # charged against the job's age.
     evidence_ready_epoch: float | None = None
-    # Which recorded check of its route watch this is, as a key suffix, and the
-    # stretch of footage it samples; see ``_as_route_check``.
-    look: str = ""
-    covers: tuple[float, float] | None = None
 
-    def key(self) -> tuple[str, str | int | float]:
+    def dedupe_key(self) -> str:
         # Once the fast path persists an incident, that canonical event—not the
         # route probe that happened to discover it—owns recorded refinement.
         # This keeps an earlier no-object attempt for the same route intent
         # from coalescing with or colliding against the event's cover job.
         if self.existing_event_id is not None:
-            return ("event", self.existing_event_id)
+            return f"event:{self.existing_event_id}"
         intent_id = str(self.qualification.get("detection_intent_id") or "").strip()
         if intent_id:
-            return ("intent", f"{intent_id}{self.look}")
+            occurrence = self.qualification.get("route_occurrence_id")
+            if occurrence:
+                return route_check_key(str(occurrence))
+            return f"intent:{intent_id}"
         # Legacy/manual callers without a durable intent may still refine, but
         # a runtime-local episode sequence is never a safe durable identity.
-        return ("time", round(self.event_at.timestamp(), 3))
-
-    def dedupe_key(self) -> str:
-        kind, value = self.key()
-        return f"{kind}:{value}"
+        return f"time:{round(self.event_at.timestamp(), 3)}"
 
     def job_id(self, camera_id: str) -> str:
         return hashlib.sha256(
@@ -236,8 +220,6 @@ class _RefinementJob:
                 if self.evidence_ready_epoch is not None
                 else {}
             ),
-            **({"look": self.look} if self.look else {}),
-            **({"covers": list(self.covers)} if self.covers is not None else {}),
         }
 
     @classmethod
@@ -269,12 +251,6 @@ class _RefinementJob:
                 if payload.get("evidence_ready_epoch") is not None
                 else None
             ),
-            look=str(payload.get("look") or ""),
-            covers=(
-                (float(payload["covers"][0]), float(payload["covers"][1]))
-                if payload.get("covers") is not None
-                else None
-            ),
         )
 
 
@@ -292,13 +268,11 @@ class MotionIncidentService:
         refinement_store: DetectionJobStore,
         evidence_ready_at: Callable[[datetime, dict[str, Any]], float | None] | None = None,
         best_cover_pass: Callable[[Callable[[], bool]], bool] | None = None,
-        recorded_look_covers: Callable[[datetime, dict[str, Any]], tuple[float, float]] | None = None,
     ) -> None:
         self.best_cover_pass = best_cover_pass
         self.camera_id = camera_id
         self.decision_processor = decision_processor
         self.evidence_ready_at = evidence_ready_at
-        self.recorded_look_covers = recorded_look_covers
         self.refinement_store = refinement_store
         self._status_lock = threading.Lock()
         self._refinement_queue: queue.Queue[bool] = queue.Queue(maxsize=1)
@@ -656,51 +630,6 @@ class MotionIncidentService:
             )
         return outcome
 
-    def _as_route_check(self, job: _RefinementJob) -> _RefinementJob:
-        """Give a route watch's job the key of the recorded check that answers it.
-
-        A watch stays open until something is confirmed on its target, so it can
-        ask more than once. A request joins an earlier check that sampled all
-        its motion under the same admission rules. Otherwise it is a check of
-        its own. The watch still admits one incident, whichever check finds it.
-
-        What a check answers for follows from its sampling plan. One that could
-        not sample all of that looks again; footage it still cannot read would
-        be missing for another check as well.
-        """
-        intent_id = str(job.qualification.get("detection_intent_id") or "").strip()
-        if job.existing_event_id is not None or not intent_id.startswith("route:"):
-            return job
-        rules = _route_rules(
-            job.topic, job.require_eligible_object, job.require_motion_correlation,
-        )
-        # The batch starts at its earliest trigger; the watch asked at its own.
-        began_at = job.event_at.timestamp()
-        asked_at = float(job.qualification.get("route_trigger_at_epoch") or began_at)
-        covers = None
-        if self.recorded_look_covers is not None:
-            covers = self.recorded_look_covers(job.event_at, job.qualification)
-        number = 0
-        for check in self.refinement_store.route_watch_checks(
-            self.camera_id, f"intent:{intent_id}",
-        ):
-            if rules != _route_rules(
-                check["topic"], check["require_eligible_object"],
-                check["require_motion_correlation"],
-            ):
-                continue
-            number += 1
-            sampled = check["covers"]
-            if covers is None or sampled is None or (
-                check["state"] != "failed"
-                and sampled[0] <= min(began_at, asked_at)
-                and max(began_at, asked_at) <= sampled[1]
-            ):
-                return replace(job, look=check["look"], covers=covers)
-        return replace(
-            job, look=(f":look:{number}" if number else "") + rules, covers=covers,
-        )
-
     def _queue_refinement(self, job: _RefinementJob) -> str:
         if self.evidence_ready_at is not None and job.evidence_ready_epoch is None:
             try:
@@ -711,8 +640,6 @@ class MotionIncidentService:
             if ready is not None and math.isfinite(ready):
                 job = replace(job, evidence_ready_epoch=float(ready))
         with self._status_lock:
-            # Under the lock: a check is named after the ones already queued.
-            job = self._as_route_check(job)
             stop = self._refinement_stop
             worker_available = bool(
                 self._refinement_accepting
@@ -1145,7 +1072,11 @@ class MotionIncidentService:
                     ),
                 )
             refinement_qualification = dict(job.qualification)
-            refinement_qualification["detection_intent_id"] = job_id
+            # A recording check belongs to the same watch as its live decision.
+            # Other recorded events still use the durable job as their idempotency key.
+            route_check = route_watch_of_check(claimed["payload"]) is not None
+            if not route_check:
+                refinement_qualification["detection_intent_id"] = job_id
             reschedule = getattr(self.refinement_store, "reschedule_detection_job", None)
             if callable(reschedule) and job.refined_outcome is None:
                 refinement_qualification["refinement_split_allowed"] = True
@@ -1159,6 +1090,14 @@ class MotionIncidentService:
                 try:
                     if job.refined_outcome is not None:
                         outcome = job.refined_outcome
+                    elif claimed.get("sampled_by"):
+                        # Reuse a completed negative but finish this occurrence's
+                        # own audit and callback, including after restart.
+                        outcome = MotionDecisionOutcome(
+                            None, "", False, rejection_reason="route_interval_already_sampled",
+                        )
+                        with self._status_lock:
+                            self._refinements_coalesced += 1
                     else:
                         started = time.monotonic()
                         with cancellable_evidence_work(
@@ -1226,6 +1165,11 @@ class MotionIncidentService:
                             **job.qualification,
                             "refinement_resume_stage": outcome.refinement_resume_stage,
                             **(
+                                {"route_sampled_offsets": outcome.refinement_sampled_offsets}
+                                if outcome.refinement_sampled_offsets
+                                else {}
+                            ),
+                            **(
                                 {"evidence_sampling": outcome.refinement_resume_sampling}
                                 if outcome.refinement_resume_sampling
                                 else {}
@@ -1261,10 +1205,19 @@ class MotionIncidentService:
                 if self._is_refinement_timeout_outcome(outcome):
                     with self._status_lock:
                         self._refinement_timeouts += 1
-                if outcome.object_detected is None:
+                # A terminal unknown must update the same audit as the live
+                # decision. Checkpoint it exactly like a completed negative,
+                # but with no sampled window and no fabricated detector verdict.
+                terminal_unknown = (
+                    route_check
+                    and (outcome.rejection_reason == SamplingFailure.FILE_MISSING
+                         or int(claimed["attempts"]) >= REFINEMENT_MAXIMUM_ATTEMPTS)
+                )
+                if outcome.object_detected is None and not terminal_unknown and not reused_checkpoint:
                     retrying = self.refinement_store.retry_detection_job(
                         job_id,
                         outcome.rejection_reason or "refinement returned no terminal evidence",
+                        maximum_attempts=REFINEMENT_MAXIMUM_ATTEMPTS,
                         lease_owner=self._lease_owner,
                     )
                     if retrying:
@@ -1450,7 +1403,7 @@ class MotionIncidentService:
     @staticmethod
     def _is_refinement_timeout_outcome(outcome: MotionDecisionOutcome) -> bool:
         timeout_values = {
-            "decode_budget_timeout",
+            "decode_budget_timeout", "recording_decode_timeout",
             "deadline_expired",
             "refinement_timeout",
         }

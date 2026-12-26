@@ -404,14 +404,23 @@ edge:
   unavailable ONVIF transport uses the normal persistence.
 
 The episode controller then applies `visual_backup_cooldown_seconds` (20) and
-`visual_backup_max_triggers_5m` (3), except for a one-shot route watch. A
+`visual_backup_max_triggers_5m` (3), except within a confirmed route watch. A
 backup invocation never creates an empty incident: the recorded refinement must
 find an incident-eligible object that moved or explains the EMA motion region.
 
 Live motion uses the newest matching route watch. A replay of cached EMA
-evidence must match the specific active watch that requested it. Overlapping
-upstream events retain separate delivery IDs, while retries of the same
-occurrence reuse its ID.
+evidence must match the specific active watch that requested it. A watch
+identifies one potential incident. Each occurrence has a stable delivery ID
+that survives replay. The jobs database retains a compact receipt for delivered
+occurrences and prunes receipts alongside finished detection jobs.
+
+Each occurrence requests a check. On claim, a completed negative can answer
+another request only under the same policy and within sampled coverage.
+Planned offsets and untimestamped fallback frames cannot establish that
+coverage. A decoder timeout, unavailable footage or incomplete inference can
+be retried. Exhaustion leaves an unknown outcome. Follow-up checks can run
+while an earlier one waits. Earlier confirmed evidence can move the same
+incident's start without sending another alert.
 
 In `adaptive` mode every accepted EMA sample is a qualified edge for the
 episode controller.

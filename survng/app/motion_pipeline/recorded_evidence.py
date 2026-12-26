@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import math
 from dataclasses import dataclass, field
+from enum import StrEnum
 from functools import cached_property
 from statistics import median
 from typing import Any
@@ -24,6 +25,18 @@ REPRESENTATIVE_MIN_EDGE_CLEARANCE_RATIO = 0.01
 REPRESENTATIVE_MIN_SUBJECT_AREA_RATIO = 0.0025
 REPRESENTATIVE_MIN_QUALITY_SCORE = 0.25
 SEMANTIC_RESCUE_THRESHOLD_FRACTION = 0.5
+
+
+class SamplingFailure(StrEnum):
+    """Why a recording pass could not establish negative evidence."""
+
+    FILE_MISSING = "recording_file_missing"
+    NOT_READY = "recording_not_ready"
+    DECODE = "recording_decode_failed"
+    TIMEOUT = "recording_decode_timeout"
+    BUDGET = "decode_budget_timeout"
+    INCOMPLETE = "recording_incomplete"
+    INFERENCE = "inference_error"
 
 
 @dataclass
@@ -862,6 +875,14 @@ def _select_temporal_cover(
             "snapshot_subject_area_ratio": round(subject_area, 5),
         }
         enriched.update(analysis.trigger(track))
+        if confirmed:
+            # Nominal seek offsets can describe the track, but cannot date
+            # an earlier alert. Keep this once on its representative.
+            enriched["temporal_first_confirmed_offset_seconds"] = min((
+                samples[index].offset for index, item in track.observations.items()
+                if samples[index].exact_timestamp and _eligible_detection(item)
+                and _is_confirming_detection(item) and item.get("label") == track.winning_label
+            ), default=None)
         motion = analysis.motion(track)
         # Preserve original aggregate diagnostics for historical comparisons.
         # Admission consumers read the versioned estimate instead.
