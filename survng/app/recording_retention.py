@@ -5,7 +5,6 @@ import hashlib
 import heapq
 import logging
 import os
-import re
 import shutil
 import sqlite3
 import struct
@@ -22,6 +21,7 @@ from threading import Thread
 
 from .config import CameraConfig, RecordingRetentionConfig
 from .media_storage import MediaStorageRegistry, path_presence
+from .recording_names import GENERATED_SUFFIX
 from .recording_totals import RecordingTotals
 from .retention_metrics import RetentionSample, RetentionTiming
 
@@ -34,7 +34,6 @@ GIB = 1024**3
 TIB = 1024**4
 SECONDS_PER_DAY = 24 * 60 * 60
 RECENT_RECORDING_PROTECTION_SECONDS = 5 * 60
-_GENERATED_SUFFIX = re.compile(r"-([0-9a-f]{32})-[0-9]{9,10}\.mp4$")
 RETENTION_PLAN_INTERVAL_SECONDS = SECONDS_PER_DAY
 RETENTION_CLEANUP_INTERVAL_SECONDS = 15 * 60
 RETENTION_RETRY_SECONDS = 10
@@ -946,7 +945,7 @@ class RecordingRetentionService:
                     LOGGER.error("Retention rejected recording path outside storage: %s", raw_path)
                     continue
                 if (self.unsettled_timings_provider is not None and str(path) != raw_path
-                        and _GENERATED_SUFFIX.search(path.name)):
+                        and GENERATED_SUFFIX.search(path.name)):
                     # The index page checked the published path, never a
                     # symlink's target under another generation or volume.
                     self._defer_deletion(raw_path, result)
@@ -1724,7 +1723,7 @@ class RecordingRetentionService:
 
     @staticmethod
     def _timing_generation(path: str) -> str:
-        match = _GENERATED_SUFFIX.search(path)
+        match = GENERATED_SUFFIX.search(path)
         return match.group(1) if match else path
 
     def _oldest_member_rows(

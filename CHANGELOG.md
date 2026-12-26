@@ -12,39 +12,17 @@
   enough, then the largest. Each picture shows its stream and size. Search
   shows the best match of an incident that has no answer yet. In the API,
   `POST /api/object-classifiers/{key}/search` replaces `/visits`.
-- **Recordings start at the right time.** A new recording was named after the
-  moment FFmpeg opened its first file, which is 1 to 5 seconds after the video
-  arrived. The recorder worked that off at 50 ms a minute, so times were wrong
-  for up to an hour and a half after every restart. FFmpeg now reports when the
-  packets arrived. The first file is named after those, and later files stay
-  on that time even when a camera's own clock runs fast or slow.
-- **Live frames carry the time their video arrived.** They were stamped when
-  the decoded picture reached SurvNG, 0.3 to 1 second later and by a varying
-  amount. Live and recorded sightings of the same moment now carry nearly the
-  same time.
 - **A live sighting joins the recorded object it shows.** Only the first look
   of a recorded track was compared with live sightings, so something that
   moved often appeared twice in an incident. The recorded frame nearest to the
   live one now decides, within a quarter second. A live frame that was checked
   twice no longer shows everything in it twice. Unclear matches and corrected
   objects stay as they are, and stored incidents are not changed.
-- **Motion on the next camera of a route is no longer dropped.** The short
-  watch a sighting opens on the next camera can be triggered more than once.
-  When the first trigger shared its batch with a follow-up, the second was
-  taken for a different sighting, failed three times and was lost, with
-  "detection job identity collision" in the log. It now joins the first one.
-- **Later motion during that watch gets its own recorded check.** One recorded
-  check answers for about the first 7 seconds of a 30-second watch. Motion
-  after that was counted as already checked. A watch still produces one
-  incident, and it starts at the first check that finds something.
-- **A parked car no longer ends such a check early.** The check stopped once
-  everything in view was confirmed, even if that could not open an incident.
-  It now looks through its whole recording first.
-- **A watch that already has its incident no longer has recordings searched.**
-  Those checks ran to the end, their result was thrown away, and Motion Audit
-  called them "no object". They now end at once, read "Already covered by an
-  incident", and are no longer reviewed as possible misses or offered as
-  training pictures without objects.
+- **Motion checks on camera routes retain their own evidence.** Distinct
+  motion can trigger further checks during a watch. A check covers the
+  footage it actually sampled. An unavailable recording or a decoder timeout
+  can be retried. If evidence stays unavailable the result remains unknown.
+  One incident can start earlier when a deferred check later confirms motion.
 - **Adding an event no longer reads a camera's whole incident history.** With
   no incident open, the search for one read every past episode of that camera
   while other writers waited, and took longer as history grew.
@@ -60,6 +38,11 @@
   every 1,000 logged pages, one commit copied the write-ahead log back into
   the database file while every other writer waited. A background thread now
   does that every 30 seconds. What survives a power cut is unchanged.
+- **Live frames and recordings share an arrival clock.** When FFmpeg can
+  report packets, the recorder uses the first video packets to date each
+  recording. A jump in the camera clock at a cut uses the new keyframe's
+  time so an open segment and its final index identify the same frame.
+  Live detections use packet receipt time when it is available.
 - **Incident writes hold the main database much less.** Refining a busy
   incident ran about 1,300 SQL statements under the shared write lock, and
   every statement could wait for detector threads. It now runs about 90. Reads
@@ -73,8 +56,9 @@
   the face search, and one frame turned away made the search drop the whole
   event and start it over. With people in view for hours, hardly any event
   finished, and events older than the look-back (24 hours by default) were
-  never searched. The search now waits a moment and offers the same frame
-  again. Incident detection still goes first.
+  never searched. The supervisor now wakes the waiting search when capacity
+  returns. An event can spend up to a minute waiting across both passes
+  before yielding to other events. Incident detection still goes first.
   Other checks in the background, such as confirming an object seen in a
   periodic look, now wait up to 0.65 seconds for their turn instead of giving
   up, so the face search does not crowd them out.

@@ -21,7 +21,8 @@ from datetime import datetime
 from itertools import islice
 from pathlib import Path
 
-from ..packet_report import PacketReport
+from ..packet_report import CUT_GAP_SECONDS, PacketReport
+from ..recording_names import segment_name
 
 LOGGER = logging.getLogger("survng.app.recorder")
 STAGE = r"\.survng-[0-9a-f]{32}"
@@ -32,9 +33,10 @@ START_REFINE_SECONDS = 60.0
 CLOCK_TOLERANCE_SECONDS = 0.02
 
 
-# Keep the original v1 anchor readable in the first 128 bytes. Sparse
-# adjustments follow as (first sequence affected, cumulative seconds).
-_ADJUSTMENT = struct.Struct(">Qd")
+# v2 keeps the original anchor layout and adds a one-cut media start
+# override to the cumulative clock shift. v1 leases remain recoverable.
+_V1_ADJUSTMENT = struct.Struct(">Qd")
+_ADJUSTMENT = struct.Struct(">Qdd")
 # A private empty marker carries the sequence, provisional and corrected
 # epochs, and duration. Create is atomic, with no partially written body.
 _TIMING = struct.Struct(">Qddd")
@@ -53,13 +55,18 @@ class SegmentClock:
         self.changed = 0.0
         self.followed = 0.0
 
-    def follow(self, late: float, elapsed: float) -> float:
+    def follow(self, late: float, elapsed: float, *, discontinuity: bool = False) -> float:
         """``late``: how much later the stream's zero arrives than first measured."""
         interval, self.followed = elapsed - self.followed, elapsed
-        if elapsed < START_REFINE_SECONDS:
+        if discontinuity and late < self.shift - CUT_GAP_SECONDS:
+            # A measured timestamp gap is a new media origin, even after
+            # startup. Rate limiting it would shift every following cut.
+            self.shift = late
+            self.changed = elapsed
+        elif elapsed < START_REFINE_SECONDS:
             # The start was measured from one second of packets, up to 80 ms
             # late. The next few seconds nearly always hold an earlier one.
-            self.shift = min(self.shift, late)
+            self.shift = min(self.shift, max(self.shift - CUT_GAP_SECONDS, late))
         elif elapsed - self.changed >= 59 and abs(late - self.shift) >= CLOCK_TOLERANCE_SECONDS:
             step = min(0.25, max(0.05, interval / 1200))
             self.shift += max(-step, min(step, late - self.shift))
@@ -108,7 +115,7 @@ class SegmentPublisher:
         self.journal = directory / "cuts.csv"
         self.owner = directory / "owner"
         self.recovering = not create
-        self.header = f"SurvNG segments v1 {self.generation}\n".encode()
+        self.header = f"SurvNG segments v2 {self.generation}\n".encode()
         self.published_paths: deque[Path] = deque(maxlen=64)
         self.correct: Callable[[Path, float, float], None] | None = None
         self.segment_seconds: float | None = None
@@ -128,8 +135,9 @@ class SegmentPublisher:
         self.report: PacketReport | None = None
         # The first file's start came from the report, not from its appearance.
         self.start_measured = False
+        self.uncertain_start = False
         self.first_seen: tuple[float, float] | None = None
-        self.adjustments: deque[tuple[int, float]] = deque(maxlen=66)
+        self.adjustments: deque[tuple[int, float, float]] = deque(maxlen=66)
         self.last_offset: float | None = None
         self.calibrated = -1
         self.next_timing_warning = -math.inf
@@ -151,22 +159,31 @@ class SegmentPublisher:
                 self.anchor: float | None = None
             else:
                 contents = os.read(self.fd, 128)
-                if not contents.startswith(self.header):
+                legacy = f"SurvNG segments v1 {self.generation}\n".encode()
+                layout = _V1_ADJUSTMENT if contents.startswith(legacy) else _ADJUSTMENT
+                if not contents.startswith((self.header, legacy)):
                     raise ValueError("unknown recorder lease")
                 anchor = contents[len(self.header):].strip()
+                # The lease and the first link must reconstruct the same
+                # provenance even across a crash between link and unlink.
+                if layout is _ADJUSTMENT and anchor.startswith(b"approximate "):
+                    self.uncertain_start = True
+                    anchor = anchor.removeprefix(b"approximate ")
                 self.anchor = float(anchor) if anchor else None
                 # One record at most per cut. Only the last 64 published
                 # names can be pending. A partial write preceded any link.
                 size = max(0, os.fstat(self.fd).st_size - 128)
-                end = size - size % _ADJUSTMENT.size
-                begin = max(0, end - 66 * _ADJUSTMENT.size)
+                end = size - size % layout.size
+                begin = max(0, end - 66 * layout.size)
                 data = os.pread(self.fd, end - begin, 128 + begin)
                 if len(data) != end - begin:
                     raise OSError("incomplete recording clock")
-                for seq, shift in _ADJUSTMENT.iter_unpack(data):
-                    if not math.isfinite(shift) or (self.adjustments and seq <= self.adjustments[-1][0]):
+                for seq, shift, *start in layout.iter_unpack(data):
+                    override = start[0] if start else 0.0
+                    if (not math.isfinite(shift) or not math.isfinite(override) or override < 0
+                            or (self.adjustments and seq <= self.adjustments[-1][0])):
                         raise ValueError("invalid recording clock")
-                    self.adjustments.append((seq, shift))
+                    self.adjustments.append((seq, shift, override))
         except BaseException:
             os.close(self.fd)
             if create:
@@ -293,6 +310,7 @@ class SegmentPublisher:
         # on replay. Avoid another index write for ordinary frame rounding.
         if self.correct is None:
             return
+        provisional = self._provisional(sequence, provisional)
         # A zero first CSV end still closes the first file. Its marker is
         # only a request to probe that file, never a measured video span.
         probe_only = sequence == 0 and provisional == start == end == 0
@@ -444,9 +462,14 @@ class SegmentPublisher:
         if failure is not None:
             raise failure
 
+    def _provisional(self, sequence: int, previous_end: float) -> float:
+        # A keyframe override belongs to exactly one cut. Only the clock
+        # shift carries into subsequent cuts.
+        return next((start for cut, _, start in reversed(self.adjustments) if cut == sequence and start), previous_end)
+
     def _epoch(self, sequence: int, offset: float) -> float:
         assert self.anchor is not None
-        shift = next((value for cut, value in reversed(self.adjustments) if cut <= sequence), 0.0)
+        shift = next((value for cut, value, _ in reversed(self.adjustments) if cut <= sequence), 0.0)
         return self.anchor + offset + shift
 
     def _calibrate(self, offset: float) -> None:
@@ -455,19 +478,24 @@ class SegmentPublisher:
         if self.sequence == self.calibrated:
             return  # a retry after link must derive exactly the same name
         elapsed = time.monotonic() - self.started
-        measured = self.report is not None and self.start_measured
-        arrival = self.report.arrival(round(offset * 1e6)) if measured else None
-        if arrival is None:
+        measured = None
+        if self.report is not None and self.start_measured:
+            measured = self.report.recording_cut(offset, self.last_offset or 0.0)
+        override = 0.0
+        if measured is None:
             shift = self.clock.observe(offset, elapsed)
         else:
-            shift = self.clock.follow(arrival - offset - self.started, elapsed)
-        if shift == (self.adjustments[-1][1] if self.adjustments else 0.0):
+            zero, keyframe, discontinuity = measured
+            if keyframe != offset:
+                override = keyframe
+            shift = self.clock.follow(zero - self.started, elapsed, discontinuity=discontinuity)
+        if not override and shift == (self.adjustments[-1][1] if self.adjustments else 0.0):
             self.calibrated = self.sequence
             return
-        data = _ADJUSTMENT.pack(self.sequence, shift)
+        data = _ADJUSTMENT.pack(self.sequence, shift, override)
         pos = os.fstat(self.fd).st_size
-        # Cut one has a record since the start. Builds before the packet
-        # report accept only one for each cut.
+        # Cut one may already have a record undoing the first file's
+        # origin. Keep the lease strictly ordered, one record per cut.
         replaces = bool(self.adjustments) and self.adjustments[-1][0] == self.sequence
         try:
             if os.pwrite(self.fd, data, pos - replaces * len(data)) != len(data):
@@ -478,16 +506,16 @@ class SegmentPublisher:
             raise
         if replaces:
             self.adjustments.pop()
-        self.adjustments.append((self.sequence, shift))
+        self.adjustments.append((self.sequence, shift, override))
         self.calibrated = self.sequence
 
     def _destination(self, sequence: int, offset: float) -> Path:
-        return self._named_path(sequence, self._epoch(sequence, offset))
+        return self._named_path(sequence, self._epoch(sequence, self._provisional(sequence, offset)))
 
     def _named_path(self, sequence: int, epoch: float) -> Path:
         stamp = datetime.fromtimestamp(epoch).astimezone()
         folder = self.directory.parent / stamp.strftime("%Y-%m-%d") / stamp.strftime("%H")
-        return folder / f"{stamp:%Y%m%d-%H%M%S.%f%z}-{self.generation}-{sequence:09d}.mp4"
+        return folder / segment_name(stamp, self.generation, sequence, uncertain_start=self.uncertain_start)
 
     def close(self) -> None:
         with self.timing_lock:
@@ -573,6 +601,9 @@ class SegmentPublisher:
             if start:
                 self.started, origin = start
                 self.start_measured = True
+                self.uncertain_start = self.report.uncertain_start is True
+                if self.uncertain_start:
+                    LOGGER.warning("Recording started across an unresolved clock gap; first cut time is approximate")
                 return self.started + time.time() - time.monotonic(), origin
             LOGGER.warning("No packet times for a new recording; its start is approximate")
         self.started = seen
@@ -597,8 +628,9 @@ class SegmentPublisher:
                 # Only cut zero is named after its first packet: its name is
                 # also the origin for seeking inside it. One write, so that a
                 # crash leaves either all of this or no start at all.
-                adjustments = ((0, origin), (1, 0.0)) if origin >= 0.001 else ()
-                data = str(anchor).encode().ljust(128 - len(self.header))
+                adjustments = ((0, origin, 0.0), (1, 0.0, 0.0)) if origin >= 0.001 else ()
+                provenance = b"approximate " if self.uncertain_start else b""
+                data = (provenance + str(anchor).encode()).ljust(128 - len(self.header))
                 data += b"".join(_ADJUSTMENT.pack(*adjustment) for adjustment in adjustments)
                 try:
                     if os.pwrite(self.fd, data, len(self.header)) != len(data):
