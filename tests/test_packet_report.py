@@ -20,6 +20,9 @@ import pytest
 from survng.app import packet_report
 from survng.app.camera_capture import CaptureOpenLimiter, FfmpegCaptureBackend, FfmpegCaptureOptions
 from survng.app.config import CameraConfig
+from survng.app.event_store.recording_links import RecordingLinks
+from survng.app.recording_names import uncertain_recording_time
+from survng.app.recording_retention import RecordingRetentionService
 from survng.app.packet_report import (
     ArrivalClock,
     PacketReport,
@@ -393,7 +396,9 @@ def test_a_jump_within_a_cut_does_not_move_earlier_cuts(tmp_path):
 
 def test_uncertain_cut_withholds_only_its_timed_reads(tmp_path):
     recorder = Recorder("ffmpeg", tmp_path, segment_seconds=6)
-    publisher = SegmentPublisher.start(tmp_path)
+    root = recorder._camera_dir("gate", "main")
+    root.mkdir(parents=True, exist_ok=True)
+    publisher = SegmentPublisher.start(root)
     publisher.report = report = _report()
     key = ("gate", "main")
     recorder.processes[key] = (Mock(**{"poll.return_value": None}), threading.Event(), publisher)
@@ -403,13 +408,13 @@ def test_uncertain_cut_withholds_only_its_timed_reads(tmp_path):
         for frame in range(61):
             pts = frame * 100 + (2000 if frame >= 40 else 0)
             _feed(report, b"0,%d,%d,100,8,0xab" % (pts, pts), 2.4 + max(5.0, frame / 10))
-        (publisher.directory / "000000000.mp4").touch()
+        (publisher.directory / "000000000.mp4").write_bytes(b"m" * 2048)
         with patch("time.monotonic", return_value=8.5):
             publisher.publish()
             first = _published(publisher)[0]
             assert recorder.open_recording("gate", first + 1) is None
             publisher.journal.write_text("000000000.mp4,0,4\n")
-            (publisher.directory / "000000001.mp4").touch()
+            (publisher.directory / "000000001.mp4").write_bytes(b"m" * 2048)
             publisher.publish()
             assert recorder.open_recording("gate", first + 1) is None
             next_row = recorder.open_recording("gate", first + 5)
@@ -420,8 +425,40 @@ def test_uncertain_cut_withholds_only_its_timed_reads(tmp_path):
             assert len(recorder.recording_rows("gate")) == 2
             timed = recorder.recording_rows_between("gate", first, first + 6, discover_missing=False)
             assert [row["path"] for row in timed] == [str(paths[1])]
+            with patch.object(recorder, "request_recording_edge_refresh") as refresh:
+                for request in (False, True):
+                    assert recorder.recording_at("gate", first + 1, request_refresh=request) is None
+                    assert recorder.recording_at("gate", first + 5, request_refresh=request)["path"] == str(paths[1])
+                refresh.assert_not_called()
     finally:
         publisher.close()
+
+    # A stopped recorder, a fresh reader and replay all see the same file
+    # identity. None can promote approximate media into time evidence.
+    del recorder.processes[key]
+    replay = SegmentPublisher(publisher.directory, create=False)
+    try:
+        assert replay.recovered_tail() == paths
+        assert replay._destination(0, 0) == paths[0]
+    finally:
+        replay.close()
+    assert uncertain_recording_time(paths[0]) and not uncertain_recording_time(paths[1])
+    assert first_cut_epoch(paths[0]) == first
+    assert RecordingRetentionService._timing_generation(str(paths[0])) == publisher.generation
+    assert RecordingLinks(tmp_path, None, Mock()).reason(Mock(), str(paths[0])) == "unverified"
+    for reader in (recorder, Recorder("ffmpeg", tmp_path, segment_seconds=6)):
+        listed = reader.recording_rows("gate")
+        assert len(listed) == 2 and listed[0]["timing_uncertain"]
+        assert paths[0].is_file() and listed[0]["playable"]
+        with patch.object(reader, "request_recording_edge_refresh") as refresh:
+            assert reader.recording_at("gate", first + 1) is None
+            assert reader.recording_at("gate", first + 5)["path"] == str(paths[1])
+            refresh.assert_not_called()
+        assert reader.recording_for_index_hole("gate", first + 1) is None
+        assert reader.recording_rows_between("gate", first, first + 2) == []
+        assert not reader.recording_ranges_for_windows("gate", first, first + 2, [(first, first + 2)])
+        grid = reader.recording_grid_availability_between(["gate"], first, first + 2)
+        assert grid["gate"]["main"]["segment_count"] == 0
 
 
 def test_recovery_reads_existing_clock_adjustments(tmp_path):

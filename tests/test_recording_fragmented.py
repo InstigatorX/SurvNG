@@ -76,6 +76,8 @@ def test_the_recorder_command_carries_the_layout_per_camera(tmp_path):
                 recorder.stop(camera.id, "main")
     fragmented, plain = (call.args[0] for call in popen.call_args_list[:2])
     assert "survng_camera=gate" in fragmented and "survng_camera=door" in plain
+    for command in (fragmented, plain):
+        assert command[command.index("-copytb") + 1] == "1"
     position = fragmented.index("-segment_format_options")
     # Muxer options belong to the output: after -segment_format, before the path.
     assert fragmented.index("-segment_format") < position == len(fragmented) - 3

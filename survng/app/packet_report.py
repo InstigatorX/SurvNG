@@ -61,6 +61,11 @@ CUT_GAP_MICROS = round(CUT_GAP_SECONDS * 1e6)
 # no line: FFmpeg strips the times of a stream that jumped by 10 s, for good.
 UNLISTED_SECONDS = 1.0
 
+# Global FFmpeg option for all copied streams, including the segment muxer
+# and packet lists. FFmpeg 6 otherwise rounds timestamps to whole frames
+# (e.g. a 64 ms video start at 10 fps becomes 100 ms), unlike decoded frames.
+COPY_TIME_BASE_ARGS = ("-copytb", "1")
+
 _MUXER_ARGS = (
     "-f", "fifo",
     "-fifo_format", "framecrc",
@@ -488,6 +493,13 @@ class PacketReport:
             first = min(known, default=0)
             origin = first / 1e6
             if self._recording_since is not None:
+                # An entire file can be remuxed in one burst. Without
+                # real-time delivery there is no evidence to collapse a
+                # gap in its media clock. Use the muxer's own cut times.
+                if (final and self.last_arrival is not None
+                        and self.last_arrival - self.first_arrival < CUT_GAP_SECONDS
+                        and zero + origin < self._recording_since - UNLISTED_SECONDS):
+                    return False
                 for gap in reversed(self._gaps):
                     if gap.current <= first:
                         break

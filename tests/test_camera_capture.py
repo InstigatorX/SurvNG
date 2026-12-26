@@ -723,6 +723,7 @@ def test_ffmpeg_backend_uses_configured_transport_and_policy_rate() -> None:
 
     assert command[:5] == ["custom-ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "info"]
     assert "-nostats" in command
+    assert command[command.index("-copytb") + 1] == "1"
     assert ["-filter_threads", "1"] == command[
         command.index("-filter_threads") : command.index("-filter_threads") + 2
     ]

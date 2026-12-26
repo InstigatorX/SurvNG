@@ -13,11 +13,14 @@ import uuid
 from collections import deque
 from collections.abc import Iterable
 from datetime import datetime, timedelta, timezone
+from itertools import groupby
+from operator import itemgetter
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable
 
 from ..config import CameraConfig, RecordingRetentionConfig
 from ..main_database import connect_database, create_index_logged
+from ..recording_names import GENERATED_STEM, uncertain_recording_time
 from ..media_storage import path_presence
 from ..volume_identity import VolumeGate, VolumeIdentityStore, identity_db_path
 from ..recording_retention import RECENT_RECORDING_PROTECTION_SECONDS, RETENTION_TOTALS_INDEX
@@ -54,7 +57,6 @@ OPEN_SEGMENT_OVERRUN_SECONDS = 5.0
 # name lands less than 1 s after the earlier video ends; the rest is allowance
 # for a late segment open. A real outage this short cannot be told apart.
 RECORDING_INDEX_HOLE_SECONDS = 1.5
-_GENERATED_STEM = re.compile(r"[0-9]{8}-[0-9]{6}\.[0-9]{6}[+-][0-9]{4}-[0-9a-f]{32}-[0-9]{9,10}")
 # A validation can outlive its indexed identity or a newer playback read.
 # Match nullable values exactly when committing a verdict or removal.
 _VALIDATION_COLUMNS = (
@@ -421,6 +423,8 @@ class RecordingIndexMixin:
         payloads = [dict(row) for row in reversed(rows)]
         for row in payloads:
             self._bound_recording_availability(row)
+            if uncertain_recording_time(row["path"]):
+                row["timing_uncertain"] = True
             row["start_at"] = datetime.fromtimestamp(
                 float(row["start_epoch"]), timezone.utc
             ).isoformat()
@@ -472,12 +476,10 @@ class RecordingIndexMixin:
                     (camera_id, source, start_epoch, end_epoch),
                 ).fetchall()
             rows = [self._bound_recording_availability(dict(row)) for row in indexed]
-            with self._lock:
-                uncertain = self._uncertain_start_locked((camera_id, source))
             return [
                 row
                 for row in rows
-                if (not uncertain or row["path"] != uncertain)
+                if not uncertain_recording_time(row["path"])
                 and float(row["end_epoch"]) > start_epoch
                 and float(row["start_epoch"]) < end_epoch
             ]
@@ -708,7 +710,7 @@ class RecordingIndexMixin:
         for row in rows:
             raw = str(row["path"])
             path = Path(raw)
-            if not _GENERATED_STEM.fullmatch(path.stem):
+            if not GENERATED_STEM.fullmatch(path.stem):
                 continue
             # A changed range, pending final probe, or invalid path says
             # nothing about the eligibility of other cuts in its generation.
@@ -841,7 +843,7 @@ class RecordingIndexMixin:
         # end can prove an overlap. Find matching rowids on a covering index
         # before reading playback bounds, even for very long recordings.
         query = """
-            SELECT start_epoch, end_epoch, playback_duration_seconds, size_bytes
+            SELECT name, start_epoch, end_epoch, playback_duration_seconds, size_bytes
             FROM recordings NOT INDEXED
             WHERE playable = 1 AND rowid IN (
                 SELECT r.rowid FROM recordings AS r
@@ -855,6 +857,8 @@ class RecordingIndexMixin:
 
         def available(rows: sqlite3.Cursor) -> Iterable[dict]:
             for raw in rows:
+                if uncertain_recording_time(raw["name"]):
+                    continue
                 row = self._bound_recording_availability(dict(raw))
                 # Match recording_rows_between's overlap and UTC checks
                 # before filtering by size. Bad timing must fail the read.
@@ -901,7 +905,7 @@ class RecordingIndexMixin:
         recent = start_epoch >= time.time() - GRID_RECENT_SECONDS
         hint = f"INDEXED BY {RETENTION_TOTALS_INDEX}" if recent else ""
         query = """
-            SELECT camera_id, source, start_epoch, end_epoch,
+            SELECT name, camera_id, source, start_epoch, end_epoch,
                    duration_seconds, playback_duration_seconds
             FROM recordings {hint}
             WHERE camera_id IN ({placeholders})
@@ -922,23 +926,24 @@ class RecordingIndexMixin:
                 # Older indexes can still serve the same query without a hint.
                 LOGGER.debug("Recording grid falling back to the legacy index: %s", error)
                 indexed = connection.execute(query.format(hint="", placeholders=placeholders), params).fetchall()
-        grouped: dict[tuple[str, str], list[dict]] = {}
-        for indexed_row in indexed:
-            row = self._bound_recording_availability(dict(indexed_row))
-            if float(row["end_epoch"]) <= start_epoch:
-                continue
-            key = (str(row["camera_id"]), str(row["source"]))
-            grouped.setdefault(key, []).append(row)
-        gap_tolerance = min(5.0, max(0.25, self.segment_seconds / 2))
-        for (camera_id, source), rows in grouped.items():
+
+        # The query already groups each stream chronologically. Feed the
+        # merger directly without retaining a second copy of the full grid.
+        def available(rows: Iterable[sqlite3.Row]) -> Iterable[sqlite3.Row | dict]:
+            for row in rows:
+                if uncertain_recording_time(row["name"]):
+                    continue
+                if row["playback_duration_seconds"] is None:
+                    yield row
+                else:
+                    yield self._bound_recording_availability(dict(row))
+
+        gap = min(5.0, max(0.25, self.segment_seconds / 2))
+        for (camera_id, source), rows in groupby(indexed, itemgetter("camera_id", "source")):
+            ranges = self._merge_availability_rows(available(rows), start_epoch, end_epoch, gap)
             result[camera_id][source] = {
-                "ranges": self._merge_availability_rows(
-                    rows,
-                    start_epoch,
-                    end_epoch,
-                    gap_tolerance=gap_tolerance,
-                ),
-                "segment_count": len(rows),
+                "ranges": ranges,
+                "segment_count": sum(item["segment_count"] for item in ranges),
             }
         return result
 
@@ -1151,7 +1156,7 @@ class RecordingIndexMixin:
                 return False
             if verdict != "present":
                 return False
-            if _GENERATED_STEM.fullmatch(path.stem):
+            if GENERATED_STEM.fullmatch(path.stem):
                 if not self._recording_file_is_stable(path):
                     return False
                 return self._validate_generated_cut(indexed["camera_id"], indexed["source"], path, indexed["rowid"])
@@ -1233,7 +1238,7 @@ class RecordingIndexMixin:
         if not rows:
             return False
         origin = first_cut_epoch(path)
-        later = origin is None and _GENERATED_STEM.fullmatch(path.stem) is not None
+        later = origin is None and GENERATED_STEM.fullmatch(path.stem) is not None
         previous = None
         prior_legacy = None
         if final_job is not None:
@@ -1453,17 +1458,12 @@ class RecordingIndexMixin:
                     results[path] = (path, start, duration)
                 return
 
-    def _uncertain_start_locked(self, key: RecorderKey) -> str | None:
-        item = self.processes.get(key)
-        uncertain = getattr(item[2], "uncertain_start", None) if item else None
-        return str(uncertain[0]) if isinstance(uncertain, deque) and uncertain else None
-
     def _closed_cut_result_locked(self, key: RecorderKey, path: Path) -> tuple[Path, float, float] | None:
         # The MP4 can be valid even when the initial packet burst left
         # the wall-clock origin unknowable. A duration probe cannot recover
         # that clock. Use the same zero-coverage result for open and previous
         # reads, without treating the file as corrupt or deleting it.
-        if self._uncertain_start_locked(key) == str(path):
+        if uncertain_recording_time(path):
             return path, 0.0, 0.0
         first = self._first_cut_results.get(key)
         if first and first[0] == path:
@@ -1500,7 +1500,7 @@ class RecordingIndexMixin:
 
     @staticmethod
     def _merge_availability_rows(
-        rows: Iterable[dict],
+        rows: Iterable[dict | sqlite3.Row],
         start_epoch: float,
         end_epoch: float,
         gap_tolerance: float = 0.25,
@@ -1630,7 +1630,7 @@ class RecordingIndexMixin:
             # the timing marker. Its pending key also fences retention.
             self._checkpoint_closed_recordings([(camera_id, source, [path])])
             return
-        overrun = duration > self.segment_seconds + 0.1 and _GENERATED_STEM.fullmatch(path.stem) is not None
+        overrun = duration > self.segment_seconds + 0.1 and GENERATED_STEM.fullmatch(path.stem) is not None
         if overrun:
             opened = self.recording_start_epoch(path)
             if opened is not None and abs(start - opened) <= 0.100001:
@@ -1726,7 +1726,7 @@ class RecordingIndexMixin:
             # The probe can outlive its job. Guard both INSERT and UPDATE
             # against a suspension during media reads, in the write itself.
             assert len(rows) == 1
-            final_generated = bool(_GENERATED_STEM.fullmatch(Path(rows[0]["path"]).stem))
+            final_generated = bool(GENERATED_STEM.fullmatch(Path(rows[0]["path"]).stem))
             inputs = f"SELECT {fields} FROM recording_index_metadata WHERE rowid=? AND key=?"
             job = (final_job, "final-index:" + rows[0]["path"])
             if previous is not None:
@@ -2332,7 +2332,7 @@ class RecordingIndexMixin:
                         changed.add(path)
                     # Recovery is limited to generated cuts. Legacy files
                     # still require an explicit request or historical repair.
-                    if suspended and _GENERATED_STEM.fullmatch(Path(path).stem):
+                    if suspended and GENERATED_STEM.fullmatch(Path(path).stem):
                         pending.append((path, size, modified))
         return [row for row in rows if row["path"] in changed]
 
@@ -2742,7 +2742,7 @@ class RecordingIndexMixin:
     def schedule_revalidation(self, path: Path, error: str) -> None:
         path_value = str(path)
         origin = first_cut_epoch(path)
-        generated = _GENERATED_STEM.fullmatch(path.stem)
+        generated = GENERATED_STEM.fullmatch(path.stem)
         with self._closed_cut_writes:
             with self._index_connection() as connection:
                 connection.execute(
@@ -2810,7 +2810,11 @@ class RecordingIndexMixin:
                 """,
                 (camera_id, source, epoch - maximum_duration, epoch, epoch),
             ).fetchall()
+        excluded = False
         for row in rows:
+            if uncertain_recording_time(row["path"]):
+                excluded = True
+                continue
             payload = self._bound_recording_availability(dict(row))
             if float(payload["start_epoch"]) <= epoch < float(payload["end_epoch"]):
                 verdict = self._file_verdict(str(payload["path"]))
@@ -2819,7 +2823,7 @@ class RecordingIndexMixin:
                 if verdict == "confirmed_absent":
                     self._delete_index_paths([str(payload["path"])])
                 # Unavailable or unknown storage keeps the row and is not playable.
-        if request_refresh and abs(time.time() - epoch) <= max(60.0, self.segment_seconds * 6):
+        if request_refresh and not excluded and abs(time.time() - epoch) <= max(60.0, self.segment_seconds * 6):
             self.request_recording_edge_refresh(camera_id, source, epoch)
         return None
 
@@ -3146,9 +3150,7 @@ class RecordingIndexMixin:
             ).fetchone()
         if previous is None or following is None:
             return None
-        with self._lock:
-            uncertain = self._uncertain_start_locked((camera_id, source))
-        if uncertain in (previous["path"], following["path"]):
+        if uncertain_recording_time(previous["path"]) or uncertain_recording_time(following["path"]):
             return None
         earlier_start = float(previous["start_epoch"])
         earlier = self._bound_recording_availability(dict(previous))
@@ -3180,7 +3182,7 @@ class RecordingIndexMixin:
         # filename has a known discontinuity. Do not supply a future frame
         # to recorded detection via the legacy late-filename tolerance.
         later_path = Path(str(later["path"]))
-        if _GENERATED_STEM.fullmatch(later_path.stem):
+        if GENERATED_STEM.fullmatch(later_path.stem):
             provisional = self.recording_start_epoch(later_path)
             if provisional is not None and float(later["start_epoch"]) > provisional + 1e-6:
                 return None
@@ -3248,8 +3250,9 @@ class RecordingIndexMixin:
 
     def recording_start_epoch(self, path: Path) -> float | None:
         try:
-            if _GENERATED_STEM.fullmatch(path.stem):
-                return datetime.strptime(path.stem[:27], "%Y%m%d-%H%M%S.%f%z").timestamp()
+            generated = GENERATED_STEM.fullmatch(path.stem)
+            if generated:
+                return datetime.strptime(generated["stamp"], "%Y%m%d-%H%M%S.%f%z").timestamp()
             value = datetime.strptime(path.stem, "%Y%m%d-%H%M%S%z")
             return value.timestamp()
         except ValueError:

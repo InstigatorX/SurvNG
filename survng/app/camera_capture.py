@@ -33,6 +33,7 @@ from .media_sessions import (
     MediaSessionRequest,
 )
 from .packet_report import (
+    COPY_TIME_BASE_ARGS,
     PacketReport,
     media_micros,
     packet_report_args,
@@ -869,7 +870,7 @@ class FfmpegCaptureBackend:
             "info" if rawvideo else "error",
         ]
         if rawvideo:
-            command.extend(["-nostats", "-filter_threads", "1"])
+            command.extend(["-nostats", "-filter_threads", "1", *COPY_TIME_BASE_ARGS])
         command.extend(
             [
                 "-threads:v",

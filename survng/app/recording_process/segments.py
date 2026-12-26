@@ -22,6 +22,7 @@ from itertools import islice
 from pathlib import Path
 
 from ..packet_report import CUT_GAP_SECONDS, PacketReport
+from ..recording_names import segment_name
 
 LOGGER = logging.getLogger("survng.app.recorder")
 STAGE = r"\.survng-[0-9a-f]{32}"
@@ -134,7 +135,7 @@ class SegmentPublisher:
         self.report: PacketReport | None = None
         # The first file's start came from the report, not from its appearance.
         self.start_measured = False
-        self.uncertain_start: deque[Path] = deque(maxlen=1)
+        self.uncertain_start = False
         self.first_seen: tuple[float, float] | None = None
         self.adjustments: deque[tuple[int, float, float]] = deque(maxlen=66)
         self.last_offset: float | None = None
@@ -163,6 +164,11 @@ class SegmentPublisher:
                 if not contents.startswith((self.header, legacy)):
                     raise ValueError("unknown recorder lease")
                 anchor = contents[len(self.header):].strip()
+                # The lease and the first link must reconstruct the same
+                # provenance even across a crash between link and unlink.
+                if layout is _ADJUSTMENT and anchor.startswith(b"approximate "):
+                    self.uncertain_start = True
+                    anchor = anchor.removeprefix(b"approximate ")
                 self.anchor = float(anchor) if anchor else None
                 # One record at most per cut. Only the last 64 published
                 # names can be pending. A partial write preceded any link.
@@ -509,7 +515,7 @@ class SegmentPublisher:
     def _named_path(self, sequence: int, epoch: float) -> Path:
         stamp = datetime.fromtimestamp(epoch).astimezone()
         folder = self.directory.parent / stamp.strftime("%Y-%m-%d") / stamp.strftime("%H")
-        return folder / f"{stamp:%Y%m%d-%H%M%S.%f%z}-{self.generation}-{sequence:09d}.mp4"
+        return folder / segment_name(stamp, self.generation, sequence, uncertain_start=self.uncertain_start)
 
     def close(self) -> None:
         with self.timing_lock:
@@ -595,7 +601,8 @@ class SegmentPublisher:
             if start:
                 self.started, origin = start
                 self.start_measured = True
-                if self.report.uncertain_start is True:
+                self.uncertain_start = self.report.uncertain_start is True
+                if self.uncertain_start:
                     LOGGER.warning("Recording started across an unresolved clock gap; first cut time is approximate")
                 return self.started + time.time() - time.monotonic(), origin
             LOGGER.warning("No packet times for a new recording; its start is approximate")
@@ -622,7 +629,8 @@ class SegmentPublisher:
                 # also the origin for seeking inside it. One write, so that a
                 # crash leaves either all of this or no start at all.
                 adjustments = ((0, origin, 0.0), (1, 0.0, 0.0)) if origin >= 0.001 else ()
-                data = str(anchor).encode().ljust(128 - len(self.header))
+                provenance = b"approximate " if self.uncertain_start else b""
+                data = (provenance + str(anchor).encode()).ljust(128 - len(self.header))
                 data += b"".join(_ADJUSTMENT.pack(*adjustment) for adjustment in adjustments)
                 try:
                     if os.pwrite(self.fd, data, len(self.header)) != len(data):
@@ -638,8 +646,6 @@ class SegmentPublisher:
             try:
                 self._calibrate(offset)
                 target = self._destination(self.sequence, offset)
-                if not self.sequence and self.report is not None and self.report.uncertain_start is True:
-                    self.uncertain_start.append(target)
                 target.parent.mkdir(parents=True, exist_ok=True)
                 try:
                     os.link(staged, target, follow_symlinks=False)

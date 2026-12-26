@@ -20,6 +20,7 @@ from ..ffmpeg_process import named_ffmpeg_executable
 from ..go2rtc import Go2RtcAdapter, Go2RtcError
 from ..media_storage import MediaStorageRegistry
 from ..packet_report import (
+    COPY_TIME_BASE_ARGS,
     PacketReport,
     packet_report_args,
     packet_reports_supported,
@@ -270,6 +271,7 @@ class Recorder(RecordingIndexMixin):
                 "-hide_banner",
                 "-loglevel",
                 "warning",
+                *COPY_TIME_BASE_ARGS,
                 *ffmpeg_input_args(camera, source),
                 "-map",
                 "0:v:0",
@@ -324,7 +326,6 @@ class Recorder(RecordingIndexMixin):
             keeper.stage = publisher.directory
             keeper.published_paths = publisher.published_paths
             keeper.closed_starts = publisher.closed_starts
-            keeper.uncertain_start = publisher.uncertain_start
             keeper.drain_timings = publisher.drain_timings
             keeper.settled_sequence_limit = publisher.settled_sequence_limit
             keeper.start()
