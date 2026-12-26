@@ -2,9 +2,34 @@
 
 ## Unreleased
 
+- **Incident cards show classifier names.** A card carries the names a
+  classifier gave in that incident, such as the carrier of a delivery vehicle,
+  with a small mark until someone confirms them. The name belongs to the
+  incident, so the cover can show another vehicle. Cards refresh when a name
+  changes.
+- **The Classifier page shows the pictures that a tag trains on.** Search,
+  review and tagging now prefer the same ones: main-stream crops that are large
+  enough, then the largest. Each picture shows its stream and size. Search
+  shows the best match of an incident that has no answer yet. In the API,
+  `POST /api/object-classifiers/{key}/search` replaces `/visits`.
+- **A live sighting joins the recorded object it shows.** Only the first look
+  of a recorded track was compared with live sightings, so something that
+  moved often appeared twice in an incident. The recorded frame nearest to the
+  live one now decides, within a quarter second. A live frame that was checked
+  twice no longer shows everything in it twice. Unclear matches and corrected
+  objects stay as they are, and stored incidents are not changed.
+- **Motion checks on camera routes retain their own evidence.** Distinct
+  motion can trigger further checks during a watch. A check covers the
+  footage it actually sampled. An unavailable recording or a decoder timeout
+  can be retried. If evidence stays unavailable the result remains unknown.
+  One incident can start earlier when a deferred check later confirms motion.
 - **Adding an event no longer reads a camera's whole incident history.** With
   no incident open, the search for one read every past episode of that camera
   while other writers waited, and took longer as history grew.
+- **Linking a recognized face to an incident no longer reads every past
+  activity record.** The lookup had no index, so each accepted face could hold
+  the main database for a second or more, and longer as history grew. The
+  first start after the update builds the index once.
 - **Nightly cleanup and snapshot checks hold the main database less.** They
   read from disk before taking the write lock. Cleanup also starts with small
   batches and no longer waits for a disk sync to delete unlinked analysis
@@ -13,6 +38,11 @@
   every 1,000 logged pages, one commit copied the write-ahead log back into
   the database file while every other writer waited. A background thread now
   does that every 30 seconds. What survives a power cut is unchanged.
+- **Live frames and recordings share an arrival clock.** When FFmpeg can
+  report packets, the recorder uses the first video packets to date each
+  recording. A jump in the camera clock at a cut uses the new keyframe's
+  time so an open segment and its final index identify the same frame.
+  Live detections use packet receipt time when it is available.
 - **Incident writes hold the main database much less.** Refining a busy
   incident ran about 1,300 SQL statements under the shared write lock, and
   every statement could wait for detector threads. It now runs about 90. Reads
@@ -22,6 +52,19 @@
 - **Slow verification and cover work keeps its claim.** Work that ran longer
   than its 60-second claim was refused when it finished ("lease expired").
   Claims are now renewed while the work is active.
+- **Faces are found while the cameras are busy.** Incident detection goes before
+  the face search, and one frame turned away made the search drop the whole
+  event and start it over. With people in view for hours, hardly any event
+  finished, and events older than the look-back (24 hours by default) were
+  never searched. The supervisor now wakes the waiting search when capacity
+  returns. An event can spend up to a minute waiting across both passes
+  before yielding to other events. Incident detection still goes first.
+  Other checks in the background, such as confirming an object seen in a
+  periodic look, now wait up to 0.65 seconds for their turn instead of giving
+  up, so the face search does not crowd them out.
+- **The People page says when the face search is behind.** The status line
+  shows how many person events are waiting and, once the oldest has waited an
+  hour, how old it is.
 - **Docker images for v3.1.** `ghcr.io/instigatorx/survng:v3.1-intel` and
   `v3.1-model-installer` are published when the `v3.1` branch changes. The
   Docker guide installs them; `v3.0-` tags still follow the `v3.0` branch.

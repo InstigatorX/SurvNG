@@ -14,6 +14,7 @@ from typing import Any, Callable, Protocol
 import cv2
 import numpy as np
 
+from ..detector import detection_failure
 from ..evidence_work import (
     check_evidence_cancellation, evidence_cancelled,
     report_evidence_stage,
@@ -26,6 +27,7 @@ from ..scene_activity_evidence import scene_sample_records as _scene_sample_reco
 from ..evidence_gallery import GalleryBatch, encode_gallery
 from ..object_activity import ObjectActivityAttributor
 from ..recorded_decoder import (
+    FAILURE_TIMEOUT,
     build_decode_command,
     decoder_error_codecs,
     read_bmp_frames,
@@ -37,6 +39,7 @@ from ..zones import apply_depth_zone_filters, apply_detection_zones, zone_geomet
 from .context import Frame
 from .recorded_decode_budget import RecordedDecodeBudget, refinement_frame_count
 from .recorded_evidence import (
+    SamplingFailure,
     _RecordedDetectionSample,
     _RecordedEvidenceCache,
     _TemporalAnalysis,
@@ -79,8 +82,17 @@ RECORDED_BATCH_SEEK_MARGIN_SECONDS = 0.25
 # Shorter waits are cheaper to sleep through than to reschedule.
 RECORDED_SPLIT_MINIMUM_WAIT_SECONDS = 1.0
 FAST_LIVE_FRAME_MAX_AGE_SECONDS = 1.0
+# The video itself is older than its receipt: 0.3 to 1 s in steady state, and
+# several seconds for the frames FFmpeg releases right after it connects.
+FAST_LIVE_FRAME_MAX_CAPTURE_AGE_SECONDS = 3.0
 FAST_LIVE_FRAME_FUTURE_TOLERANCE_SECONDS = 0.5
 RECORDED_LIVE_FALLBACK_EVENT_TOLERANCE_SECONDS = 1.5
+# Samples no further apart than this count as one unbroken look. Later, isolated
+# samples of a plan confirm a subject; they do not cover the gap before them.
+RECORDED_LOOK_MAXIMUM_GAP_SECONDS = 1.0
+# Motion this close to the last sample is hardly followed: a subject needs more
+# than one frame to be confirmed.
+RECORDED_LOOK_FOLLOW_SECONDS = 2.0
 # One decoder process may not outlive this, whatever the stage deadline allows.
 RECORDED_DECODE_TIMEOUT_SECONDS = 8.0
 
@@ -89,6 +101,19 @@ def _flatten_refinement_stages(
     stages: tuple[tuple[float, ...], ...],
 ) -> tuple[float, ...]:
     return tuple(offset for stage in stages for offset in stage)
+
+
+def _recorded_window(epoch: float, samples: tuple[float, ...]) -> tuple[float, float]:
+    """Only the contiguous group nearest the trigger can answer nearby motion."""
+    offsets = sorted(set(samples))
+    first = last = min(range(len(offsets)), key=lambda index: abs(offsets[index]))
+    while first and offsets[first] - offsets[first - 1] <= RECORDED_LOOK_MAXIMUM_GAP_SECONDS:
+        first -= 1
+    while last + 1 < len(offsets) and offsets[last + 1] - offsets[last] <= RECORDED_LOOK_MAXIMUM_GAP_SECONDS:
+        last += 1
+    # A short plan still evaluates its trigger, but cannot reserve later motion.
+    through = max(0.0, offsets[last] - RECORDED_LOOK_FOLLOW_SECONDS)
+    return epoch + offsets[first], epoch + min(offsets[last], max(offsets[first], through))
 
 
 def _coerce_refinement_stages(raw: object) -> tuple[tuple[float, ...], ...] | None:
@@ -165,7 +190,10 @@ def resolve_recorded_refinement_plan(
             source_event_id = int(watch.get("source_event_id") or 0)
             eligible_at = float(watch.get("eligible_at"))
             expires_at = float(watch.get("expires_at"))
-            event_epoch = float(event_at.timestamp())
+            # A shared batch may begin before the watch did.
+            event_epoch = float(
+                (qualification or {}).get("route_trigger_at_epoch") or event_at.timestamp()
+            )
             path = tuple(str(item).strip() for item in (watch.get("route_path") or ()))
             valid_route_watch = bool(
                 target
@@ -233,6 +261,11 @@ class RecordedDetectionResult:
     # indexed; the caller re-runs from ``resume_stage`` at ``resume_at``.
     resume_stage: int | None = None
     resume_at: float | None = None
+    # Resolve the index lookup only when admission actually needs another pass.
+    next_look: Callable[[], tuple[float, float]] | None = None
+    sampling_failure: SamplingFailure | None = None
+    sampled_window: tuple[float, float] | None = None
+    sampled_offsets: tuple[float, ...] = ()
 
     def __iter__(self):
         # Preserve the historical three-value provider contract for callers
@@ -248,7 +281,7 @@ class TimestampedLiveFrame:
 
     frame: Frame
     captured_at_epoch: float
-    captured_at_monotonic: float
+    received_at_monotonic: float
     sequence: int
     camera_generation: int
     capture_generation: int
@@ -622,6 +655,25 @@ class RecordedMotionObjectDetector:
         )
         return self._predicted_index_epoch(event_at.timestamp() + newest, settle_seconds)
 
+    def recorded_look_covers(
+        self,
+        event_at: datetime,
+        qualification: dict[str, Any],
+    ) -> tuple[float, float]:
+        """The requested interval, before the sampler reports actual coverage.
+
+        They run from the start of its unbroken samples to shortly before the
+        end, so that what happens after each of them is sampled as well.
+        """
+        stages, retry_seconds, *_ = resolve_recorded_refinement_plan(
+            self.detector.config, qualification=qualification, event_at=event_at,
+            camera_id=self.camera.id,
+        )
+        if retry_seconds == 0:
+            # Without retries only the first stage is read.
+            stages = stages[:1]
+        return _recorded_window(event_at.timestamp(), _flatten_refinement_stages(stages))
+
     def _index_refresh_ticket(self) -> int | None:
         """Newest discovery request for this camera, where the recorder issues them."""
         ticket = getattr(self.recorder, "recording_edge_refresh_ticket", None)
@@ -745,8 +797,25 @@ class RecordedMotionObjectDetector:
             scene_confirmation=confirming_scene,
             start_stage=start_stage,
             split_allowed=resumable,
+            skip_missing_samples=bool(isinstance(sampling, dict) and sampling.get("second_look")),
             gallery_request=(qualification or {}).get("evidence_gallery"),
         )
+        if qualification and qualification.get("route_requested_window") and result.sampled_offsets:
+            # A paused, empty prefix has already gone through inference. Carry
+            # its timestamps across restarts without retaining decoded images.
+            prior = tuple(qualification.get("route_sampled_offsets") or ()) if start_stage else ()
+            offsets = prior + result.sampled_offsets
+            if result.resume_at is not None:
+                result = replace(result, sampled_offsets=offsets)
+            else:
+                window = _recorded_window(event_at.timestamp(), offsets)
+                low, high = qualification["route_requested_window"]
+                failure = result.sampling_failure
+                if not failure and not (window[0] <= low and window[1] >= high):
+                    # A seek may return a later PTS, even the same decoded
+                    # frame for many slots. Slot count cannot prove coverage.
+                    failure = SamplingFailure.INCOMPLETE
+                result = replace(result, sampled_window=window, sampling_failure=failure)
         if confirming_scene and not any(item.get("samples") is not None for item in result.objects if item.get("status")=="scene_observations"):
             result=replace(result,objects=[*result.objects,{"status":"scene_observations","observations":[],
                            "samples":_scene_sample_records([],[],event_at.timestamp(),self.camera.id,_flatten_refinement_stages(stages)),
@@ -808,6 +877,13 @@ class RecordedMotionObjectDetector:
                 for key in ("zone_point", "depth_zone_matched", "depth_zone_filtered"):
                     detected.pop(key, None)
 
+    @staticmethod
+    def _live_frame_is_fresh(sample: TimestampedLiveFrame, capture_age: float) -> bool:
+        return (
+            time.monotonic() - sample.received_at_monotonic <= FAST_LIVE_FRAME_MAX_AGE_SECONDS
+            and capture_age <= FAST_LIVE_FRAME_MAX_CAPTURE_AGE_SECONDS
+        )
+
     def _live_discovery_result(self, event_at: datetime) -> RecordedDetectionResult | None:
         """Sample fresh capture through shared inference without waiting for segment closure.
 
@@ -829,9 +905,9 @@ class RecordedMotionObjectDetector:
         if not (
             sample.source == "live" and sample.sequence > 0
             and sample.camera_generation > 0 and sample.capture_generation > 0
-            and math.isfinite(captured) and math.isfinite(sample.captured_at_monotonic)
+            and math.isfinite(captured) and math.isfinite(sample.received_at_monotonic)
             and age >= -FAST_LIVE_FRAME_FUTURE_TOLERANCE_SECONDS
-            and (retained or age <= FAST_LIVE_FRAME_MAX_AGE_SECONDS)
+            and (retained or self._live_frame_is_fresh(sample, age))
             and abs(captured - event_at.timestamp()) <= RECORDED_LIVE_FALLBACK_EVENT_TOLERANCE_SECONDS
         ):
             return None
@@ -920,7 +996,7 @@ class RecordedMotionObjectDetector:
             and sequence > 0
             and generation > 0
             and capture_generation > 0
-            and math.isfinite(float(sample.captured_at_monotonic))
+            and math.isfinite(float(sample.received_at_monotonic))
         )
         if not math.isfinite(float(captured_at)) or not provenance_valid:
             return self._result(
@@ -939,7 +1015,7 @@ class RecordedMotionObjectDetector:
             )
         frame_age = time.time() - float(captured_at)
         if (
-            frame_age > FAST_LIVE_FRAME_MAX_AGE_SECONDS
+            not self._live_frame_is_fresh(sample, frame_age)
             or frame_age < -FAST_LIVE_FRAME_FUTURE_TOLERANCE_SECONDS
         ):
             return self._result(
@@ -969,8 +1045,7 @@ class RecordedMotionObjectDetector:
             refinement_pending=True,
             frame_captured_at_epoch=float(captured_at),
             frame_source="live_fast_path",
-            # Capture receipt time is bounded and fresh, but it is not a
-            # source-PTS timestamp from the camera stream.
+            # When the video arrived here, not a time from the camera.
             frame_timestamp_exact=False,
         )
 
@@ -992,6 +1067,7 @@ class RecordedMotionObjectDetector:
         scene_confirmation: bool = False,
         start_stage: int = 0,
         split_allowed: bool = False,
+        skip_missing_samples: bool = False,
         gallery_request: dict | None = None,
     ) -> RecordedDetectionResult:
         workflow_started = time.monotonic()
@@ -1092,6 +1168,7 @@ class RecordedMotionObjectDetector:
                     timing,
                     workflow_started,
                     refinement_pending=refinement_pending,
+                    sampling_failure=SamplingFailure.BUDGET,
                 )
 
         try:
@@ -1114,6 +1191,7 @@ class RecordedMotionObjectDetector:
                 scene_confirmation=scene_confirmation,
                 start_stage=start_stage,
                 split_allowed=split_allowed,
+                skip_missing_samples=skip_missing_samples,
                 gallery_request=gallery_request,
             )
         finally:
@@ -1186,6 +1264,7 @@ class RecordedMotionObjectDetector:
         scene_confirmation: bool = False,
         start_stage: int = 0,
         split_allowed: bool = False,
+        skip_missing_samples: bool = False,
         gallery_request: dict | None = None,
     ) -> RecordedDetectionResult:
         refinement_deadline: float | None = None
@@ -1208,6 +1287,34 @@ class RecordedMotionObjectDetector:
                 if sample is not None:
                     unique.setdefault(id(sample), sample)
             return list(unique.values())
+
+        failure: SamplingFailure | None = None
+
+        def failed(reason: SamplingFailure) -> None:
+            nonlocal failure
+            if reason != SamplingFailure.FILE_MISSING or failure is None:
+                failure = reason
+
+        def next_look() -> tuple[float, float]:
+            last = max(planned_offsets)
+            return last, self._predicted_index_epoch(event_epoch + last, settle_seconds)
+
+        def sampled(result: RecordedDetectionResult) -> RecordedDetectionResult:
+            requested = stages[:1] if single_pass else stages[start_stage:]
+            complete = all(offset in samples_by_offset for stage in requested for offset in stage)
+            # A fallback seek can return the same frame for many slots. The
+            # requested times are not observations without decoder timestamps.
+            successful = tuple(sample.offset for sample in samples if sample.exact_timestamp)
+            issue = None
+            if any(detection_failure(sample.objects) for sample in samples):
+                issue = SamplingFailure.INFERENCE
+            elif not complete or len(successful) != len(samples):
+                issue = failure or SamplingFailure.INCOMPLETE
+            return replace(
+                result, sampling_failure=issue,
+                sampled_offsets=successful if issue is None else (),
+                next_look=next_look if not complete and not single_pass else None,
+            )
 
         samples: list[_RecordedDetectionSample] = []
         confirmation_limit = 5 if preserve_confirmation_counts else len(planned_offsets)
@@ -1254,6 +1361,7 @@ class RecordedMotionObjectDetector:
                 deadline=deadline,
                 incident_epoch=event_epoch,
                 budget_wait_sink=timing,
+                failed=failed,
             )
 
         def batch_frame_reader(
@@ -1268,6 +1376,7 @@ class RecordedMotionObjectDetector:
                 deadline=deadline,
                 incident_epoch=event_epoch,
                 budget_wait_sink=timing,
+                failed=failed,
             )
 
         sampler = _EventRecordedSampler(
@@ -1291,6 +1400,9 @@ class RecordedMotionObjectDetector:
                 split_allowed
                 and stage_index > start_stage
                 and not representative_refinement_requested
+                and all(offset in samples_by_offset and samples_by_offset[offset].exact_timestamp
+                        and not detection_failure(samples_by_offset[offset].objects)
+                        for stage in stages[start_stage:stage_index] for offset in stage)
                 # Only an empty prefix can be dropped: later consensus never
                 # needs a track that has not started.
                 and not any(
@@ -1309,6 +1421,7 @@ class RecordedMotionObjectDetector:
                         ),
                         resume_stage=stage_index,
                         resume_at=resume_at,
+                        sampled_offsets=tuple(sample.offset for sample in samples),
                     )
             adaptive_stage = bool(
                 stage_index == 0
@@ -1334,6 +1447,7 @@ class RecordedMotionObjectDetector:
             attempted: set[float] = set()
             index_refresh_wait_available = True
             reread_after_discovery = False
+            missing_retried = False
             while True:
                 if self.stop_requested():
                     return self._result(
@@ -1589,19 +1703,21 @@ class RecordedMotionObjectDetector:
                                 self.camera.id,
                                 max(stage_offsets),
                             )
-                        return self._recorded_result(
-                            selected,
-                            objects,
-                            samples,
-                            timing,
-                            workflow_started,
-                            refinement_pending=bool(
-                                refinement_pending and representative_needs_refinement
+                        return sampled(
+                            self._recorded_result(
+                                selected,
+                                objects,
+                                samples,
+                                timing,
+                                workflow_started,
+                                refinement_pending=bool(
+                                    refinement_pending and representative_needs_refinement
+                                ),
+                                event_epoch=event_epoch,
+                                analysis=analysis,
+                                confirmation_offsets=missing_confirmation_offsets(),
+                                gallery_request=gallery_request,
                             ),
-                            event_epoch=event_epoch,
-                            analysis=analysis,
-                            confirmation_offsets=missing_confirmation_offsets(),
-                            gallery_request=gallery_request,
                         )
                 if (
                     adaptive_stage
@@ -1612,6 +1728,12 @@ class RecordedMotionObjectDetector:
                     continue
                 if single_pass or stage_consensus or stage_complete:
                     break
+                if skip_missing_samples and not future_sample:
+                    # The whole plan was due before this look began. One more
+                    # try, then the later stages matter more than a gap.
+                    if missing_retried:
+                        break
+                    missing_retried = True
                 remaining = deadline - time.monotonic()
                 if refinement_deadline is not None:
                     remaining = min(
@@ -1672,24 +1794,29 @@ class RecordedMotionObjectDetector:
         if samples:
             analysis = evidence_cache.analyze(samples)
             selected, objects = analysis.consensus
-            return self._recorded_result(
-                selected,
-                objects,
-                samples,
-                timing,
-                workflow_started,
-                refinement_pending=refinement_pending,
-                event_epoch=event_epoch,
-                analysis=analysis,
-                confirmation_offsets=missing_confirmation_offsets(),
-                gallery_request=gallery_request,
+            return sampled(
+                self._recorded_result(
+                    selected,
+                    objects,
+                    samples,
+                    timing,
+                    workflow_started,
+                    refinement_pending=refinement_pending,
+                    event_epoch=event_epoch,
+                    analysis=analysis,
+                    confirmation_offsets=missing_confirmation_offsets(),
+                    gallery_request=gallery_request,
+                ),
             )
 
         if scene_confirmation:
             return self._result(None,[{"status":"no_recorded_frame"}],"",timing,workflow_started,
                                 refinement_pending=False, scene_samples=_scene_sample_records(
                                     [], [], event_epoch, self.camera.id, planned_offsets))
-        return self._live_fallback_result(event_epoch, timing, workflow_started, refinement_pending)
+        return replace(
+            self._live_fallback_result(event_epoch, timing, workflow_started, refinement_pending),
+            sampling_failure=failure or SamplingFailure.NOT_READY,
+        )
 
     def _timestamped_sample(self, sample: object) -> TimestampedLiveFrame | None:
         """Accept only provenance-carrying frames; say once per type when not."""
@@ -1724,7 +1851,7 @@ class RecordedMotionObjectDetector:
             and fallback_sample.sequence > 0
             and fallback_sample.camera_generation > 0
             and fallback_sample.capture_generation > 0
-            and math.isfinite(float(fallback_sample.captured_at_monotonic))
+            and math.isfinite(float(fallback_sample.received_at_monotonic))
             and math.isfinite(float(fallback_sample.captured_at_epoch))
             and abs(float(fallback_sample.captured_at_epoch) - event_epoch)
             <= RECORDED_LIVE_FALLBACK_EVENT_TOLERANCE_SECONDS
@@ -1897,6 +2024,7 @@ class RecordedMotionObjectDetector:
         scene_samples: list[dict[str, Any]] | None = None,
         review_image: dict[str, Any] | None = None,
         gallery: GalleryBatch | None = None,
+        sampling_failure: SamplingFailure | None = None,
     ) -> RecordedDetectionResult:
         normalized = {key: round(max(0.0, value), 3) for key, value in timing.items()}
         normalized["workflow_ms"] = round(
@@ -1933,6 +2061,7 @@ class RecordedMotionObjectDetector:
             frame_timestamp_exact=frame_timestamp_exact,
             review_image=review_image,
             gallery=gallery,
+            sampling_failure=sampling_failure,
         )
 
     def _detect_objects(
@@ -2124,8 +2253,11 @@ class RecordedMotionObjectDetector:
         deadline: float | None = None,
         incident_epoch: float | None = None,
         budget_wait_sink: dict[str, float] | None = None,
+        failed: Callable[[SamplingFailure], None] | None = None,
     ) -> Frame | None:
         if not path.exists():
+            if failed:
+                failed(SamplingFailure.FILE_MISSING)
             return None
         attempts = [0.0, -0.25, 0.25, -0.75, 0.75]
         last_error = ""
@@ -2159,8 +2291,9 @@ class RecordedMotionObjectDetector:
                     budget_wait_sink=budget_wait_sink,
                 )
                 if self.decode_budget is not None and process_lease is None:
-                    last_error = "decode process budget unavailable"
-                    break
+                    if failed:
+                        failed(SamplingFailure.BUDGET)
+                    return None
                 try:
                     result = run_decoder(command, backend=backend, timeout=timeout)
                 finally:
@@ -2175,6 +2308,8 @@ class RecordedMotionObjectDetector:
                     if self.decode_budget is not None:
                         self.decode_budget.record_ffmpeg(backend, success=False)
                     last_error = result.describe()
+                    if failed:
+                        failed(SamplingFailure.TIMEOUT if result.failure == FAILURE_TIMEOUT else SamplingFailure.DECODE)
                     continue
                 array = np.frombuffer(result.output, dtype=np.uint8)
                 frame = cv2.imdecode(array, cv2.IMREAD_COLOR)
@@ -2204,6 +2339,7 @@ class RecordedMotionObjectDetector:
         deadline: float | None = None,
         incident_epoch: float | None = None,
         budget_wait_sink: dict[str, float] | None = None,
+        failed: Callable[[SamplingFailure], None] | None = None,
     ) -> tuple[dict[float, _DecodedRecordedFrame], int]:
         """Decode several ordered samples from one segment in one process.
 
@@ -2212,6 +2348,8 @@ class RecordedMotionObjectDetector:
         intentionally left to the established nudged single-frame fallback.
         """
         if not path.exists():
+            if failed:
+                failed(SamplingFailure.FILE_MISSING)
             return {}, 0
         offsets = sorted(dict.fromkeys(round(max(0.0, value), 3) for value in offsets_seconds))
         if not offsets:
@@ -2258,8 +2396,9 @@ class RecordedMotionObjectDetector:
                 budget_wait_sink=budget_wait_sink,
             )
             if self.decode_budget is not None and process_lease is None:
-                last_error = "decode process budget unavailable"
-                break
+                if failed:
+                    failed(SamplingFailure.BUDGET)
+                return {}, process_count
             try:
                 process_count += 1
                 result = run_decoder(
@@ -2278,6 +2417,8 @@ class RecordedMotionObjectDetector:
                 if self.decode_budget is not None:
                     self.decode_budget.record_ffmpeg(backend, success=False)
                 last_error = result.describe()
+                if failed:
+                    failed(SamplingFailure.TIMEOUT if result.failure == FAILURE_TIMEOUT else SamplingFailure.DECODE)
                 continue
             actual_offsets = [
                 round(float(match.group(1)), 6)

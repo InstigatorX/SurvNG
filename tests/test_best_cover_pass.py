@@ -16,6 +16,7 @@ from survng.app import best_cover as best_cover_module
 from survng.app.best_cover import BestCoverPass, RecordedBestCoverFrames, SearchCoverage
 from survng.app.config import CameraConfig, DetectorConfig
 from survng.app.events import EventStore
+from survng.app.evidence_work import EvidenceWorkPreempted
 from survng.app.motion_incidents import MotionIncidentService
 from survng.app.scene_zone_admission import establishment_zone_policy
 from survng.app.video_frames import DecodedVideoFrame, VideoFrameReference
@@ -449,17 +450,16 @@ def test_main_frame_with_different_framing_accepts_only_a_single_subject(tmp_pat
     assert other.best_cover_job(second["id"])["reason"] == "subject_not_verified_on_main"
 
 
-def test_detector_load_defers_longer_without_charging_an_attempt(tmp_path):
+def test_a_busy_detector_defers_without_charging_an_attempt(tmp_path):
     store = EventStore(tmp_path)
     event = add_event(store)
     frames = FakeFrames([LARGE])
-    detector = FakeDetector(frames, result=[{"status": "inference_deferred"}])
+    # How the supervisor turns away evidence work while incidents are running.
+    detector = FakeDetector(frames, on_detect=Mock(side_effect=EvidenceWorkPreempted()))
     cover_pass, _detector, _writes = make_pass(store, frames, detector=detector)
-    before = time.time()
     assert cover_pass.run(never)
     job = store.best_cover_job(event["id"])
-    assert (job["state"], job["reason"], job["attempts"]) == ("pending", "inference_deferred", 0)
-    assert job["available_at_epoch"] >= before + best_cover_module.BEST_COVER_LOAD_DEFER_SECONDS - 1
+    assert (job["state"], job["reason"], job["attempts"]) == ("pending", "security_work_preempted", 0)
 
 
 def test_unfinished_job_still_expires_at_its_deadline(tmp_path):

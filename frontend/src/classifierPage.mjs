@@ -67,6 +67,20 @@ export function defaultSelection(visits) {
     .map((visit) => visit.incident_id));
 }
 
+/** A refreshed search may now show a different matching object from the same
+ * incident. A tick belongs only to the objects the operator actually saw. */
+export function retainedSelection(previous, visits, selected) {
+  const shown = new Map(previous.map((visit) => [visit.incident_id, visit]));
+  return new Set(visits.filter((visit) => {
+    const before = shown.get(visit.incident_id);
+    if (!selected.has(visit.incident_id) || !before) return false;
+    if (visit.answered && !before.answered) return false;
+    const earlier = new Set(visitObjectIds(before));
+    const current = visitObjectIds(visit);
+    return current.length === earlier.size && current.every((id) => earlier.has(id));
+  }).map((visit) => visit.incident_id));
+}
+
 /** Up to ``count`` pictures of a visit, across its objects, largest first per object. */
 export function visitCrops(visit, count = 4) {
   return pictured(visit, count).crops;
@@ -241,24 +255,6 @@ export function visitErrors(current, touchedVisits, failed) {
     else next.delete(visit.incident_id);
   }
   return next;
-}
-
-/**
- * Search results without what is already answered: objects tagged or ignored are
- * dropped, and a visit with nothing left goes. A visit whose other objects are
- * answered (``answered``) keeps its unanswered ones: they may be a different
- * vehicle, so they stay taggable (defaultSelection leaves them unticked).
- * ``hidden`` counts the visits that went.
- */
-export function withoutAnswered(visits) {
-  const kept = [];
-  let hidden = 0;
-  for (const visit of visits || []) {
-    const objects = (visit.objects || []).filter((item) => !hasAnswer(item));
-    if (objects.length) kept.push(objects.length === (visit.objects || []).length ? visit : { ...visit, objects });
-    else hidden += 1;
-  }
-  return { visits: kept, hidden };
 }
 
 /**

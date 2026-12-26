@@ -366,6 +366,9 @@ def _camera_snapshot(raw: dict[str, Any]) -> dict[str, Any]:
     lifecycle = lifecycle if isinstance(lifecycle, dict) else {}
     alignment = raw.get("spatial_alignment")
     alignment = alignment if isinstance(alignment, dict) else {}
+    live_stats = raw.get("capture_stats")
+    live_stats = live_stats.get("live") if isinstance(live_stats, dict) else None
+    live_stats = live_stats if isinstance(live_stats, dict) else {}
     return {
         "id": str(raw.get("id") or ""),
         "name": str(raw.get("name") or ""),
@@ -391,6 +394,12 @@ def _camera_snapshot(raw: dict[str, Any]) -> dict[str, Any]:
             _number(raw.get("onvif_prompt_empty_poll_pauses"))
         ),
         "lifecycle_generation": _optional_number(lifecycle.get("generation")),
+        "live_frames": {
+            "received": int(_number(live_stats.get("frames_received"))),
+            "timed_by_packet": int(_number(live_stats.get("frames_timed_by_packet"))),
+            "out_of_order": int(_number(live_stats.get("frames_out_of_order"))),
+            "capture_delay_ms": _number(live_stats.get("capture_delay_last_ms")),
+        },
         "motion": _motion_snapshot(raw.get("motion_qualification"), incidents),
         "spatial_alignment": {
             "mode": str(alignment.get("mode") or "untrusted"),

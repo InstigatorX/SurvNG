@@ -316,7 +316,7 @@ class MotionDecisionOrchestrator:
         while not stop_event.is_set():
             try:
                 self.run_until_error(stop_event)
-                return
+                break
             except Exception as error:
                 failed_triggers = self._events.take_failed_active()
                 self._state.increment_stat("event_worker_errors", 1)
@@ -334,6 +334,7 @@ class MotionDecisionOrchestrator:
                         if disposition == RetryDisposition.STOPPED:
                             self._abort_episode_intents(failed_triggers)
                             self._events.release_deliveries(failed_triggers)
+        self._events.release_postponed()
 
     def retry_batch(
         self,
@@ -406,7 +407,7 @@ class MotionDecisionOrchestrator:
         decision_id = next(
             (item.decision_id for item in triggers if item.decision_id),
             "",
-        ) or uuid.uuid4().hex
+        ) or (batch.route_trigger.delivery_job_id if batch.route_trigger else "") or uuid.uuid4().hex
         for item in triggers:
             item.decision_id = decision_id
 
@@ -793,12 +794,22 @@ class MotionDecisionOrchestrator:
                 "route_detection_watch": dict(
                     route_features["route_detection_watch"]
                 ),
+                # Selects the route sampling plan for the recorded check.
+                **(
+                    {"security_verification_reason": route_features["security_verification_reason"]}
+                    if route_features.get("security_verification_reason")
+                    else {}
+                ),
             }
+            qualification["route_trigger_at_epoch"] = batch.route_trigger.event_at.timestamp()
             route_intent_id = (
-                batch.route_trigger.delivery_job_id or batch.route_trigger.detection_intent_id
+                batch.route_trigger.detection_intent_id or batch.route_trigger.delivery_job_id
             )
             if route_intent_id:
                 qualification["detection_intent_id"] = route_intent_id
+                qualification["route_occurrence_id"] = batch.route_trigger.delivery_identity()
+                times = [item.event_at.timestamp() for item in triggers]
+                qualification["route_requested_window"] = [min(times), max(times)]
         return qualification
 
     def _qualification_result(
@@ -1106,6 +1117,9 @@ class MotionDecisionOrchestrator:
         found_object = object_outcome is True
         correlation = outcome.get("motion_correlation")
         reason = str(outcome.get("rejection_reason") or result.reason)
+        if reason == "route_target_already_admitted":
+            # Its result was not wanted, so it is neither a find nor a miss.
+            object_outcome = None
         features = {
             **audit_features(result),
             "late_object_refinement": True,

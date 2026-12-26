@@ -196,3 +196,160 @@ def test_only_moments_whose_window_was_read_count_as_decoded():
     cut_short = capture_event(plan_offsets=[0.5], main_frames=frames, detect_people=lambda frame: [],
                               capture_faces=lambda crop: [], settings=wide)
     assert cut_short.main_frames > 0 and cut_short.decoded_moments == []
+
+
+def test_yield_reopens_only_the_unfinished_window_and_never_commits_a_partial_frame():
+    from survng.app.face_capture.pipeline import CaptureProgress
+    from survng.app.inference_runtime.types import InferenceShed
+
+    windows = []
+    seen = []
+    progress = CaptureProgress()
+    fail = True
+
+    def frames(start, end):
+        windows.append(round(start, 1))
+        for offset in [start, end]:
+            yield offset, np.zeros((720, 1280, 3), np.uint8)
+
+    def capture(crop):
+        nonlocal fail
+        seen.append(len(seen))
+        if fail and len(seen) == 4:
+            fail = False
+            raise InferenceShed("busy")
+        return [_face(20.0)]
+
+    def attempt(checkpoint):
+        return capture_event(
+            plan_offsets=[0, 2], main_frames=frames, detect_people=lambda frame: [PERSON],
+            capture_faces=capture, settings=SETTINGS, progress=checkpoint,
+        )
+
+    with pytest.raises(InferenceShed):
+        attempt(progress)
+    result = attempt(progress)
+    assert windows == [-0.2, 1.8, 1.8]
+    assert len(seen) == 5
+    expected = attempt(None)
+    assert result.candidates == expected.candidates == result.main_frames == 4
+    assert result.decoded_moments == expected.decoded_moments
+    assert [(f.track, f.offset) for f in result.faces] == [(f.track, f.offset) for f in expected.faces]
+
+
+def test_main_decode_failure_survives_a_yield_in_a_later_window():
+    from survng.app.face_capture.pipeline import CaptureProgress
+    from survng.app.inference_runtime.types import InferenceShed
+
+    progress = CaptureProgress()
+
+    class Recording:
+        def __init__(self):
+            self.errors = []
+
+        def __call__(self, start, end):
+            if start < 0:
+                self.errors.append("missing segment")
+            else:
+                yield 2.0, np.zeros((32, 32, 3), np.uint8)
+
+    def busy(frame):
+        raise InferenceShed("busy")
+
+    def attempt(detect):
+        return capture_event(
+            plan_offsets=[0, 2], main_frames=Recording(), detect_people=detect,
+            capture_faces=lambda crop: [], settings=SETTINGS, progress=progress,
+        )
+
+    with pytest.raises(InferenceShed):
+        attempt(busy)
+    resumed = attempt(lambda frame: [])
+    assert resumed.main_frames == 1
+    assert resumed.errors == ["main stream missing segment"]
+
+
+def test_a_single_admission_per_attempt_makes_progress_across_people_on_one_frame():
+    from survng.app.face_capture.pipeline import CaptureProgress
+    from survng.app.inference_runtime.types import InferenceShed
+
+    progress = CaptureProgress()
+    answered = []
+    allowance = 0
+
+    def answer(kind, values):
+        nonlocal allowance
+        if allowance == 0:
+            raise InferenceShed("no more capacity this turn")
+        allowance -= 1
+        answered.append(kind)
+        return values
+
+    def frame(*args):
+        yield 0, np.zeros((720, 1280, 3), np.uint8)
+
+    def attempt():
+        nonlocal allowance
+        allowance = 1
+        return capture_event(
+            plan_offsets=[0], sub_frames=frame, main_frames=frame,
+            detect_people=lambda f: answer("people", [PERSON, (400, 50, 600, 650)]),
+            find_faces=lambda f: answer("find", [_face(18)]),
+            capture_faces=lambda f: answer("embed", [_face(18)]),
+            settings=SETTINGS, progress=progress,
+        )
+
+    for _ in range(5):
+        with pytest.raises(InferenceShed):
+            attempt()
+    result = attempt()
+    assert answered == ["people", "find", "find", "people", "embed", "embed"]
+    assert result.main_frames == result.sub_frames == 1
+    assert result.candidates == len(result.faces) == 2
+
+
+@pytest.mark.parametrize("interrupted", [True, False])
+def test_equal_timestamps_on_different_segments_never_share_inference(monkeypatch, interrupted):
+    from survng.app.face_capture.pipeline import CaptureProgress
+    from survng.app.inference_runtime.types import InferenceShed
+
+    rows = [{"path": "a.mp4", "start_epoch": 100.0}, {"path": "b.mp4", "start_epoch": 100.5}]
+    progress = CaptureProgress()
+    retry = False
+
+    def frames(ffmpeg, path, *args, **kwargs):
+        if path.name == "a.mp4":
+            if retry:
+                raise OSError("first segment gone")
+            yield 1.0, np.full((720, 1280, 3), 100, np.uint8)
+        else:
+            yield 0.5, np.full((720, 1280, 3), 200, np.uint8)
+
+    def people(frame):
+        if frame[0, 0, 0] == 100:
+            return [PERSON, (400, 50, 600, 650)] if interrupted else []
+        return [] if interrupted else [PERSON]
+
+    def faces(crop):
+        if interrupted and calls:
+            raise InferenceShed("busy")
+        calls.append(1)
+        return [_face(20)]
+
+    def attempt():
+        source = _StreamSource("main", lambda *_: rows, 101, "ffmpeg", None)
+        return capture_event(plan_offsets=[0], main_frames=source, detect_people=people,
+                             capture_faces=faces, settings=SETTINGS, progress=progress)
+
+    monkeypatch.setattr(_StreamSource, "_size", lambda *_: (1280, 720))
+    monkeypatch.setattr("survng.app.recording_frame_runs.stream_frames", frames)
+    calls = []
+    if interrupted:
+        with pytest.raises(InferenceShed):
+            attempt()
+        retry = True
+        assert not attempt().faces
+    else:
+        result = attempt()
+        assert result.main_frames == 2
+        assert len(result.faces) == 1 and result.faces[0].crop.mean() == 200

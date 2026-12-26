@@ -16,6 +16,7 @@ from fastapi.testclient import TestClient
 
 from survng.app.events import EventStore
 from survng.app.incident_queries import IncidentQueryDependencies, IncidentQueryService, create_incident_query_router
+from survng.app.manager_access import ManagerAccessCoordinator
 from survng.app.object_classes.model import SIGLIP2_GENERATION
 from survng.app.object_classes.routes import ObjectClassRouteDependencies, create_object_class_router
 from survng.app.object_classes.service import ObjectClassificationService
@@ -42,13 +43,17 @@ class ObjectClassRoutesTest(unittest.TestCase):
         search = SimpleNamespace(current_identity=lambda: IDENTITY)
         self.manager = SimpleNamespace(
             events=self.store, state_events=Mock(),
-            config=SimpleNamespace(semantic_search=SimpleNamespace(enabled=True, object_classifiers=True)),
+            config=SimpleNamespace(semantic_search=SimpleNamespace(enabled=True, object_classifiers=True, max_results=100)),
+            semantic_search=Mock(),
             object_classes=ObjectClassificationService(
                 events=self.store, semantic_index=self.index, semantic_search=lambda: search,
                 enabled=lambda: True, storage_dir=root, read_frame=lambda path: None),
         )
         app = FastAPI()
-        app.include_router(create_object_class_router(ObjectClassRouteDependencies(get_manager=lambda: self.manager)))
+        self.access = ManagerAccessCoordinator()
+        self.reload_lock = threading.RLock()
+        app.include_router(create_object_class_router(ObjectClassRouteDependencies(
+            get_manager=lambda: self.manager, manager_lock=self.reload_lock, manager_access=self.access)))
         app.include_router(create_incident_query_router(
             IncidentQueryDependencies(get_manager=lambda: self.manager, manager_lock=threading.RLock()), _Queries()).router)
         self.client = TestClient(app)
@@ -169,15 +174,70 @@ class ObjectClassRoutesTest(unittest.TestCase):
                      "/api/object-classifiers/crops/o"):
             self.assertEqual(required_api_scope("GET", path), "read", path)
         self.assertEqual(required_api_scope("GET", "/api/object-classifiers/x/ignored"), "read")
-        for path in ("/api/object-classifiers/x/visits", "/api/object-classifiers/x/tags", "/api/object-classifiers/x/ignored",
+        for path in ("/api/object-classifiers/x/search", "/api/object-classifiers/x/tags", "/api/object-classifiers/x/ignored",
                      "/api/object-classifiers/x/train"):
             self.assertEqual(required_api_scope("POST", path), "admin", path)
+
+    def search(self, *observation_ids, **body):
+        self.manager.semantic_search.search_text.return_value = [SimpleNamespace(observation_id=oid) for oid in observation_ids]
+        return self.client.post("/api/object-classifiers/delivery_vehicle/search", json={"query": "a brown truck", **body})
+
+    def test_one_search_request_returns_the_visits_still_to_tag(self):
+        first, first_object, first_observations = self.add_car()
+        second, second_object, second_observations = self.add_car(7200)
+        found = self.search(*second_observations, *first_observations, start_at="2026-01-01T00:00:00Z", limit=500).json()
+        self.assertEqual([v["incident_id"] for v in found["visits"]], [second["id"], first["id"]])
+        self.assertEqual(found["hidden"], 0)
+        # Only detected objects of the classifier's own labels, up to Smart Search's limit.
+        self.manager.semantic_search.search_text.assert_called_once_with(
+            "a brown truck", object_labels=["car"], start_at="2026-01-01T00:00:00Z", limit=400, classifier_crops=True)
+        self.client.post("/api/object-classifiers/delivery_vehicle/tags", json={"class": "ups", "objects": [second_object]})
+        found = self.search(*second_observations, *first_observations).json()
+        self.assertEqual(([v["incident_id"] for v in found["visits"]], found["hidden"]), ([first["id"]], 1))
+
+        self.assertEqual(self.client.post("/api/object-classifiers/missing/search", json={"query": "x"}).status_code, 404)
+        self.assertEqual(self.search(query=" ").status_code, 422)
+        self.manager.semantic_search.search_text.side_effect = RuntimeError("semantic search is unavailable")
+        failed = self.client.post("/api/object-classifiers/delivery_vehicle/search", json={"query": "x"})
+        self.assertEqual((failed.status_code, failed.json()["detail"]), (503, "semantic search is unavailable"))
+
+    def test_search_keeps_one_manager_until_visits_are_loaded(self):
+        entered, resume = threading.Event(), threading.Event()
+        responses = []
+
+        def encode(*args, **kwargs):
+            entered.set()
+            self.assertTrue(resume.wait(5))
+            return []
+
+        def hydrate(*args, **kwargs):
+            self.assertEqual(self.access.active_leases(self.manager), 1)
+            return {"visits": [], "hidden": 0}
+
+        self.manager.semantic_search.search_text.side_effect = encode
+        with patch.object(self.store, "object_class_search", side_effect=hydrate) as lookup:
+            thread = threading.Thread(target=lambda: responses.append(self.search()))
+            thread.start()
+            try:
+                self.assertTrue(entered.wait(5))
+                # Reload can acquire the lock, but must wait to retire the worker.
+                with self.reload_lock:
+                    self.assertFalse(self.access.wait_idle(self.manager, 0))
+                    resume.set()
+                    self.assertTrue(self.access.wait_idle(self.manager, 5))
+            finally:
+                resume.set()
+                thread.join(5)
+            self.assertEqual(responses[0].status_code, 200)
+            lookup.assert_called_once()
+        self.manager.semantic_search.search_text.side_effect = RuntimeError("encoder unavailable")
+        self.assertEqual(self.search().status_code, 503)
+        self.assertEqual(self.access.active_leases(self.manager), 0)
 
     def test_bulk_tag_visits_from_search_hits_then_list_and_clear(self):
         first, first_object, first_observations = self.add_car()
         second, second_object, second_observations = self.add_car(7200)
-        visits = self.client.post("/api/object-classifiers/delivery_vehicle/visits",
-                                  json={"observation_ids": second_observations + first_observations}).json()["visits"]
+        visits = self.search(*second_observations, *first_observations).json()["visits"]
         self.assertEqual([v["incident_id"] for v in visits], [second["id"], first["id"]])
 
         response = self.client.post("/api/object-classifiers/delivery_vehicle/tags",

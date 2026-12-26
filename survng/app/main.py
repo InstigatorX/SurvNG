@@ -1381,7 +1381,9 @@ app.include_router(
 app.include_router(create_onvif_inspector_router())
 app.include_router(create_speech_router(SpeechRouteDependencies(get_manager=get_manager)))
 app.include_router(create_face_capture_router(FaceCaptureRouteDependencies(get_manager=get_manager)))
-app.include_router(create_object_class_router(ObjectClassRouteDependencies(get_manager=get_manager)))
+app.include_router(create_object_class_router(ObjectClassRouteDependencies(
+    get_manager=get_manager, manager_lock=MANAGER_RELOAD_LOCK, manager_access=MANAGER_ACCESS,
+)))
 
 _semantic_route_bundle = create_semantic_router(
     SemanticRouteDependencies(

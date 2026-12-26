@@ -153,7 +153,8 @@ def _audit_contribution(row: sqlite3.Row) -> _Contribution | None:
     detected = row["object_detected"]
     depth = _depth_counts(attribution, detected) if isinstance(attribution, dict) else {}
     counts: dict[str, int] = {}
-    if linked:
+    if linked or str(row["reason"] or "") == "route_target_already_admitted":
+        # Either way an incident accounts for this motion.
         if not depth:
             return None
     elif category == "visual_backup" and str(row["reason"] or "") == "startup_not_ready":
@@ -282,7 +283,9 @@ class EventStoreMotionIntelligenceMixin:
                     audit_id = int(existing["id"])
                     replaced_snapshot = str(existing["snapshot_path"] or "")
                     persisted_snapshot = snapshot_path or replaced_snapshot
-                    conn.execute(
+                    # A recorded result may commit before its live audit.
+                    # The provisional write must not replace that verdict.
+                    updated = conn.execute(
                         """
                         update motion_audits
                         set event_id = coalesce(?, event_id),
@@ -291,7 +294,10 @@ class EventStoreMotionIntelligenceMixin:
                             sensitivity = ?, score = ?, threshold = ?, reason = ?,
                             object_detected = ?, trigger_count = ?, features_json = ?,
                             category = ?
-                        where id = ?
+                        where id = ? and (
+                            ? or not json_valid(features_json)
+                            or json_extract(features_json, '$.late_object_refinement') is not 1
+                        )
                         """,
                         (
                             event_id,
@@ -309,8 +315,11 @@ class EventStoreMotionIntelligenceMixin:
                             features_json,
                             normalized_category,
                             audit_id,
+                            bool(compact_features.get("late_object_refinement")),
                         ),
                     )
+                    if not updated.rowcount:
+                        replaced_snapshot, persisted_snapshot = snapshot_path, replaced_snapshot
             elif audit_id is None and event_id is None:
                 existing = conn.execute(
                     """
@@ -551,6 +560,9 @@ class EventStoreMotionIntelligenceMixin:
             clauses.append("snapshot_path != ''")
         if exclude_confirmed_objects:
             clauses.append("object_detected is not 1")
+            # This check may well have found its object; the route watch had
+            # already produced the incident, so the result was not kept.
+            clauses.append("reason != 'route_target_already_admitted'")
         parameters.append(bounded_limit)
         with self._connect() as conn:
             rows = conn.execute(

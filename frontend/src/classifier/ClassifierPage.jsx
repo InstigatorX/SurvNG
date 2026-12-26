@@ -8,8 +8,8 @@ import { useIncidentDetails } from "../shared/polling.js";
 import { EventOverlay } from "../shared/evidence.jsx";
 import { effectiveSemanticSearchPeriod, normalizeSemanticSearchPeriod, semanticHorizonDate, semanticOlderReadText, semanticSearchOlderRead, semanticSearchStartMs, semanticSearchPeriodLabel, semanticSearchPeriods, semanticSearchStartAt } from "../semanticSearchState.mjs";
 import {
-  IGNORED, addProgressSample, liveStatus, mergeVisitPages, trainingBar, visitCrops, visitErrors, visitObjectIds, withoutAnswered, defaultSelection, hitObservationIds, nextStatusPoll, notLabel, progressChips, remainingSeconds,
-  selectedObjectIds, tickedText, trainingStatusLine, visitState, withoutTagged,
+  IGNORED, addProgressSample, liveStatus, mergeVisitPages, trainingBar, visitCrops, visitErrors, visitObjectIds, defaultSelection, nextStatusPoll, notLabel, progressChips, remainingSeconds,
+  retainedSelection, selectedObjectIds, tickedText, trainingStatusLine, visitState, withoutTagged,
 } from "../classifierPage.mjs";
 import { cloneDraft, emptyDraft } from "../classifierManage.mjs";
 import { call, cropUrl, logoUrl } from "./classifierApi.js";
@@ -226,6 +226,17 @@ function ClassTiles({ classifier, classes, guess, busy, onTag, onIgnore, count =
   </div>;
 }
 
+function VisitCrop({ crop, minSide }) {
+  const source = crop.frame_source === "recorded_main" ? "Main" : crop.frame_source?.startsWith("live") ? "Live" : "";
+  const size = crop.width && crop.height ? `${crop.width} × ${crop.height}` : "";
+  const below = size && Math.min(crop.width, crop.height) < minSide;
+  const caption = [source, size].filter(Boolean).join(" · ");
+  return <span className="classifier-crop" title={below ? `Below the ${minSide} px minimum for automatic naming` : caption}>
+    <img src={cropUrl(crop.observation_id)} alt="" loading="lazy" />
+    {caption && <small className={below ? "below-minimum" : ""}>{caption}</small>}
+  </span>;
+}
+
 function VisitCard({ visit, classifier, classes, cameraName, timeZone, selected, onToggle, busy, onTag, onIgnore, onClear, clearLabel, error }) {
   const state = visitState(visit, classes, classifier);
   const openIncident = useContext(OpenIncidentContext);
@@ -246,7 +257,7 @@ function VisitCard({ visit, classifier, classes, cameraName, timeZone, selected,
         aria-label="Preview the incident" title="Preview the incident (Ctrl-click opens its page)"><PlayCircle size={15} /></a>
     </header>
     <a className={`classifier-media count-${crops.length}`} href={href} onClick={(event) => previewClick(event, open)} aria-label="Preview the incident">
-      {crops.map((crop) => <img key={crop.observation_id} src={cropUrl(crop.observation_id)} alt="" loading="lazy" />)}
+      {crops.map((crop) => <VisitCrop key={crop.observation_id} crop={crop} minSide={classifier.min_side} />)}
     </a>
     {onTag && unpictured > 0 ? <small className="classifier-more" title="An answer here tags the pictured objects; the others are listed after it">
       +{unpictured} more {unpictured === 1 ? "object" : "objects"} after this answer</small> : null}
@@ -278,14 +289,16 @@ function VisitGrid({ classifier, classes, visits, cameraName, timeZone, initialS
   // the search run again after a tag, keeps the ticks of what is still listed, so a
   // visit the user unticked as wrong is not ticked again behind their back.
   const appliedSelection = useRef(undefined);
+  const previousVisits = useRef([]);
   useEffect(() => {
+    const previous = previousVisits.current;
+    previousVisits.current = visits;
     if (initialSelection && selectionKey !== appliedSelection.current) {
       appliedSelection.current = selectionKey;
       setSelected(initialSelection(visits));
       return;
     }
-    const listed = new Set(visits.map((visit) => visit.incident_id));
-    setSelected((current) => new Set([...current].filter((id) => listed.has(id))));
+    setSelected((current) => retainedSelection(previous, visits, current));
   }, [visits, initialSelection, selectionKey]);
 
   async function run(objectIds, body, key, path = "tags") {
@@ -450,19 +463,13 @@ function SearchTab({ classifier, classes, cameraName, timeZone, onChanged, reque
     const startAt = semanticSearchStartAt(days, Date.now(), semanticStatus);
     setBusy(true);
     try {
-      const found = await call("/api/semantic-search", {
-        method: "POST", body: { query: value, object_labels: classifier.labels, limit: SEARCH_LIMIT, ...(startAt ? { start_at: startAt } : {}) },
+      const { visits, hidden } = await call(`/api/object-classifiers/${encodeURIComponent(classifier.key)}/search`, {
+        method: "POST", body: { query: value, limit: SEARCH_LIMIT, ...(startAt ? { start_at: startAt } : {}) },
       });
-      const ids = hitObservationIds(found.results, classifier.labels);
-      const grouped = ids.length
-        ? await call(`/api/object-classifiers/${encodeURIComponent(classifier.key)}/visits`, { method: "POST", body: { observation_ids: ids } })
-        : { visits: [] };
       if (request !== latest.current) return;
-      // Already tagged or ignored: answered, so not offered again.
-      const { visits, hidden } = withoutAnswered(grouped.visits);
       // A new search starts from its default ticks; the same one run again after
       // a tag keeps the user's (selection stays the same key).
-      setResult((current) => ({ query: value, hits: ids.length, visits, hidden,
+      setResult((current) => ({ query: value, visits, hidden,
         selection: fresh || !current ? request : current.selection }));
       // The days searched become the period shown and used again after a tag,
       // even if the server's default arrives later.
@@ -478,7 +485,7 @@ function SearchTab({ classifier, classes, cameraName, timeZone, onChanged, reque
     } finally {
       if (request === latest.current) setBusy(false);
     }
-  }, [classifier.key, classifier.labels, searchPeriod, semanticStatus]);
+  }, [classifier.key, searchPeriod, semanticStatus]);
   // "Find more" on the strip: search for that class at once, once per click (a tag
   // refreshes the classifier, which must not repeat the search).
   const searchRef = useRef(search);

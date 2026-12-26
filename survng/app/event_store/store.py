@@ -807,6 +807,7 @@ class EventStore(
         detection_intent_id: str | None = None,
         route_origin_camera_id: str | None = None,
         route_origin_event_id: int | None = None,
+        route_confirmation: datetime | None = None,
     ) -> dict[str, Any]:
         if created_at is None:
             created_at = datetime.now(timezone.utc).isoformat()
@@ -826,9 +827,9 @@ class EventStore(
             if reason:
                 recording_path = ""
             conn.profile_lookup("episode_lookup", phases=SCENE_INGEST_PROFILE_FIELDS)
-            if snapshot_path:
+            if snapshot_path or route_admission:
                 conn.execute("begin immediate")
-                if self._snapshot_deletion_claimed(conn, snapshot_path):
+                if snapshot_path and self._snapshot_deletion_claimed(conn, snapshot_path):
                     snapshot_path = ""
                     snapshot_size_bytes = 0
             # A route admission is the authoritative identity for a routed
@@ -837,7 +838,7 @@ class EventStore(
             # ID while selecting a later camera timestamp for its event.
             if route_admission:
                 admitted = conn.execute(
-                    "select admission.event_id, event.detection_intent_id "
+                    "select admission.event_id, event.detection_intent_id, event.created_at "
                     "from route_incident_admissions as admission "
                     "join events as event on event.id = admission.event_id "
                     "where admission.origin_camera_id = ? "
@@ -850,7 +851,31 @@ class EventStore(
                     canonical_detection_intent_id = str(
                         admitted["detection_intent_id"] or ""
                     )
+                    # An earlier check may have been waiting for footage when
+                    # a later one alerted. Extend the same incident atomically,
+                    # preserving its cover, original notification and identity.
+                    extended = route_confirmation is not None and (
+                        route_confirmation < datetime.fromisoformat(admitted["created_at"])
+                    )
+                    if extended:
+                        created_at = route_confirmation.isoformat()
+                        conn.execute("update events set created_at=? where id=?", (created_at, event_id))
+                        row = conn.execute("select * from events where id=?", (event_id,)).fetchone()
+                        observations = [
+                            {**item, **({"snapshot_path": snapshot_path} if snapshot_path
+                                      and item.get("snapshot_visible") is not False and not item.get("snapshot_path") else {})}
+                            for batch in json.loads(objects_json) if batch.get("status") == "scene_observations"
+                            for item in batch.get("observations", [])
+                        ]
+                        self._scene_ingest(
+                            conn, row, notify=False, activity=False, force_revision=True,
+                            objects=[*json.loads(row["objects_json"]),
+                                     {"status": "scene_observations", "observations": observations}],
+                        )
+                        self._evidence_outbox(conn, row, "incident_metadata_updated",
+                                              reason="earlier_route_confirmation", notify=False)
                     duplicate_route_admission = {
+                        "route_start_extended": extended,
                         "id": int(admitted["event_id"]),
                         "camera_id": camera_id,
                         "kind": kind,
@@ -995,20 +1020,19 @@ class EventStore(
         origin_camera_id: str,
         origin_event_id: int,
         target_camera_id: str,
+        *,
+        at_or_before: datetime | None = None,
     ) -> bool:
-        """Whether an origin occurrence already produced this target incident."""
+        """Earlier unresolved motion still needs evaluation after a later alert."""
         with self._connect() as conn:
             row = conn.execute(
-                "select 1 from route_incident_admissions "
-                "where origin_camera_id = ? and origin_event_id = ? "
-                "and target_camera_id = ?",
-                (
-                    str(origin_camera_id),
-                    int(origin_event_id),
-                    str(target_camera_id),
-                ),
+                "select e.created_at from route_incident_admissions a join events e on e.id=a.event_id "
+                "where a.origin_camera_id=? and a.origin_event_id=? and a.target_camera_id=?",
+                (str(origin_camera_id), int(origin_event_id), str(target_camera_id)),
             ).fetchone()
-        return row is not None
+        return row is not None and (
+            at_or_before is None or datetime.fromisoformat(row["created_at"]) <= at_or_before
+        )
 
     def telemetry_activity(
         self,

@@ -3,8 +3,9 @@
 Runs only while ``detector.face_capture_enabled`` is on. It picks recent
 recorded person events that have not been captured (newest first), waits until
 their recordings have settled, and runs the two-pass capture with the isolated
-inference workers at enrichment priority, so incident inference sheds it. A
-failed event is retried a few times, then left. Faces of events that retention
+inference workers at enrichment priority, so incident inference goes first: a
+frame waits for capacity without submitting repeated requests. A failed event is
+retried a few times, then left. Faces of events that retention
 has removed are forgotten periodically.
 """
 from __future__ import annotations
@@ -16,6 +17,7 @@ import time
 import urllib.parse
 from collections.abc import Callable, Iterable, Iterator
 from datetime import datetime, timedelta, timezone
+from itertools import batched
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +25,7 @@ from .events import person_events, plan_offsets, same_visit_events, stored_peopl
 from .pipeline import (
     MAX_WINDOW_SECONDS,
     CaptureCancelled,
+    CaptureProgress,
     CaptureSettings,
     capture_event,
     rows_for_window,
@@ -41,6 +44,8 @@ COVER_TOLERANCE_SECONDS = 0.25
 
 IDLE_SECONDS = 30.0
 BETWEEN_EVENTS_SECONDS = 1.0
+# One shared admission budget for both passes and all models in an event.
+CAPTURE_WAIT_SECONDS = 60.0
 # Recordings of the event window are finalised and indexed by then.
 SETTLE_SECONDS = 90.0
 # A recording segment is indexed only once it closes: the event window (up to
@@ -56,6 +61,8 @@ FULL_SCAN_SECONDS = 3600.0
 PRUNE_INTERVAL_SECONDS = 6 * 3600.0
 CROP_RETRY_SECONDS = 60.0
 ERROR_LOG_INTERVAL_SECONDS = 300.0
+# How long the People page's count of waiting events is reused: it polls.
+BACKLOG_SECONDS = 60.0
 # A deferred event (inference shed, worker timed out or unavailable) waits
 # this long, doubling per deferral, so one event cannot hold the queue.
 DEFER_BASE_SECONDS = IDLE_SECONDS
@@ -108,6 +115,8 @@ class FaceCaptureService:
         # event id -> (deferrals, monotonic time it may be tried again); failed
         # events are held here too, with no deferrals counted.
         self._deferred: dict[int, tuple[int, float]] = {}
+        # Bound retained work to one interrupted capture, even on long backlogs.
+        self._paused: tuple[int, tuple[Any, ...], CaptureProgress] | None = None
         self._since_seed = 0  # captures since the last seed event
         # Every event at or below this id is finished for good (done or out
         # of attempts) as of the last full scan.
@@ -120,6 +129,8 @@ class FaceCaptureService:
         self.failed = 0
         self.last_event_id: int | None = None
         self.last_error = ""
+        self._backlog_lock = threading.Lock()
+        self._backlog: tuple[float, dict[str, Any]] | None = None
 
     # Lifecycle -----------------------------------------------------------
 
@@ -146,6 +157,7 @@ class FaceCaptureService:
             if thread.is_alive():
                 return  # still finishing; start() waits for it
         self._thread = None
+        self._paused = None
 
     def wake(self) -> None:
         self._wake.set()
@@ -289,6 +301,13 @@ class FaceCaptureService:
                 return None
             before_id = candidates[-1][0]
 
+    @staticmethod
+    def _finished(previous: tuple[str, int, int] | None) -> bool:
+        if previous is None:
+            return False
+        state, attempts, version = previous
+        return version >= CAPTURE_VERSION and (state != "failed" or attempts >= MAX_ATTEMPTS)
+
     def _judge(
         self, candidate: tuple[int, str, float, dict[str, Any]], previous: tuple[str, int, int] | None,
         waiting: float, settled_epoch: float,
@@ -297,23 +316,20 @@ class FaceCaptureService:
         deferred = self._deferred.get(candidate[0])
         if (deferred is not None and deferred[1] > waiting) or candidate[2] > settled_epoch:
             return "wait"
-        if previous is None:
-            return "take"
-        state, attempts, version = previous
-        if version < CAPTURE_VERSION:
+        if self._finished(previous):
+            return "skip"
+        if previous is None or previous[2] < CAPTURE_VERSION:
             return "take"  # attempts restart with the new version
-        if state == "failed" and attempts < MAX_ATTEMPTS:
-            if deferred is None:
-                # No hold in memory (this service started after the failure,
-                # e.g. a manager reload): space the retry from the stored
-                # failure time instead of retrying at once.
-                failed_at = self.store.failed_at(candidate[0])
-                wait = 0.0 if failed_at is None else failed_at + FAILURE_RETRY_SECONDS - time.time()
-                if wait > 0:
-                    self._hold(candidate[0], 0, wait)
-                    return "wait"
-            return "take"
-        return "skip"
+        if deferred is None:
+            # No hold in memory (this service started after the failure,
+            # e.g. a manager reload): space the retry from the stored
+            # failure time instead of retrying at once.
+            failed_at = self.store.failed_at(candidate[0])
+            wait = 0.0 if failed_at is None else failed_at + FAILURE_RETRY_SECONDS - time.time()
+            if wait > 0:
+                self._hold(candidate[0], 0, wait)
+                return "wait"
+        return "take"
 
     def _settle(self, now: datetime) -> tuple[float, float]:
         """(latest created_at epoch, latest event epoch) whose recordings have settled."""
@@ -341,19 +357,15 @@ class FaceCaptureService:
 
     def count_seed_events(self, start_epoch: float, end_epoch: float, cameras: list[str] | None) -> int:
         """How many person events in the range still need capturing."""
-        total = 0
-        batch: list[tuple[int, str, float, dict[str, Any]]] = []
+        return sum(1 for _ in self._unfinished_events(start_epoch, end_epoch, cameras))
 
-        def flush() -> int:
-            seen = self.store.attempts(c[0] for c in batch)
-            return sum(1 for c in batch if self._judge(c, seen.get(c[0]), float("-inf"), float("inf")) != "skip")
-
-        for candidate in self.seed_events(start_epoch, end_epoch, cameras):
-            batch.append(candidate)
-            if len(batch) >= CANDIDATE_BATCH:
-                total += flush()
-                batch = []
-        return total + (flush() if batch else 0)
+    def _unfinished_events(self, start: float, end: float, cameras: list[str] | None) -> Iterator[float]:
+        """Yield pending event epochs, looking up attempts only for this page."""
+        for page in batched(self.seed_events(start, end, cameras), CANDIDATE_BATCH):
+            seen = self.store.attempts(event_id for event_id, *_ in page)
+            for event_id, _, epoch, _ in page:
+                if not self._finished(seen.get(event_id)):
+                    yield epoch
 
     def next_seed_event(
         self, seed: dict[str, Any], now: datetime | None = None,
@@ -404,13 +416,47 @@ class FaceCaptureService:
         self._seed_cursor = None
         return None, pending or float(seed["end_epoch"]) > latest_created
 
+    def _resume_candidate(self, now: datetime, seed: dict[str, Any] | None):
+        """Give a due checkpoint a turn even if newer events keep arriving."""
+        if self._paused is None:
+            return None
+        event_id = self._paused[0]
+        waiting = time.monotonic()
+        if self._deferred.get(event_id, (0, 0.0))[1] > waiting:
+            return None
+        latest, settled = self._settle(now)
+        hours = float(self._config().detector.face_capture_backfill_hours)
+        windows = [(now.timestamp() - hours * 3600, latest, None)]
+        if seed is not None:
+            windows.append((float(seed["start_epoch"]), min(float(seed["end_epoch"]), latest),
+                            seed.get("cameras") or None))
+        with self._events_connection() as conn:
+            for start, end, cameras in windows:
+                rows = person_events(
+                    conn, event_id=event_id, cameras=cameras,
+                    since=datetime.fromtimestamp(start, timezone.utc).isoformat(),
+                    until=datetime.fromtimestamp(end, timezone.utc).isoformat(),
+                )
+                if rows:
+                    previous = self.store.attempts([event_id]).get(event_id)
+                    verdict = self._judge(rows[0], previous, waiting, settled)
+                    if verdict == "take":
+                        return rows[0]
+                    if verdict == "wait":
+                        return None
+                    break
+        # Retained evidence may have expired, been completed elsewhere, or
+        # belonged only to a seed that is no longer active.
+        self._paused = None
+        return None
+
     def run_once(self, now: datetime | None = None) -> bool:
         """Capture one event if one is due; True when an event was captured.
 
         New events come first, but while a seed runs every ``SEED_EVERY``th
         capture is one of its events, so a busy day cannot starve it. A
-        deferred or failed capture returns False, so the loop waits the idle
-        interval before the next pass (and a failure's next attempt).
+        deferred or failed capture returns False. A capacity yield also wakes
+        the loop to give another event a turn during the hold.
         """
         if not self.enabled():
             return False
@@ -434,6 +480,8 @@ class FaceCaptureService:
             candidate, more = self._seed_turn(running, now)
             from_seed = candidate is not None
         if candidate is None:
+            candidate = self._resume_candidate(now or datetime.now(timezone.utc), running)
+        if candidate is None:
             candidate = self.next_event(now)
         if candidate is None and running is not None and not from_seed:
             candidate, more = self._seed_turn(running, now)
@@ -444,7 +492,6 @@ class FaceCaptureService:
         failed = self.failed
         kept = self.capture(*candidate)
         self._count_toward_seed(seed, candidate, kept, failed)
-        # A capture deferred for incident work waits the idle interval.
         return kept is not None and self.failed == failed
 
     def _seed_turn(self, seed: dict[str, Any], now: datetime | None):
@@ -487,6 +534,8 @@ class FaceCaptureService:
         inference = self._inference()
         started = time.monotonic()
         self.last_event_id = event_id
+        progress = CaptureProgress()
+        inputs = None
 
         def rows(source: str, start: float, end: float) -> list[dict[str, Any]]:
             return list(self._recording_rows(camera_id, start, end, source, discover_missing=False))
@@ -536,7 +585,19 @@ class FaceCaptureService:
                 sources = {other for other, at in decoded if abs(at - (epoch + moment)) <= COVER_TOLERANCE_SECONDS}
                 covered_by.update(sources)
                 return bool(sources)
-            with cancellable_evidence_work(self._stop.is_set, optional=True, source="face_capture"):
+            # Resume only while the plan, models, recording index, and visit
+            # coverage still describe the same settled evidence.
+            inputs = (camera_id, epoch, plan, settings, config, main_size, stored, decoded,
+                      window_rows("main", epoch + low - reach, epoch + high + reach),
+                      window_rows("live", epoch + low, epoch + high))
+            if self._paused is not None and self._paused[0] == event_id:
+                _, previous, saved = self._paused
+                self._paused = None
+                if previous == inputs:
+                    progress = saved
+            with cancellable_evidence_work(
+                self._stop.is_set, source="face_capture", admission_wait=CAPTURE_WAIT_SECONDS,
+            ):
                 result = capture_event(
                     plan_offsets=plan,
                     main_frames=main_stream_source(window_rows, epoch, ffmpeg, ffprobe, hardware),
@@ -549,13 +610,20 @@ class FaceCaptureService:
                     settings=settings,
                     cancelled=self._stop.is_set,
                     covered=covered,
+                    progress=progress,
                 )
         except CaptureCancelled:
             return None
         except (EvidenceWorkPreempted, InferenceShed):
-            # Incident work came first: retried soon, never counted.
+            # Incident work kept coming first: retried soon, never counted.
             if not self._stop.is_set():
+                if self._paused is None and inputs is not None and (
+                    progress.pending is not None or progress.samples or progress.people
+                ):
+                    self._paused = (event_id, inputs, progress)
                 self._defer(event_id, counted=False)
+                # Revisit the queue before this event becomes eligible again.
+                self._wake.set()
             return None
         except InferenceUnavailable as exc:
             if self._stop.is_set():
@@ -638,6 +706,27 @@ class FaceCaptureService:
             removed = self.store.forget_events(gone)
             LOGGER.info("face capture forgot %d events removed from the event store", removed)
 
+    def backlog(self, now: datetime | None = None) -> dict[str, Any]:
+        """How many person events are due and still to be searched, and the oldest one's time.
+
+        Only events the catch-up window reaches: older ones are never searched.
+        """
+        with self._backlog_lock:
+            if self._backlog is not None and time.monotonic() - self._backlog[0] < BACKLOG_SECONDS:
+                return self._backlog[1]
+            now = now or datetime.now(timezone.utc)
+            since = now - timedelta(hours=float(self._config().detector.face_capture_backfill_hours))
+            latest_created, settled_epoch = self._settle(now)
+            count = 0
+            oldest = None
+            for epoch in self._unfinished_events(since.timestamp(), latest_created, None):
+                if epoch <= settled_epoch:
+                    count += 1
+                    oldest = epoch if oldest is None else min(oldest, epoch)
+            result = {"events": count, "oldest_epoch": oldest}
+            self._backlog = (time.monotonic(), result)
+            return result
+
     def status(self) -> dict[str, Any]:
         return {
             "enabled": self.enabled(),
@@ -652,16 +741,13 @@ class FaceCaptureService:
 
 
 def _people(inference: Any, config: Any, frame: Any) -> list[tuple[float, float, float, float]]:
-    from ..inference_runtime.types import InferenceShed, InferenceUnavailable
+    from ..inference_runtime.types import InferenceUnavailable
     from ..motion_pipeline.object_detection import _box
 
     objects = inference.detect_enrichment(
         frame, confidence_threshold=float(config.event_candidate_confidence_threshold),
     )
     for item in objects:
-        if isinstance(item, dict) and item.get("status") == "inference_deferred":
-            # Shed for incident work: no answer is not "no people".
-            raise InferenceShed(str(item.get("error") or "person detection deferred"))
         if isinstance(item, dict) and item.get("status") == "detector_unavailable":
             raise InferenceUnavailable(str(item.get("error") or "person detection unavailable"))
     return [

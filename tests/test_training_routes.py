@@ -292,6 +292,12 @@ class TrainingRoutesTest(unittest.TestCase):
         self.manager.recorder.recording_rows_between.assert_not_called()
         self.assertEqual(self.request(sample_kinds="negative_candidate")["count"], 0)
 
+    def test_check_of_a_settled_route_is_not_a_negative_candidate(self):
+        # Its frame may show the very object that opened the incident.
+        self.add_negative_audit(reason="route_target_already_admitted")
+        self.assertEqual(self.request(sample_kinds="negative_candidate",
+                                      image_source="main_recording")["count"], 0)
+
     def test_main_images_reject_annotated_samples(self):
         with self.assertRaises(HTTPException) as error:
             self.request(image_source="main_recording")

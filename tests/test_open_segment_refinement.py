@@ -486,6 +486,7 @@ def test_a_restarted_recorder_forgets_the_segment_it_was_writing(tmp_path, fragm
         recorder._previous_segments[("gate", "main")] = (old, start, time.time() + 60, True)
     with (
         patch("survng.app.recording_process.recorder.subprocess.Popen", side_effect=spawn),
+        patch("survng.app.recording_process.recorder.packet_reports_supported", return_value=False),
         patch.object(recorder, "_audio_output_args", return_value=[]),
         patch.object(recorder, "_owned_ffmpeg_recorders", return_value={}),
         patch.object(recorder, "_kill_pid"),

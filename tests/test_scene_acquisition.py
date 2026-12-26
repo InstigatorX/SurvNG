@@ -203,7 +203,7 @@ def test_discovery_does_not_relax_configured_alert_confirmation_count():
 
 def discovery_backend(objects):
     frame = np.zeros((100, 100, 3), dtype=np.uint8)
-    sample = TimestampedLiveFrame(frame, 1000.1, 50.0, 4, 2, 3)
+    sample = TimestampedLiveFrame(frame, 1000.1, time.monotonic(), 4, 2, 3)
     detector = SimpleNamespace(
         config=detector_config(confidence_threshold=.45, event_confirmation_frames=2,
                                event_class_confirmation_frames={'dog': 3}, require_incident_zone=False),
@@ -267,7 +267,7 @@ def test_empty_live_discovery_is_successful_analysis(tmp_path):
 @pytest.mark.parametrize('changes', [
     {'captured_at_epoch': 990}, {'captured_at_epoch': 1005}, {'sequence': 0},
     {'capture_generation': 0}, {'camera_generation': 0}, {'source': 'main'},
-    {'captured_at_monotonic': float('nan')}, {'captured_at_epoch': float('nan')},
+    {'received_at_monotonic': float('nan')}, {'captured_at_epoch': float('nan')},
 ])
 def test_discovery_rejects_stale_or_invalid_live_evidence(changes):
     from dataclasses import replace

@@ -73,6 +73,128 @@ class RecordedBatchPolicyTest(unittest.TestCase):
             for t in offsets
         }, 1
 
+    def test_ordinary_confirmation_does_not_lookup_the_next_segment(self):
+        backend = self.backend(stages=[[-1, -.5, 0, .5, 1], [2, 2.5, 3]])
+        backend.recorder.segment_seconds = 10.0
+        lookup = Mock(wraps=backend.recorder.recording_rows_between)
+        backend.recorder.recording_rows_between = lookup
+        result = backend.detect(self.event)
+        self.assertIsNotNone(result.next_look)
+        lookup.assert_called_once()
+
+    def test_untimestamped_fallback_cannot_prove_a_negative_after_timeout(self):
+        from survng.app.motion_pipeline.recorded_evidence import SamplingFailure
+
+        def timeout(path, offsets, **kwargs):
+            kwargs["failed"](SamplingFailure.TIMEOUT)
+            return {}, 1
+
+        backend = self.backend(event_refinement_retry_seconds=0)
+        backend._detect_objects.side_effect = lambda *a, **kw: []
+        backend._read_recorded_frames.side_effect = timeout
+        backend._read_recorded_frame.return_value = np.zeros((100, 100, 3), np.uint8)
+        handler = MotionDecisionHandler("gate", Mock(), backend.detect, Mock(), json.dumps)
+        outcome = handler.refine(
+            "adaptive/visual_backup", "", self.event,
+            {"features": {"route_detection_watch": {"source_camera_id": "garage", "source_event_id": 7}},
+             "route_requested_window": [1000, 1000], "evidence_sampling": {"second_look": True}},
+            existing_event_id=None, require_eligible_object=True,
+        )
+        self.assertTrue(backend._read_recorded_frame.called)
+        self.assertIsNone(outcome.object_detected)
+        self.assertIsNone(outcome.sampled_window)
+        self.assertEqual(outcome.rejection_reason, "recording_decode_timeout")
+
+    def test_verified_sighting_required_to_backdate_an_existing_alert(self):
+        from survng.app.events import EventStore
+        from survng.app.motion_pipeline.recorded_evidence import SamplingFailure
+
+        def timeout(path, offsets, **kwargs):
+            kwargs["failed"](SamplingFailure.TIMEOUT)
+            return {}, 1
+
+        for exact in (False, True):
+            with self.subTest(exact=exact), tempfile.TemporaryDirectory() as root:
+                backend = self.backend(event_refinement_retry_seconds=0)
+                if not exact:
+                    backend._read_recorded_frames.side_effect = timeout
+                    backend._read_recorded_frame.side_effect = lambda path, offset, **kw: np.full(
+                        (100, 100, 3), round(offset * 10), np.uint8,
+                    )
+                backend._detect_objects.side_effect = lambda frame, **kw: [
+                    detected("person", .95, (int(frame[0, 0, 0]) - 30, 20, int(frame[0, 0, 0]) + 25, 75)),
+                ]
+                store = EventStore(Path(root))
+                intent = "route:gate:garage:7"
+                admitted = datetime.fromtimestamp(1011, timezone.utc)
+                store.add_event("gate", "motion", created_at=admitted.isoformat(), detection_intent_id=intent,
+                                route_origin_camera_id="garage", route_origin_event_id=7)
+                handler = MotionDecisionHandler("gate", store, backend.detect, lambda *_: "", json.dumps)
+                handler.refine(
+                    "adaptive/visual_backup", "", self.event, {
+                        "features": {"route_detection_watch": {"source_camera_id": "garage", "source_event_id": 7},
+                                     "motion_regions": [[0, 0, 1, 1]]},
+                        "route_requested_window": [1000, 1000], "evidence_sampling": {"second_look": True},
+                        "trigger_source": "visual_backup", "detection_intent_id": intent,
+                    }, existing_event_id=None, require_eligible_object=True, require_motion_correlation=True,
+                )
+                self.assertGreater(backend._detect_objects.call_count, 1)
+                with store._connect() as conn:
+                    event, = conn.execute("select created_at from events")
+                    self.assertEqual(event[0], (self.event if exact else admitted).isoformat())
+
+    def test_missing_pts_at_trigger_cannot_prove_a_negative(self):
+        backend = self.backend(event_refinement_retry_seconds=0)
+        backend._detect_objects.side_effect = lambda *a, **kw: []
+        frame = np.zeros((100, 100, 3), np.uint8)
+        backend._read_recorded_frames.side_effect = lambda path, offsets, **kw: ({
+            t: _DecodedRecordedFrame(frame, 6.5, True) for t in offsets
+        }, 1)
+        handler = MotionDecisionHandler("gate", Mock(), backend.detect, Mock(), json.dumps)
+        outcome = handler.refine(
+            "adaptive/visual_backup", "", self.event,
+            {"features": {"route_detection_watch": {"source_camera_id": "garage", "source_event_id": 7}},
+             "route_requested_window": [1000, 1000], "evidence_sampling": {"second_look": True}},
+            existing_event_id=None, require_eligible_object=True,
+        )
+        self.assertIsNone(outcome.object_detected)
+        self.assertEqual(outcome.rejection_reason, "recording_incomplete")
+
+    def test_second_look_preserves_the_failure_of_a_real_batch_reader(self):
+        from survng.app.recorded_decoder import DecodeResult, FAILURE_TIMEOUT
+        from survng.app.motion_pipeline.recorded_evidence import SamplingFailure
+        for failure in (SamplingFailure.TIMEOUT, SamplingFailure.BUDGET, SamplingFailure.FILE_MISSING):
+            with self.subTest(failure=failure):
+                backend = self.backend(
+                    real_batch=True, event_refinement_retry_seconds=0,
+                    rows=[{"path": __file__ if failure != SamplingFailure.FILE_MISSING else "absent.mp4",
+                           "start_epoch": 995, "end_epoch": 1010}],
+                )
+                backend.recorder.hardware_acceleration = "off"
+                backend.recorder.ffmpeg_path = "ffmpeg"
+                del backend._read_recorded_frame
+                if failure == SamplingFailure.BUDGET:
+                    backend.decode_budget = Mock()
+                    backend.decode_budget.acquire_process.return_value = None
+                handler = MotionDecisionHandler("gate", Mock(), backend.detect, Mock(), json.dumps)
+                qualification = {
+                    "features": {"route_detection_watch": {"source_camera_id": "garage", "source_event_id": 7}},
+                    "evidence_sampling": {"second_look": True},
+                }
+
+                def timeout(command, *, backend, **kwargs):
+                    return DecodeResult(command, backend, -9, None, b"", failure=FAILURE_TIMEOUT)
+
+                with patch("survng.app.motion_pipeline.object_detection.run_decoder", side_effect=timeout) as decoder:
+                    outcome = handler.refine(
+                        "adaptive/visual_backup", "", self.event, qualification, existing_event_id=None,
+                        require_eligible_object=True,
+                    )
+                self.assertEqual(decoder.called, failure == SamplingFailure.TIMEOUT)
+                backend._detect_objects.assert_not_called()
+                self.assertIsNone(outcome.object_detected)
+                self.assertEqual(outcome.rejection_reason, failure.value)
+
     def test_adaptive_core_decodes_once_and_infers_in_priority_order(self):
         backend = self.backend()
         result = backend.detect(self.event)
@@ -2175,7 +2297,7 @@ class RecordedObjectConsensusTest(unittest.TestCase):
             timestamped_live_frame_provider=lambda: TimestampedLiveFrame(
                 frame=frame,
                 captured_at_epoch=event_epoch + 19.5,
-                captured_at_monotonic=1.0,
+                received_at_monotonic=time.monotonic() - 0.2,
                 sequence=1,
                 camera_generation=1,
                 capture_generation=1,
@@ -2238,7 +2360,7 @@ class RecordedObjectConsensusTest(unittest.TestCase):
             timestamped_live_frame_provider=lambda: TimestampedLiveFrame(
                 frame=latest,
                 captured_at_epoch=event_epoch + 1.0,
-                captured_at_monotonic=1.0,
+                received_at_monotonic=1.0,
                 sequence=9,
                 camera_generation=4,
                 capture_generation=8,
@@ -2246,7 +2368,7 @@ class RecordedObjectConsensusTest(unittest.TestCase):
             timestamped_evidence_frame_provider=lambda token: TimestampedLiveFrame(
                 frame=evidence,
                 captured_at_epoch=float(token["evidence_frame_at_epoch"]),
-                captured_at_monotonic=0.5,
+                received_at_monotonic=time.monotonic() - 0.2,
                 sequence=int(token["evidence_frame_sequence"]),
                 camera_generation=int(token["evidence_lifecycle_generation"]),
                 capture_generation=int(token["evidence_capture_generation"]),
@@ -2352,7 +2474,7 @@ class RecordedObjectConsensusTest(unittest.TestCase):
             timestamped_live_frame_provider=lambda: TimestampedLiveFrame(
                 frame=np.zeros((20, 20, 3), dtype=np.uint8),
                 captured_at_epoch=event_epoch + 10.0,
-                captured_at_monotonic=1.0,
+                received_at_monotonic=time.monotonic() - 0.2,
                 sequence=1,
                 camera_generation=1,
                 capture_generation=1,
@@ -2367,6 +2489,32 @@ class RecordedObjectConsensusTest(unittest.TestCase):
         self.assertTrue(result.refinement_pending)
         self.assertIsNone(result.frame)
         self.assertEqual(result.objects[0]["status"], "fast_frame_stale")
+
+    def test_a_live_frame_is_fresh_by_receipt_and_by_capture(self) -> None:
+        event_at = datetime.now(timezone.utc)
+        for received_ago, captured_ago, status in (
+            (0.1, 1.2, None),
+            (0.9, 2.9, None),
+            (1.1, 1.5, "fast_frame_stale"),
+            # Released by FFmpeg's start-up buffer: just received, long past.
+            (0.1, 3.2, "fast_frame_stale"),
+            (0.1, -0.6, "fast_frame_stale"),
+        ):
+            with self.subTest(received_ago=received_ago, captured_ago=captured_ago):
+                backend = RecordedMotionObjectDetector(
+                    CameraConfig(id="gate", name="Gate", stream_url="rtsp://example.invalid/main"),
+                    SimpleNamespace(config=detector_config(), detect=lambda *_args, **_kwargs: []),
+                    SimpleNamespace(),
+                    lambda: None,
+                    timestamped_live_frame_provider=lambda: TimestampedLiveFrame(
+                        frame=np.zeros((20, 20, 3), dtype=np.uint8),
+                        captured_at_epoch=time.time() - captured_ago,
+                        received_at_monotonic=time.monotonic() - received_ago,
+                        sequence=7, camera_generation=2, capture_generation=3,
+                    ),
+                )
+                result = backend.detect_initial(event_at)
+                self.assertEqual(result.objects[0]["status"] if status else result.frame is None, status or False)
 
     def test_initial_detection_rejects_invalid_capture_provenance(self) -> None:
         class Detector:
@@ -2388,7 +2536,7 @@ class RecordedObjectConsensusTest(unittest.TestCase):
             timestamped_live_frame_provider=lambda: TimestampedLiveFrame(
                 frame=np.zeros((20, 20, 3), dtype=np.uint8),
                 captured_at_epoch=float("nan"),
-                captured_at_monotonic=1.0,
+                received_at_monotonic=1.0,
                 sequence=7,
                 camera_generation=2,
                 capture_generation=3,
@@ -2445,7 +2593,7 @@ class RecordedObjectConsensusTest(unittest.TestCase):
             timestamped_live_frame_provider=lambda: TimestampedLiveFrame(
                 frame=np.zeros((20, 20, 3), dtype=np.uint8),
                 captured_at_epoch=time.time(),
-                captured_at_monotonic=time.monotonic(),
+                received_at_monotonic=time.monotonic(),
                 sequence=7,
                 camera_generation=2,
                 capture_generation=3,
@@ -2522,7 +2670,7 @@ class RecordedObjectConsensusTest(unittest.TestCase):
                 )
                 sample = TimestampedLiveFrame(
                     frame=frame, captured_at_epoch=event_at.timestamp(),
-                    captured_at_monotonic=time.monotonic(), sequence=7,
+                    received_at_monotonic=time.monotonic(), sequence=7,
                     camera_generation=2, capture_generation=3, geometry_trusted=trusted,
                 )
                 backend = RecordedMotionObjectDetector(
@@ -2582,7 +2730,7 @@ class RecordedObjectConsensusTest(unittest.TestCase):
             timestamped_live_frame_provider=lambda: TimestampedLiveFrame(
                 frame=frame,
                 captured_at_epoch=event_epoch,
-                captured_at_monotonic=1.0,
+                received_at_monotonic=time.monotonic() - 0.2,
                 sequence=1,
                 camera_generation=1,
                 capture_generation=1,
@@ -2625,7 +2773,7 @@ class RecordedObjectConsensusTest(unittest.TestCase):
             timestamped_live_frame_provider=lambda: TimestampedLiveFrame(
                 frame=frame,
                 captured_at_epoch=event_epoch + 20.0,
-                captured_at_monotonic=10.0,
+                received_at_monotonic=10.0,
                 sequence=7,
                 camera_generation=2,
                 capture_generation=3,
@@ -3229,6 +3377,34 @@ class RecordedEvidenceReadinessTest(unittest.TestCase):
             detector, recorder, lambda: None,
         )
 
+    def test_a_look_covers_only_its_unbroken_samples(self) -> None:
+        backend = self.backend([])
+        config = backend.detector.config
+        event_at = datetime.fromtimestamp(1000.0, timezone.utc)
+        route = {"features": {
+            "security_verification_reason": "route_watch",
+            "route_detection_watch": {
+                "target_camera_id": "gate", "source_event_id": 7, "route_path": ["garage", "gate"],
+                "eligible_at": 999.0, "expires_at": 1030.0,
+            },
+        }}
+        # The route plan samples every half second to 8.5 s, then 12 to 12.5 s.
+        # Motion in the last 2 s of that would hardly be followed.
+        self.assertEqual(backend.recorded_look_covers(event_at, route), (999.0, 1006.5))
+        # A batch that began before its watch opened is sampled just as closely.
+        before = datetime.fromtimestamp(997.0, timezone.utc)
+        self.assertEqual(
+            backend.recorded_look_covers(before, {**route, "route_trigger_at_epoch": 1000.0}), (996.0, 1003.5),
+        )
+        # The ordinary plan leaves 4.5 to 8 s out, leaving 2.5 s with follow-through.
+        self.assertEqual(backend.recorded_look_covers(event_at, {}), (999.0, 1002.5))
+        config.event_route_refinement_stages = [[-3.0, 0.5, 1.0], [2.0], [6.5]]
+        self.assertEqual(backend.recorded_look_covers(event_at, route), (1000.5, 1000.5))
+        # Without retries a check reads its first stage and nothing else.
+        config.event_route_refinement_stages = None
+        config.event_refinement_retry_seconds = 0.0
+        self.assertEqual(backend.recorded_look_covers(event_at, route), (999.0, 1000.0))
+
     def test_ready_time_follows_predicted_segment_closure(self) -> None:
         event_at = datetime.fromtimestamp(1000.0, timezone.utc)
         _stages, _retry, settle, *_ = resolve_recorded_refinement_plan(
@@ -3268,6 +3444,80 @@ class RecordedEvidenceReadinessTest(unittest.TestCase):
         from survng.app.motion_pipeline.object_detection import _DecodedRecordedFrame
         frame = np.zeros((20, 30, 3), dtype=np.uint8)
         return {offset: _DecodedRecordedFrame(frame, offset, True) for offset in offsets}, 1, 0
+
+    def test_an_early_stop_says_how_far_the_plan_would_have_run(self) -> None:
+        # A parked car is confirmed at once; a person passes 4.5 to 5.5 s later.
+        event_epoch = 1_800_000_000.0
+        backend = self.split_backend(event_epoch, event_epoch + 15, [])
+        config = backend.detector.config
+        config.event_refinement_stages = [[-0.5, 0.0, 0.5], [2.0, 2.5, 3.0], [3.5, 4.5, 5.0, 5.5], [6.0, 6.5]]
+        event_at = datetime.fromtimestamp(event_epoch, timezone.utc)
+        read = []
+        unreadable = set()
+
+        def decoded(sampler, path, offsets, **kwargs):
+            offsets = [offset for offset in offsets if round(offset - 5.0, 3) not in unreadable]
+            read.extend(round(offset - 5.0, 3) for offset in offsets)
+            return self.decoded(sampler, path, offsets, **kwargs)
+
+        def detected(*_args, **_kwargs):
+            car = {"label": "car", "confidence": 0.9, "box": {"x1": 2, "y1": 2, "x2": 12, "y2": 12},
+                   "incident_eligible": True, "confidence_eligible": True}
+            person = {**car, "label": "person", "box": {"x1": 16, "y1": 4, "x2": 24, "y2": 18}}
+            return [car, person] if 4.5 <= read[-1] <= 5.5 else [car]
+
+        backend._detect_objects = Mock(side_effect=detected)
+
+        def look(qualification):
+            read.clear()
+            result = backend.detect(event_at, qualification)
+            labels = {item["label"] for item in result.objects if item.get("temporal_consensus")}
+            return result.next_look() if result.next_look else None, labels
+
+        with (
+            patch("survng.app.motion_pipeline.object_detection.time.time", return_value=event_epoch + 20),
+            patch.object(_EventRecordedSampler, "frames_at", decoded),
+        ):
+            stopped_before, labels = look({})
+            settle = config.event_refinement_settle_seconds
+            left_out = (6.5, event_epoch + 6.5 + settle)
+            self.assertEqual((stopped_before, labels), (left_out, {"car"}))
+            self.assertLess(max(read), 6.0)
+            whole = {"evidence_sampling": {
+                "minimum_last_offset_seconds": stopped_before[0], "second_look": True,
+            }}
+            self.assertEqual(look(whole), (None, {"car", "person"}))
+            self.assertEqual(sorted(set(read)), [-0.5, 0.0, 0.5, 2.0, 2.5, 3.0, 3.5, 4.5, 5.0, 5.5, 6.0, 6.5])
+            # An unreadable frame does not keep it from what comes after.
+            unreadable.add(-0.5)
+            self.assertEqual(look(whole)[1], {"car", "person"})
+            self.assertEqual(sorted(set(read)), [0.0, 0.5, 2.0, 2.5, 3.0, 3.5, 4.5, 5.0, 5.5, 6.0, 6.5])
+            unreadable.clear()
+            # A cover that could be better, but may take no extra time.
+            config.event_representative_refinement_timeout_seconds = 0.0
+            self.assertEqual(look({}), (left_out, {"car"}))
+            self.assertEqual(max(read), 0.5)
+            # So does recording that is not there when its time is up. It will be
+            # once its 10 s segment, open since +1 s, has closed and is indexed.
+            row = backend.recorder.recording_rows_between.return_value[0]
+            row["end_epoch"] = event_epoch + 1.0
+            backend._detect_objects.side_effect = lambda *_args, **_kwargs: []
+            self.assertEqual(look({}), ((6.5, event_epoch + 12.0), set()))
+            backend._detect_objects.side_effect = detected
+            row["end_epoch"] = event_epoch + 15
+            good_cover = patch(
+                "survng.app.motion_pipeline.object_detection._representative_needs_refinement",
+                return_value=False,
+            )
+            with good_cover:
+                self.assertEqual(look({})[0], left_out)
+                # Without retries one stage is all that is asked for.
+                config.event_refinement_retry_seconds = 0.0
+                self.assertIsNone(look({})[0])
+                # A plan that has run to its end left nothing out.
+                config.event_refinement_retry_seconds = 0.5
+                config.event_refinement_stages = [[-0.5, 0.0, 0.5]]
+                self.assertIsNone(look({})[0])
 
     def test_empty_job_scores_each_frame_once_and_reuses_unchanged_associations(self) -> None:
         for adaptive in (True, False):

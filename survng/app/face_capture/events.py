@@ -51,6 +51,7 @@ def person_events(
     limit: int = 200,
     before_id: int | None = None,
     after_id: int | None = None,
+    event_id: int | None = None,
 ) -> list[tuple[int, str, float, dict[str, Any]]]:
     """Recorded person events created in ``[since, until]``, newest first.
 
@@ -62,6 +63,9 @@ def person_events(
         " where created_at >= ? and created_at <= ? and objects_json like '%\"person\"%'"
     )
     args: list[Any] = [since, until]
+    if event_id is not None:
+        query += " and id = ?"
+        args.append(int(event_id))
     if before_id is not None:
         query += " and id < ?"
         args.append(int(before_id))

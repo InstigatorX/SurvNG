@@ -11,6 +11,7 @@ Decoding and inference are passed in, so the same core runs in the service
 """
 from __future__ import annotations
 
+import hashlib
 import heapq
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
@@ -112,6 +113,46 @@ class CaptureResult:
     errors: list[str] = field(default_factory=list)
 
 
+# Event offsets alone collide when two segments overlap. Native sources
+# supply a path and source PTS. Offline frame iterators use position.
+_FrameKey = tuple[Path | None, float, float]
+
+
+def _identified_frames(source: FrameSource, start: float, end: float) -> Iterator[tuple[_FrameKey, np.ndarray]]:
+    if isinstance(source, _StreamSource):
+        yield from source.identified_frames(start, end)
+    else:
+        for index, (offset, frame) in enumerate(source(start, end)):
+            yield (None, index, offset), frame
+
+
+@dataclass
+class _FrameSearch:
+    main: bool
+    key: _FrameKey
+    shape: tuple[int, ...]
+    people: list[Box]
+    pixels: bytes = b""
+    # Crop origin and faces, in person order. No reference to the image.
+    answers: list[tuple[int, int, list[dict[str, Any]]]] = field(default_factory=list)
+
+
+@dataclass
+class CaptureProgress:
+    """Completed frames of an interrupted pass. Never retain decoders or raw frames."""
+
+    pending: _FrameSearch | None = None
+    samples: dict[_FrameKey, list[Box]] = field(default_factory=dict)
+    face_sizes: dict[tuple[float, Box], float] = field(default_factory=dict)
+    sampled: bool = False
+    people: dict[_FrameKey, list[Box]] = field(default_factory=dict)
+    found: list[tuple[float, int, float, Box, dict[str, Any], bytes]] = field(default_factory=list)
+    candidates: int = 0
+    completed_windows: set[tuple[float, float]] = field(default_factory=set)
+    decoded_moments: list[float] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+
+
 def event_window(plan_offsets: Iterable[float], margin: float) -> tuple[float, float]:
     """The plan's reach plus ``margin`` either side, at most 30 s long."""
     offsets = list(plan_offsets) or [0.0]
@@ -193,48 +234,72 @@ def capture_event(
     stored_people: Iterable[tuple[float, list[Box]]] = (),
     cancelled: Callable[[], bool] = lambda: False,
     covered: Callable[[float], bool] = lambda _offset: False,
+    progress: CaptureProgress | None = None,
 ) -> CaptureResult:
     plan = list(plan_offsets)
-    result = CaptureResult(window=event_window(plan, settings.margin_seconds))
+    progress = progress or CaptureProgress()
+    result = CaptureResult(window=event_window(plan, settings.margin_seconds), errors=progress.errors)
     start, end = result.window
 
     def check() -> None:
         if cancelled():
             raise CaptureCancelled()
 
+    def search_frame(key: _FrameKey, frame: np.ndarray, *, main: bool) -> _FrameSearch:
+        # Admission can yield between any two model calls, including between
+        # people on the same frame. Resume with the next unanswered crop.
+        current = progress.pending
+        if (current is None or (current.main, current.key, current.shape) != (main, key, frame.shape)
+                or current.pixels != hashlib.sha256(np.ascontiguousarray(frame)).digest()):
+            current = _FrameSearch(main, key, frame.shape, detect_people(frame))
+        model = capture_faces if main else find_faces
+        if model is not None:
+            height, width = frame.shape[:2]
+            for person in current.people[len(current.answers):]:
+                window = upper_body_window(person, width, height)
+                if window is None:
+                    current.answers.append((0, 0, []))
+                    continue
+                left, top, right, bottom = window
+                try:
+                    faces = model(frame[top:bottom, left:right])
+                except Exception:
+                    # Only interrupted work needs a pixel comparison. A
+                    # different decode must never inherit another face's data.
+                    current.pixels = hashlib.sha256(np.ascontiguousarray(frame)).digest()
+                    progress.pending = current
+                    raise
+                current.answers.append((left, top, faces))
+        progress.pending = None
+        return current
+
     # Pass one: where is each person closest?
     first_tracks: list[Track] = []
     if sub_frames is not None:
-        samples: list[tuple[float, list[Box]]] = []
-        face_sizes: dict[tuple[float, Box], float] = {}
         try:
-            for offset, frame in sub_frames(start, end):
+            for key, frame in (() if progress.sampled else _identified_frames(sub_frames, start, end)):
                 check()
-                result.sub_frames += 1
-                people = detect_people(frame)
-                scaled = _scaled(people, frame, main_size)
-                samples.append((offset, scaled))
-                if find_faces is None:
+                if key in progress.samples:
                     continue
-                height, width = frame.shape[:2]
-                scale = (main_size[0] / width) if main_size else 1.0
-                for person, main_box in zip(people, scaled):
-                    window = upper_body_window(person, width, height)
-                    if window is None:
-                        continue
-                    left, top, right, bottom = window
-                    sides = [min(f["box"][2] - f["box"][0], f["box"][3] - f["box"][1])
-                             for f in find_faces(frame[top:bottom, left:right])]
+                offset = key[2]
+                sample = search_frame(key, frame, main=False)
+                scaled = _scaled(sample.people, frame, main_size)
+                scale = (main_size[0] / frame.shape[1]) if main_size else 1.0
+                for (_, _, faces), main_box in zip(sample.answers, scaled):
+                    sides = [min(f["box"][2] - f["box"][0], f["box"][3] - f["box"][1]) for f in faces]
                     if sides:
-                        face_sizes[(offset, main_box)] = max(sides) * scale
+                        progress.face_sizes[(offset, main_box)] = max(sides) * scale
+                progress.samples[key] = scaled
         except (OSError, RuntimeError) as error:
             if _transient(error):
                 raise
             result.errors.append(f"sub-stream: {error}")
         result.errors.extend(f"sub-stream {error}" for error in getattr(sub_frames, "errors", ()))
-        first_tracks = link_tracks(samples)
+        progress.sampled = True
+        result.sub_frames = len(progress.samples)
+        first_tracks = link_tracks([(key[2], boxes) for key, boxes in progress.samples.items()])
         result.moments = choose_moments(
-            first_tracks, per_track=settings.moments_per_track, face_sizes=face_sizes,
+            first_tracks, per_track=settings.moments_per_track, face_sizes=progress.face_sizes,
         )
         result.moment_source = "sub-stream" if result.moments else ""
     if not result.moments:
@@ -253,27 +318,25 @@ def capture_event(
 
     # Pass two: the main stream around those moments.
     # Only the padded face crop is kept, never the whole frame.
-    found: list[tuple[float, int, float, Box, dict[str, Any], bytes]] = []  # heap by norm
-    held = 0  # JPEG bytes in found
-    people_by_frame: list[tuple[float, list[Box]]] = []
+    found = progress.found
+    held = sum(len(item[5]) for item in found)
+    prior_errors = 0
     for low, high in merge_windows(result.moments, settings.moment_radius_seconds):
-        read_at: list[float] = []  # offsets of the frames this window yielded
+        if (low, high) in progress.completed_windows:
+            continue
         try:
-            for offset, frame in main_frames(low, high):
+            for key, frame in _identified_frames(main_frames, low, high):
                 check()
-                result.main_frames += 1
+                if key in progress.people:
+                    continue
                 height, width = frame.shape[:2]
-                people = detect_people(frame)
-                people_by_frame.append((offset, people))
-                for person in people:
-                    window = upper_body_window(person, width, height)
-                    if window is None:
-                        continue
-                    left, top, right, bottom = window
-                    for face in capture_faces(frame[top:bottom, left:right]):
+                offset = key[2]
+                sample = search_frame(key, frame, main=True)
+                for person, (left, top, faces) in zip(sample.people, sample.answers):
+                    for face in faces:
                         x1, y1, x2, y2 = face["box"]
                         box = (x1 + left, y1 + top, x2 + left, y2 + top)
-                        result.candidates += 1
+                        progress.candidates += 1
                         if face["norm"] < settings.min_norm or min(box[2] - box[0], box[3] - box[1]) < settings.min_size:
                             continue
                         cropped = padded_crop(frame, box)
@@ -287,29 +350,36 @@ def capture_event(
                                  "embedding": np.asarray(face["embedding"], dtype=np.float32),
                                  "frame_size": (int(width), int(height))}
                         jpeg = encoded.tobytes()
-                        heapq.heappush(found, (float(face["norm"]), len(found) + result.candidates, offset,
+                        heapq.heappush(found, (float(face["norm"]), progress.candidates, offset,
                                                person, entry, jpeg))
                         held += len(jpeg)
                         while held > MAX_CANDIDATE_BYTES and len(found) > 1:
                             held -= len(heapq.heappop(found)[5])
                 # Only a frame searched to the end counts as read.
-                read_at.append(offset)
+                progress.people[key] = sample.people
         except (OSError, RuntimeError) as error:
             if _transient(error):
                 raise
             result.errors.append(f"main stream {low:+.1f}..{high:+.1f}: {error}")
-        # A moment counts as decoded only if frames at it were read: a window
-        # cut short (recording not indexed yet, a gap) leaves later moments
-        # for the visit's other events to capture.
-        result.decoded_moments.extend(
+        finally:
+            # The decoder belongs to this attempt. Keep errors alongside
+            # completed frames even if a later admission yields the pass.
+            for message in getattr(main_frames, "errors", ())[prior_errors:]:
+                error_text = f"main stream {message}"
+                if error_text not in result.errors:
+                    result.errors.append(error_text)
+            prior_errors = len(getattr(main_frames, "errors", ()))
+        progress.completed_windows.add((low, high))
+        progress.decoded_moments.extend(
             moment for moment in result.moments
-            if low <= moment <= high and any(abs(at - moment) <= DECODED_MOMENT_SECONDS for at in read_at)
+            if low <= moment <= high and any(low <= at <= high and abs(at - moment) <= DECODED_MOMENT_SECONDS
+                                             for _, _, at in progress.people)
         )
+    result.main_frames = len(progress.people)
+    result.candidates = progress.candidates
+    result.decoded_moments = progress.decoded_moments
 
-    # Prefixed like the errors above, so a capture that kept no faces while
-    # main-stream segments failed is retried rather than recorded as done.
-    result.errors.extend(f"main stream {error}" for error in getattr(main_frames, "errors", ()))
-    second_tracks = link_tracks(people_by_frame)
+    second_tracks = link_tracks([(key[2], boxes) for key, boxes in progress.people.items()])
     track_of: dict[tuple[float, Box], int] = {}
     for key, track in zip(person_keys(first_tracks, second_tracks), second_tracks):
         for offset, box in track.samples:
@@ -378,6 +448,10 @@ class _StreamSource:
         self.hardware = None
 
     def __call__(self, start: float, end: float) -> Iterator[tuple[float, np.ndarray]]:
+        for (_, _, offset), frame in self.identified_frames(start, end):
+            yield offset, frame
+
+    def identified_frames(self, start: float, end: float) -> Iterator[tuple[_FrameKey, np.ndarray]]:
         from ..recorded_decoder import FAILURE_UNREADABLE_INPUT
         from ..recording_frame_runs import FrameRunError, stream_frames
         from ..recording_media import recording_video_lead
@@ -409,7 +483,7 @@ class _StreamSource:
                         if offset < next_due:
                             continue
                         next_due = offset + self.interval
-                    yield offset, frame
+                    yield (path, pts, offset), frame
             except (FrameRunError, OSError) as error:
                 self.errors.append(f"{path.name}: {error}")
 
