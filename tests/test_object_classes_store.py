@@ -876,6 +876,18 @@ class ObjectClassStoreTest(unittest.TestCase):
         visits = self.store.object_class_visits("delivery_vehicle", self.observations(faint) + self.observations(shown))
         self.assertEqual([v["incident_id"] for v in visits], [self.incident(shown)["id"]])
 
+    def test_ignore_cannot_overwrite_a_tag_added_after_the_last_read(self):
+        event = self.add()
+        [hit] = self.index_crops(event)
+        incident = self.incident(event)
+        obj = incident["scene_objects"][0]["id"]
+        self.assertIsNone(self.store.object_class_tag("delivery_vehicle", obj))
+        self.assertEqual(self.tag(incident, obj, "ups", [hit])[0], "ok")
+        self.assertFalse(self.store.set_object_class_ignored("delivery_vehicle", obj, True))
+        self.assertFalse(self.store.set_object_class_ignored("delivery_vehicle", "gone", True))
+        self.assertEqual(self.store.object_class_tag("delivery_vehicle", obj), "ups")
+        self.assertEqual(self.store.object_class_ignored_visits(), {})
+
     def test_ignored_objects_leave_the_review_queue_and_go_with_their_classifier(self):
         event = self.add()
         self.index_crops(event)

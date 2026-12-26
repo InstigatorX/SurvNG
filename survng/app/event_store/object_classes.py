@@ -92,6 +92,8 @@ create table if not exists object_classifier_ignored (
   object_id text not null, created_at text not null,
   primary key (classifier_id, object_id)
 );
+-- A scene join reconciles only these objects, across all classifiers.
+create index if not exists object_classifier_ignored_object on object_classifier_ignored(object_id);
 """
 
 
@@ -628,12 +630,19 @@ class EventStoreObjectClassMixin:
         return {int(row[0]): int(row[1]) for row in rows}
 
     def set_object_class_ignored(self, classifier_key: str, object_id: str, ignored: bool) -> bool:
-        """Ignore an object for one classifier (or stop); False if the classifier is unknown.
-
-        Ignoring does not touch tags: the caller clears them first.
-        """
+        """Reject a stale ignore request if the object disappeared or acquired a new tag."""
         with self._lock, self._connect() as conn:
-            classifier = conn.execute("select id from object_classifiers where key=?", (classifier_key,)).fetchone()
+            conn.execute("begin immediate")
+            # A merged object can survive as an alias with no observations.
+            # Also reject a tag added after the caller cleared the old answer.
+            classifier = conn.execute(
+                "select c.id from object_classifiers c where c.key=? "
+                "and exists(select 1 from scene_observations where object_id=?) "
+                "and (?=0 or not exists(select 1 from scene_observations o "
+                "cross join object_classifier_samples t on t.observation_id=o.id "
+                "where o.object_id=? and t.classifier_id=c.id))",
+                (classifier_key, object_id, int(ignored), object_id),
+            ).fetchone()
             if classifier is None:
                 return False
             if ignored:
