@@ -212,6 +212,8 @@ class MotionAnalysisService:
         self.media = media
         self.state = state
         self.frames: deque[tuple[float, np.ndarray]] = deque(maxlen=ring_size)
+        # Capture and receipt time of the same frames.
+        self._receipts: deque[tuple[float, float]] = deque(maxlen=ring_size)
         # A short color window: continuous analysis passes only frames newer
         # than its anchor, and replays this window after a runtime reset.
         self.color_frames: deque[tuple[float, np.ndarray]] = deque(maxlen=4)
@@ -411,6 +413,7 @@ class MotionAnalysisService:
         self.limiter.cancel(self.camera_id)
         with self.frame_lock:
             self.frames.clear()
+            self._receipts.clear()
             self.color_frames.clear()
             self.evidence_frames.clear()
             self.processed_frames.clear()
@@ -597,6 +600,11 @@ class MotionAnalysisService:
         if processed is not None:
             processed.setflags(write=False)
         preprocess_ms = max(0.0, (time.monotonic() - preprocess_started) * 1000.0)
+        received_epoch = (
+            time.time() - (time.monotonic() - captured_at_monotonic)
+            if captured_at_monotonic > 0.0
+            else frame_epoch
+        )
         with self._telemetry_lock:
             self._record_timing_locked("preprocess", preprocess_ms)
             self._telemetry["frames_sampled"] += 1
@@ -624,6 +632,7 @@ class MotionAnalysisService:
                 self.last_continuous_result = None
                 self._continuous_failure = None
             self.frames.append((frame_epoch, gray))
+            self._receipts.append((frame_epoch, received_epoch))
             self.color_frames.append((frame_epoch, resized))
             self.evidence_frames.append(MotionEvidenceFrame(
                 image=resized,
@@ -678,6 +687,7 @@ class MotionAnalysisService:
             if previous_epoch <= 0.0 or frame_epoch >= previous_epoch:
                 return
             self.frames.clear()
+            self._receipts.clear()
             self.color_frames.clear()
             self.evidence_frames.clear()
             self.processed_frames.clear()
@@ -816,6 +826,20 @@ class MotionAnalysisService:
                 for timestamp, frame in self.frames
                 if timestamp >= captured_at
             ]
+
+    def first_captured_since_receipt(self, received_at: float) -> float:
+        """Capture time of the first frame received at or after ``received_at``.
+
+        Infinite while newer frames are still to come. Frames reach this process 0.3 to 1 s
+        after their video arrived, so the two times are not interchangeable.
+        """
+        with self.frame_lock:
+            if not self._receipts:
+                return received_at
+            return min(
+                (captured for captured, received in self._receipts if received >= received_at),
+                default=math.inf,
+            )
 
     def qualification_results_since(
         self,

@@ -32,6 +32,13 @@ from .media_sessions import (
     MediaSessionManager,
     MediaSessionRequest,
 )
+from .packet_report import (
+    COPY_TIME_BASE_ARGS,
+    PacketReport,
+    media_micros,
+    packet_report_args,
+    packet_reports_supported,
+)
 from .security import redact_secret_text
 
 
@@ -53,11 +60,20 @@ CAPTURE_STDERR_JOIN_SECONDS = 1.0
 # than the stdout pipe. Overflow fails the stream instead of growing forever.
 CAPTURE_RAW_GEOMETRY_QUEUE_DEPTH = 64
 
+# The first frame waits this long for the first line of the packet report.
+CAPTURE_REPORT_WAIT_SECONDS = 0.5
+# Capture times only step back while the packet clock is still settling. Longer
+# steps are a changed wall clock and must reach motion analysis, which resets.
+CAPTURE_TIME_STEP_SECONDS = 1.0
+
 # Named showinfo instance, checksums disabled. The line is the in-band
-# geometry record for rawvideo: stdout is not read until this matches.
+# geometry record for rawvideo: stdout is not read until this matches. FFmpeg
+# leaves out the "[showinfo@capture ...]" prefix when another thread's message
+# has not ended its line yet. This is the process's only showinfo.
 _SHOWINFO_FRAME = re.compile(
-    rb"showinfo@capture\b.*?\bn:[ \t]*(\d+)\b.*?\bs:(\d+)x(\d+)\b"
+    rb"\bn:[ \t]*(\d+)[ \t]+pts:[ \t]*(-?\d+|NOPTS)\b.*?\bs:(\d+)x(\d+)\b"
 )
+_SHOWINFO_TIME_BASE = re.compile(rb"\bconfig in time_base: (\d+)/(\d+)")
 
 LOGGER = logging.getLogger(__name__)
 
@@ -133,11 +149,16 @@ class FfmpegCaptureHandle:
         self._frame_transport = frame_transport
         self._process: subprocess.Popen[bytes] | None = None
         self._buffer = bytearray()
-        self._prefetched: np.ndarray | None = None
+        self._prefetched: tuple[np.ndarray, int | None] | None = None
+        self._time_base: tuple[int, int] | None = None
+        self._report: PacketReport | None = None
+        self._report_wait = CAPTURE_REPORT_WAIT_SECONDS
+        # Presentation time of the frame the last read() returned.
+        self._frame_micros: int | None = None
         self._stderr = bytearray()
         self._stderr_pending = bytearray()
         self._stderr_thread: threading.Thread | None = None
-        self._geometries: queue.Queue[tuple[int, int]] = queue.Queue(
+        self._geometries: queue.Queue[tuple[int, int, int | None]] = queue.Queue(
             maxsize=CAPTURE_RAW_GEOMETRY_QUEUE_DEPTH
         )
         self._transport_failed = threading.Event()
@@ -161,18 +182,34 @@ class FfmpegCaptureHandle:
         # owns the single latest-frame buffer and drops superseded work.
         del size
 
-    def start(self, command: list[str], *, decode_plan: str = "cpu") -> None:
-        self._reset_stream_state()
-        self.decode_plan = decode_plan or "cpu"
-        self._command_path = command[0]
-        executable = self._named_executable()
-        self._process = subprocess.Popen(
-            [executable, *command[1:]],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            start_new_session=True,
-        )
+    def start(
+        self,
+        command: list[str],
+        *,
+        decode_plan: str = "cpu",
+        report: PacketReport | None = None,
+    ) -> None:
+        """Run ``command``. ``report`` holds the pipe that its packet list uses."""
+        try:
+            self._reset_stream_state()
+            self.decode_plan = decode_plan or "cpu"
+            self._command_path = command[0]
+            executable = self._named_executable()
+            self._process = subprocess.Popen(
+                [executable, *command[1:]],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                pass_fds=report.write_fds if report is not None else (),
+                start_new_session=True,
+            )
+        except BaseException:
+            if report is not None:
+                report.abandon()
+            raise
+        if report is not None:
+            report.start()
+        self._report = report
         self._stderr_thread = threading.Thread(
             target=self._drain_stderr,
             name="ffmpeg-capture-stderr",
@@ -190,6 +227,10 @@ class FfmpegCaptureHandle:
             self._failure_detail = ""
             self._buffer.clear()
             self._prefetched = None
+            self._time_base = None
+            self._report = None
+            self._report_wait = CAPTURE_REPORT_WAIT_SECONDS
+            self._frame_micros = None
             self._stderr.clear()
             self._stderr_pending.clear()
             self._transport_failed.clear()
@@ -226,7 +267,7 @@ class FfmpegCaptureHandle:
             return False
         with self._stream_lock:
             self._open_phase = "delivered"
-        self._prefetched = frame
+        self._prefetched = frame, self._frame_micros
         return True
 
     def _prefetch_raw_frame(
@@ -256,7 +297,7 @@ class FfmpegCaptureHandle:
             if frame_timeout_ms is None
             else max(0.001, frame_timeout_ms / 1000.0)
         )
-        width, height = geometry
+        width, height, self._frame_micros = geometry
         frame = np.empty((height, width, 3), dtype=np.uint8)
         view = memoryview(frame).cast("B")
         try:
@@ -274,13 +315,25 @@ class FfmpegCaptureHandle:
 
     def read(self) -> tuple[bool, np.ndarray | None]:
         if self._prefetched is not None:
-            frame, self._prefetched = self._prefetched, None
+            (frame, self._frame_micros), self._prefetched = self._prefetched, None
             return True, frame
         frame = self._next_frame(self._read_timeout_seconds)
         if frame is not None:
             with self._stream_lock:
                 self._open_phase = "delivered"
         return (frame is not None), frame
+
+    def captured_at(self) -> float | None:
+        """When the last frame's video arrived, on ``time.monotonic()``.
+
+        Decoding, filtering and FFmpeg's initial look at the stream all come
+        later. ``None`` when this FFmpeg or transport cannot tell.
+        """
+        if self._report is None or self._frame_micros is None:
+            return None
+        wait, self._report_wait = self._report_wait, 0.0
+        # A frame whose packet had no time still has one. The decoder guesses.
+        return self._report.arrival(self._frame_micros, wait)
 
     def close(self) -> None:
         # Open reports failure after this returns, so keep the detail that was
@@ -403,10 +456,13 @@ class FfmpegCaptureHandle:
     def _note_showinfo_line(self, line: bytes) -> None:
         if self._transport_failed.is_set():
             return
-        parsed = _parse_showinfo_geometry(line)
+        parsed = _parse_showinfo_frame(line)
         if parsed is None:
+            base = _SHOWINFO_TIME_BASE.search(line)
+            if base is not None and int(base[2]) > 0:
+                self._time_base = int(base[1]), int(base[2])
             return
-        index, width, height = parsed
+        index, pts, width, height = parsed
         frame_bytes = width * height * 3
         with self._stream_lock:
             if self._transport_failed.is_set():
@@ -428,8 +484,13 @@ class FfmpegCaptureHandle:
             # frame. Timeouts after that stay "reading a frame".
             if self._open_phase != "delivered":
                 self._open_phase = "frame"
+            micros = (
+                media_micros(pts, *self._time_base)
+                if pts is not None and self._time_base is not None
+                else None
+            )
             try:
-                self._geometries.put_nowait((width, height))
+                self._geometries.put_nowait((width, height, micros))
             except queue.Full:
                 self._fail_transport("FFmpeg capture geometry queue overflow")
 
@@ -462,7 +523,7 @@ class FfmpegCaptureHandle:
         geometry = self._wait_raw_geometry(deadline, cancelled)
         if geometry is None:
             return None
-        width, height = geometry
+        width, height, self._frame_micros = geometry
         frame = np.empty((height, width, 3), dtype=np.uint8)
         view = memoryview(frame).cast("B")
         try:
@@ -477,7 +538,7 @@ class FfmpegCaptureHandle:
         self,
         deadline: float,
         cancelled: Callable[[], bool] | None,
-    ) -> tuple[int, int] | None:
+    ) -> tuple[int, int, int | None] | None:
         while True:
             if cancelled is not None and cancelled():
                 return None
@@ -597,12 +658,13 @@ def _read_stdout_into(stdout: object, destination: memoryview) -> int:
     return len(chunk)
 
 
-def _parse_showinfo_geometry(line: bytes) -> tuple[int, int, int] | None:
-    """Return `(index, width, height)` from one raw-capture showinfo line."""
+def _parse_showinfo_frame(line: bytes) -> tuple[int, int | None, int, int] | None:
+    """Return `(index, pts, width, height)` from one raw-capture showinfo line."""
     match = _SHOWINFO_FRAME.search(line)
     if match is None:
         return None
-    return int(match.group(1)), int(match.group(2)), int(match.group(3))
+    pts = None if match[2] == b"NOPTS" else int(match[2])
+    return int(match[1]), pts, int(match[3]), int(match[4])
 
 
 def _bmp_frame_size(buffer: bytearray) -> int | None:
@@ -708,10 +770,15 @@ class FfmpegCaptureBackend:
                     # Close the failed decoder before the next plan so reconnect
                     # backoff is not used for a bad hardware path.
                     handle.close()
-                    handle.start(
-                        self._command(source_url, plan),
-                        decode_plan=plan.name,
-                    )
+                    command = self._command(source_url, plan)
+                    report = None
+                    if (
+                        self.options.frame_transport == "rawvideo"
+                        and packet_reports_supported(self.options.ffmpeg_path)
+                    ):
+                        report = PacketReport("capture")
+                        command += packet_report_args(*report.write_fds)
+                    handle.start(command, decode_plan=plan.name, report=report)
                     if cancelled():
                         handle.close()
                         return False
@@ -803,7 +870,7 @@ class FfmpegCaptureBackend:
             "info" if rawvideo else "error",
         ]
         if rawvideo:
-            command.extend(["-nostats", "-filter_threads", "1"])
+            command.extend(["-nostats", "-filter_threads", "1", *COPY_TIME_BASE_ARGS])
         command.extend(
             [
                 "-threads:v",
@@ -867,7 +934,9 @@ class CapturedFrame:
 
     source: str
     image: np.ndarray
+    # When the camera's video arrived.
     captured_at_epoch: float
+    # When this process had the decoded frame, 0.3 to 1 s later.
     captured_at_monotonic: float
     captured_at_iso: str
     width: int
@@ -1082,6 +1151,9 @@ class CameraCaptureService:
         self._stats: dict[str, dict[str, int | float]] = {
             source: {
                 "frames_received": 0,
+                "frames_timed_by_packet": 0,
+                "frames_out_of_order": 0,
+                "capture_delay_last_ms": 0.0,
                 "read_failures": 0,
                 "open_failures": 0,
                 "open_timeout_escalations": 0,
@@ -1535,7 +1607,13 @@ class CameraCaptureService:
                             session_received_frame = True
                             consecutive_open_failures = 0
                             retry_delay = self.retry_initial_seconds
-                            self._publish_frame(source, image, stop_event)
+                            captured_at = getattr(handle, "captured_at", None)
+                            self._publish_frame(
+                                source,
+                                image,
+                                stop_event,
+                                captured_at() if callable(captured_at) else None,
+                            )
                 except Exception as exc:
                     if not session_received_frame:
                         consecutive_open_failures += 1
@@ -1611,9 +1689,14 @@ class CameraCaptureService:
         source: str,
         image: np.ndarray,
         stop_event: threading.Event | None = None,
+        captured_at: float | None = None,
     ) -> bool:
         captured_at_epoch = self._wall_clock()
         captured_at_monotonic = self._monotonic_clock()
+        delay = 0.0
+        if captured_at is not None:
+            delay = max(0.0, captured_at_monotonic - captured_at)
+            captured_at_epoch -= delay
         captured_at_iso = datetime.fromtimestamp(
             captured_at_epoch, timezone.utc
         ).isoformat()
@@ -1622,6 +1705,18 @@ class CameraCaptureService:
                 stop_event is not None and stop_event.is_set()
             ):
                 return False
+            previous = self._frames.get(source)
+            if captured_at is not None:
+                stats = self._stats[source]
+                stats["capture_delay_last_ms"] = round(delay * 1000.0, 3)
+                stats["frames_timed_by_packet"] += 1
+                if (
+                    previous is not None
+                    and 0.0 <= previous.captured_at_epoch - captured_at_epoch < CAPTURE_TIME_STEP_SECONDS
+                ):
+                    # Better no frame than one with an invented time.
+                    stats["frames_out_of_order"] += 1
+                    return False
             self._sequence += 1
             # CaptureHandle.read() transfers ownership. Store that allocation
             # directly and make shared access read-only; latest() remains the

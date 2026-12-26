@@ -2175,7 +2175,7 @@ class RecordedObjectConsensusTest(unittest.TestCase):
             timestamped_live_frame_provider=lambda: TimestampedLiveFrame(
                 frame=frame,
                 captured_at_epoch=event_epoch + 19.5,
-                captured_at_monotonic=1.0,
+                captured_at_monotonic=time.monotonic() - 0.2,
                 sequence=1,
                 camera_generation=1,
                 capture_generation=1,
@@ -2246,7 +2246,7 @@ class RecordedObjectConsensusTest(unittest.TestCase):
             timestamped_evidence_frame_provider=lambda token: TimestampedLiveFrame(
                 frame=evidence,
                 captured_at_epoch=float(token["evidence_frame_at_epoch"]),
-                captured_at_monotonic=0.5,
+                captured_at_monotonic=time.monotonic() - 0.2,
                 sequence=int(token["evidence_frame_sequence"]),
                 camera_generation=int(token["evidence_lifecycle_generation"]),
                 capture_generation=int(token["evidence_capture_generation"]),
@@ -2352,7 +2352,7 @@ class RecordedObjectConsensusTest(unittest.TestCase):
             timestamped_live_frame_provider=lambda: TimestampedLiveFrame(
                 frame=np.zeros((20, 20, 3), dtype=np.uint8),
                 captured_at_epoch=event_epoch + 10.0,
-                captured_at_monotonic=1.0,
+                captured_at_monotonic=time.monotonic() - 0.2,
                 sequence=1,
                 camera_generation=1,
                 capture_generation=1,
@@ -2367,6 +2367,32 @@ class RecordedObjectConsensusTest(unittest.TestCase):
         self.assertTrue(result.refinement_pending)
         self.assertIsNone(result.frame)
         self.assertEqual(result.objects[0]["status"], "fast_frame_stale")
+
+    def test_a_live_frame_is_fresh_by_receipt_and_by_capture(self) -> None:
+        event_at = datetime.now(timezone.utc)
+        for received_ago, captured_ago, status in (
+            (0.1, 1.2, None),
+            (0.9, 2.9, None),
+            (1.1, 1.5, "fast_frame_stale"),
+            # Released by FFmpeg's start-up buffer: just received, long past.
+            (0.1, 3.2, "fast_frame_stale"),
+            (0.1, -0.6, "fast_frame_stale"),
+        ):
+            with self.subTest(received_ago=received_ago, captured_ago=captured_ago):
+                backend = RecordedMotionObjectDetector(
+                    CameraConfig(id="gate", name="Gate", stream_url="rtsp://example.invalid/main"),
+                    SimpleNamespace(config=detector_config(), detect=lambda *_args, **_kwargs: []),
+                    SimpleNamespace(),
+                    lambda: None,
+                    timestamped_live_frame_provider=lambda: TimestampedLiveFrame(
+                        frame=np.zeros((20, 20, 3), dtype=np.uint8),
+                        captured_at_epoch=time.time() - captured_ago,
+                        captured_at_monotonic=time.monotonic() - received_ago,
+                        sequence=7, camera_generation=2, capture_generation=3,
+                    ),
+                )
+                result = backend.detect_initial(event_at)
+                self.assertEqual(result.objects[0]["status"] if status else result.frame is None, status or False)
 
     def test_initial_detection_rejects_invalid_capture_provenance(self) -> None:
         class Detector:
@@ -2582,7 +2608,7 @@ class RecordedObjectConsensusTest(unittest.TestCase):
             timestamped_live_frame_provider=lambda: TimestampedLiveFrame(
                 frame=frame,
                 captured_at_epoch=event_epoch,
-                captured_at_monotonic=1.0,
+                captured_at_monotonic=time.monotonic() - 0.2,
                 sequence=1,
                 camera_generation=1,
                 capture_generation=1,

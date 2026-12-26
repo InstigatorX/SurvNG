@@ -1,0 +1,906 @@
+"""When packets arrived, and the recording times that follow from it."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+import pytest
+
+from survng.app import packet_report
+from survng.app.camera_capture import CaptureOpenLimiter, FfmpegCaptureBackend, FfmpegCaptureOptions
+from survng.app.config import CameraConfig
+from survng.app.event_store.recording_links import RecordingLinks
+from survng.app.recording_names import uncertain_recording_time
+from survng.app.recording_retention import RecordingRetentionService
+from survng.app.packet_report import (
+    ArrivalClock,
+    PacketReport,
+    packet_report_args,
+    packet_reports_supported,
+)
+from survng.app.recording_media import first_cut_epoch, recording_video_lead
+from survng.app.recording_process.recorder import Recorder
+from survng.app.recording_process.segments import SegmentPublisher
+
+HEADER = b"#software: Lavf\n#tb 0: 1/90000\n#media_type 0: video\n#tb 1: 1/16000\n"
+
+
+def _report(audio: bool = False) -> PacketReport:
+    report = PacketReport("test", audio=audio, recording_since=0.0)
+    report.abandon()  # these tests feed lines directly
+    return report
+
+
+def _feed(report: PacketReport, text: bytes, arrival: float, pipe: int = 0) -> None:
+    for line in text.split(b"\n"):
+        report._note(line, arrival, report._pipes[pipe])
+
+
+def _line(pts: int, size: int = 100, checksum: str = "0x1", *, stream: int = 0, key: bool = False) -> bytes:
+    return b"%d, %10d, %10d, %8d, %8d, %s%s\n" % (stream, pts, pts, 6000, size, checksum.encode(), b"" if key else b", F=0x0")
+
+
+# --- Reading the list ---------------------------------------------------------
+
+
+def test_lines_give_the_clock_and_the_first_written_packets():
+    report = _report(audio=True)
+    _feed(report, HEADER, 0.0)
+    _feed(report, HEADER, 0.0, pipe=1)
+    _feed(report, _line(9000, 10, "0xa"), 100.0)
+    _feed(report, _line(180000, 20, "0xb", key=True), 102.0)
+    _feed(report, _line(0, key=True) + _line(8000, stream=1, key=True), 90.0, pipe=1)
+    assert report.first_key_micros == 2_000_000
+    assert report.first_audio_micros == 500_000
+    assert (report.last_micros, report.last_arrival) == (2_000_000, 102.0)
+    assert report.zero() == pytest.approx(99.9)
+
+
+@pytest.mark.parametrize("line", [
+    b"", b"garbage", b"0, 1, 2", b"#tb 0: 1/0", b"0, NOPTS, NOPTS, 1, 2, 0x1",
+    b"0, -9223372036854775808, -9223372036854775808, 1, 2, 0x1", b"7, 1, 1, 1, 2, 0x1",
+])
+def test_unusable_lines_are_ignored(line):
+    report = _report()
+    _feed(report, HEADER, 0.0)
+    report._note(line, 5.0)
+    assert report.zero() is None and report.last_micros is None
+
+
+def test_side_data_fields_after_the_checksum_do_not_hide_a_packet():
+    report = _report()
+    _feed(report, HEADER, 0.0)
+    report._note(b"0, 0, 0, 1, 42, 0xabc, S=1, Quality stats, 8, 0x05ec00be", 5.0)
+    assert report.first_key_micros == 0
+
+
+@pytest.mark.parametrize(("flags", "key"), [("", True), (", F=0x0", False), (", F=0x1", True), (", F=0x3", True), (", F=0x2", False)])
+def test_a_damaged_keyframe_is_still_a_keyframe(flags, key):
+    report = _report()
+    _feed(report, HEADER, 0.0)
+    report._note(b"0, 90000, 90000, 1, 42, 0xabc" + flags.encode(), 5.0)
+    assert (report.first_key_micros is not None) is key
+
+
+# --- The clock ----------------------------------------------------------------
+
+
+def test_a_burst_and_late_packets_do_not_move_the_clock():
+    clock = ArrivalClock()
+    # Five seconds of packets handed over at once, then real time with delays.
+    for index in range(50):
+        clock.observe(1005.0, index * 100_000)
+    assert clock.zero == pytest.approx(1000.1)
+    for index in range(50, 200):
+        clock.observe(1000.0 + index / 10 + (0.4 if index % 3 else 0.0), index * 100_000)
+    assert clock.zero == pytest.approx(1000.0)
+
+
+def test_the_clock_follows_drift_within_its_window():
+    clock = ArrivalClock()
+    for second in range(3600):
+        clock.observe(second * 1.0001, second * 1_000_000)  # a slow camera clock
+    assert clock.zero == pytest.approx(0.36, abs=0.035)
+
+
+def test_a_stall_does_not_move_the_clock():
+    clock = ArrivalClock()
+    for tick in range(2000):
+        media = tick / 10
+        # Nothing for 15 s, then all of it at once.
+        clock.observe(115.0 if 100 <= media < 115 else media, round(media * 1e6))
+        assert clock.zero == pytest.approx(0.0, abs=1e-6)
+
+
+def test_times_that_step_back_are_followed_as_soon_as_they_pass_the_last_one():
+    clock = ArrivalClock()
+    for tick in range(2000):
+        media = tick / 10
+        # Three seconds back at 100 s. FFmpeg never lists a time before the
+        # last one: it adds a tick to that until the stream has caught up.
+        held = 99.9 + (tick - 999) * 0.001
+        clock.observe(media, round((media if media < 100 else max(held, media - 3)) * 1e6))
+        assert clock.zero == pytest.approx(3.0 if tick >= 1030 else 0.0, abs=1e-6)
+
+
+def test_frames_that_share_one_time_do_not_restart_the_clock():
+    clock = ArrivalClock()
+    for tick in range(600):
+        # Eight frames at a time, all with one timestamp, every other batch late.
+        late = 0.3 if tick // 8 % 2 else 0.0
+        clock.observe(tick // 8 * 0.8 + late, tick // 8 * 800_000)
+        assert clock.zero == pytest.approx(0.0, abs=1e-6)
+
+
+def test_a_stream_that_falls_behind_for_good_is_followed_before_the_window_ends():
+    clock = ArrivalClock()
+    for tick in range(6000):
+        media = tick / 10
+        clock.observe(media + (1.07 if media >= 100 else 0.0), round(media * 1e6))
+        if 130 < media < 390:
+            assert clock.zero == pytest.approx(0.82, abs=0.01)
+    assert clock.zero == pytest.approx(1.07, abs=0.01)
+
+
+@pytest.mark.parametrize(("rate", "usable"), [(0.9995, True), (0.995, True), (0.96, False), (0.4, False)])
+def test_a_stream_that_is_not_real_time_gives_no_time(rate, usable):
+    clock = ArrivalClock()
+    for tick in range(9000):
+        clock.observe(tick / 10, round(tick / 10 * rate * 1e6))
+        if tick > 200 and usable:
+            assert tick / 10 - (clock.zero + tick / 10 * rate) < 0.4
+        elif tick > 200:
+            assert clock.zero is None
+
+
+# --- When a recording started -------------------------------------------------
+
+
+def test_the_start_waits_until_the_clock_has_settled():
+    report = _report()
+    _feed(report, HEADER, 0.0)
+    with patch("survng.app.packet_report.time.monotonic", return_value=100.0) as now:
+        assert report.recording_start(seen=99.0, final=False) is None
+        _feed(report, _line(0, key=True), 100.0)
+        assert report.recording_start(seen=99.0, final=False) is None
+        _feed(report, _line(90000), 100.2)
+        now.return_value = 101.0
+        zero, origin = report.recording_start(seen=99.0, final=False)
+    assert (zero, origin) == (pytest.approx(99.2), 0.0)
+
+
+@pytest.mark.parametrize(("delay", "pause", "uncertain"), [(0, 0, False), (2.4, 0, True), (2.4, 2, True)])
+def test_a_step_during_probing_does_not_predate_the_first_packet(delay, pause, uncertain):
+    report = _report()
+    _feed(report, b"#tb 0: 1/1000", 5.0)
+    # The first five seconds arrive in a burst. The camera moved forward
+    # two seconds after the first four seconds of real input.
+    for frame in range(61):
+        pts = frame * 100 + (2000 if frame >= 40 else 0)
+        _feed(report, b"0,%d,%d,100,8,0xab" % (pts, pts), delay + pause + max(5.0, frame / 10))
+    zero, origin = report.recording_start(seen=5, final=True)
+    assert report.uncertain_start is uncertain
+    if not uncertain:
+        assert zero + origin == pytest.approx(delay)
+    shifted, key, jumped = report.recording_cut(4.0, 0.0)
+    assert jumped and shifted + key == pytest.approx(delay + pause + 4.0)
+
+
+@pytest.mark.parametrize("pause", [0.0, 1.0, 2.0])
+def test_an_observed_start_distinguishes_wall_gaps_from_skipped_timestamps(pause):
+    report = _report()
+    _feed(report, b"#tb 0: 1/1000", 100.0)
+    for frame in range(61):
+        pts = frame * 100 + (2000 if frame >= 40 else 0)
+        wall = 100.0 + frame / 10 + (pause if frame >= 40 else 0.0)
+        _feed(report, b"0,%d,%d,100,8,0xab" % (pts, pts), wall)
+    zero, origin = report.recording_start(seen=100, final=True)
+    assert not report.uncertain_start
+    assert zero + origin == pytest.approx(100.0)
+    shifted, key, jumped = report.recording_cut(4.0, 0.0)
+    assert jumped and shifted + key == pytest.approx(104.0 + pause)
+
+
+@pytest.mark.parametrize("audio_lead", [0, 64])
+def test_reordered_keyframes_use_the_csv_time_base(audio_lead):
+    report = _report(audio=bool(audio_lead))
+    _feed(report, b"#tb 0: 1/1000", 100.0)
+    if audio_lead:
+        _feed(report, b"#tb 1: 1/1000\n1,0,0,64,8,0xab", 100.0, pipe=1)
+    for dts, pts in ((-200, 0), (-100, 300), (7500, 7900), (7600, 7700), (7700, 7800), (9800, 10000)):
+        flags = b"" if pts in (0, 10000) else b", F=0x0"
+        _feed(report, b"0,%d,%d,100,8,0xab" % (dts + audio_lead, pts + audio_lead) + flags,
+              100.0 + (dts + 200 - (2000 if dts == 9800 else 0)) / 1000)
+    zero, key, jumped = report.recording_cut(8.2, 0)
+    assert jumped and key == pytest.approx(10.2)
+    assert zero + key == pytest.approx(108.0 + audio_lead / 1000)
+
+
+def test_a_silent_report_gives_way_after_three_seconds_or_at_exit():
+    report = _report()
+    with patch("survng.app.packet_report.time.monotonic", return_value=102.0) as now:
+        assert report.recording_start(seen=100.0, final=False) is None
+        assert report.recording_start(seen=100.0, final=True) is False
+        now.return_value = 103.0
+        assert report.recording_start(seen=100.0, final=False) is False
+
+
+def test_a_long_wait_for_a_keyframe_does_not_fall_back():
+    report = _report()
+    _feed(report, HEADER, 0.0)
+    for tenth in range(90):
+        _feed(report, _line(tenth * 9000), 100.0 + tenth / 10)
+    with patch("survng.app.packet_report.time.monotonic", return_value=109.0):
+        assert report.recording_start(seen=100.0, final=False) is None
+        _feed(report, _line(810000, key=True), 109.0)
+        zero, origin = report.recording_start(seen=100.0, final=False)
+    assert (zero, origin) == (pytest.approx(100.0), 9.0)
+
+
+@pytest.mark.parametrize(("audio", "origin"), [(True, 0.5), (False, 2.0)])
+def test_the_first_file_starts_at_its_first_written_packet(audio, origin):
+    report = _report(audio=audio)
+    _feed(report, HEADER, 0.0)
+    _feed(report, _line(0) + _line(180000, key=True), 100.0)
+    if audio:
+        _feed(report, HEADER + _line(0) + _line(8000, stream=1, key=True), 100.0, pipe=1)
+    with patch("survng.app.packet_report.time.monotonic", return_value=101.0):
+        assert report.recording_start(seen=100.0, final=False)[1] == origin
+
+
+def test_audio_that_was_announced_but_never_comes_costs_three_seconds():
+    report = _report(audio=True)
+    _feed(report, HEADER, 0.0)
+    _feed(report, _line(0) + _line(180000, key=True), 100.0)
+    with patch("survng.app.packet_report.time.monotonic", return_value=102.9) as now:
+        assert report.recording_start(seen=100.0, final=False) is None
+        now.return_value = 103.0
+        assert report.recording_start(seen=100.0, final=False)[1] == 2.0
+
+
+def _published(publisher: SegmentPublisher) -> list[float]:
+    return [Recorder.recording_start_epoch(Mock(), path) for path in publisher.published_paths]
+
+
+def test_only_the_first_name_carries_the_wait_for_a_keyframe(tmp_path):
+    publisher = SegmentPublisher.start(tmp_path)
+    publisher.report = Mock()
+    publisher.report.recording_cut.side_effect = lambda end, previous: (50.0, end, False)
+    publisher.report.recording_start.return_value = None
+    names = []
+    try:
+        first = publisher.directory / "000000000.mp4"
+        first.write_bytes(b"first")
+        publisher.publish()
+        assert not publisher.published_paths and publisher.anchor is None and first.exists()
+        publisher.report.recording_start.return_value = (50.0, 1.8)
+        with patch("time.time", return_value=1_800_000_000.0), patch("time.monotonic", return_value=52.0):
+            publisher.publish()
+        assert publisher.started == 50.0
+        publisher.journal.write_text("000000000.mp4,0,7.8\n")
+        (publisher.directory / "000000001.mp4").write_bytes(b"second")
+        publisher.publish()
+        names = [path.name for path in publisher.published_paths]
+        starts = [first_cut_epoch(publisher.published_paths[0]), publisher._epoch(1, 7.8)]
+        assert starts == pytest.approx([1_799_999_998.0 + 1.8, 1_799_999_998.0 + 7.8], abs=1e-6)
+    finally:
+        publisher.close()
+    # A crash now must derive the same names from what is on disk.
+    replay = SegmentPublisher(publisher.directory, create=False)
+    try:
+        assert [replay._destination(0, 0.0).name, replay._destination(1, 7.8).name] == names
+    finally:
+        replay.close()
+
+
+def test_later_packets_improve_every_cut_but_the_first(tmp_path):
+    publisher = SegmentPublisher.start(tmp_path)
+    publisher.report = Mock()
+    publisher.report.recording_start.return_value = (50.0, 1.8)
+    names, starts = [], []
+    try:
+        with patch("time.time", return_value=1_800_000_000.0), patch("time.monotonic", return_value=50.0):
+            (publisher.directory / "000000000.mp4").write_bytes(b"cut")
+            publisher.publish()
+        # An earlier packet by the first cut, a still earlier one by the second.
+        for sequence, zero in ((1, 49.94), (2, 49.92), (3, 49.92)):
+            publisher.report.recording_cut.side_effect = lambda end, previous, zero=zero: (zero, end, False)
+            with publisher.journal.open("a") as journal:
+                journal.write(f"{sequence - 1:09d}.mp4,{(sequence - 1) * 10},{sequence * 10}\n")
+            (publisher.directory / f"{sequence:09d}.mp4").write_bytes(b"cut")
+            with patch("time.monotonic", return_value=50.0 + sequence * 10):
+                publisher.publish()
+        names = [path.name for path in publisher.published_paths]
+        starts = [first_cut_epoch(publisher.published_paths[0]), *(publisher._epoch(i, i * 10) for i in (1, 2, 3))]
+        # Updating the first adjustment still leaves a unique record per cut.
+        assert [sequence for sequence, _, _ in publisher.adjustments] == [0, 1, 2]
+    finally:
+        publisher.close()
+    assert [start - 1_800_000_000.0 for start in starts] == pytest.approx([1.8, 9.94, 19.92, 29.92], abs=1e-6)
+    replay = SegmentPublisher(publisher.directory, create=False)
+    try:
+        assert [replay._destination(i, i * 10).name for i in range(4)] == names
+    finally:
+        replay.close()
+
+
+@pytest.mark.parametrize("cut", [10, 120])
+def test_keyframe_after_a_timestamp_gap_anchors_one_cut_even_on_replay(tmp_path, cut):
+    publisher = SegmentPublisher.start(tmp_path)
+    publisher.report = report = _report()
+    publisher.correct = Mock()
+    with patch("time.time", return_value=1_800_000_000.0), patch("time.monotonic", return_value=101.0) as now:
+        _feed(report, HEADER + _line(0, key=True), 100.0)
+        (publisher.directory / "000000000.mp4").touch()
+        publisher.publish()
+        # The camera skips two seconds of timestamps, without a wall-clock gap.
+        _feed(report, _line((cut - 2) * 90000 - 9000), 100.0 + cut - 2.1)
+        _feed(report, _line(cut * 90000, key=True), 100.0 + cut - 2)
+        now.return_value = 100.0 + cut
+        publisher.journal.write_text(f"000000000.mp4,0,{cut - 2}\n")
+        (publisher.directory / "000000001.mp4").touch()
+        publisher.publish()
+        starts = _published(publisher)
+        assert starts[1] - starts[0] == pytest.approx(cut - 2, abs=1e-6)
+        _feed(report, _line(2 * cut * 90000 - 9000), 100.0 + 2 * cut - 2.1)
+        _feed(report, _line(2 * cut * 90000, key=True), 100.0 + 2 * cut - 2)
+        now.return_value = 100.0 + 2 * cut
+        with publisher.journal.open("a") as journal:
+            journal.write(f"000000001.mp4,{cut},{2 * cut}\n")
+        (publisher.directory / "000000002.mp4").touch()
+        publisher.publish()
+        assert _published(publisher)[2] - starts[1] == pytest.approx(cut, abs=1e-6)
+        assert all(path != publisher.published_paths[1] for path, _ in publisher.closed_starts)
+    publisher.close()
+    replay = SegmentPublisher(publisher.directory, create=False)
+    try:
+        assert replay.recovered_tail() == list(publisher.published_paths)
+    finally:
+        replay.close()
+
+
+def test_a_jump_within_a_cut_does_not_move_earlier_cuts(tmp_path):
+    publisher = SegmentPublisher.start(tmp_path)
+    publisher.report = report = _report()
+    try:
+        with patch("time.time", return_value=1_800_000_000.0), patch("time.monotonic", return_value=101.0) as now:
+            _feed(report, HEADER + _line(0, key=True), 100.0)
+            (publisher.directory / "000000000.mp4").touch()
+            publisher.publish()
+            # Both cuts are waiting for the same publisher poll. The camera
+            # stepped forward during the second one, before the next keyframe.
+            for tenth in range(1, 181):
+                pts = tenth if tenth < 150 else tenth + 20
+                _feed(report, _line(pts * 9000, key=pts % 10 == 0), 100.0 + tenth / 10)
+            now.return_value = 119.0
+            publisher.journal.write_text("000000000.mp4,0,10\n000000001.mp4,10,20\n")
+            for i in (1, 2):
+                (publisher.directory / f"{i:09d}.mp4").touch()
+            publisher.publish()
+            start, first, second = _published(publisher)
+            assert [first - start, second - start] == pytest.approx([10, 18], abs=1e-6)
+    finally:
+        publisher.close()
+
+
+def test_uncertain_cut_withholds_only_its_timed_reads(tmp_path):
+    recorder = Recorder("ffmpeg", tmp_path, segment_seconds=6)
+    root = recorder._camera_dir("gate", "main")
+    root.mkdir(parents=True, exist_ok=True)
+    publisher = SegmentPublisher.start(root)
+    publisher.report = report = _report()
+    key = ("gate", "main")
+    recorder.processes[key] = (Mock(**{"poll.return_value": None}), threading.Event(), publisher)
+    recorder._fragmented_keys.add(key)
+    try:
+        _feed(report, b"#tb 0: 1/1000", 7.4)
+        for frame in range(61):
+            pts = frame * 100 + (2000 if frame >= 40 else 0)
+            _feed(report, b"0,%d,%d,100,8,0xab" % (pts, pts), 2.4 + max(5.0, frame / 10))
+        (publisher.directory / "000000000.mp4").write_bytes(b"m" * 2048)
+        with patch("time.monotonic", return_value=8.5):
+            publisher.publish()
+            first = _published(publisher)[0]
+            assert recorder.open_recording("gate", first + 1) is None
+            publisher.journal.write_text("000000000.mp4,0,4\n")
+            (publisher.directory / "000000001.mp4").write_bytes(b"m" * 2048)
+            publisher.publish()
+            assert recorder.open_recording("gate", first + 1) is None
+            next_row = recorder.open_recording("gate", first + 5)
+            assert next_row and next_row["start_epoch"] == pytest.approx(first + 4, abs=1e-6)
+            paths = list(publisher.published_paths)
+            rows = recorder._recording_rows_for_files(*key, paths, writer_closed=True)
+            recorder._store_recording_rows(*key, rows)
+            assert len(recorder.recording_rows("gate")) == 2
+            timed = recorder.recording_rows_between("gate", first, first + 6, discover_missing=False)
+            assert [row["path"] for row in timed] == [str(paths[1])]
+            with patch.object(recorder, "request_recording_edge_refresh") as refresh:
+                for request in (False, True):
+                    assert recorder.recording_at("gate", first + 1, request_refresh=request) is None
+                    assert recorder.recording_at("gate", first + 5, request_refresh=request)["path"] == str(paths[1])
+                refresh.assert_not_called()
+    finally:
+        publisher.close()
+
+    # A stopped recorder, a fresh reader and replay all see the same file
+    # identity. None can promote approximate media into time evidence.
+    del recorder.processes[key]
+    replay = SegmentPublisher(publisher.directory, create=False)
+    try:
+        assert replay.recovered_tail() == paths
+        assert replay._destination(0, 0) == paths[0]
+    finally:
+        replay.close()
+    assert uncertain_recording_time(paths[0]) and not uncertain_recording_time(paths[1])
+    assert first_cut_epoch(paths[0]) == first
+    assert RecordingRetentionService._timing_generation(str(paths[0])) == publisher.generation
+    assert RecordingLinks(tmp_path, None, Mock()).reason(Mock(), str(paths[0])) == "unverified"
+    for reader in (recorder, Recorder("ffmpeg", tmp_path, segment_seconds=6)):
+        listed = reader.recording_rows("gate")
+        assert len(listed) == 2 and listed[0]["timing_uncertain"]
+        assert paths[0].is_file() and listed[0]["playable"]
+        with patch.object(reader, "request_recording_edge_refresh") as refresh:
+            assert reader.recording_at("gate", first + 1) is None
+            assert reader.recording_at("gate", first + 5)["path"] == str(paths[1])
+            refresh.assert_not_called()
+        assert reader.recording_for_index_hole("gate", first + 1) is None
+        assert reader.recording_rows_between("gate", first, first + 2) == []
+        assert not reader.recording_ranges_for_windows("gate", first, first + 2, [(first, first + 2)])
+        grid = reader.recording_grid_availability_between(["gate"], first, first + 2)
+        assert grid["gate"]["main"]["segment_count"] == 0
+
+
+def test_recovery_reads_existing_clock_adjustments(tmp_path):
+    publisher = SegmentPublisher.start(tmp_path)
+    publisher.close()
+    header = f"SurvNG segments v1 {publisher.generation}\n1800000000.0".encode()
+    publisher.owner.write_bytes(header.ljust(128) + struct.pack(">Qd", 1, -0.06))
+    replay = SegmentPublisher(publisher.directory, create=False)
+    try:
+        assert replay._epoch(1, 10.0) == pytest.approx(1_800_000_009.94, abs=1e-6)
+    finally:
+        replay.close()
+
+
+def test_names_stay_bounded_when_the_packet_list_ends(tmp_path):
+    """FFmpeg lists nothing more after a camera's clock jumped. The files go on."""
+    publisher, now, errors = SegmentPublisher.start(tmp_path), 0.0, []
+    publisher.report = report = _report()
+    try:
+        with patch("time.time", lambda: 1_800_000_000.0 + now), patch("time.monotonic", lambda: now):
+            for sequence in range(900):
+                offset = sequence * 10
+                # A clock 0.05% slow, and 4 s that are missing at ten minutes.
+                now = offset * 1.0005 + (4.0 if sequence >= 60 else 0.0)
+                if sequence < 60:
+                    _feed(report, HEADER + _line(offset * 90000, key=True), now)
+                now += 1.5 if not sequence else 0.0
+                if sequence:
+                    with publisher.journal.open("a") as journal:
+                        journal.write(f"{sequence - 1:09d}.mp4,{offset - 10},{offset}\n")
+                (publisher.directory / f"{sequence:09d}.mp4").write_bytes(b"cut")
+                publisher.publish()
+                errors.append(publisher._epoch(sequence, offset) - 1_800_000_000.0 - now)
+    finally:
+        publisher.close()
+    assert max(map(abs, errors[1:60])) < 0.2
+    assert -4.5 < min(errors) and errors[-1] > -2.1  # on the way back to one second
+
+
+@pytest.mark.parametrize("written", [0, 90, 130])
+def test_a_failed_start_write_leaves_no_start_behind(tmp_path, written):
+    publisher = SegmentPublisher.start(tmp_path)
+    publisher.report = Mock()
+    publisher.report.recording_start.return_value = (50.0, 1.8)
+    (publisher.directory / "000000000.mp4").write_bytes(b"first")
+    real = os.pwrite
+
+    def partial(fd, data, offset):
+        if written:
+            real(fd, data[:written], offset)
+        raise OSError("full")
+
+    try:
+        with patch("survng.app.recording_process.segments.os.pwrite", partial), pytest.raises(OSError):
+            publisher.publish()
+        assert publisher.anchor is None and not publisher.published_paths and not publisher.adjustments
+        assert publisher.owner.read_bytes() == publisher.header
+        publisher.publish()
+        assert list(publisher.adjustments) == [(0, 1.8, 0.0), (1, 0.0, 0.0)]
+        assert len(publisher.published_paths) == 1
+    finally:
+        publisher.close()
+
+
+def test_a_crash_before_the_second_cut_does_not_shift_later_cuts(tmp_path):
+    publisher = SegmentPublisher.start(tmp_path)
+    publisher.report = Mock()
+    publisher.report.recording_start.return_value = (50.0, 1.8)
+    (publisher.directory / "000000000.mp4").write_bytes(b"first")
+    with patch("time.time", return_value=1_800_000_000.0), patch("time.monotonic", return_value=50.0):
+        publisher.publish()
+    # FFmpeg outlived the publisher by two more cuts.
+    publisher.journal.write_text("000000000.mp4,0,11.8\n000000001.mp4,11.8,21.8\n")
+    for sequence in (1, 2):
+        (publisher.directory / f"{sequence:09d}.mp4").write_bytes(b"later")
+    publisher.close()
+    queued: list[Path] = []
+    SegmentPublisher.recover(tmp_path, verified=lambda _: True, queue=queued.extend)
+    starts = sorted(first_cut_epoch(path) or Recorder.recording_start_epoch(Mock(), path) for path in queued)
+    assert [start - 1_800_000_000.0 for start in starts] == pytest.approx([1.8, 11.8, 21.8], abs=1e-3)
+
+
+def test_a_crash_before_the_anchor_uses_when_the_recorder_started(tmp_path):
+    publisher = SegmentPublisher.start(tmp_path)
+    staged = publisher.directory / "000000000.mp4"
+    staged.write_bytes(b"ten seconds of video")
+    os.utime(publisher.owner, (1_800_000_000, 1_800_000_000))
+    os.utime(staged, (1_800_000_011, 1_800_000_011))
+    publisher.close()
+    queued: list[Path] = []
+    SegmentPublisher.recover(tmp_path, verified=lambda _: True, queue=queued.extend)
+    assert [first_cut_epoch(path) for path in queued] == [1_800_000_000.0]
+
+
+# --- The recorder's command ---------------------------------------------------
+
+
+def test_the_report_only_counts_its_own_timestamp_complaints(tmp_path):
+    recorder = Recorder("ffmpeg", tmp_path)
+    lines = [f"[vost#1:0/copy @ 0x1] Non-monotonic DTS; previous: {i}, current: 1; changing to {i}.\n" for i in range(50)]
+    recorder._monitor_ffmpeg_stderr(("gate", "main"), Mock(pid=1, stderr=iter(lines)))
+    assert recorder.timestamp_health() == {}
+    lines = [line.replace("vost#1:0", "vost#0:0") for line in lines]
+    recorder._monitor_ffmpeg_stderr(("gate", "main"), Mock(pid=1, stderr=iter(lines)))
+    assert recorder.timestamp_health()[("gate", "main")]["discontinuities"] == 1
+
+
+def test_concurrent_camera_starts_share_one_probe_per_executable(monkeypatch):
+    monkeypatch.setattr(packet_report, "_supported", {})
+    start = threading.Barrier(8)
+
+    def supported(_):
+        start.wait(timeout=5)
+        return packet_reports_supported("ffmpeg")
+
+    def listing(*args, **kwargs):
+        time.sleep(0.05)
+        return Mock(stdout=" E fifo\n E framecrc\n -drop")
+
+    with patch("survng.app.packet_report.subprocess.run", side_effect=listing) as run, ThreadPoolExecutor(8) as pool:
+        assert all(pool.map(supported, range(8)))
+        assert run.call_count == 2
+
+
+def test_an_ffmpeg_without_the_muxers_is_asked_once_and_not_used(monkeypatch):
+    monkeypatch.setattr(packet_report, "_supported", {})
+    listing = Mock(stdout="  E  fifo            FIFO queue pseudo-muxer\n  E  uncodedframecrc x\n")
+    with patch("survng.app.packet_report.subprocess.run", return_value=listing) as run:
+        assert not packet_reports_supported("old-ffmpeg")
+        assert not packet_reports_supported("old-ffmpeg")
+        assert run.call_count == 2
+        listing.stdout += "  E  framecrc        framecrc testing\n"
+        listing.stdout += "Bit stream filter noise\n  -amount  <string>\n"
+        assert not packet_reports_supported("no-condition-ffmpeg")
+        listing.stdout += "  -drop    <string>\n"
+        assert packet_reports_supported("new-ffmpeg")
+    with patch("survng.app.packet_report.subprocess.run", side_effect=subprocess.TimeoutExpired("x", 5)) as run:
+        assert not packet_reports_supported("busy-ffmpeg")
+        assert not packet_reports_supported("busy-ffmpeg")
+        assert run.call_count == 2
+
+
+# --- Real FFmpeg --------------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def ffmpeg():
+    path = shutil.which("ffmpeg")
+    if not path or not shutil.which("ffprobe"):
+        pytest.skip("ffmpeg unavailable")
+    if not packet_reports_supported(path):
+        pytest.skip("ffmpeg cannot list packets")
+    return path
+
+
+@pytest.fixture(scope="module")
+def joined_live(ffmpeg, tmp_path_factory):
+    """Streams joined 1.2 s into a 2 s GOP, as a recorder joins a camera."""
+    root = tmp_path_factory.mktemp("joined")
+    full, joined = root / "full.ts", {}
+    subprocess.run([
+        ffmpeg, "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=10:duration=14",
+        "-f", "lavfi", "-i", "sine=r=16000:duration=14", "-c:v", "libx264", "-preset", "ultrafast",
+        "-g", "20", "-bf", "0", "-c:a", "aac", str(full),
+    ], check=True, timeout=30)
+    for name, maps in (("audio", ["-map", "0"]), ("silent", ["-map", "0:v"])):
+        joined[name] = root / f"{name}.nut"
+        drop = "noise=drop='lt(pts*tb,1.2+startpts*tb)'"
+        subprocess.run([
+            ffmpeg, "-v", "error", "-i", str(full), *maps, "-c", "copy", "-copyinkf",
+            "-bsf:v", drop, *(["-bsf:a", drop] if name == "audio" else []), str(joined[name]),
+        ], check=True, timeout=30)
+    return joined
+
+
+def _recorder(tmp_path, ffmpeg, source, audio):
+    recorder = Recorder(ffmpeg, tmp_path, segment_seconds=2)
+    camera = CameraConfig(id="gate", name="Gate", stream_url="rtsp://example.invalid/main")
+    patches = (
+        patch.object(recorder, "_audio_output_args", return_value=["-map", "0:a:0?", "-c:a", "copy"] if audio else []),
+        patch("survng.app.recording_process.recorder.ffmpeg_input_args", return_value=["-re", "-i", str(source)]),
+    )
+    return recorder, camera, patches
+
+
+@pytest.mark.parametrize("kind", ["audio", "silent"])
+def test_a_recording_is_named_after_when_its_video_arrived(tmp_path, ffmpeg, joined_live, kind):
+    recorder, camera, patches = _recorder(tmp_path, ffmpeg, joined_live[kind], kind == "audio")
+    with patches[0], patches[1]:
+        launched = time.time()
+        recorder.start(camera)
+        process, _stop, keeper = recorder.processes[("gate", "main")]
+        try:
+            time.sleep(1.0)
+            # The real command line, read back from the process table.
+            assert recorder._owned_ffmpeg_recorders({("gate", "main")}) == {("gate", "main"): [process.pid]}
+            time.sleep(6.5)
+            before = time.monotonic()
+        finally:
+            recorder.stop("gate")
+    assert process.poll() is not None and time.monotonic() - before < 3
+    paths = sorted(tmp_path.glob("recordings/gate/main/????-??-??/??/*.mp4"), key=lambda path: path.name[-13:])
+    assert len(paths) >= 3
+    rows = recorder._recording_rows_for_files("gate", "main", paths, writer_closed=True)
+    recorder._store_recording_rows("gate", "main", rows, validate_new=True)
+    rows = sorted(recorder.recording_rows("gate"), key=lambda row: row["start_epoch"])
+    assert len(rows) == len(paths) and all(row["playable"] for row in rows)
+    # The stream's first keyframe is 0.8 s in, with or without earlier audio.
+    # ``-re`` hands over the first half second at once, so its clock reads zero
+    # that much before FFmpeg is ready.
+    zero = rows[0]["start_epoch"] - 0.8
+    assert launched - 0.6 < zero < launched + 0.4
+    assert recording_video_lead(rows[0]) == pytest.approx(0.8 if kind == "audio" else 0.0, abs=0.07)
+    # No hole and no overlap where the first file's special start ends.
+    for earlier, later in zip(rows, rows[1:]):
+        assert later["start_epoch"] - earlier["end_epoch"] == pytest.approx(0.0, abs=0.11)
+
+
+@pytest.mark.parametrize("reader", ["stopped", "gone"])
+def test_a_recorder_is_not_held_up_when_nobody_reads_the_report(tmp_path, ffmpeg, joined_live, reader):
+    recorder, camera, patches = _recorder(tmp_path, ffmpeg, joined_live["audio"], True)
+
+    def start(report):
+        for pipe in report._pipes:
+            pipe.close_write()
+        if reader == "gone":
+            report.abandon()
+
+    with patches[0], patches[1], patch.object(PacketReport, "start", start):
+        recorder.start(camera)
+        process = recorder.processes[("gate", "main")][0]
+        try:
+            time.sleep(7.0)
+            stopping = time.monotonic()
+            os.killpg(process.pid, signal.SIGTERM)
+            process.wait(timeout=3)
+            assert time.monotonic() - stopping < 2
+        finally:
+            recorder.stop("gate")
+    paths = sorted(tmp_path.glob("recordings/gate/main/????-??-??/??/*.mp4"))
+    assert len(paths) >= 3
+    for path in paths:
+        assert recorder._probe_recording(path)[1] == ""
+
+
+def test_a_reader_failure_closes_the_pipe():
+    report = PacketReport("test")
+    write = os.dup(report.write_fds[0])
+    with patch.object(report, "_note", side_effect=RuntimeError("bug")):
+        report.start()
+        os.write(write, b"0, 0, 0, 1, 1, 0x1\n")
+        report.join(2)
+    with pytest.raises(BrokenPipeError):
+        os.write(write, b"more\n")
+    os.close(write)
+
+
+def test_only_the_audio_list_ends_by_itself():
+    assert "-t" not in packet_report_args(9)
+    args = packet_report_args(9, audio=True)
+    assert args[args.index("-t") + 1] == "12" and args[-1] == "pipe:9"
+
+
+def test_a_stream_without_packet_times_costs_one_wait():
+    handle = FfmpegCaptureBackend(CaptureOpenLimiter(1), FfmpegCaptureOptions()).create_handle()
+    handle._report, handle._frame_micros = _report(), 0
+    handle._report._thread = Mock()  # reading, but there is nothing to read
+    started = time.monotonic()
+    assert [handle.captured_at() for _ in range(5)] == [None] * 5
+    assert 0.4 < time.monotonic() - started < 0.9
+
+
+@pytest.mark.parametrize("kind", ["audio", "silent"])
+def test_optional_audio_report_lists_only_the_first_audio_packets(ffmpeg, joined_live, kind):
+    result = subprocess.run([
+        ffmpeg, "-v", "error", "-i", str(joined_live[kind]), "-map", "0:v", "-c", "copy", "-f", "null", "-",
+        *packet_report_args(1, audio=True),
+    ], capture_output=True, timeout=20, check=True)
+    packets = [line for line in result.stdout.splitlines() if not line.startswith(b"#")]
+    assert all(line.startswith(b"1,") for line in packets)
+    if kind == "audio":
+        assert 1 <= len(packets) <= 2
+    else:
+        assert not packets
+
+
+def test_missing_audio_does_not_delay_the_clock(ffmpeg, joined_live, tmp_path):
+    """The reviewer's case: audio is announced but nothing arrives for seconds."""
+    source = tmp_path / "late-audio.nut"
+    subprocess.run([
+        ffmpeg, "-v", "error", "-i", str(joined_live["audio"]), "-map", "0", "-c", "copy", "-copyinkf",
+        "-bsf:a", "noise=drop='lt(pts*tb,9)'", str(source),
+    ], check=True, timeout=30)
+    report = PacketReport("test", audio=True)
+    process = subprocess.Popen([
+        ffmpeg, "-v", "error", "-re", "-i", str(source), "-f", "null", "-", *Recorder._report_args(*report.write_fds),
+    ], pass_fds=report.write_fds, stderr=subprocess.DEVNULL)
+    launched = time.monotonic()
+    report.start()
+    try:
+        time.sleep(3.0)
+        zero, _origin = report.recording_start(seen=launched, final=True)
+        assert launched - 0.7 < zero < launched + 0.4
+    finally:
+        process.kill()
+        process.wait()
+        report.join(2)
+
+
+def test_lines_are_not_held_until_the_next_packet(ffmpeg, joined_live):
+    """At one picture a second, a line one packet late would be 1 s late."""
+    report = PacketReport("test")
+    process = subprocess.Popen([
+        ffmpeg, "-v", "error", "-re", "-f", "lavfi", "-i", "testsrc2=size=64x48:rate=1",
+        "-map", "0:v", "-c:v", "mpeg4", "-g", "1", "-f", "null", "-", *packet_report_args(*report.write_fds),
+    ], pass_fds=report.write_fds, stderr=subprocess.DEVNULL)
+    launched = time.monotonic()
+    report.start()
+    try:
+        time.sleep(3.2)
+        assert launched - 0.7 < report.zero() < launched + 0.3
+    finally:
+        process.kill()
+        process.wait()
+        report.join(2)
+
+
+def test_packets_without_a_time_are_left_out_not_fatal(ffmpeg, tmp_path):
+    source = tmp_path / "source.mkv"
+    subprocess.run([
+        ffmpeg, "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=64x48:rate=10:duration=2",
+        "-c:v", "libx264", "-preset", "ultrafast", str(source),
+    ], check=True, timeout=30)
+    args = packet_report_args(1)
+    at = args.index("-bsf:v") + 1
+    for times, lines in (("setts=pts=PTS", 20), ("setts=pts=NOPTS:dts=NOPTS", 0)):
+        result = subprocess.run([
+            ffmpeg, "-v", "error", "-i", str(source), "-f", "null", "-",
+            *args[:at], f"{times},{args[at]}", *args[at + 1:],
+        ], capture_output=True, timeout=30)
+        assert result.returncode == 0, result.stderr
+        assert sum(not line.startswith(b"#") for line in result.stdout.splitlines()) == lines
+
+
+@contextmanager
+def _jump_stream(ffmpeg, tmp_path, *, jump_ms, step_ms, pause_ms=0, audio=False, bframes=0):
+    """Change only the FLV clock. Pace packets by their original timestamps."""
+    source = tmp_path / "source.flv"
+    subprocess.run([
+        ffmpeg, "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=64x48:rate=10:duration=20",
+        *(["-f", "lavfi", "-i", "sine=r=16000:duration=20", "-c:a", "aac"] if audio else []),
+        "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-g", "10",
+        *(["-bf", str(bframes)] if bframes else []), "-flvflags", "no_duration_filesize", str(source),
+    ], check=True, timeout=30)
+    data = source.read_bytes()
+    jumped = threading.Event()
+    listener = socket.create_server(("127.0.0.1", 0))
+
+    def relay():
+        at = 13
+        connection, _ = listener.accept()
+        with connection:
+            connection.sendall(data[:13])
+            started = time.monotonic()
+            while at + 11 <= len(data):
+                body = data[at + 11:at + 11 + int.from_bytes(data[at + 1:at + 4], "big")]
+                wall = int.from_bytes(data[at + 4:at + 7], "big")
+                milliseconds = wall
+                if wall >= jump_ms:
+                    milliseconds += step_ms
+                    wall += pause_ms
+                time.sleep(max(0.0, started + wall / 1000 - time.monotonic()))
+                if milliseconds >= jump_ms:
+                    jumped.set()
+                header = data[at:at + 4] + (milliseconds & 0xFFFFFF).to_bytes(3, "big") + bytes([milliseconds >> 24]) + bytes(3)
+                try:
+                    connection.sendall(header + body + (11 + len(body)).to_bytes(4, "big"))
+                except OSError:
+                    return
+                at += 15 + len(body)
+
+    thread = threading.Thread(target=relay, daemon=True)
+    thread.start()
+    try:
+        yield source, f"tcp://127.0.0.1:{listener.getsockname()[1]}", jumped
+    finally:
+        listener.close()
+        thread.join(5)
+
+
+@pytest.mark.parametrize(("audio", "bframes"), [(False, 0), (True, 0), (False, 2)])
+def test_open_and_closed_cuts_return_the_same_frame_across_a_clock_step(ffmpeg, tmp_path, audio, bframes):
+    recorder = Recorder(ffmpeg, tmp_path, segment_seconds=10)
+    camera = CameraConfig(id="gate", name="Gate", stream_url="rtsp://example.invalid/main", recording_fragmented=True)
+
+    def pixels(path, offset):
+        return subprocess.run([
+            ffmpeg, "-v", "error", "-ss", str(offset), "-i", str(path), "-frames:v", "1",
+            "-c:v", "rawvideo", "-f", "rawvideo", "-pix_fmt", "yuv420p", "-",
+        ], capture_output=True, check=True, timeout=5).stdout
+
+    with _jump_stream(ffmpeg, tmp_path, jump_ms=8000, step_ms=2000, audio=audio, bframes=bframes) as (source, url, _):
+        expected = pixels(source, 8.99)
+        assert expected
+        with (
+            patch.object(recorder, "_audio_output_args", return_value=["-map", "0:a:0?", "-c:a", "copy"] if audio else []),
+            patch("survng.app.recording_process.recorder.ffmpeg_input_args",
+                  return_value=["-fflags", "+genpts", "-dts_error_threshold", "10", "-i", url]),
+        ):
+            recorder.start(camera)
+            process, _stop, keeper = recorder.processes[("gate", "main")]
+            try:
+                deadline = time.monotonic() + 24
+                for count in (2, 3):
+                    while len(keeper.published_paths) < count and time.monotonic() < deadline:
+                        assert process.poll() is None
+                        time.sleep(0.1)
+                    assert len(keeper.published_paths) == count
+                    epoch = recorder.recording_start_epoch(keeper.published_paths[0]) + 8.99
+                    row = recorder.open_recording("gate", epoch)
+                    while count == 2 and row and row["duration_seconds"] < 4 and time.monotonic() < deadline:
+                        time.sleep(0.1)
+                        row = recorder.open_recording("gate", epoch)
+                    assert row and row["open"] == (count == 2)
+                    assert pixels(row["path"], epoch - row["start_epoch"]) == expected
+            finally:
+                recorder.stop("gate")
+
+
+def test_frames_go_by_receipt_after_the_camera_restarts_its_clock(ffmpeg, tmp_path):
+    """FFmpeg strips the times of such a stream for good and guesses the frames'."""
+    backend = FfmpegCaptureBackend(CaptureOpenLimiter(1), FfmpegCaptureOptions(ffmpeg_path=ffmpeg))
+    handle = backend.create_handle()
+    before, after = [], []
+    with _jump_stream(ffmpeg, tmp_path, jump_ms=7500, step_ms=50000, pause_ms=1500) as (_, url, jumped):
+        try:
+            assert backend.open(handle, url, lambda: False, open_timeout_ms=10_000)
+            started = time.monotonic()
+            while time.monotonic() - started < 14 and after[-5:] != [None] * 5:
+                assert handle.read()[0], handle.error_detail()
+                (after if jumped.is_set() else before).append(handle.captured_at())
+        finally:
+            handle.close()
+    assert len(before) > 3 and None not in before
+    assert after[-5:] == [None] * 5

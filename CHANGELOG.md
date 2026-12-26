@@ -13,6 +13,11 @@
   every 1,000 logged pages, one commit copied the write-ahead log back into
   the database file while every other writer waited. A background thread now
   does that every 30 seconds. What survives a power cut is unchanged.
+- **Live frames and recordings share an arrival clock.** When FFmpeg can
+  report packets, the recorder uses the first video packets to date each
+  recording. A jump in the camera clock at a cut uses the new keyframe's
+  time so an open segment and its final index identify the same frame.
+  Live detections use packet receipt time when it is available.
 - **Incident writes hold the main database much less.** Refining a busy
   incident ran about 1,300 SQL statements under the shared write lock, and
   every statement could wait for detector threads. It now runs about 90. Reads

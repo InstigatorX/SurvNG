@@ -61,6 +61,7 @@ def test_the_recorder_command_carries_the_layout_per_camera(tmp_path):
         process.wait.return_value = 0
     with (
         patch("survng.app.recording_process.recorder.subprocess.Popen", side_effect=processes) as popen,
+        patch("survng.app.recording_process.recorder.packet_reports_supported", return_value=False),
         patch.object(recorder, "_audio_output_args", return_value=[]),
         patch.object(recorder, "_owned_ffmpeg_recorders", return_value={}),
         patch.object(recorder, "_kill_pid"),
@@ -75,6 +76,8 @@ def test_the_recorder_command_carries_the_layout_per_camera(tmp_path):
                 recorder.stop(camera.id, "main")
     fragmented, plain = (call.args[0] for call in popen.call_args_list[:2])
     assert "survng_camera=gate" in fragmented and "survng_camera=door" in plain
+    for command in (fragmented, plain):
+        assert command[command.index("-copytb") + 1] == "1"
     position = fragmented.index("-segment_format_options")
     # Muxer options belong to the output: after -segment_format, before the path.
     assert fragmented.index("-segment_format") < position == len(fragmented) - 3
@@ -378,14 +381,25 @@ def test_recorder_recognizes_its_own_generation_template_only(tmp_path):
     recorder = Recorder("ffmpeg", tmp_path)
     camera = recorder._camera_dir("gate")
     template = f".survng-{'a'*32}/%09d.mp4"
+    legacy = (
+        r"-map 0:v:0 -map 0:a:0? -c copy -copyinkf:v -bsf:v noise=drop=eq(pts\,nopts)+eq(dts\,nopts) "
+        "-t 12 -f fifo -fifo_format framecrc -queue_size 600 -drop_pkts_on_overflow 1 -attempt_recovery 1 "
+        "-recover_any_error 1 -format_opts flush_packets=1 pipe:24"
+    )
     ps = (
         f"101 ffmpeg -f segment {camera}/{template}\n"
         f"102 ffmpeg -f segment {camera}/.survng-other/%09d.mp4\n"
         f"103 ffmpeg -f segment {camera}/{template} extra\n"
         f"104 ffmpeg -f segment {camera.parent}/live/{template}\n"
+        f"105 ffmpeg -f segment {camera}/{template} {' '.join(Recorder._report_args(23))}\n"
+        f"108 ffmpeg -f segment {camera}/{template} {' '.join(Recorder._report_args(23, 24))}\n"
+        f"109 ffmpeg -f segment {camera}/{template} {' '.join(Recorder._report_args(23))} {legacy}\n"
+        f"110 ffmpeg -f segment {camera}/{template} {' '.join(Recorder._report_args(23))} {legacy} extra\n"
+        f"106 ffmpeg -f segment {camera}/{template} {' '.join(Recorder._report_args(23))} extra\n"
+        f"107 ffmpeg -f segment {camera}/{template} -f null pipe:23\n"
     )
     with patch("subprocess.check_output", return_value=ps):
-        assert recorder._owned_ffmpeg_recorders({("gate", "main")}) == {("gate", "main"): [101]}
+        assert recorder._owned_ffmpeg_recorders({("gate", "main")}) == {("gate", "main"): [101, 105, 108, 109]}
 
 
 def test_startup_recovers_a_disabled_stream_on_the_previous_disk_only_after_verification(tmp_path):
@@ -2041,6 +2055,29 @@ def test_clock_tracks_sustained_rate_error_in_both_directions(seconds_per_cut, s
         observed = offset / speed
         shift = clock.observe(offset, observed)
         assert abs(offset + shift - observed) < 2.0
+
+
+@pytest.mark.parametrize("speed", [0.9995, 0.9998, 1.0, 1.0002, 1.0005])
+def test_measured_arrival_keeps_names_within_a_few_frames(speed):
+    clock, changes, last = SegmentClock(), [], 0.0
+    for cut in range(1, 6 * 360):
+        offset = cut * 10
+        late = offset / speed - offset
+        shift = clock.follow(late, offset / speed)
+        assert abs(late - shift) <= 0.06
+        if shift != last:
+            changes.append(offset / speed)
+        last = shift
+    assert all(later - earlier >= 59 for earlier, later in zip(changes[1:], changes[2:]) if earlier > 60)
+    assert speed != 1.0 or not changes
+
+
+def test_a_stream_that_slips_is_followed_in_small_steps():
+    clock, shifts = SegmentClock(), []
+    for cut in range(1, 360):
+        shifts.append(clock.follow(1.07 if cut >= 60 else 0.0, cut * 10.0))
+    assert shifts[58] == 0.0 and max(b - a for a, b in zip(shifts, shifts[1:])) <= 0.0501
+    assert shifts[60 + 22 * 6] == pytest.approx(1.07, abs=0.021)
 
 
 def test_index_failure_preserves_the_csv_and_retries_on_recovery(tmp_path):

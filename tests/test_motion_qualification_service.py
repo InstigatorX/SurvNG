@@ -279,7 +279,7 @@ def test_pending_continuous_result_keeps_color_illumination_verdict() -> None:
         scoring.accepted, scoring.score, scoring.threshold, scoring.reason,
         scoring.frame_count, scoring.features,
     )
-    source = Mock()
+    source = Mock(spec=["samples_since", "qualification_results_since"])
     source.samples_since.return_value = [
         (99.0 + i * 0.2, colors[min(i, 2)][:, :, 0]) for i in range(8)
     ]
@@ -301,10 +301,25 @@ def test_pending_continuous_result_keeps_color_illumination_verdict() -> None:
     source.samples_since.assert_not_called()
 
 
+def test_a_notice_waits_for_frames_received_after_it_not_captured_after_it() -> None:
+    service = _service(config=MotionQualificationConfig(post_trigger_seconds=0.5))
+    accepted = MotionQualificationResult(True, 0.82, 0.48, "qualified", 4, {})
+    source = Mock(spec=["samples_since", "qualification_results_since", "first_captured_since_receipt"])
+    source.first_captured_since_receipt.side_effect = [float("inf"), 99.4]
+    source.qualification_results_since.side_effect = lambda since: [(99.4, accepted)] if since <= 99.4 else []
+    with patch.object(service, "with_source_evidence", side_effect=lambda result, *_: result):
+        result, diagnostics = service.qualify_burst(
+            datetime.fromtimestamp(100.0, timezone.utc), 100.01, "balanced", source,
+        )
+    assert result == accepted
+    assert [call.args for call in source.first_captured_since_receipt.call_args_list] == [(100.01,), (100.01,)]
+    assert diagnostics["event_receipt_delta_seconds"] == 0.01
+
+
 @pytest.mark.parametrize("failure", [False, True])
 def test_continuous_unavailable_fails_open_without_replay(failure: bool) -> None:
     service = _service(config=MotionQualificationConfig(post_trigger_seconds=0.5))
-    source = Mock()
+    source = Mock(spec=["samples_since", "qualification_results_since"])
     if failure:
         source.qualification_results_since.side_effect = RuntimeError("worker unavailable")
     else:
