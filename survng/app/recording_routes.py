@@ -481,6 +481,7 @@ def create_recording_router(deps: RecordingRouteDependencies) -> RecordingRouteB
             limit=RECORDING_LOOKUP_LIMIT,
             source=recording_source(source),
         )
+        rows = [row for row in rows if not row.get("timing_uncertain")]
         if not rows:
             return []
         start_epoch = rows[0].get("start_epoch")

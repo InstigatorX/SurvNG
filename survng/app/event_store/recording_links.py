@@ -8,18 +8,17 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
 from ..media_storage import MediaStorageRegistry
+from ..recording_names import GENERATED_STEM, uncertain_recording_time
 from ..recording_ownership import RecordingLocks
 from ..volume_identity import VolumeGate
 
 
-_PUBLISHED = re.compile(r"\d{8}-\d{6}\.\d{6}[+-]\d{4}-[0-9a-f]{32}-\d{9,10}\.mp4")
 _OWNER_TABLES = {
     "event_id": "events", "scene_id": "scene_observations", "acquired_id": "acquired_observations",
 }
@@ -120,6 +119,8 @@ class RecordingLinks:
     ) -> str:
         if not value:
             return ""
+        if uncertain_recording_time(value):
+            return "unverified"
         key = self._key(value)
         if key is None:
             # A standalone, unconfigured store also carries imported opaque
@@ -157,7 +158,7 @@ class RecordingLinks:
         path = pending[0]
         key = self._key(path)
         if (key is None or (offered is not None and self._key(offered) != key)
-                or not _PUBLISHED.fullmatch(key.name)
+                or key.suffix != ".mp4" or not GENERATED_STEM.fullmatch(key.stem) or uncertain_recording_time(key)
                 or getattr(conn, "recording_verdicts", {}).get(str(key)) != "present"):
             return False
         if conn.execute(
@@ -202,7 +203,7 @@ class RecordingLinks:
         through a fresh reservation or as its parent event's durable link.
         Only the recorded attempt is restored. Other refusals keep their rules.
         """
-        if not path or not conn.execute(
+        if not path or uncertain_recording_time(path) or not conn.execute(
             f"SELECT 1 FROM recording_attachment_issues WHERE {owner}=? "
             "AND attempted_path=? AND reason='unverified'", (row_id, path),
         ).fetchone():

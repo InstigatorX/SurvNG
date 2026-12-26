@@ -2,32 +2,27 @@
 
 ## Unreleased
 
-- **Recordings start at the right time.** A new recording was named after the
-  moment FFmpeg opened its first file, which is 1 to 5 seconds after the video
-  arrived. The recorder worked that off at 50 ms a minute, so times were wrong
-  for up to an hour and a half after every restart. FFmpeg now reports when the
-  packets arrived. The first file is named after those, and later files stay
-  on that time even when a camera's own clock runs fast or slow.
-- **Live frames carry the time their video arrived.** They were stamped when
-  the decoded picture reached SurvNG, 0.3 to 1 second later and by a varying
-  amount. Live and recorded sightings of the same moment now carry nearly the
-  same time.
-- **A live sighting joins the recorded object it shows.** Only the first look
-  of a recorded track was compared with live sightings, so something that
-  moved often appeared twice in an incident. The recorded frame nearest to the
-  live one now decides, within a quarter second. A live frame that was checked
-  twice no longer shows everything in it twice. Unclear matches and corrected
-  objects stay as they are, and stored incidents are not changed.
 - **Saving an event no longer stops to tidy the main database file.** About
   every 1,000 logged pages, one commit copied the write-ahead log back into
   the database file while every other writer waited. A background thread now
   does that every 30 seconds. What survives a power cut is unchanged.
+- **Live frames and recordings share an arrival clock.** When FFmpeg can
+  report packets, the recorder uses the first video packets to date each
+  recording. A jump in the camera clock at a cut uses the new keyframe's
+  time so an open segment and its final index identify the same frame.
+  Live detections use packet receipt time when it is available.
 - **Incident writes hold the main database much less.** Refining a busy
   incident ran about 1,300 SQL statements under the shared write lock, and
   every statement could wait for detector threads. It now runs about 90. Reads
   and writes also no longer call back into Python while SQLite prepares them.
   Stored incidents are unchanged. An incident's revision advances once per
   batch of added context instead of once per frame.
+- **A live sighting joins the recorded object it shows.** Only the first look
+  of a recorded track was compared with live sightings, so something that
+  moved often appeared twice in an incident. The recorded frame nearest to the
+  live one now decides, within a quarter second. A live frame that was checked
+  twice no longer shows everything in it twice. Unclear matches and corrected
+  objects stay as they are, and stored incidents are not changed.
 - **Slow verification and cover work keeps its claim.** Work that ran longer
   than its 60-second claim was refused when it finished ("lease expired").
   Claims are now renewed while the work is active.

@@ -20,9 +20,11 @@ from ..ffmpeg_process import named_ffmpeg_executable
 from ..go2rtc import Go2RtcAdapter, Go2RtcError
 from ..media_storage import MediaStorageRegistry
 from ..packet_report import (
+    COPY_TIME_BASE_ARGS,
     PacketReport,
     packet_report_args,
     packet_reports_supported,
+    recorder_report_pattern,
 )
 from ..recording_ownership import recording_locks
 from ..security import redact_secret_text
@@ -262,13 +264,14 @@ class Recorder(RecordingIndexMixin):
             publisher.correct = lambda *args: self._store_segment_timing(camera.id, source, *args)
             output = str(publisher.directory).replace("%", "%%") + "/" + OUTPUT
             if packet_reports_supported(self.ffmpeg_path):
-                report = PacketReport(f"{camera.id}-{source}", audio=bool(audio_args))
+                report = PacketReport(f"{camera.id}-{source}", audio=bool(audio_args), recording_since=time.monotonic())
                 publisher.report = report
             command = [
                 self.ffmpeg_path,
                 "-hide_banner",
                 "-loglevel",
                 "warning",
+                *COPY_TIME_BASE_ARGS,
                 *ffmpeg_input_args(camera, source),
                 "-map",
                 "0:v:0",
@@ -911,10 +914,7 @@ class Recorder(RecordingIndexMixin):
         # A camera ID is not an installation boundary. Match the terminal output
         # under an exact configured root and current stream layout. Only our own
         # packet report may follow it.
-        reports = "|".join(
-            re.escape(" ".join(self._report_args(*fds))).replace("pipe:FD", r"pipe:\d+")
-            for fds in (("FD",), ("FD", "FD"))
-        )
+        reports = recorder_report_pattern()
         outputs = {
             key: [
                 re.compile(

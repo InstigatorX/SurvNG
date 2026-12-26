@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import hashlib
 import math
-import re
 import struct
 import subprocess
 from datetime import datetime
@@ -11,20 +10,20 @@ from pathlib import Path
 from typing import Any
 
 from .recording_mp4 import iter_mp4_boxes
+from .recording_names import GENERATED_STEM
 
 # Bump when fragment bytes change so disk and browser caches expire together.
 RECORDING_FMP4_VERSION = 8
-_FIRST_CUT = re.compile(
-    r"([0-9]{8}-[0-9]{6}\.[0-9]{6}[+-][0-9]{4})-[0-9a-f]{32}-000000000\.mp4"
-)
 
 
 def first_cut_epoch(path: Path) -> float | None:
     """The file clock origin for a recorder generation's first MP4."""
-    match = _FIRST_CUT.fullmatch(path.name)
+    if not path.name.endswith("-000000000.mp4"):
+        return None
+    match = GENERATED_STEM.fullmatch(path.stem)
     if match is not None:
         try:
-            return datetime.strptime(match[1], "%Y%m%d-%H%M%S.%f%z").timestamp()
+            return datetime.strptime(match["stamp"], "%Y%m%d-%H%M%S.%f%z").timestamp()
         except (ValueError, OverflowError, OSError):
             pass
     return None
