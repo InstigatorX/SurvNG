@@ -10,6 +10,7 @@ import os
 import re
 import stat
 import sqlite3
+import statistics
 import struct
 import subprocess
 import threading
@@ -40,10 +41,14 @@ _TIMING = struct.Struct(">Qddd")
 DELAY_JUMP_SECONDS = 1.0
 DELAY_MAX_DRIFT = 0.002
 DELAY_CUTS = 6
-# Arriving this much earlier than the clock allows, a delayed stream is
-# catching up. What is left of a delay below DELAY_LEAST_SECONDS is dropped.
-DELAY_SLACK_SECONDS = 0.5
-DELAY_LEAST_SECONDS = 1.0  # the clock does not follow less
+# While one is held, cuts are expected at the drift measured before it. It is
+# over when a cut arrives within DELAY_OVER_SECONDS of that, plus what the
+# measurement can be wrong by after so long: a wrong hold cannot last.
+DELAY_OVER_SECONDS = 1.0  # the clock follows no less
+DELAY_DRIFT_ERROR = 0.00005
+DELAY_DRIFT_ERROR_SECONDS = 1.5
+DELAY_HISTORY_SECONDS = 300.0  # one point of the drift history per this long
+DELAY_HISTORY_LEAST = 1800.0  # shorter histories say nothing about drift
 # A delay that lasts this long is worth a new connection, if it is the stream's.
 DELAY_PERSISTS_SECONDS = 300.0
 # FFmpeg waiting for a late stream has read all it received. Held up by our own
@@ -83,8 +88,9 @@ def socket_unread(pid: int) -> int | None:
 class SegmentClock:
     """Bound drift by the earliest deliveries, never by remote file times.
 
-    A sudden lasting delay is held apart from the clock: labels stay on the
-    media clock however long it lasts, and only drift around it is corrected.
+    A sudden lasting delay is held apart from the clock: while it lasts the
+    clock is given the arrivals to expect without it, so labels stay on the
+    media clock however the delay grows, wavers or drains.
     """
 
     def __init__(self) -> None:
@@ -92,47 +98,45 @@ class SegmentClock:
         self.samples: deque[tuple[float, float]] = deque()
         self.changed = 0.0
         self.held = 0.0  # how late deliveries are now, beyond the clock
-        self.prompt = 0.0  # the usual error beyond the clock, before the delay
-        self.start = math.inf  # the error before it, while labels that started late are walked back
         self.level: tuple[float, float] | None = None  # (elapsed, error) of the earliest recent cut
-        self.late: list[float] = []  # errors of the cuts since a jump
+        self.late: deque[float] = deque(maxlen=DELAY_CUTS)  # errors since a jump, then while held
+        self.history: deque[tuple[float, float]] = deque(maxlen=72)  # levels without a delay
+        self.drift = 0.0  # the drift a second measured before the delay
+
+    def _measured_drift(self) -> float:
+        if not self.history or self.history[-1][0] - self.history[0][0] < DELAY_HISTORY_LEAST:
+            return 0.0
+        slope = statistics.linear_regression(*zip(*self.history, strict=True)).slope
+        return min(DELAY_MAX_DRIFT, max(-DELAY_MAX_DRIFT, slope))
 
     def _undelayed(self, elapsed: float, error: float) -> float:
-        """This cut's error without the delay held, which it may first start, raise or release."""
-        error -= self.held
+        """This cut's error without the delay, which it may first start or end."""
         if self.level is None:
             return error
-        if self.held:
-            if self.shift <= self.start:
-                self.start = math.inf
-            early = min(self.shift, self.start) - error
-            if self.level[1] - error > DELAY_JUMP_SECONDS:
-                early += self.prompt  # cleared at once: back to the usual error
-            if early > DELAY_SLACK_SECONDS:
-                # Nothing arrives before it was filmed, so the delay is now
-                # shorter. Deliveries catching up are not a fast camera clock.
-                released = early if self.held - early >= DELAY_LEAST_SECONDS else self.held
-                self.held -= released
-                error += released
-                self.changed = elapsed
-        jump = error - self.level[1]
-        if jump <= DELAY_JUMP_SECONDS + DELAY_MAX_DRIFT * (elapsed - self.level[0]):
-            self.late.clear()
-            return error
-        self.late.append(error)
-        if len(self.late) >= DELAY_CUTS:
-            jump = min(self.late) - self.level[1]
-            if not self.held:
-                self.prompt = max(0.0, self.level[1] - self.shift)
-                self.start = self.level[1] if self.level[1] < self.shift - DELAY_SLACK_SECONDS else math.inf
-            self.held += jump
-            error -= jump
+        since = elapsed - self.level[0]
+        if not self.held:
+            if error - self.level[1] <= DELAY_JUMP_SECONDS + DELAY_MAX_DRIFT * since:
+                self.late.clear()
+                return error
+            self.late.append(error)
+            if len(self.late) < DELAY_CUTS:
+                return error
+            self.drift = self._measured_drift()
             # The cuts since the jump were late by it too.
             for index in range(1, min(DELAY_CUTS, len(self.samples) + 1)):
-                at, value = self.samples[-index]
-                self.samples[-index] = (at, value - jump)
+                at, _error = self.samples[-index]
+                self.samples[-index] = (at, self.level[1] + self.drift * (at - self.level[0]))
+        else:
+            self.late.append(error)
+        # Nothing arrives before it was filmed, so one prompt cut ends a delay.
+        expected = self.level[1] + self.drift * since
+        doubt = min(DELAY_DRIFT_ERROR_SECONDS, DELAY_DRIFT_ERROR * since)
+        if error <= expected + DELAY_OVER_SECONDS + doubt:
+            self.held = 0.0
             self.late.clear()
-        return error
+            return error
+        self.held = min(self.late) - expected
+        return expected
 
     def observe(self, offset: float, elapsed: float) -> float:
         # A burst drained by a single poll is one clock observation. Delayed
@@ -148,6 +152,8 @@ class SegmentClock:
             self.samples.popleft()
         if not self.late:
             self.level = min(list(self.samples)[-DELAY_CUTS:], key=lambda sample: sample[1])
+            if not self.history or elapsed - self.history[-1][0] >= DELAY_HISTORY_SECONDS:
+                self.history.append(self.level)
         if elapsed - self.changed >= 59 and len(self.samples) >= 6:
             errors = sorted(error - self.shift for _, error in self.samples)
             span = elapsed - self.samples[0][0]
@@ -159,7 +165,6 @@ class SegmentClock:
                 # A slow media clock and a small delay look alike. Only
                 # follow a persistent lag, leaving room for publisher jitter.
                 self.shift += step
-                self.start = math.inf
                 self.changed = elapsed
         return self.shift
 
