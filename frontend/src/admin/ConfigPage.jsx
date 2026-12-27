@@ -468,6 +468,8 @@ export function formatRecorderTimestampHealth(sources) {
       `${Number(health.discontinuities || 0)} jump${Number(health.discontinuities || 0) === 1 ? "" : "s"}`,
       `${Number(health.epoch_rollovers || 0)} recovered`,
     ];
+    if (health.clock_warning === "local_estimate") details.push("local clock estimate");
+    if (health.clock_warning === "incomplete_reports") details.push("final cut unverified");
     if (health.rollover_pending) details.push("recovery pending");
     if (Number(health.rollover_failures || 0)) details.push(`${health.rollover_failures} failed`);
     if (Number(health.rate_limited || 0)) details.push(`${health.rate_limited} rate-limited`);

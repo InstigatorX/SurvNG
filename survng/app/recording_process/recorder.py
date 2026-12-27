@@ -112,6 +112,7 @@ class Recorder(RecordingIndexMixin):
         self._watchdog_thread: threading.Thread | None = None
         self._timestamp_rollover_pending: dict[RecorderKey, tuple[int, str]] = {}
         self._timestamp_rollover_history: dict[RecorderKey, deque[float]] = {}
+        self._clock_health: dict[RecorderKey, dict[str, str]] = {}
         self._timestamp_health: dict[RecorderKey, dict[str, object]] = {}
         # Keep generations distinct across a rapid disable/re-enable cycle.
         self._final_index_pending: dict[threading.Thread, tuple[RecorderKey, float, ProcessItem]] = {}
@@ -349,6 +350,7 @@ class Recorder(RecordingIndexMixin):
                 keep_process = key in self._starting and camera.id not in self._disabled_cameras
                 if keep_process:
                     self.processes[key] = (process, stop_event, keeper)
+                    self._clock_health[key] = publisher.clock_health
                     self._retry_after.pop(key, None)
                     # A restarted recorder begins a new file mid-segment.
                     self._open_segments.pop(key, None)
@@ -643,10 +645,14 @@ class Recorder(RecordingIndexMixin):
     def timestamp_health(self) -> dict[RecorderKey, dict[str, object]]:
         with self._lock:
             pending = set(self._timestamp_rollover_pending)
-            return {
+            health = {
                 key: {**values, "rollover_pending": key in pending}
                 for key, values in self._timestamp_health.items()
             }
+            for key, clock in self._clock_health.items():
+                if clock:
+                    health.setdefault(key, {}).update(clock)
+            return health
 
     def _camera_dir(self, camera_id: str, source: str = "main") -> Path:
         source = "main" if source == "main" else "live"

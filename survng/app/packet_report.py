@@ -50,6 +50,7 @@ CLOCK_BUCKET_SECONDS = 5.0
 CLOCK_WINDOW_SECONDS = 300.0
 CLOCK_RECENT_BUCKETS = 5
 CLOCK_LAG_SECONDS = 0.25
+CLOCK_DELAY_JUMP_SECONDS = 2.0
 CLOCK_SLOW_BUCKETS = 4
 CLOCK_SLOW_RISE_SECONDS = 0.1
 CLOCK_HELD_PACKETS = 5
@@ -132,28 +133,34 @@ def recorder_report_pattern() -> str:
     )
 
 
-_supported: dict[str, Future[bool]] = {}
+_supported: dict[str, Future[bool | None]] = {}
 _supported_lock = threading.Lock()
 
 
-def packet_reports_supported(ffmpeg_path: str) -> bool:
-    """Whether this FFmpeg has all the parts. Without them it would not start."""
+def packet_reports_supported(ffmpeg_path: str) -> bool | None:
+    """Return None while support is unknown. Start without reports in that case."""
     key = ffmpeg_path or "ffmpeg"
     with _supported_lock:
         pending = _supported.get(key)
         if pending is None:
-            result: Future[bool] = Future()
+            result: Future[bool | None] = Future()
             _supported[key] = result
     if pending is not None:
         return pending.result()
     try:
-        supported = _probe_packet_reports(key)
-    except (OSError, subprocess.TimeoutExpired):
-        # Share a transient failure with the concurrent callers only.
-        result.set_result(False)
+        supported = _probe_packet_reports(key, timeout=0.5)
+    except subprocess.TimeoutExpired:
+        # Release all waiting cameras. New starts use the local clock too
+        # until the background retry confirms support for this executable.
+        result.set_result(None)
+        LOGGER.warning("FFmpeg packet check timed out, retrying in the background")
+        threading.Thread(target=_retry_packet_reports, args=(key,), daemon=True).start()
+        return None
+    except OSError:
+        result.set_result(None)
         with _supported_lock:
             del _supported[key]
-        return False
+        return None
     except BaseException as error:
         result.set_exception(error)
         with _supported_lock:
@@ -163,12 +170,26 @@ def packet_reports_supported(ffmpeg_path: str) -> bool:
     return supported
 
 
-def _probe_packet_reports(key: str) -> bool:
+def _retry_packet_reports(key: str) -> None:
+    result: Future[bool | None] = Future()
+    try:
+        result.set_result(_probe_packet_reports(key, timeout=5))
+    except (OSError, subprocess.TimeoutExpired):
+        LOGGER.warning("FFmpeg packet check still unavailable, will check again on next start")
+    finally:
+        with _supported_lock:
+            if result.done():
+                _supported[key] = result
+            else:
+                del _supported[key]
+
+
+def _probe_packet_reports(key: str, *, timeout: float) -> bool:
     muxers, options = (
         subprocess.run(
             [key, "-hide_banner", *listing],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            text=True, timeout=5, check=False,
+            text=True, timeout=timeout, check=False,
         ).stdout or ""
         for listing in (["-muxers"], ["-h", "bsf=noise"])
     )
@@ -177,6 +198,17 @@ def _probe_packet_reports(key: str) -> bool:
     if not supported:
         LOGGER.warning("FFmpeg cannot list packets; frame and recording times use the local clock at hand-over")
     return supported
+
+
+def delivery_delay(lag: float, held: float) -> float:
+    """Remove a sudden backlog, leaving gradual changes to the clock.
+
+    Hold only the step. As queued packets drain, release
+    the corresponding delay without moving the origin into the past.
+    """
+    if lag - held > CLOCK_DELAY_JUMP_SECONDS or (held and lag - held < -CLOCK_LAG_SECONDS):
+        return max(0.0, lag)
+    return held
 
 
 class ArrivalClock:
@@ -191,6 +223,9 @@ class ArrivalClock:
     def __init__(self) -> None:
         self._buckets: deque[tuple[float, float]] = deque()
         self._last_micros: int | None = None
+        self.zero: float | None = None
+        self._previous_zero: float | None = None
+        self._delay = 0.0
         self._held = 0
         self._held_since = self._held_until = 0.0
         self._held_at = 0
@@ -215,33 +250,42 @@ class ArrivalClock:
             return
         if self._held >= CLOCK_HELD_PACKETS and self._held_until - self._held_since >= CLOCK_HELD_SECONDS:
             self._buckets.clear()
+            self.zero = None
+            self._delay = 0.0
         self._held = 0
         zero = arrival - micros / 1e6
         if self._buckets and arrival - self._buckets[-1][0] < CLOCK_BUCKET_SECONDS:
             began, best = self._buckets[-1]
-            if zero < best:
-                self._buckets[-1] = (began, zero)
+            if zero >= best:
+                return
+            self._buckets[-1] = (began, zero)
         else:
+            # A queue can drain over many buckets. Allow 50 ms/min of
+            # drift in the reference while the faster decline accumulates.
+            if self._delay and self._previous_zero is not None and self.zero is not None:
+                self._previous_zero = max(self.zero, self._previous_zero - CLOCK_BUCKET_SECONDS / 1200)
+            else:
+                self._previous_zero = self.zero
             self._buckets.append((arrival, zero))
             while arrival - self._buckets[0][0] > CLOCK_WINDOW_SECONDS:
                 self._buckets.popleft()
 
-    @property
-    def zero(self) -> float | None:
-        """``None`` also for a stream whose times are not real time.
-
-        FFmpeg numbers the pictures of an MJPEG stream as if there were 25 a
-        second. With 10 a second they fall behind by 0.6 s every second.
-        """
-        if not self._buckets:
-            return None
+        # FFmpeg may number a 10 fps MJPEG stream as 25 fps. The
+        # resulting steady rise makes that clock unusable.
         best = [zero for _, zero in self._buckets]
         latest = best[-CLOCK_SLOW_BUCKETS:]
         if len(latest) == CLOCK_SLOW_BUCKETS and all(
             later - earlier > CLOCK_SLOW_RISE_SECONDS for earlier, later in zip(latest, latest[1:])
         ):
-            return None
-        return max(min(best), min(best[-CLOCK_RECENT_BUCKETS:]) - CLOCK_LAG_SECONDS)
+            self.zero = None
+            self._delay = 0.0
+            return
+        # Filter the window estimate, so a burst within a single read
+        # cannot look like repeated steps in delivery delay.
+        zero = max(min(best), min(best[-CLOCK_RECENT_BUCKETS:]) - CLOCK_LAG_SECONDS)
+        if self._previous_zero is not None:
+            self._delay = delivery_delay(zero - self._previous_zero, self._delay)
+        self.zero = zero - self._delay
 
 
 class _Pipe:

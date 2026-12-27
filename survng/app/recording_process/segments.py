@@ -21,7 +21,7 @@ from datetime import datetime
 from itertools import islice
 from pathlib import Path
 
-from ..packet_report import CUT_GAP_SECONDS, PacketReport
+from ..packet_report import CUT_GAP_SECONDS, PacketReport, delivery_delay
 from ..recording_names import segment_name, write_clock_fault
 
 LOGGER = logging.getLogger("survng.app.recorder")
@@ -54,10 +54,13 @@ class SegmentClock:
         self.samples: deque[tuple[float, float]] = deque()
         self.changed = 0.0
         self.followed = 0.0
+        self.delay = 0.0
 
     def follow(self, late: float, elapsed: float, *, discontinuity: bool = False) -> float:
         """``late``: how much later the stream's zero arrives than first measured."""
         interval, self.followed = elapsed - self.followed, elapsed
+        self.delay = delivery_delay(late - self.shift, self.delay)
+        late -= self.delay
         if discontinuity and late < self.shift - CUT_GAP_SECONDS:
             # A measured timestamp gap is a new media origin, even after
             # startup. Rate limiting it would shift every following cut.
@@ -137,6 +140,7 @@ class SegmentPublisher:
         self.start_measured = False
         self.uncertain_start = False
         self.unanchored = False
+        self.clock_health: dict[str, str] = {}
         self.clock_fault: Callable[[str, int], None] | None = None
         self.persist_clock: Callable[[str, int], None] | None = None
         self._fault_lock = threading.Lock()
@@ -534,7 +538,10 @@ class SegmentPublisher:
             self.stderr_reader.join(timeout=max(0.0, deadline - time.monotonic()))
         if ((self.report is not None and self.report.reading is True)
                 or (self.stderr_reader is not None and self.stderr_reader.is_alive())):
-            self.invalidate_clock(None)
+            # Only the last published cut was still open. An earlier
+            # measured fault, if any, keeps its stricter cutoff.
+            self.invalidate_clock(None, first_warning_cut=max(0, self.sequence - 1))
+            self.clock_health["clock_warning"] = "incomplete_reports"
             self._persist_fault()
             raise OSError("incomplete final recording timestamp reports")
 
@@ -675,8 +682,8 @@ class SegmentPublisher:
                 if self.uncertain_start:
                     LOGGER.warning("Recording started across an unresolved clock gap; first cut time is approximate")
                 return self.started + time.time() - time.monotonic(), origin
-        LOGGER.warning("No packet clock for this recording generation. Timed evidence is unavailable")
-        self.unanchored = True
+        LOGGER.warning("No packet clock for this recording generation. Using the local clock estimate")
+        self.clock_health["clock_warning"] = "local_estimate"
         self.started = seen
         return seen_epoch, 0.0
 
