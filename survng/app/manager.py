@@ -558,7 +558,7 @@ class AppManager:
             now.timestamp() - maximum_window,
             timezone.utc,
         ).isoformat()
-        for event in self.events.between(start, now.isoformat(), limit=200000):
+        for event in self.events.between(start, now.isoformat(), limit=200000, by_evidence_time=True):
             try:
                 objects = json.loads(str(event.get("objects_json") or "[]"))
             except (TypeError, ValueError):
@@ -574,7 +574,7 @@ class AppManager:
                 continue
             try:
                 event_at = datetime.fromisoformat(
-                    str(event.get("created_at") or "")
+                    str(event.get("evidence_at") or event.get("created_at") or "")
                 ).timestamp()
                 route_path, origin_camera_id, origin_event_id = (
                     _route_provenance_from_event(event)
@@ -659,7 +659,11 @@ class AppManager:
                 return False
         return bool(consumed)
 
-    def _route_target_released(self, target: str, origin: str, event_id: int) -> None:
+    def _route_target_released(
+        self, target: str, origin: str, event_id: int, withdrawn_event_id: int | None = None,
+    ) -> None:
+        if withdrawn_event_id is not None:
+            self.detection_watch.withdraw_source(target, withdrawn_event_id)
         if getattr(self, "events", None) is not None and self.events.route_target_admitted(origin, event_id, target) is True:
             return
         restored = self.detection_watch.reopen_origin(target, origin, event_id, now=time.time())

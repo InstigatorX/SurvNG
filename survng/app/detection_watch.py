@@ -107,6 +107,26 @@ class RouteDetectionWatch:
             self._observed_events.clear()
             self._observed_order.clear()
 
+    def _remember_source(self, key: tuple[str, int]) -> bool:
+        if key in self._observed_events:
+            return False
+        self._observed_events.add(key)
+        self._observed_order.append(key)
+        while len(self._observed_order) > self._maximum_watches * 8:
+            self._observed_events.discard(self._observed_order.popleft())
+        return True
+
+    def withdraw_source(self, camera_id: str, event_id: int) -> None:
+        """Retire this hop even if publication is delayed or its target reopens."""
+        key = (camera_id, event_id)
+        with self._lock:
+            self._remember_source(key)
+            self._watches = [w for w in self._watches if (w.source_camera_id, w.source_event_id) != key]
+            self._consumed = deque(
+                (w for w in self._consumed if (w.source_camera_id, w.source_event_id) != key),
+                maxlen=self._maximum_watches,
+            )
+
     def observe_incident(
         self,
         *,
@@ -127,13 +147,8 @@ class RouteDetectionWatch:
             return ()
         key = (camera_id, int(event_id))
         with self._lock:
-            if key in self._observed_events:
+            if not self._remember_source(key):
                 return ()
-            self._observed_events.add(key)
-            self._observed_order.append(key)
-            while len(self._observed_order) > self._maximum_watches * 8:
-                expired_key = self._observed_order.popleft()
-                self._observed_events.discard(expired_key)
             path = tuple(
                 value
                 for value in (str(item).strip() for item in route_path)

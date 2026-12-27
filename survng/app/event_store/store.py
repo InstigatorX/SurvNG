@@ -440,7 +440,7 @@ class EventStore(
         media_storage: MediaStorageRegistry | None = None,
         database_write_lock: threading.RLock | None = None,
         zone_alert_rules: Callable[[str], dict[str, bool]] | None = None,
-        route_released: Callable[[str, str, int], None] | None = None,
+        route_released: Callable[[str, str, int, int], None] | None = None,
     ) -> None:
         self.storage_dir = storage_dir
         # Capture both roots before any writer runs. All claim and adoption
@@ -505,6 +505,11 @@ class EventStore(
         with self._connect() as conn:
             conn.execute(MEDIA_FAILURE_TABLE)
             migrate_schema(conn, "main")
+            if conn.execute("select 1 from pragma_table_info('events') where name='evidence_at'").fetchone():
+                create_index_logged(
+                    conn, "idx_events_evidence_at",
+                    "create index if not exists idx_events_evidence_at on events(evidence_at) where evidence_at is not null",
+                )
             self._legacy_route_last_event = int(self._metadata_value(conn, "route_legacy_last_event") or 0)
             for table in _RECORDING_TABLES:
                 index = f"{table}_recording_aliases"
@@ -1203,8 +1208,8 @@ class EventStore(
                 )]
             if not self.route_target_admitted(*origin, target):
                 self.restore_route_checks(target, sources, row["watch_id"])
-                if self._route_released is not None:
-                    self._route_released(target, *origin)
+            if self._route_released is not None:
+                self._route_released(target, *origin, row["event_id"])
             with self._lock, self._connect() as conn:
                 if row["event_id"] <= self._legacy_route_last_event:
                     # Preserve an interrupted raw acquisition before dropping
@@ -1533,16 +1538,26 @@ class EventStore(
                 events.extend(dict(row) for row in rows)
         return self._event_views(events)
 
-    def between(self, start_at: str, end_at: str, limit: int = 50000) -> list[dict[str, Any]]:
+    def between(
+        self, start_at: str, end_at: str, limit: int = 50000, *, by_evidence_time: bool = False,
+    ) -> list[dict[str, Any]]:
+        query = """
+            select * from events where created_at >= :start and created_at < :end
+            order by created_at desc, id desc limit :limit
+        """
+        if by_evidence_time:
+            # Use both range indexes. An earlier confirmation can move the
+            # incident start outside a still-open downstream watch window.
+            query = """
+                select * from events
+                where (evidence_at is null and created_at >= :start and created_at < :end)
+                   or (evidence_at >= :start and evidence_at < :end)
+                order by coalesce(evidence_at, created_at) desc, id desc limit :limit
+            """
         with self._connect() as conn:
             rows = conn.execute(
-                """
-                select * from events
-                where created_at >= ? and created_at < ?
-                order by created_at desc, id desc
-                limit ?
-                """,
-                (start_at, end_at, max(1, min(int(limit), 200000))),
+                query,
+                {"start": start_at, "end": end_at, "limit": max(1, min(int(limit), 200000))},
             ).fetchall()
         return self._event_views(rows)
 

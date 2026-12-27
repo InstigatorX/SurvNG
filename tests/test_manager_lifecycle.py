@@ -444,6 +444,73 @@ class ManagerLifecycleTest(unittest.TestCase):
         target.consider_route_detection_watch.assert_called_once_with(watch)
         assert manager.detection_watch.is_active(watch, time.time())
 
+    def test_withdrawal_retires_only_watches_from_the_rejected_hop(self) -> None:
+        from survng.app.config import CameraTransitionRoute
+
+        manager = manager_with_mocks()
+        watches = manager.detection_watch = RouteDetectionWatch([
+            CameraTransitionRoute(from_camera="front", to_camera="gate"),
+            CameraTransitionRoute(from_camera="front", to_camera="yard"),
+            CameraTransitionRoute(from_camera="gate", to_camera="yard"),
+            CameraTransitionRoute(from_camera="gate", to_camera="drive"),
+        ])
+        manager._restored_detection_watches = []
+        manager._restored_watch_retry_lock = threading.Lock()
+        with tempfile.TemporaryDirectory() as root:
+            store = manager.events = EventStore(Path(root), route_released=manager._route_target_released)
+            now = time.time()
+            inbound, direct = watches.observe_incident(
+                camera_id="front", event_id=88, event_at=now - 2, objects=[person()],
+            )
+            event = store.add_event(
+                "gate", "motion", detection_intent_id="route:gate:front:88",
+                route_origin_camera_id="front", route_origin_event_id=88,
+            )
+            assert manager._route_target_admitted("gate", "front", 88)
+            child, consumed = watches.observe_incident(
+                camera_id="gate", event_id=event["id"], event_at=now - 1, objects=[person()],
+                origin_camera_id="front", origin_event_id=88, route_path=inbound.route_path,
+            )
+            assert watches.match("yard", now) is child
+            assert watches.consume_origin("drive", "front", 88) == (consumed,)
+            with store._connect() as conn:
+                store._release_route_admission(conn, event["id"])
+            assert store.finish_released_route_watches() == 1
+            assert watches.match("gate", now) is inbound
+            assert watches.match("yard", now) is direct
+            assert not watches.is_active(child, now)
+            assert not watches.reopen_origin("drive", "front", 88, now=now)
+
+    def test_restart_preserves_next_hop_window_after_earlier_confirmation(self) -> None:
+        from survng.app.config import CameraTransitionRoute
+
+        manager = manager_with_mocks()
+        routes = [CameraTransitionRoute(from_camera="gate", to_camera="yard", max_seconds=10)]
+        manager.config.detector.camera_transition_routes = routes
+        manager.detection_watch = RouteDetectionWatch(routes)
+        manager._restored_detection_watches = []
+        manager._refresh_incident_notification = Mock()
+        with tempfile.TemporaryDirectory() as root:
+            store = manager.events = EventStore(Path(root))
+            at = datetime.now(timezone.utc) - timedelta(seconds=1)
+            obj = person(captured_at_epoch=at.timestamp())
+            origin = dict(camera_id="gate", kind="motion", route_origin_camera_id="front", route_origin_event_id=88)
+            watch = {"source_camera_id": "front", "source_event_id": 88, "route_path": ["front", "gate"]}
+            qualification = {"motion_qualification": {"features": {"route_detection_watch": watch}}}
+            event = store.add_event(**origin, created_at=at.isoformat(), objects_json=json.dumps([obj, qualification]))
+            manager.publish_event("object", {
+                "camera_id": "gate", "event_id": event["id"], "objects": [obj], "timestamp": at.isoformat(),
+            })
+            earlier = at - timedelta(seconds=11)
+            extension = store.add_event(**origin, created_at=earlier.isoformat(), route_confirmation=earlier)
+            assert extension["route_start_extended"]
+            live = manager.detection_watch.match("yard", time.time())
+            assert live is not None
+            manager.events = EventStore(Path(root))
+            manager.detection_watch = RouteDetectionWatch(routes)
+            manager._restore_detection_watches()
+            assert manager.detection_watch.match("yard", time.time()) == live
+
     def test_late_consumption_cannot_recreate_a_released_watch_receipt(self) -> None:
         with tempfile.TemporaryDirectory() as root:
             manager = object.__new__(AppManager)

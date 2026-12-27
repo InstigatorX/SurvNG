@@ -136,7 +136,7 @@ def test_withdrawal_releases_route_admission_as_well_as_incident(tmp_path, scrip
     assert not store.route_target_admitted("foyer", 77, "gate")
     assert store.get(event.event_id)["detection_intent_id"] is None
     assert not store.route_watch_consumed("gate", 77)
-    assert released == [("gate", "foyer", 77)]
+    assert released == [("gate", "foyer", 77, event.event_id)]
     assert EventStore(tmp_path).finish_released_route_watches() == 0
 
 
