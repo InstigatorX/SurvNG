@@ -34,13 +34,105 @@ _ADJUSTMENT = struct.Struct(">Qd")
 _TIMING = struct.Struct(">Qddd")
 
 
+# Deliveries that jump later than the cuts before by more than this, beyond the
+# most a camera clock can drift meanwhile, and stay there for DELAY_CUTS, are
+# delayed: that is no clock.
+DELAY_JUMP_SECONDS = 1.0
+DELAY_MAX_DRIFT = 0.002
+DELAY_CUTS = 6
+# Arriving this much earlier than the clock allows, a delayed stream is
+# catching up. What is left of a delay below DELAY_LEAST_SECONDS is dropped.
+DELAY_SLACK_SECONDS = 0.5
+DELAY_LEAST_SECONDS = 1.0  # the clock does not follow less
+# A delay that lasts this long is worth a new connection, if it is the stream's.
+DELAY_PERSISTS_SECONDS = 300.0
+# FFmpeg waiting for a late stream has read all it received. Held up by our own
+# disk it stops reading, and unread video piles up in its socket.
+DELAY_UNREAD_BYTES = 4096
+DELAY_SLOW_PASS_SECONDS = 1.0  # a publisher this slow is late by itself
+DELAY_LEAST_SAMPLES = 5
+DELAY_STREAM_SHARE = 0.8
+
+
+def socket_unread(pid: int) -> int | None:
+    """The most bytes received but unread on one TCP connection of ``pid``, None if unknown."""
+    try:
+        inodes = set()
+        for link in Path(f"/proc/{pid}/fd").iterdir():
+            try:
+                name = os.readlink(link)
+            except OSError:
+                continue
+            if name.startswith("socket:["):
+                inodes.add(name[8:-1])
+        unread = []
+        for table in ("tcp", "tcp6"):
+            try:
+                lines = Path(f"/proc/{pid}/net/{table}").read_text().splitlines()[1:]
+            except FileNotFoundError:
+                continue  # no IPv6
+            for line in lines:
+                fields = line.split()
+                if fields[3] == "01" and fields[9] in inodes:
+                    unread.append(int(fields[4].split(":")[1], 16))
+        return max(unread, default=None)
+    except (OSError, ValueError, IndexError):
+        return None
+
+
 class SegmentClock:
-    """Bound drift by the earliest deliveries, never by remote file times."""
+    """Bound drift by the earliest deliveries, never by remote file times.
+
+    A sudden lasting delay is held apart from the clock: labels stay on the
+    media clock however long it lasts, and only drift around it is corrected.
+    """
 
     def __init__(self) -> None:
         self.shift = 0.0
         self.samples: deque[tuple[float, float]] = deque()
         self.changed = 0.0
+        self.held = 0.0  # how late deliveries are now, beyond the clock
+        self.prompt = 0.0  # the usual error beyond the clock, before the delay
+        self.start = math.inf  # the error before it, while labels that started late are walked back
+        self.level: tuple[float, float] | None = None  # (elapsed, error) of the earliest recent cut
+        self.late: list[float] = []  # errors of the cuts since a jump
+
+    def _undelayed(self, elapsed: float, error: float) -> float:
+        """This cut's error without the delay held, which it may first start, raise or release."""
+        error -= self.held
+        if self.level is None:
+            return error
+        if self.held:
+            if self.shift <= self.start:
+                self.start = math.inf
+            early = min(self.shift, self.start) - error
+            if self.level[1] - error > DELAY_JUMP_SECONDS:
+                early += self.prompt  # cleared at once: back to the usual error
+            if early > DELAY_SLACK_SECONDS:
+                # Nothing arrives before it was filmed, so the delay is now
+                # shorter. Deliveries catching up are not a fast camera clock.
+                released = early if self.held - early >= DELAY_LEAST_SECONDS else self.held
+                self.held -= released
+                error += released
+                self.changed = elapsed
+        jump = error - self.level[1]
+        if jump <= DELAY_JUMP_SECONDS + DELAY_MAX_DRIFT * (elapsed - self.level[0]):
+            self.late.clear()
+            return error
+        self.late.append(error)
+        if len(self.late) >= DELAY_CUTS:
+            jump = min(self.late) - self.level[1]
+            if not self.held:
+                self.prompt = max(0.0, self.level[1] - self.shift)
+                self.start = self.level[1] if self.level[1] < self.shift - DELAY_SLACK_SECONDS else math.inf
+            self.held += jump
+            error -= jump
+            # The cuts since the jump were late by it too.
+            for index in range(1, min(DELAY_CUTS, len(self.samples) + 1)):
+                at, value = self.samples[-index]
+                self.samples[-index] = (at, value - jump)
+            self.late.clear()
+        return error
 
     def observe(self, offset: float, elapsed: float) -> float:
         # A burst drained by a single poll is one clock observation. Delayed
@@ -51,9 +143,11 @@ class SegmentClock:
             return self.shift
         if self.samples and elapsed - self.samples[-1][0] > 600:
             self.samples.clear()
-        self.samples.append((elapsed, elapsed - offset))
+        self.samples.append((elapsed, self._undelayed(elapsed, elapsed - offset)))
         while len(self.samples) > 6 and self.samples[0][0] < elapsed - 600:
             self.samples.popleft()
+        if not self.late:
+            self.level = min(list(self.samples)[-DELAY_CUTS:], key=lambda sample: sample[1])
         if elapsed - self.changed >= 59 and len(self.samples) >= 6:
             errors = sorted(error - self.shift for _, error in self.samples)
             span = elapsed - self.samples[0][0]
@@ -62,9 +156,10 @@ class SegmentClock:
                 self.shift -= min(step, -errors[2])
                 self.changed = elapsed
             elif span >= 480 and errors[0] > 1.0:
-                # A slow media clock and delayed delivery look alike. Only
+                # A slow media clock and a small delay look alike. Only
                 # follow a persistent lag, leaving room for publisher jitter.
                 self.shift += step
+                self.start = math.inf
                 self.changed = elapsed
         return self.shift
 
@@ -98,6 +193,13 @@ class SegmentPublisher:
         self.checkpoint = directory / "tail-queued"
         self.last_closed: tuple[int, float, float, float] | None = None
         self.clock = SegmentClock()
+        # Called with the delay held (0 once it is over), and whether it has
+        # lasted and is the stream's own: once per cut, on the publisher thread.
+        self.delayed: Callable[[float, bool], None] | None = None
+        self.delay_reported = 0.0
+        self.delay_since = 0.0
+        self.delay_sampled = -math.inf
+        self.delay_samples: deque[bool] = deque(maxlen=60)
         self.started: float | None = None
         self.adjustments: deque[tuple[int, float]] = deque(maxlen=66)
         self.last_offset: float | None = None
@@ -550,6 +652,32 @@ class SegmentPublisher:
             self.published_paths.append(target)
             self.sequence += 1
 
+    def _watch_delay(self, pid: int, published: bool, took: float) -> None:
+        """Report a held delay, and tell a late stream from our own slow disk."""
+        held = self.clock.held
+        now = time.monotonic()
+        if held:
+            if not self.delay_reported:
+                self.delay_since = now
+                self.delay_samples.clear()
+            if took > DELAY_SLOW_PASS_SECONDS:
+                self.delay_samples.append(False)
+            elif now - self.delay_sampled >= 1.0:
+                # Late, but has FFmpeg anything left to read?
+                self.delay_sampled = now
+                unread = socket_unread(pid)
+                self.delay_samples.append(unread is not None and unread <= DELAY_UNREAD_BYTES)
+        if not published or not (held or self.delay_reported):
+            return
+        self.delay_reported = held
+        streams_own = bool(
+            held >= DELAY_JUMP_SECONDS and now - self.delay_since >= DELAY_PERSISTS_SECONDS
+            and len(self.delay_samples) >= DELAY_LEAST_SAMPLES
+            and sum(self.delay_samples) >= DELAY_STREAM_SHARE * len(self.delay_samples)
+        )
+        if self.delayed is not None:
+            self.delayed(held, streams_own)
+
     def _checkpoint_and_cleanup(self, queue: Callable[[list[Path]], None]) -> bool:
         # The process has exited. Persist the work before removing the last
         # recovery evidence, even when the parent has yet to reap the writer.
@@ -579,7 +707,10 @@ class SegmentPublisher:
             while True:
                 exited = process.poll() is not None
                 try:
+                    before, began = self.sequence, time.monotonic()
                     self.publish()
+                    if not exited:
+                        self._watch_delay(process.pid, self.sequence != before, time.monotonic() - began)
                     if exited:
                         if not self._checkpoint_and_cleanup(queue):
                             defer()
