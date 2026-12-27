@@ -332,15 +332,18 @@ class EventStoreEvidenceMixin:
         if row is None:
             raise EventSnapshotChangedError("cover requirement lease changed or expired")
 
+    @staticmethod
+    def _event_record(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+        # A separate snapshot time origin exists only on backdated events.
+        event = dict(row)
+        if event.get("evidence_at") is None:
+            event.pop("evidence_at", None)
+        return event
+
     def _event_views(self, rows) -> list[dict[str, Any]]:
         """Expose bounded operational state, never frozen private job payloads."""
-        result = [dict(row) for row in rows]
-        by_id = {}
-        for row in result:
-            # Only a backdated event has a separate snapshot time origin.
-            if row.get("evidence_at") is None:
-                row.pop("evidence_at", None)
-            by_id[int(row["id"])] = row
+        result = [self._event_record(row) for row in rows]
+        by_id = {int(row["id"]): row for row in result}
         ids = list(by_id)
         if not ids:
             return result

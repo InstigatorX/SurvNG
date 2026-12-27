@@ -222,6 +222,9 @@ class TrainingRoutesTest(unittest.TestCase):
                 self.assertEqual(after["revision"], before["revision"])
                 self.assertEqual(after["image"], before["image"])
                 self.assertEqual(observations(), original)
+                updated = self.store.update_objects(winner["id"], winner["objects_json"])
+                self.assertEqual(updated["evidence_at"], at.isoformat())
+                self.assertEqual(updated["created_at"], earlier.isoformat())
 
     def test_manifest_uses_filename_for_empty_cover_and_revises_changed_capture_time(self):
         snapshot = Path(self.temporary.name) / "snapshots" / "gate" / "20260810-160002-123456-1.webp"

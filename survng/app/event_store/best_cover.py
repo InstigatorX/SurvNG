@@ -328,7 +328,7 @@ class EventStoreBestCoverMixin:
             return None
         if replaced_snapshot and replaced_snapshot != portable_snapshot:
             self._delete_snapshot_if_unreferenced(replaced_snapshot)
-        return dict(updated)
+        return self._event_record(updated)
 
     def _promote_best_cover_locked(
         self, conn, event_id, *, portable_snapshot, snapshot_size_bytes, captured_at,

@@ -1563,7 +1563,7 @@ class EventStore(
             self._check_evidence_revision(before, expected_revision)
             conn.execute("update events set objects_json=? where id=?", (objects_json, event_id))
             row = self._finish_evidence_commit(conn, event_id, before, reason="objects_updated")
-        return dict(row) if row is not None else None
+        return self._event_record(row) if row is not None else None
 
     def finish_pending_look(
         self,
@@ -1586,9 +1586,9 @@ class EventStore(
             try:
                 objects = json.loads(before["objects_json"] or "[]")
             except (TypeError, ValueError):
-                return dict(before)
+                return self._event_record(before)
             if not isinstance(objects, list):
-                return dict(before)
+                return self._event_record(before)
             changed = False
             settled: list[Any] = []
             for item in objects:
@@ -1611,13 +1611,13 @@ class EventStore(
                     (event_id,),
                 ).fetchone()
                 if pending is None:
-                    return dict(before)
+                    return self._event_record(before)
             conn.execute(
                 "update events set objects_json=? where id=?",
                 (json.dumps(settled, separators=(",", ":")), event_id),
             )
             row = self._finish_evidence_commit(conn, event_id, before, reason="objects_updated")
-        return dict(row) if row is not None else None
+        return self._event_record(row) if row is not None else None
 
     def finish_failed_speech_looks(self, camera_id: str, *, limit: int = 100) -> int:
         """Recover failed refinements without losing admission across databases.
@@ -1686,7 +1686,7 @@ class EventStore(
             if updated_count.rowcount == 0:
                 raise EventSnapshotChangedError("event snapshot changed during detection")
             updated = self._finish_evidence_commit(conn, event_id, row, reason="manual_detection")
-        return dict(updated) if updated is not None else None
+        return self._event_record(updated) if updated is not None else None
 
     def refine_event_evidence(
         self,
@@ -1797,10 +1797,10 @@ class EventStore(
                 LOGGER.exception("Route watch release pending for event %d", event_id)
         if kept_cover:
             self._delete_snapshot_if_unreferenced(portable_snapshot)
-            return {**dict(updated), "cover_kept": True} if updated is not None else None
+            return {**self._event_record(updated), "cover_kept": True} if updated is not None else None
         if replaced_snapshot and replaced_snapshot != portable_snapshot:
             self._delete_snapshot_if_unreferenced(replaced_snapshot)
-        return dict(updated) if updated is not None else None
+        return self._event_record(updated) if updated is not None else None
 
     def promote_refinement_cover(
         self,
@@ -2072,7 +2072,7 @@ class EventStore(
             self._delete_snapshot_if_unreferenced(replaced_snapshot)
         if diagnostics is not None:
             diagnostics["reason"] = "compatible_recorded_refinement"
-        return dict(updated) if updated is not None else None
+        return self._event_record(updated) if updated is not None else None
 
     def _snapshot_file_size(self, raw_path: str) -> int:
         """Return an incident snapshot's size without allowing arbitrary paths."""
