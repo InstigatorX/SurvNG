@@ -1594,7 +1594,7 @@ def run(args: argparse.Namespace) -> int:
                 if any(e.start - e.largest < b and e.end > a for a, b in (span(day, args.window) for day in days))]
     for e in episodes:
         log(f"recording labels corrected: {e.camera} {e.source}, {_when(e.start)} to {_when(e.end)}, up to "
-            f"{e.largest:.1f} s earlier (delivery fell {e.lag_jump:.1f} s behind; recorder {e.generation[:8]})")
+            f"{e.largest:.1f} s earlier (delivery fell up to {e.delay:.1f} s behind; recorder {e.generation[:8]})")
     if not episodes:
         log("recording labels corrected: none in these days")
     if "label_proof" not in run_state:
