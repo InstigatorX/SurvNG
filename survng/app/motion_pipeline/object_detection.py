@@ -18,7 +18,7 @@ import numpy as np
 
 from ..detector import detection_failure
 from ..evidence_work import (
-    check_evidence_cancellation, evidence_cancelled,
+    EvidenceWorkPreempted, check_evidence_cancellation, evidence_cancelled,
     report_evidence_stage,
 )
 from ..config import (
@@ -276,6 +276,8 @@ class RecordedDetectionResult:
     # An intentional stop on positive consensus can refine an existing
     # incident. It proves no absence in the unvisited slots.
     confirmed_early: bool = False
+    # The pass reached the end of the plan with missing media slots.
+    recording_gap: bool = False
 
     def __iter__(self):
         # Preserve the historical three-value provider contract for callers
@@ -694,6 +696,9 @@ class RecordedMotionObjectDetector:
         self._unexpected_frame_types_lock = threading.Lock()
         # Bytes of the last frame decoded for this camera (width x height x 3).
         self._last_frame_bytes = 0
+        # A failed route lookup can share its discovery wait, never a
+        # detection result. The hint is local to this camera and worker.
+        self._route_gaps: dict[int, tuple[str, float]] = {}
 
     def stop_requested(self) -> bool:
         return self._camera_stop_requested() or evidence_cancelled()
@@ -872,6 +877,22 @@ class RecordedMotionObjectDetector:
         closes = latest + math.ceil((target - latest) / segment) * segment
         return max(ready, min(closes, target + segment) + RECORDED_SEGMENT_INDEX_MARGIN_SECONDS)
 
+    def _route_media_missing(self, epoch: float, offsets: tuple[float, ...]) -> bool:
+        """Check the current plan without a decoder, inference or discovery wait."""
+        check_evidence_cancellation()
+        missing = getattr(self.recorder, "recording_plan_missing", None)
+        if not callable(missing):
+            return False
+        try:
+            return missing(self.camera.id, tuple(epoch + offset for offset in offsets)) is True
+        except EvidenceWorkPreempted:
+            raise
+        except Exception:
+            # This is an optimization. An uncertain index must not disable
+            # normal point lookups, discovery or open-segment recovery.
+            LOGGER.debug("recording availability unknown for %s", self.camera.id, exc_info=True)
+            return False
+
     def detect(
         self,
         event_at: datetime,
@@ -947,6 +968,44 @@ class RecordedMotionObjectDetector:
             ):
                 # Older checkpoints omitted suppressed boxes or source clocks.
                 start_stage = 0
+        # Under a sustained outage, let one request pay for discovery
+        # during each retry round. Every occurrence still inspects its own
+        # current sources. Never shortcut an open tail or a partial read.
+        attempt = (qualification or {}).get("route_refinement_attempt")
+        watch = (qualification or {}).get("detection_intent_id")
+        route_probe = bool(
+            route_window and attempt and watch and not single_pass
+            and not confirming_scene and not qualification.get("scene_discovery")
+        )
+        if route_probe:
+            # A retry can overtake a new request. Keep one hint for each
+            # round so interleaving cannot repeatedly restart discovery.
+            round_id = min(2, attempt)
+            plan = _flatten_refinement_stages(stages[start_stage:])
+            epoch = event_at.timestamp()
+            tail = epoch + max(plan)
+            recent = self._route_gaps.get(round_id)
+            started = time.monotonic()
+            if (
+                not start_stage and not sampling and recent and recent[0] == watch
+                and started < recent[1]
+                and (resumable or tail + settle_seconds <= time.time())
+                and self._route_media_missing(epoch, plan)
+            ):
+                timing = {"recording_wait_ms": (time.monotonic() - started) * 1000,
+                          "detector_request_ms": 0.0, "detection_enrichment_ms": 0.0}
+                if tail + settle_seconds > time.time():
+                    # The prefix is absent and the tail is not due yet.
+                    # Return the worker immediately, preserving the attempt.
+                    return replace(
+                        self._result(None, [], "", timing, started, refinement_pending=False),
+                        resume_stage=0, resume_at=self._predicted_index_epoch(tail, settle_seconds),
+                    )
+                return replace(
+                    self._live_fallback_result(epoch, timing, started, False),
+                    sampling_failure=SamplingFailure.NOT_READY,
+                    recording_gap=True,
+                )
         result = self._detect(
             event_at,
             stages=stages,
@@ -965,7 +1024,17 @@ class RecordedMotionObjectDetector:
             split_allowed=resumable,
             skip_missing_samples=bool(isinstance(sampling, dict) and sampling.get("second_look")),
             gallery_request=(qualification or {}).get("evidence_gallery"),
+            route_probe=route_probe,
         )
+        if route_probe and result.frame is None and (
+            result.sampling_failure == SamplingFailure.NOT_READY
+            or (result.resume_stage == 0 and result.resume_at is not None)
+        ) and self._route_media_missing(epoch, plan):
+            # Bound sharing to one discovery budget, measured from a real
+            # probe. A follower can never extend the hint by itself.
+            self._route_gaps[round_id] = (watch, time.monotonic() + RECORDED_EVENT_RETRY_SECONDS)
+            if result.resume_at is None and tail + settle_seconds <= time.time():
+                result = replace(result, recording_gap=True)
         if result.sampled_offsets and not confirming_scene and not (qualification or {}).get("scene_discovery"):
             prior = previous if start_stage else {}
             offsets = tuple(prior.get("offsets", ())) + result.sampled_offsets
@@ -1245,6 +1314,7 @@ class RecordedMotionObjectDetector:
         start_stage: int = 0,
         split_allowed: bool = False,
         skip_missing_samples: bool = False,
+        route_probe: bool = False,
         gallery_request: dict | None = None,
     ) -> RecordedDetectionResult:
         workflow_started = time.monotonic()
@@ -1369,6 +1439,7 @@ class RecordedMotionObjectDetector:
                 start_stage=start_stage,
                 split_allowed=split_allowed,
                 skip_missing_samples=skip_missing_samples,
+                route_probe=route_probe,
                 gallery_request=gallery_request,
             )
         finally:
@@ -1441,6 +1512,7 @@ class RecordedMotionObjectDetector:
         start_stage: int = 0,
         split_allowed: bool = False,
         skip_missing_samples: bool = False,
+        route_probe: bool = False,
         gallery_request: dict | None = None,
     ) -> RecordedDetectionResult:
         refinement_deadline: float | None = None
@@ -1450,6 +1522,8 @@ class RecordedMotionObjectDetector:
         origins: dict[str, float] = {}
         had_raw_observations = False
         damaged_pictures = False
+        gap_rechecked = False
+        missing_media = False
 
         def missing_confirmation_offsets() -> tuple[float, ...] | None:
             # Several satisfied slots can share a source frame. Deduplicating
@@ -1511,6 +1585,11 @@ class RecordedMotionObjectDetector:
                 issue = failure or SamplingFailure.INCOMPLETE
             return replace(
                 result, sampling_failure=issue,
+                recording_gap=(
+                    missing_media and failure is None and issue == SamplingFailure.INCOMPLETE
+                    and not complete and len(successful) == len(samples)
+                    and len(required_by_stage) == len(requested) and time.monotonic() < deadline
+                ),
                 sampled_offsets=successful if issue is None else (),
                 sampled_clocks=origins if issue is None else None,
                 had_raw_observations=had_raw_observations,
@@ -1974,6 +2053,25 @@ class RecordedMotionObjectDetector:
                 # The index may omit a withdrawn segment entirely. Let
                 # discovery retry the gap, then sample later settled cuts.
                 # An open fragment keeps its normal retry budget.
+                if (
+                    route_probe and (index_missing or missing_media) and failure is None
+                    and not sampler.open_segment_pending and not sampler.open_read_failed
+                ):
+                    # Allow one discovery wait across missing stages. Visit
+                    # later available cuts, but never sleep through an entire
+                    # future tail when no frame has been acquired.
+                    if gap_rechecked and future_sample and not samples and split_allowed and not start_stage:
+                        _, ready = next_look()
+                        if ready - time.time() > RECORDED_SPLIT_MINIMUM_WAIT_SECONDS:
+                            return replace(
+                                self._result(None, [], "", timing, workflow_started, refinement_pending=False),
+                                resume_stage=0, resume_at=ready,
+                            )
+                    if index_missing:
+                        if gap_rechecked and not future_sample:
+                            missing_media = True
+                            break
+                        gap_rechecked = True
                 settled_gap = (
                     last_missing is not None
                     and not sampler.open_segment_pending and not sampler.open_read_failed

@@ -815,6 +815,8 @@ class MotionDecisionOrchestrator:
             if route_intent_id:
                 qualification["detection_intent_id"] = route_intent_id
                 qualification["route_occurrence_id"] = batch.route_trigger.delivery_identity()
+                if batch.route_trigger.route_backlog and len(triggers) == 1 and batch.visual_backup:
+                    qualification["route_backlog"] = True
                 times = [item.event_at.timestamp() for item in triggers]
                 qualification["route_requested_window"] = [min(times), max(times)]
         return qualification

@@ -3244,6 +3244,29 @@ class RecordingIndexMixin:
             return (newest_path, newest_start), closed
         return None, (newest_path, newest_start, False)
 
+    def recording_plan_missing(self, camera_id: str, epochs: tuple[float, ...]) -> bool:
+        """Check for a complete outage without requesting discovery for every slot."""
+        first, last = min(epochs), max(epochs)
+        horizon = max(60.0, self.segment_seconds * 3)
+        # One range read also finds the neighbors required to bridge an
+        # index hole. No predecessor or no successor rules out that fallback.
+        rows = self.recording_rows_between(
+            camera_id, first - horizon, last + horizon + 1, "main", discover_missing=False,
+        )
+        if any(row["start_epoch"] <= last and row["end_epoch"] >= first for row in rows):
+            return False
+        if self.reads_open_segments(camera_id):
+            if any(self.open_recording(camera_id, epoch) is not None for epoch in epochs):
+                return False
+        following = min((row["start_epoch"] for row in rows if row["start_epoch"] > last), default=None)
+        if following is None or not any(row["end_epoch"] < first for row in rows):
+            return True
+        # All slots are between the same two cuts. The earlier file can
+        # only extend coverage from the left. Test the first slot for which
+        # the following cut is within the hole reader's search horizon.
+        probe = min((epoch for epoch in epochs if epoch + horizon >= following), default=None)
+        return probe is None or self.recording_for_index_hole(camera_id, probe) is None
+
     def recording_for_index_hole(self, camera_id: str, epoch: float, source: str = "main") -> dict | None:
         """The segment holding the video for an instant between two index rows.
 

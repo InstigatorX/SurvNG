@@ -177,7 +177,7 @@ def _covers(at, _qualification):
 class _WatchedCamera:
     """A target camera with the real watch, trigger queue, worker and job store."""
 
-    def __init__(self, tmp_path: Path, decision) -> None:
+    def __init__(self, tmp_path: Path, decision, *, age=0) -> None:
         self.store = EventStore(tmp_path)
         self.events = MotionEventCoordinator(
             queue_size=4, retry_limit=2, camera_id="downstairs", durable_store=self.store, recorded_window=_covers,
@@ -185,7 +185,7 @@ class _WatchedCamera:
         self.watches = RouteDetectionWatch([
             CameraTransitionRoute(from_camera="foyer", to_camera="downstairs"),
         ])
-        self.opened_at = datetime.now(timezone.utc)
+        self.opened_at = datetime.now(timezone.utc) - timedelta(seconds=age)
         self.watches.observe_incident(
             camera_id="foyer", event_id=222271, event_at=self.opened_at.timestamp(),
             objects=[{"label": "person"}],
@@ -1028,6 +1028,325 @@ def test_queued_short_plan_does_not_absorb_later_motion(tmp_path: Path) -> None:
     camera.decide("adaptive/active_followup")
     camera.decide("adaptive/visual_backup")
     assert len(camera.jobs()) == 2
+
+
+def _route_burst(camera):
+    from tests.test_motion_decision_handler import _LENS_MOTION
+
+    for i in range(20):
+        camera.route_motion(i / 2, motion_region_track_id=1, track_count=1, motion_regions=_LENS_MOTION)
+
+
+def _burst_detector(camera, *, outage_root=None):
+    from tests.test_recorded_object_detection import RecordedBatchPolicyTest
+
+    epoch = camera.opened_at.timestamp()
+    detector = RecordedBatchPolicyTest().backend(
+        stages=[[-.5, 0, .5], [1, 1.5], [2, 2.5, 3, 3.5, 4, 4.5], [i / 2 for i in range(10, 18)]],
+        rows=[dict(path="main.mp4", start_epoch=epoch - 1, end_epoch=epoch + 25)],
+        event_refinement_retry_seconds=2,
+        event_refinement_retry_interval_seconds=.005,
+    )
+    if outage_root:
+        from survng.app.recorder import Recorder
+
+        detector.recorder = Recorder("ffmpeg", outage_root, segment_seconds=10)
+    detector._detect = Mock(wraps=detector._detect)
+    return detector
+
+
+def _fast_retries(camera, monkeypatch):
+    retry = camera.store.retry_detection_job
+    monkeypatch.setattr(camera.store, "retry_detection_job", lambda *args, **kw: retry(
+        *args, **{**kw, "retry_delay_seconds": .01},
+    ))
+
+
+@pytest.mark.parametrize("person", [False, True])
+def test_confirmed_parked_car_does_not_retry_or_hide_a_later_person(tmp_path, monkeypatch, person):
+    from tests.test_recorded_object_detection import detected
+    from tests.test_scene_zone_admission import policy, zone
+
+    camera = _WatchedCamera(tmp_path, _nothing_seen_live(), age=45)
+    _route_burst(camera)
+    for _ in range(20):
+        camera.decide("adaptive/visual_backup")
+    detector = _burst_detector(camera)
+
+    def infer(frame, **kwargs):
+        objects = [detected("car", .94, (20, 50, 75, 85))]
+        # The synthetic decoder encodes the file offset in tenths of a
+        # second. The file starts one second before the first motion.
+        tick = int(frame[0, 0, 0])
+        if person and 60 <= tick <= 75:
+            left = 5 + 2 * (tick - 60)
+            objects.append(detected("person", .96, (left, 5, left + 38, 70)))
+        return objects
+
+    detector._detect_objects.side_effect = infer
+    _fast_retries(camera, monkeypatch)
+    calls = []
+
+    def recorded(at, qualification):
+        calls.append(at)
+        result = detector.detect(at, qualification)
+        if not person:
+            assert result.confirmed_early
+        return result
+
+    camera.incidents.decision_processor = MotionDecisionHandler(
+        "downstairs", camera.store, recorded, lambda *_: "", json.dumps,
+        establishment_zone_policy=lambda: policy(zone("Driveway", "incident", .4, .99)),
+    )
+    _run_worker(camera)
+    assert calls == [camera.at(i / 2) for i in range(len(calls))]
+    if person:
+        assert 1 < len(calls) <= 11
+    else:
+        assert len(calls) == 20
+    assert camera.store.route_target_admitted("foyer", 222271, "downstairs") == person
+    assert camera.store.motion_audits(outcome="clear")[1] == 0
+    with camera.store._connect() as conn:
+        assert conn.execute("select count(*) from events").fetchone()[0] == len(calls)
+        if person:
+            winner, = conn.execute("select objects_json from events join route_incident_admissions "
+                                   "on events.id=route_incident_admissions.event_id")
+            assert {"car", "person"} <= {item.get("label") for item in json.loads(winner[0])}
+        assert conn.execute("select count(*) from route_occurrence_results").fetchone()[0] == len(calls)
+    assert all("sampled_window" not in job["refined_outcome"] for job in camera.jobs().values())
+
+
+def test_recording_outage_shares_waits_without_claiming_coverage(tmp_path, monkeypatch):
+    camera = _WatchedCamera(tmp_path, _nothing_seen_live(), age=45)
+    _route_burst(camera)
+    for _ in range(20):
+        camera.decide("adaptive/visual_backup")
+    detector = _burst_detector(camera, outage_root=tmp_path / "recordings")
+    _fast_retries(camera, monkeypatch)
+    camera.incidents.decision_processor = MotionDecisionHandler(
+        "downstairs", camera.store, detector.detect, lambda *_: "", json.dumps,
+    )
+    _run_worker(camera)
+    assert detector._detect.call_count == 2
+    detector._detect_objects.assert_not_called()
+    assert camera.store.motion_audits(outcome="not_run")[1] == 20
+    assert not camera.store.pending_detection_job_ids("downstairs")
+    assert all(job["refined_outcome"]["object_detected"] is None and
+               "sampled_window" not in job["refined_outcome"] for job in camera.jobs().values())
+
+
+def test_fresh_outage_releases_worker_until_each_tail_is_due(tmp_path, monkeypatch):
+    camera = _WatchedCamera(tmp_path, _nothing_seen_live())
+    detector = _burst_detector(camera, outage_root=tmp_path / "recordings")
+    epoch = camera.opened_at.timestamp()
+    now = epoch + 2
+    monkeypatch.setattr("survng.app.motion_pipeline.object_detection.time.time", lambda: now)
+    qualification = {
+        "route_requested_window": [epoch, epoch], "detection_intent_id": ROUTE_ID,
+        "route_refinement_attempt": 1, "refinement_split_allowed": True,
+    }
+    for i in range(20):
+        at = camera.at(i / 2)
+        now = at.timestamp() + 2
+        result = detector.detect(at, {**qualification, "route_requested_window": [now - 2, now - 2]})
+        assert result.resume_stage == 0 and result.resume_at >= at.timestamp() + 8.5
+        assert result.sampling_failure is None and not result.sampled_offsets
+    assert detector._detect.call_count == 1
+    now = epoch + 30
+    assert detector.detect(camera.opened_at, qualification).recording_gap
+    assert detector._detect.call_count == 1
+
+
+def test_route_gap_after_verified_empty_prefix():
+    from tests.test_recorded_object_detection import RecordedBatchPolicyTest
+
+    at = RecordedBatchPolicyTest.event
+    detector = RecordedBatchPolicyTest().backend(
+        stages=[[-.5, 0, .5], [1, 1.5]],
+        rows=[dict(path="first.mp4", start_epoch=999., end_epoch=1000.6)],
+        event_refinement_retry_seconds=.1, event_refinement_retry_interval_seconds=.001,
+    )
+    detector._detect_objects.side_effect = lambda *a, **kw: []
+    detector.recorder.recording_plan_missing = lambda _, epochs: min(epochs) > 1000.6
+    qualification = {
+        "features": {"route_detection_watch": {"source_camera_id": "foyer", "source_event_id": 222271}},
+        "route_requested_window": [1000., 1000.], "detection_intent_id": ROUTE_ID,
+        "route_refinement_attempt": 1, "refinement_split_allowed": True,
+    }
+    with patch.object(detector, "_predicted_index_epoch", return_value=time.time() + 20):
+        first = detector.detect(at, qualification)
+    assert first.resume_stage == 1 and first.sampled_look
+    qualification.update(refinement_resume_stage=1, sampled_look=first.sampled_look, route_refinement_attempt=2)
+    outcome = MotionDecisionHandler("gate", Mock(), detector.detect, Mock(), json.dumps).refine(
+        "adaptive/visual_backup", "", at, qualification, existing_event_id=None, require_eligible_object=True,
+    )
+    assert outcome.rejection_reason == SamplingFailure.NOT_READY and not outcome.retry_recording
+    assert outcome.object_detected is None and outcome.sampled_window is None
+
+
+def test_route_backlog_yields_to_other_motion_and_keeps_every_handoff(tmp_path):
+    camera = _WatchedCamera(tmp_path, _nothing_seen_live(), age=45)
+    _route_burst(camera)
+    camera.notice(10, "manual/test")
+    live = Mock(side_effect=lambda *_: RecordedDetectionResult(
+        np.zeros((20, 20, 3), np.uint8), [], "", {}, refinement_pending=True,
+    ))
+    camera.incidents.decision_processor = MotionDecisionHandler(
+        "downstairs", camera.store, Mock(), lambda *_: "", json.dumps,
+        initial_detection_provider=live, establishment_zone_policy=_full_frame_policy,
+    )
+    camera.decide("adaptive/visual_backup")
+    camera.decide("manual/test")
+    for _ in range(19):
+        camera.decide("adaptive/visual_backup")
+    assert [c.args[0] for c in live.call_args_list] == [
+        camera.at(i) for i in (0, 10, *range(1, 10), 9.5)
+    ]
+    jobs = [j for j in camera.jobs().values() if j["qualification"].get("route_occurrence_id")]
+    assert len({j["qualification"]["route_occurrence_id"] for j in jobs}) == 20
+    assert [j["event_at"] for j in jobs] == [camera.at(i / 2).isoformat() for i in range(20)]
+    assert camera.store.motion_trigger_status("downstairs") == {}
+    assert camera.store.motion_audits(outcome="not_run")[1] == 20
+
+
+def test_steady_track_tolerates_jitter_but_does_not_follow_a_moving_box(tmp_path):
+    camera = _WatchedCamera(tmp_path, _nothing_seen_live())
+    live = Mock(return_value=RecordedDetectionResult(np.zeros((20, 20, 3), np.uint8), [], "", {},
+                                                      refinement_pending=True))
+    camera.incidents.decision_processor = MotionDecisionHandler(
+        "downstairs", camera.store, Mock(), lambda *_: "", json.dumps, initial_detection_provider=live,
+    )
+    history = []
+    for i in range(5):
+        shift = .002 * i
+        history.append([.1 + shift, .1, .3 + shift, .3])
+        camera.route_motion(i / 5, motion_regions=list(history), motion_region_track_id=1, track_count=1)
+    for _ in range(5):
+        camera.decide("adaptive/visual_backup")
+    # A drift of .006 from the last real check must trigger a new one.
+    assert [c.args[0] for c in live.call_args_list] == [camera.at(i) for i in (0, .6, .8)]
+    assert len(camera.jobs()) == 5
+
+
+@pytest.mark.parametrize("change", ["missing", "invalid", "moved", "more_tracks", "new_track"])
+def test_backlog_never_defers_unmatched_live_motion(tmp_path, change):
+    camera = _WatchedCamera(tmp_path, _nothing_seen_live())
+    live = Mock(return_value=RecordedDetectionResult(np.zeros((20, 20, 3), np.uint8), [], "", {},
+                                                      refinement_pending=True))
+    camera.incidents.decision_processor = MotionDecisionHandler(
+        "downstairs", camera.store, Mock(), lambda *_: "", json.dumps, initial_detection_provider=live,
+    )
+    features = {"motion_region_track_id": 1, "track_count": 1}
+    if change == "missing":
+        features["motion_regions"] = []
+    elif change == "invalid":
+        features["motion_regions"] = [[0, 0, 0, 0]]
+    camera.route_motion(1, **features)
+    if change == "moved":
+        features["motion_regions"] = [[.1, .1, .2, .2]]
+    elif change == "more_tracks":
+        features["track_count"] = 2
+    elif change == "new_track":
+        features["motion_region_track_id"] = 2
+    camera.route_motion(1.5, **features)
+    camera.route_motion(2, **features)
+    for _ in range(3):
+        camera.decide("adaptive/visual_backup")
+    assert [c.args[0] for c in live.call_args_list] == [camera.at(i) for i in (1, 1.5, 2)]
+
+
+def test_failure_and_reclaimed_route_claims_yield_to_a_notice(tmp_path):
+    camera = _WatchedCamera(tmp_path, _nothing_seen_live())
+    for sec in (1, 1.5, 2):
+        camera.route_motion(sec)
+    camera.notice(2.5, "manual/test")
+    with camera.store._connect_jobs() as conn:
+        conn.execute("update motion_trigger_jobs set attempts=1 where json_extract(payload_json, "
+                     "'$.detection_intent_id')=?", (ROUTE_ID,))
+    camera.decision.handle.side_effect = RuntimeError("inference failed")
+    with pytest.raises(RuntimeError, match="inference failed"):
+        camera.decide("adaptive/visual_backup")
+    failed = camera.events.take_failed_active()
+    assert camera.orchestrator.retry_batch(failed, threading.Event()) == RetryDisposition.SCHEDULED
+    camera.decision.handle.side_effect = None
+    camera.decide("manual/test")
+    assert camera.store.motion_trigger_status("downstairs") == {"queued": 3}
+
+
+@pytest.mark.parametrize("source", ["indexed", "open", "bridge", "uncertain"])
+def test_gap_hint_cannot_hide_new_footage(tmp_path, source):
+    from tests.test_recorder import RecorderTest
+
+    camera = _WatchedCamera(tmp_path, _nothing_seen_live())
+    detector = _burst_detector(camera, outage_root=tmp_path / "recordings")
+    recorder = detector.recorder
+    at = camera.at(-60)
+    epoch = at.timestamp()
+    qualification = {
+        "route_requested_window": [epoch, epoch], "detection_intent_id": ROUTE_ID,
+        "route_refinement_attempt": 1,
+    }
+    # The preceding segment is inside the prefetch margin but covers no
+    # requested sample. It must not turn a real outage into a full wait.
+    before = tmp_path / "before.mp4"
+    before.write_bytes(b"before")
+    recorder._store_recording_rows("gate", "main", [RecorderTest._row(before, epoch - 11)])
+    first = detector.detect(at, qualification)
+    assert first.recording_gap and first.frame is None
+    after = tmp_path / "after.mp4"
+    after.write_bytes(b"after")
+    row = RecorderTest._row(after, epoch - 1)
+    if source == "indexed":
+        recorder._store_recording_rows("gate", "main", [row])
+    elif source == "open":
+        recorder.reads_open_segments = Mock(return_value=True)
+        recorder.open_recording = Mock(return_value={**row, "open": True})
+    elif source == "bridge":
+        recorder._store_recording_rows("gate", "main", [RecorderTest._row(after, epoch + 10)])
+        recorder.recording_for_index_hole = Mock(return_value=row)
+    else:
+        recorder.recording_plan_missing = Mock(side_effect=OSError("index not available"))
+        recorder.recording_at = Mock(return_value=row)
+    if source != "indexed":
+        # Synthetic open/bridged frames have no real publisher.
+        recorder.recording_clocks_current = Mock(return_value=True)
+    later = detector.detect(at, qualification)
+    assert later.frame is not None and any(item.get("label") == "person" for item in later.objects)
+    assert detector._detect.call_count == 2
+
+
+@pytest.mark.parametrize("vanished", [False, True])
+def test_partial_gap_checks_later_recording_once_and_stays_unknown(tmp_path, monkeypatch, vanished):
+    camera = _WatchedCamera(tmp_path, _nothing_seen_live(), age=45)
+    camera.route_motion(1)
+    camera.decide("adaptive/visual_backup")
+    detector = _burst_detector(camera)
+    epoch = camera.at(1).timestamp()
+    detector.recorder.recording_rows_between = lambda *a, **kw: [
+        dict(path="first.mp4", start_epoch=epoch - 1, end_epoch=epoch + 1.6),
+        dict(path="last.mp4", start_epoch=epoch + 7, end_epoch=epoch + 10),
+    ]
+    detector._detect_objects.side_effect = lambda *a, **kw: []
+    _fast_retries(camera, monkeypatch)
+
+    def recorded(at, qualification):
+        if vanished and qualification.get("evidence_sampling"):
+            from survng.app.recorder import Recorder
+            detector.recorder = Recorder("ffmpeg", tmp_path / "empty", segment_seconds=10)
+        return detector.detect(at, qualification)
+
+    camera.incidents.decision_processor = MotionDecisionHandler(
+        "downstairs", camera.store, recorded, lambda *_: "", json.dumps,
+    )
+    _run_worker(camera)
+    assert detector._detect.call_count == 2
+    assert {call.args[0].name for call in detector._read_recorded_frames.call_args_list} == {"first.mp4", "last.mp4"}
+    assert camera.store.motion_audits(outcome="not_run")[1] == 1
+    job, = camera.jobs().values()
+    assert job["refined_outcome"]["rejection_reason"] == (
+        SamplingFailure.NOT_READY if vanished else SamplingFailure.INCOMPLETE
+    )
+    assert "sampled_window" not in job["refined_outcome"]
 
 
 def test_route_job_completion_never_rewrites_sibling_payloads(tmp_path: Path) -> None:

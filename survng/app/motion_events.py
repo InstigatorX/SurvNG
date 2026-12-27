@@ -22,7 +22,10 @@ RecordedWindow = Callable[[datetime, dict[str, Any]], tuple[float, float]]
 
 class MotionTriggerStore(Protocol):
     def enqueue_motion_trigger(self, *, job_id: str, camera_id: str, payload: dict[str, Any]) -> bool: ...
-    def claim_motion_trigger(self, camera_id: str, job_id: str | None = None, *, lease_seconds: float = 60.0, lease_owner: str = "") -> dict[str, Any] | None: ...
+    def claim_motion_trigger(
+        self, camera_id: str, job_id: str | None = None, *, lease_seconds: float = 60.0,
+        lease_owner: str = "", after_route: str = "",
+    ) -> dict[str, Any] | None: ...
     def complete_motion_trigger(
         self, job_id: str, *, lease_owner: str = "", retain_receipt: bool = False,
     ) -> None: ...
@@ -92,6 +95,9 @@ class MotionTrigger:
     # The camera's own topic when ``topic`` is a SurvNG-owned notice topic,
     # such as a doorbell press. Provenance only; it never changes the class.
     source_topic: str = ""
+    # Scheduling hints belong to one claim, never to its durable identity.
+    overtook_route: bool = False
+    route_backlog: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.topic, str) or not self.topic.strip():
@@ -352,6 +358,7 @@ class MotionEventCoordinator:
         self.recorded_window = recorded_window
         self._lease_owner = uuid.uuid4().hex
         self._retry_limit = retry_limit
+        self._last_route = ""
         self._lock = threading.RLock()
         self._runtime_metrics = {
             "enqueued": 0,
@@ -457,32 +464,20 @@ class MotionEventCoordinator:
                 item = None
                 if self.durable_store is None:
                     raise
-            if item is not None and self.durable_store is not None:
-                claimed = self.durable_store.claim_motion_trigger(
-                    self.camera_id,
-                    lease_owner=self._lease_owner,
-                )
-                if claimed is None:
-                    if time.monotonic() >= deadline:
-                        raise queue.Empty
-                    continue
-                return MotionTrigger.from_durable_payload(
-                    dict(claimed["payload"]),
-                    str(claimed["id"]),
-                    retry_count=max(0, int(claimed.get("attempts") or 1) - 1),
-                )
-            if from_queue:
+            if self.durable_store is None or (from_queue and item is None):
                 return item
             claimed = self.durable_store.claim_motion_trigger(
-                self.camera_id,
-                lease_owner=self._lease_owner,
+                self.camera_id, lease_owner=self._lease_owner, after_route=self._last_route,
             )
             if claimed is not None:
-                return MotionTrigger.from_durable_payload(
+                trigger = MotionTrigger.from_durable_payload(
                     dict(claimed["payload"]),
                     str(claimed["id"]),
                     retry_count=max(0, int(claimed.get("attempts") or 1) - 1),
                 )
+                trigger.overtook_route = bool(claimed.get("overtook_route"))
+                trigger.route_backlog = bool(claimed.get("route_backlog"))
+                return trigger
             if time.monotonic() >= deadline:
                 raise queue.Empty
 
@@ -526,6 +521,9 @@ class MotionEventCoordinator:
     ) -> MotionTriggerBatch | None:
         if first.retry_batch is not None:
             return MotionTriggerBatch(first.retry_batch)
+        if first.overtook_route:
+            # Do not fold an older route into the notice that just passed it.
+            return MotionTriggerBatch((first,))
         triggers = [first]
         quiet_deadline = time.monotonic() + quiet_seconds
         hard_deadline = time.monotonic() + max(2.0, quiet_seconds * 4)
@@ -753,6 +751,14 @@ class MotionEventCoordinator:
     def set_active(self, batch: MotionTriggerBatch | None) -> None:
         with self._lock:
             self._active_triggers = batch
+            if batch:
+                # Give another lane a turn even if this attempt fails. An
+                # unsuccessful search for other work also buys one FIFO turn.
+                self._last_route = (
+                    batch[-1].detection_intent_id
+                    if batch[-1].route_occurrence and self._last_route != batch[-1].detection_intent_id
+                    else ""
+                )
 
     def take_failed_active(self) -> MotionTriggerBatch | None:
         with self._lock:

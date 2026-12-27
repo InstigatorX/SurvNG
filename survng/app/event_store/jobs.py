@@ -1493,6 +1493,7 @@ class EventStoreJobsMixin:
         camera_id: str,
         job_id: str | None = None,
         *,
+        after_route: str = "",
         lease_seconds: float = 60.0,
         lease_owner: str = "",
     ) -> dict[str, Any] | None:
@@ -1522,6 +1523,8 @@ class EventStoreJobsMixin:
         now_iso = datetime.now(timezone.utc).isoformat()
         with self._jobs_lock, self._connect_jobs() as conn:
             conn.execute("begin immediate")
+            overtook_route = False
+            route_backlog = False
             if job_id:
                 row = conn.execute(
                     "select * from motion_trigger_jobs where id = ? and camera_id = ? "
@@ -1530,13 +1533,29 @@ class EventStoreJobsMixin:
                     (job_id, camera_id, now_epoch, now_epoch),
                 ).fetchone()
             else:
-                row = conn.execute(
+                due_sql = (
                     "select * from motion_trigger_jobs where camera_id = ? and state in ('queued','running') and "
                     "((state = 'queued' and available_at <= ?) or "
                     "(state = 'running' and lease_expires_at <= ?)) "
-                    "order by created_at, id limit 1",
-                    (camera_id, now_epoch, now_epoch),
-                ).fetchone()
+                )
+                args = (camera_id, now_epoch, now_epoch)
+                head = conn.execute(due_sql + "order by created_at, id limit 2", args).fetchall()
+                row = head[0] if head else None
+                if len(head) == 2:
+                    watch = _route_motion_trigger_identity(row["id"], json.loads(row["payload_json"]))
+                    if watch and after_route:
+                        # One busy watch must yield to unrelated motion, even
+                        # after the in-memory wake queue has overflowed.
+                        other = conn.execute(
+                            due_sql + "and json_extract(payload_json,'$.detection_intent_id') is not ? "
+                            "order by coalesce(json_extract(payload_json,'$.detection_intent_id'),'') "
+                            "glob 'route:*', created_at, id limit 1", (*args, after_route),
+                        ).fetchone()
+                        if other is not None and other["id"] != row["id"]:
+                            row = other
+                            overtook_route = True
+                    if watch and not overtook_route and not row["attempts"]:
+                        route_backlog = json.loads(head[1]["payload_json"]).get("detection_intent_id") == watch
             if row is None:
                 return None
             payload = json.loads(str(row["payload_json"]))
@@ -1560,6 +1579,8 @@ class EventStoreJobsMixin:
                 **dict(row),
                 "attempts": int(row["attempts"]) + 1,
                 "payload": payload,
+                "overtook_route": overtook_route,
+                "route_backlog": route_backlog,
             }
 
     @staticmethod

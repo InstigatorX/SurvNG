@@ -1244,7 +1244,7 @@ class MotionIncidentService:
                 # but with no sampled window and no fabricated detector verdict.
                 terminal_unknown = (
                     (route_check or outcome.rejection_reason in SamplingFailure)
-                    and (outcome.rejection_reason == SamplingFailure.FILE_MISSING
+                    and (not outcome.retry_recording or outcome.rejection_reason == SamplingFailure.FILE_MISSING
                          or int(claimed["attempts"]) >= REFINEMENT_MAXIMUM_ATTEMPTS)
                 )
                 if outcome.object_detected is None and not terminal_unknown and not reused_checkpoint:
