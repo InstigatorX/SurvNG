@@ -5025,8 +5025,10 @@ class SemanticSearchService(DisabledSemanticSearch):
         indexed_crop_keys: set[str] = set(existing_crop_keys & desired_crop_keys)
         evidence: list[SemanticEvidence] = []
         images: list[np.ndarray] = []
+        # An earlier route confirmation can extend the event without replacing its cover.
+        captured_at = str(event.get("evidence_at") or event.get("created_at") or "")
         if full_frame_needed:
-            evidence.append(SemanticEvidence(event_id, str(event.get("camera_id") or ""), str(event.get("created_at") or ""), "full_frame", "frame", str(event["snapshot_path"]), evidence_revision=int(event.get("evidence_revision") or 0)))
+            evidence.append(SemanticEvidence(event_id, str(event.get("camera_id") or ""), captured_at, "full_frame", "frame", str(event["snapshot_path"]), evidence_revision=int(event.get("evidence_revision") or 0)))
             images.append(frame)
         if object_crops_needed:
             height, width = frame.shape[:2]
@@ -5048,7 +5050,7 @@ class SemanticSearchService(DisabledSemanticSearch):
                     continue
                 indexed_crop_keys.add(source_key)
                 label = str(item.get("label") or "").strip().lower()
-                evidence.append(SemanticEvidence(event_id, str(event.get("camera_id") or ""), str(event.get("created_at") or ""), "object_crop", source_key, str(event["snapshot_path"]), label, (x1, y1, x2, y2), int(event.get("evidence_revision") or 0)))
+                evidence.append(SemanticEvidence(event_id, str(event.get("camera_id") or ""), captured_at, "object_crop", source_key, str(event["snapshot_path"]), label, (x1, y1, x2, y2), int(event.get("evidence_revision") or 0)))
                 images.append(frame[y1:y2, x1:x2])
         embeddings = []
         if images:
