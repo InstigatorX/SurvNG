@@ -148,7 +148,7 @@ def packet_reports_supported(ffmpeg_path: str) -> bool | None:
     if pending is not None:
         return pending.result()
     try:
-        supported = _probe_packet_reports(key, timeout=0.5)
+        supported = _probe_packet_reports(key, deadline=time.monotonic() + 3.0)
     except subprocess.TimeoutExpired:
         # Release all waiting cameras. New starts use the local clock too
         # until the background retry confirms support for this executable.
@@ -173,7 +173,7 @@ def packet_reports_supported(ffmpeg_path: str) -> bool | None:
 def _retry_packet_reports(key: str) -> None:
     result: Future[bool | None] = Future()
     try:
-        result.set_result(_probe_packet_reports(key, timeout=5))
+        result.set_result(_probe_packet_reports(key))
     except (OSError, subprocess.TimeoutExpired):
         LOGGER.warning("FFmpeg packet check still unavailable, will check again on next start")
     finally:
@@ -184,12 +184,14 @@ def _retry_packet_reports(key: str) -> None:
                 del _supported[key]
 
 
-def _probe_packet_reports(key: str, *, timeout: float) -> bool:
+def _probe_packet_reports(key: str, *, deadline: float | None = None) -> bool:
+    # Camera starts share one deadline. Only the background retry can
+    # spend five seconds on each listing.
     muxers, options = (
         subprocess.run(
             [key, "-hide_banner", *listing],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            text=True, timeout=timeout, check=False,
+            text=True, timeout=5 if deadline is None else max(0.0, deadline - time.monotonic()), check=False,
         ).stdout or ""
         for listing in (["-muxers"], ["-h", "bsf=noise"])
     )

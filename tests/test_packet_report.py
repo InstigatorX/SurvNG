@@ -1059,6 +1059,23 @@ def test_an_ffmpeg_without_the_muxers_is_asked_once_and_not_used(monkeypatch):
         assert packet_reports_supported("new-ffmpeg")
 
 
+def test_slow_packet_probe_shares_three_seconds_between_checks(monkeypatch):
+    monkeypatch.setattr(packet_report, "_supported", {})
+    clock = Mock()
+    clock.monotonic.return_value = 100.0
+    monkeypatch.setattr(packet_report, "time", clock)
+    timeouts = []
+
+    def probe(*args, timeout, **kwargs):
+        timeouts.append(timeout)
+        clock.monotonic.return_value = 102.0
+        return Mock(stdout=" E fifo\n E framecrc\n -drop")
+
+    with patch("survng.app.packet_report.subprocess.run", side_effect=probe):
+        assert packet_reports_supported("starting-ffmpeg") is True
+    assert timeouts == pytest.approx([3.0, 1.0])
+
+
 def test_timed_out_packet_probe_retries_without_blocking_camera_starts(monkeypatch):
     monkeypatch.setattr(packet_report, "_supported", {})
     retrying = threading.Event()
@@ -1066,8 +1083,9 @@ def test_timed_out_packet_probe_retries_without_blocking_camera_starts(monkeypat
 
     def probe(*args, **kwargs):
         if run.call_count == 1:
-            assert kwargs["timeout"] <= 0.5
-            raise subprocess.TimeoutExpired("ffmpeg", 5)
+            assert 2.9 < kwargs["timeout"] <= 3.0
+            raise subprocess.TimeoutExpired("ffmpeg", kwargs["timeout"])
+        assert kwargs["timeout"] == 5
         retrying.set()
         assert release.wait(3)
         return Mock(stdout=" E fifo\n E framecrc\n -drop")
