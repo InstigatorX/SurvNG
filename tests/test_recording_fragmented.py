@@ -2043,6 +2043,172 @@ def test_clock_tracks_sustained_rate_error_in_both_directions(seconds_per_cut, s
         assert abs(offset + shift - observed) < 2.0
 
 
+def _late_labels(delay, *, hours=3.0, speed=1.0, seconds=10, noise=0.02):
+    """Label errors (label minus true time) at each cut, for video delivered ``delay(t)`` s late."""
+    import random
+
+    rng = random.Random(3)
+    clock = SegmentClock()
+    errors = []
+    for cut in range(1, int(hours * 3600 / seconds)):
+        offset = cut * seconds
+        true = offset / speed
+        shift = clock.observe(offset, true + delay(true) + rng.uniform(0, noise))
+        errors.append((true, offset + shift - true))
+    return clock, errors
+
+
+@pytest.mark.parametrize("noise", [0.02, 0.5])
+@pytest.mark.parametrize("late", [3.0, 9.0])
+def test_a_sudden_delivery_delay_is_held_and_never_followed(late, noise):
+    clock, errors = _late_labels(lambda t: late if t >= 3600 else 0.0, noise=noise)
+    # Two hours later the labels are still on the media clock, and the clock says how late delivery is.
+    assert max(abs(error) for _, error in errors) < 0.6
+    assert clock.held == pytest.approx(late, abs=0.6)
+
+
+def test_a_delay_that_clears_by_itself_leaves_the_labels_where_they_were():
+    clock, errors = _late_labels(lambda t: 9.0 if 3600 <= t < 5400 else 0.0)
+    assert max(abs(error) for _, error in errors) < 0.1
+    assert clock.held == 0
+
+
+def test_a_backlog_that_drains_slowly_does_not_pull_the_labels_early():
+    # Delivery catches up over ten minutes: that is not a fast camera clock.
+    clock, errors = _late_labels(lambda t: max(0.0, 9.0 - max(0.0, t - 5400) / 66) if t >= 3600 else 0.0)
+    assert max(abs(error) for _, error in errors) < 0.6
+    assert clock.held == 0
+
+
+@pytest.mark.parametrize("speed", [0.9995, 1.0005])
+def test_drift_is_still_corrected_both_ways_during_and_after_a_delay(speed):
+    _clock, errors = _late_labels(lambda t: 9.0 if 3600 <= t < 10800 else 0.0, hours=6, speed=speed)
+    # The delay itself is never followed; the drift (1.8 s an hour) is.
+    assert max(abs(error) for _, error in errors) < 1.6
+
+
+
+def test_a_delay_is_held_while_a_late_start_is_still_being_corrected():
+    # FFmpeg probes a stream for seconds before it opens the first file, so
+    # labels start late by that much and are walked back over minutes.
+    clock = SegmentClock()
+    held = []
+    for cut in range(1, 720):
+        shift = clock.observe(cut * 10, cut * 10 - 5.0 + (9.0 if cut >= 12 else 0.0))
+        held.append(clock.held)
+    assert min(held[20:]) == pytest.approx(9.0, abs=0.3)
+    assert shift == pytest.approx(-5.0, abs=0.6)
+
+
+
+def test_a_long_delay_of_a_slow_camera_is_released_when_it_clears():
+    clock, errors = _late_labels(lambda t: 9.0 if 7200 <= t < 25200 else 0.0, hours=10, speed=0.9995, seconds=60)
+    assert clock.held == 0
+    assert max(abs(error) for t, error in errors if t > 3600) < 2.0
+
+def test_a_second_delay_adds_to_the_first():
+    clock, errors = _late_labels(lambda t: 0.0 if t < 3600 else 4.0 if t < 7200 else 9.0)
+    assert max(abs(error) for _, error in errors) < 0.2
+    assert clock.held == pytest.approx(9.0, abs=0.2)
+
+
+
+@pytest.mark.parametrize(("unread", "took", "expected"), [
+    (0, 0.01, True),  # FFmpeg has read all there is: the stream is late
+    (200_000, 0.01, False),  # received but unread: our disk holds FFmpeg up
+    (0, 4.0, False),  # our own publisher is slow
+    (None, 0.01, False),  # cannot tell
+])
+def test_only_a_late_stream_is_reported_as_its_own_delay(tmp_path, monkeypatch, unread, took, expected):
+    from survng.app.recording_process import segments
+
+    publisher = segments.SegmentPublisher.start(tmp_path)
+    try:
+        now = [1000.0]
+        monkeypatch.setattr(segments, "socket_unread", lambda pid: unread)
+        monkeypatch.setattr(segments.time, "monotonic", lambda: now[0])
+        reports = []
+        publisher.delayed = lambda *report: reports.append((now[0], *report))
+        publisher._watch_delay(1, True, 0.01)
+        assert reports == []
+        publisher.clock.held = 9.0
+        for _ in range(40):
+            now[0] += 5
+            publisher._watch_delay(1, False, took)
+            now[0] += 5
+            publisher._watch_delay(1, True, took)
+        assert {report[1] for report in reports} == {9.0}
+        assert not any(own for at, _, own in reports if at < 1000 + segments.DELAY_PERSISTS_SECONDS)
+        assert reports[-1][2] is expected
+        publisher.clock.held = 0.0
+        publisher._watch_delay(1, True, 0.01)
+        publisher._watch_delay(1, True, 0.01)
+        assert reports[-1][1:] == (0.0, False) and reports[-2][1] == 9.0
+    finally:
+        publisher.close()
+
+
+
+def test_the_publisher_sees_a_delay_clear_however_late_it_expected_the_cut(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from survng.app.recording_process import segments
+
+    publisher = segments.SegmentPublisher.start(tmp_path)
+    now = [1000.0]
+    held = []
+
+    def arrives(cut):
+        return 1000.0 + cut * 10 + (9.0 if 60 <= cut < 120 else 0.0)
+
+    class Stop:
+        opened = 0
+
+        def wait(self, delay):
+            now[0] += delay
+            while arrives(self.opened) <= now[0]:
+                cut = self.opened
+                if cut:
+                    with publisher.journal.open("a") as journal:
+                        journal.write(f"{cut - 1:09d}.mp4,{(cut - 1) * 10}.0,{cut * 10}.0\n")
+                (publisher.directory / f"{cut:09d}.mp4").touch()
+                self.opened += 1
+            held.append((now[0] - 1000, publisher.clock.held))
+            return now[0] >= 1000 + 1800
+
+    monkeypatch.setattr(segments, "time", SimpleNamespace(monotonic=lambda: now[0], time=lambda: now[0]))
+    monkeypatch.setattr(segments, "socket_unread", lambda pid: 0)
+    process = Mock(pid=1)
+    process.poll.return_value = None
+    publisher.run(process, Stop(), 10, lambda paths: None, lambda: None)
+    assert max(late for at, late in held if at < 600) == 0
+    assert min(late for at, late in held if 700 < at < 1190) == pytest.approx(9.0, abs=0.6)
+    assert max(late for at, late in held if at > 1300) == 0
+
+
+def test_socket_unread_counts_what_a_process_has_not_read():
+    import os
+    import socket
+    import time
+
+    from survng.app.recording_process.segments import socket_unread
+
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        with socket.create_connection(server.getsockname()) as sender:
+            receiver, _ = server.accept()
+            with receiver:
+                sender.sendall(b"x" * 50_000)
+                deadline = time.monotonic() + 5
+                while (socket_unread(os.getpid()) or 0) < 50_000 and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                assert (socket_unread(os.getpid()) or 0) >= 50_000
+                left = 50_000
+                while left:
+                    left -= len(receiver.recv(left))
+                assert socket_unread(os.getpid()) == 0
+    assert socket_unread(2**30) is None
+
+
 def test_index_failure_preserves_the_csv_and_retries_on_recovery(tmp_path):
     recorder = Recorder("ffmpeg", tmp_path)
     root = recorder._camera_dir("gate", "main")
