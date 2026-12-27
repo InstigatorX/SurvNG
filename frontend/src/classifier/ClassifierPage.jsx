@@ -245,7 +245,7 @@ function VisitCard({ visit, classifier, classes, cameraName, timeZone, selected,
   const crops = visitCrops(visit);
   // Objects past the pictures are not tagged by this card's answer; they show after it.
   const unpictured = (visit.objects || []).length - visitObjectIds(visit).length;
-  const where = `${visit.camera_ids.map(cameraName).join(", ")} · ${formatHudDateTime(visit.start_epoch, timeZone)}`;
+  const where = [visit.camera_ids.map(cameraName).join(", "), formatHudDateTime(visit.start_epoch, timeZone)].filter(Boolean).join(" · ");
   return <article className={`classifier-visit${selected ? " selected" : ""}`}>
     <header>
       <label className="classifier-select">
@@ -256,9 +256,9 @@ function VisitCard({ visit, classifier, classes, cameraName, timeZone, selected,
       <a className="classifier-incident" href={href} onClick={(event) => previewClick(event, open)}
         aria-label="Preview the incident" title="Preview the incident (Ctrl-click opens its page)"><PlayCircle size={15} /></a>
     </header>
-    <a className={`classifier-media count-${crops.length}`} href={href} onClick={(event) => previewClick(event, open)} aria-label="Preview the incident">
+    {crops.length ? <a className={`classifier-media count-${crops.length}`} href={href} onClick={(event) => previewClick(event, open)} aria-label="Preview the incident">
       {crops.map((crop) => <VisitCrop key={crop.observation_id} crop={crop} minSide={classifier.min_side} />)}
-    </a>
+    </a> : <small className="settings-help">No retained picture</small>}
     {onTag && unpictured > 0 ? <small className="classifier-more" title="An answer here tags the pictured objects; the others are listed after it">
       +{unpictured} more {unpictured === 1 ? "object" : "objects"} after this answer</small> : null}
     {onTag ? <ClassTiles classifier={classifier} classes={classes} guess={state.guess} busy={busy} onTag={onTag} onIgnore={onIgnore} /> : null}

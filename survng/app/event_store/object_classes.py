@@ -893,13 +893,14 @@ class EventStoreObjectClassMixin:
                 continue
             objects: list[dict[str, Any]] = []
             for object_id in members:
-                if object_id not in crops:
-                    continue
                 answer = answers[object_id]
+                # Keep manual answers removable even after their pictures expire.
+                if object_id not in crops and not answer.answered:
+                    continue
                 hint, score = hints.get(object_id, (None, 0.0))
                 class_key, status = classes.get(object_id, {}).get(classifier_key, (None, None))
                 objects.append({
-                    "object_id": object_id, "crops": crops[object_id],
+                    "object_id": object_id, "crops": crops.get(object_id, []),
                     "tag": answer.tag, "ignored": answer.ignored,
                     "class": class_key, "status": status,
                     "hint": hint, "hint_score": score,

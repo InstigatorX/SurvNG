@@ -38,7 +38,7 @@ async function open(viewport = { width: 1440, height: 900 }) {
   page.on("dialog", (dialog) => void dialog.accept());
   const sent = [];
   const store = new Map([
-    ["delivery_vehicle", classifier({ key: "delivery_vehicle", name: "Delivery vehicle", labels: ["car"], noun: "vehicle", background: "auto", other_prompts: ["a car"],
+    ["delivery_vehicle", classifier({ key: "delivery_vehicle", name: "Delivery vehicle", ignored: { visits: 1 }, labels: ["car"], noun: "vehicle", background: "auto", other_prompts: ["a car"],
       classes: [klass("fedex", "FedEx", ["a FedEx truck"]), klass("ups", "UPS", ["a brown UPS truck"]), klass("dhl", "DHL", ["a yellow DHL van"], { archived: true })] })],
     ["uniform", classifier({ key: "uniform", name: "Uniform", labels: ["person"], enabled: false, classes: [klass("mail", "Mail carrier", ["a mail carrier"])] })],
   ]);
@@ -74,6 +74,14 @@ async function open(viewport = { width: 1440, height: 900 }) {
     if (!rest && method === "PATCH") return save({ ...item, ...body });
     if (!rest && method === "DELETE") { store.delete(item.key); return route.fulfill({ json: { removed: item.key } }); }
     if (rest === "/status") return route.fulfill({ json: { named: Object.fromEntries(item.classes.map((entry) => [entry.key, 10])), trained_at: "2026-03-08T12:00:00Z", training_in: null, scoring: null } });
+    if (rest === "/ignored" && method === "POST") {
+      item.ignored.visits = 0;
+      return route.fulfill({ json: { tagged: body.objects, failed: [], classifier: item } });
+    }
+    if (rest === "/ignored" && item.ignored.visits) return route.fulfill({ json: { total: 1, has_more: false, visits: [{
+      incident_id: "visit-1", start_epoch: 1798052449, camera_ids: [],
+      objects: [{ object_id: "car-1", ignored: true, crops: [] }],
+    }] } });
     if (rest.startsWith("/review") || rest.startsWith("/tagged") || rest.startsWith("/ignored")) return route.fulfill({ json: { total: 0, has_more: false, visits: [] } });
     if (rest === "/search") return route.fulfill({ json: { hidden: 2, visits: [{
       incident_id: "visit-1", start_epoch: 1798052449, camera_ids: ["drive"], answered: body.query === "delivery truck",
@@ -121,6 +129,22 @@ try {
     await card.getByRole("checkbox", { checked: false }).waitFor();
     assert.equal(await page.getByRole("toolbar", { name: "Selected visits" }).count(), 0);
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    assert.deepEqual(errors, []);
+    await page.close();
+  }
+
+  // Ignoring a visit can be undone after its pictures expire.
+  {
+    const { page, sent, errors } = await open();
+    await page.getByTitle("Show the visits you ignored").click();
+    const card = page.locator(".classifier-visit");
+    await card.waitFor();
+    assert.match(await card.innerText(), /No retained picture/);
+    assert.doesNotMatch(await card.locator(".classifier-when").innerText(), /^·/);
+    await card.getByRole("button", { name: "Stop ignoring" }).click();
+    await card.waitFor({ state: "detached" });
+    assert.deepEqual(last(sent, "POST", "/api/object-classifiers/delivery_vehicle/ignored").body,
+      { ignored: false, objects: ["car-1"] });
     assert.deepEqual(errors, []);
     await page.close();
   }

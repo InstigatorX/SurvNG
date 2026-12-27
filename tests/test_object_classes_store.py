@@ -776,6 +776,31 @@ class ObjectClassStoreTest(unittest.TestCase):
         with sqlite3.connect(self.store.db_path) as conn:
             self.assertTrue(self.store._classifier_applies(conn, self.delivery, object_id))
 
+    def test_expired_pictures_do_not_prevent_undoing_answers(self):
+        event = self.add(objects=[car(), car(400)])
+        first, second = self.index_crops(event)
+        ignored, tagged = self.owner(first), self.owner(second)
+        key = "delivery_vehicle"
+        self.assertTrue(self.store.set_object_class_ignored(key, ignored, True))
+        self.assertEqual(self.tag(self.incident(event), tagged, "ups", [second])[0], "ok")
+        with self.store._connect() as conn:
+            conn.execute("update scene_observations set snapshot_path='snap.jpg' where event_id=?", (event["id"],))
+            self.store._clear_snapshot_references(conn, ["snap.jpg"])
+
+        for listing, object_id in ((self.store.object_class_ignored(key, 10, 0), ignored),
+                                   (self.store.object_class_tagged(key, "ups", 10, 0), tagged)):
+            with self.subTest(object_id=object_id):
+                self.assertEqual(listing["total"], 1)
+                self.assertEqual(len(listing["visits"]), 1)
+                item, = listing["visits"][0]["objects"]
+                self.assertEqual(item["object_id"], object_id)
+                self.assertEqual(item["crops"], [])
+
+        self.assertTrue(self.store.set_object_class_ignored(key, ignored, False))
+        self.assertEqual(self.tag(self.incident(event), tagged, None, [])[0], "ok")
+        self.assertEqual(self.store.object_class_ignored(key, 10, 0)["total"], 0)
+        self.assertEqual(self.store.object_class_tagged(key, "ups", 10, 0)["total"], 0)
+
     def test_ignored_chip_counts_what_the_ignored_list_shows(self):
         shown, unconfirmed = self.add(), self.add(seconds=86400)
         for event in (shown, unconfirmed):
