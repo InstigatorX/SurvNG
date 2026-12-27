@@ -53,6 +53,11 @@ class ShadowSettings:
     sweep_heartbeat_s: float = 120.0
     # A sweep look runs the crop pass under the same rules as any live look.
     sweep_crop_pass: bool = True
+    # Extra looks around a sweep, to catch brief visits (replay experiments;
+    # empty, the default, changes nothing). Negative offsets are recorded
+    # frames before the sweep, looked at first; positive ones are looked at
+    # after a sweep that found nothing. E.g. (-2, -1, 1, 2, 4).
+    sweep_followups_s: tuple[float, ...] = ()
 
     # --- Admission and cost --------------------------------------------------
     # A look not admitted to the detector within this time is shed.

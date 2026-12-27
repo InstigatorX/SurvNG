@@ -102,6 +102,7 @@ from .motion_pipeline import build_builtin_motion_registry
 from .system_routes import SystemRouteDependencies, create_system_router
 from .tls_routes import TlsRouteDependencies, create_tls_router
 from .shadow_run.routes import ShadowRunRouteDependencies, create_shadow_run_router
+from .incident_records.routes import IncidentRecordsRouteDependencies, create_incident_records_router
 from .speech_routes import SpeechRouteDependencies, create_speech_router
 from .face_capture.routes import FaceCaptureRouteDependencies, create_face_capture_router
 from .object_classes.routes import ObjectClassRouteDependencies, create_object_class_router
@@ -1267,6 +1268,16 @@ app.include_router(
 app.include_router(
     create_shadow_run_router(
         ShadowRunRouteDependencies(
+            get_config=lambda: config,
+            get_manager=get_manager,
+            manager_lock=MANAGER_RELOAD_LOCK,
+            manager_access=MANAGER_ACCESS,
+        )
+    )
+)
+app.include_router(
+    create_incident_records_router(
+        IncidentRecordsRouteDependencies(
             get_config=lambda: config,
             get_manager=get_manager,
             manager_lock=MANAGER_RELOAD_LOCK,

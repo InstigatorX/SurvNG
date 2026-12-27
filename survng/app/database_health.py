@@ -239,7 +239,8 @@ class DatabaseHealth:
             "face": root / "face-captures.sqlite3", "speech": root / "speech.sqlite3",
             "telemetry": telemetry.path, "ema": root / "ema-route-cache.sqlite3",
             "volume_identity": identity,
-            # Stores that exist only while their feature is on (the shadow run).
+            # Stores that exist only while their feature is on (the shadow run,
+            # incident records).
             **{name: path for name, path in (optional or {}).items() if name in MIGRATIONS},
         }
         self._sample_hour: int | None = None

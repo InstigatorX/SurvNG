@@ -55,6 +55,7 @@ const pageImporters = {
   classifier: () => import("./classifier/ClassifierPage.jsx"),
   property: () => import("./property/PropertyPage.jsx"),
   shadow: () => import("./shadowRun/ShadowRunPage.jsx"),
+  review: () => import("./incidentRecords/ReviewPage.jsx"),
 };
 const LivePage = lazyExport(pageImporters.live, "LivePage");
 const IncidentDetailPage = lazyExport(pageImporters.incident, "IncidentDetailPage");
@@ -68,6 +69,7 @@ const PeoplePage = lazyExport(pageImporters.people, "PeoplePage");
 const ClassifierPage = lazyExport(pageImporters.classifier, "ClassifierPage");
 const PropertyPage = lazyExport(pageImporters.property, "PropertyPage");
 const ShadowRunPage = lazyExport(pageImporters.shadow, "ShadowRunPage");
+const ReviewPage = lazyExport(pageImporters.review, "ReviewPage");
 
 // The page's code used to be requested only after the session check came
 // back. Ask for it at once; the import is shared with the lazy component, and
@@ -180,7 +182,7 @@ function App() {
       {!viewer ? <AssistantPanel pageContext={incidentAssistantContext} timeZone={timeZone} showLauncherTip={false} /> : null}
     </Shell></RuntimeStateProvider>;
   }
-  const workspacePage = viewer && (page === "admin" || page === "shadow") ? "live" : page;
+  const workspacePage = viewer && (page === "admin" || page === "shadow" || page === "review") ? "live" : page;
   return (
     <RuntimeStateProvider><Shell page={workspacePage} theme={theme} setTheme={setTheme} textSize={textSize} interfaceFont={interfaceFont} recordingContext={recordingContext} session={session} onSignOut={() => void signOut()}>
       <Suspense fallback={<WorkspaceFallback />}>
@@ -204,6 +206,8 @@ function App() {
                       ? <PropertyPage canEdit={!viewer} />
                       : workspacePage === "shadow"
                       ? <ShadowRunPage timeZone={timeZone} />
+                      : workspacePage === "review"
+                      ? <ReviewPage timeZone={timeZone} />
                       : workspacePage === "live"
                       ? <LivePage timeZone={timeZone} onRecordingContextChange={setRecordingContext} onAssistantContextChange={setAssistantContext} />
                       : <main className="workspace-not-found"><CircleAlert size={30} /><h2>Page not found</h2><p>This SurvNG workspace does not exist.</p><a className="nav-button" href={appUrl("/")}>Return to Live</a></main>}

@@ -150,6 +150,27 @@ _TABLES = {
         ),
         "shadow_verdicts": Table("pair_key", "pair_key verdict note", "", "updated_t"),
     },
+    # Incident records. Keys back their upserts (ON CONFLICT); the mark is the
+    # owner's and is never written by an upsert.
+    "records": {
+        "record_incidents": Table(
+            "id", "id follow_on_of state cameras_json kinds_json mark",
+            "movement cover_picture_id last_sound_n presses revision", "start_t end_t marked_t updated_t",
+        ),
+        "record_stretches": Table(
+            "id", "id incident_id camera state kinds_json start_facts_json end_facts_json zones_json fact_line "
+            "flags_json", "presses follow_on", "start_t end_t",
+        ),
+        "record_pictures": Table(
+            "id", "stretch_id incident_id camera role light path detections_json kept_path",
+            "id n width height", "t", rowid=True,
+        ),
+        "record_sounds": Table("incident_id n", "incident_id causes_json", "n", "t"),
+        "record_keep_spans": Table("incident_id camera start_t", "incident_id camera why", "", "start_t end_t"),
+        "record_gaps": Table("camera start_t", "camera reason", "", "start_t end_t"),
+        "record_staying": Table("camera kind start_t", "camera kind", "", "start_t end_t"),
+        "record_state": _METADATA,
+    },
 }
 
 

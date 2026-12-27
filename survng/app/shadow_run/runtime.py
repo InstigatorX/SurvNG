@@ -76,7 +76,7 @@ STAGES = (
     "engine", "health", "gap", "report", "store_lock_wait", "store_write", "loop_error",
     "picture", "picture_bytes", "picture_prune",
     "trigger_lost", "trigger_queue_full", "weak_ignored", "weak_open_refused",
-    "sweep", "sweep_window", "still_ignored", "clear_person", "same_camera_rejoin", "crop_unbacked",
+    "sweep", "sweep_window", "still_ignored", "clear_person", "records", "same_camera_rejoin", "crop_unbacked",
 )
 
 
@@ -117,6 +117,45 @@ class _Job:
         self.started = time.monotonic()
 
 
+def zoned_detections(objects, settings, width, height, policy, trusted, ox, oy, full_w, full_h,
+                     found_by: str = "full") -> list[Detection]:
+    """Detector boxes as shadow detections: kinds only, normalised, with the zone rule table's outcome.
+
+    Shared by the live runtime and the recording replay, so both apply the same zones.
+    """
+    result: list[Detection] = []
+    for item in objects:
+        label = str(item.get("label") or "")
+        if settings.kind_of(label) is None:
+            continue
+        box = item.get("box") or {}
+        try:
+            x1, y1, x2, y2 = (float(box[k]) for k in ("x1", "y1", "x2", "y2"))
+        except (KeyError, TypeError, ValueError):
+            continue
+        full = {"x1": x1 + ox, "y1": y1 + oy, "x2": x2 + ox, "y2": y2 + oy}
+        normal = clamp_box((full["x1"] / full_w, full["y1"] / full_h, full["x2"] / full_w, full["y2"] / full_h))
+        if normal is None:
+            continue
+        zone, reporting, checked = None, True, True
+        if policy is not None:
+            outcome = interpret_establishment_observation(
+                {"label": label, "box": full, "confidence": float(item.get("confidence") or 0.0),
+                 "frame_geometry_trusted": trusted},
+                policy, frame_width=full_w, frame_height=full_h,
+            )
+            if not trusted and outcome.get("reason") == "insufficient_spatial_evidence":
+                # Untrusted geometry on a zoned camera: never zoned silently.
+                checked = False
+            else:
+                reporting = bool(outcome.get("establishment_eligible"))
+                names = outcome.get("zones") or []
+                zone = str(names[0])[:64] if names else None
+        result.append(Detection(label=label, confidence=float(item.get("confidence") or 0.0), box=normal,
+                                zone=zone, reporting=reporting, zone_checked=checked, found_by=found_by))
+    return result
+
+
 def _flag(value: Any) -> bool | None:
     return value if isinstance(value, bool) else None
 
@@ -134,8 +173,13 @@ def recording_mode(camera_config: Any) -> dict[str, bool | None]:
 class ShadowRuntime:
     """Started by the manager only when ``shadow_run.enabled`` is on."""
 
-    def __init__(self, manager: Any, settings: ShadowSettings | None = None, *, config_getter: Callable[[], Any] | None = None) -> None:
+    def __init__(self, manager: Any, settings: ShadowSettings | None = None, *, config_getter: Callable[[], Any] | None = None,
+                 records: Any = None) -> None:
         self.manager = manager
+        # Incident records (incident_records.enabled): kept in step after each
+        # write of this store; rebuilt from it once at start. Never blocks it.
+        self.records = records
+        self._records_rebuilt = False
         self.settings = settings or ShadowSettings()
         self.config_getter = config_getter
         self.ledger = Ledger()
@@ -683,37 +727,8 @@ class ShadowRuntime:
         return bool(alignment.get("reliable")) if isinstance(alignment, dict) else False
 
     def _zoned(self, objects, width, height, policy, trusted, ox, oy, full_w, full_h, found_by: str = "full") -> list[Detection]:
-        result: list[Detection] = []
-        for item in objects:
-            label = str(item.get("label") or "")
-            if self.settings.kind_of(label) is None:
-                continue
-            box = item.get("box") or {}
-            try:
-                x1, y1, x2, y2 = (float(box[k]) for k in ("x1", "y1", "x2", "y2"))
-            except (KeyError, TypeError, ValueError):
-                continue
-            full = {"x1": x1 + ox, "y1": y1 + oy, "x2": x2 + ox, "y2": y2 + oy}
-            normal = clamp_box((full["x1"] / full_w, full["y1"] / full_h, full["x2"] / full_w, full["y2"] / full_h))
-            if normal is None:
-                continue
-            zone, reporting, checked = None, True, True
-            if policy is not None:
-                outcome = interpret_establishment_observation(
-                    {"label": label, "box": full, "confidence": float(item.get("confidence") or 0.0),
-                     "frame_geometry_trusted": trusted},
-                    policy, frame_width=full_w, frame_height=full_h,
-                )
-                if not trusted and outcome.get("reason") == "insufficient_spatial_evidence":
-                    # Untrusted geometry on a zoned camera: never zoned silently.
-                    checked = False
-                else:
-                    reporting = bool(outcome.get("establishment_eligible"))
-                    names = outcome.get("zones") or []
-                    zone = str(names[0])[:64] if names else None
-            result.append(Detection(label=label, confidence=float(item.get("confidence") or 0.0), box=normal,
-                                    zone=zone, reporting=reporting, zone_checked=checked, found_by=found_by))
-        return result
+        return zoned_detections(objects, self.settings, width, height, policy, trusted, ox, oy, full_w, full_h,
+                                found_by)
 
     def _motion(self, worker: Any, t: float, policy: dict[str, Any] | None) -> tuple[bool, tuple[float, float, float, float] | None]:
         analysis = getattr(worker, "motion_analysis", None)
@@ -863,10 +878,21 @@ class ShadowRuntime:
                         Path(dropped["path"]).unlink(missing_ok=True)  # never leave an orphan file
             self._unwritten = records[overflow:]
             raise
+        if self.records is not None:
+            self._guard("records", lambda: self._sync_records(records))
         if self._picture_bytes_since_prune > self.settings.picture_max_bytes * PRUNE_AFTER_SHARE:
             # Enforce the byte cap near write time, not only on the timer. Its
             # own guard: a failed prune must never re-queue written records.
             self._guard("pictures", lambda: self._prune_pictures(time.time()))
+
+    def _sync_records(self, records: list[dict[str, Any]]) -> None:
+        started = time.monotonic()
+        if not self._records_rebuilt:
+            self.records.rebuild(self.store)
+            self._records_rebuilt = True
+        else:
+            self.records.sync_batch(self.store, records, time.time())
+        self.ledger.add("records", seconds=time.monotonic() - started)
 
     def camera_facts(self) -> dict[str, Any]:
         sub_stream: dict[str, str] = {}
@@ -904,6 +930,9 @@ class ShadowRuntime:
             return
         self.write_report(yesterday)
         self.store.prune(now - self.settings.store_keep_days * 86400)
+        if self.records is not None:
+            # Records follow the shadow store's day; Kept ones stay.
+            self._guard("records", lambda: self.records.prune(now))
 
     def _prune_pictures(self, now: float) -> None:
         """Age and size limits for pictures: on their own timer and near write time."""

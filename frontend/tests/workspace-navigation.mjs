@@ -93,6 +93,12 @@ assert.deepEqual(desktopWorkspacesFor("admin", { shadowRun: false }), desktopIds
 assert.deepEqual(desktopWorkspacesFor("admin", { shadowRun: true }), [...DESKTOP_PRIMARY_WORKSPACES, "shadow", "admin"]);
 assert.deepEqual(desktopWorkspacesFor("viewer", { shadowRun: true }), ["live", "incidents", "timeline", "exports", "search", "people"]);
 assert.equal(resolveWorkspace("/shadow-run")?.id, "shadow");
+// The review page (incident records) likewise: only while they are on, only for administrators.
+assert.deepEqual(desktopWorkspacesFor("admin", { shadowRun: true, incidentRecords: true }),
+  [...DESKTOP_PRIMARY_WORKSPACES, "shadow", "review", "admin"]);
+assert.deepEqual(desktopWorkspacesFor("viewer", { shadowRun: true, incidentRecords: true }), ["live", "incidents", "timeline", "exports", "search", "people"]);
+assert.equal(resolveWorkspace("/review")?.id, "review");
+assert.equal(workspaceDefinition("review").label, "Incidents (new)");
 assert.deepEqual(compactDesktopNavigation(desktopIds, "live"), {
   inline: ["live", "incidents", "timeline", "search", "admin"],
   overflow: ["exports", "people", "classifier"],
