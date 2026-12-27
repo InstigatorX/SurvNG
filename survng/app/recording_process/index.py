@@ -10,10 +10,10 @@ import subprocess
 import threading
 import time
 import uuid
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Iterable
 from datetime import datetime, timedelta, timezone
-from itertools import groupby
+from itertools import groupby, islice
 from operator import itemgetter
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable
@@ -288,24 +288,50 @@ class RecordingIndexMixin:
         except OSError:
             # Also suspend rows that were already in SQLite. A transient
             # failure must not become a permanent cutoff on verified media.
-            self._unverified_clocks.add(generation)
+            with self._clock_fault_lock:
+                self._unverified_clocks[generation] = directory
             raise
         known = self._clock_faults.get(generation)
-        if known is None and media is None:
-            self._unverified_clocks.discard(generation)
-            return
-        first = min(v for v in (known, media) if v is not None)
-        if first != known:
+        first = min((v for v in (known, media) if v is not None), default=None)
+        if first is not None and first != known:
             self._remember_clock_fault(generation, first)
-        self._unverified_clocks.discard(generation)
+        with self._clock_fault_lock:
+            self._unverified_clocks.pop(generation, None)
+        if first is None:
+            return
         if repair and media != first:
             write_clock_fault(directory, generation, first)
         if repair or first != known:
             self._persist_clock_fault(generation, first)
 
+    def _retry_clock_markers(self, paths: Iterable[str] | None = None) -> None:
+        # Periodic discovery only scans recent hours. Rotate older failures
+        # through a bounded retry, or check just the requested playback range.
+        if not self._unverified_clocks:
+            return
+        if paths is None:
+            with self._clock_fault_lock:
+                pending = dict(islice(self._unverified_clocks.items(), _DISCOVERY_VALIDATION_LIMIT))
+                for generation in pending:
+                    self._unverified_clocks.move_to_end(generation)
+        else:
+            pending = {
+                match[1]: directory for path in paths
+                if (match := GENERATED_SUFFIX.search(path))
+                and (directory := self._unverified_clocks.get(match[1])) is not None
+            }
+        for generation, directory in pending.items():
+            try:
+                # A missing mount cannot prove a marker is absent.
+                marker = directory / f".survng-untimed-{generation}"
+                if self._file_verdict(marker) in ("present", "confirmed_absent"):
+                    self._load_clock_fault(directory, generation)
+            except OSError:
+                self._log_index_exception("clock-fault", "Cannot verify recording clock marker")
+
     def _init_recording_index(self) -> None:
         self._clock_fault_lock = threading.Lock()
-        self._unverified_clocks: set[str] = set()
+        self._unverified_clocks: OrderedDict[str, Path] = OrderedDict()
         # Only the active writer's two newest paths can answer fragment
         # requests. Keep independent verdicts when both are suspended.
         self._first_cut_results: dict[RecorderKey, tuple[Path, float, float]] = {}
@@ -600,6 +626,8 @@ class RecordingIndexMixin:
                     """,
                     (camera_id, source, start_epoch, end_epoch),
                 ).fetchall()
+            if discover_missing:
+                self._retry_clock_markers(row["path"] for row in indexed)
             rows = [self._bound_recording_availability(dict(row)) for row in indexed]
             return [
                 row
@@ -2525,6 +2553,7 @@ class RecordingIndexMixin:
         full: bool = False,
         run_maintenance: bool = True,
     ) -> None:
+        self._retry_clock_markers()
         wanted = self._wanted_keys(camera_map)
         budget = _DISCOVERY_VALIDATION_LIMIT
         for camera_id, source in wanted:

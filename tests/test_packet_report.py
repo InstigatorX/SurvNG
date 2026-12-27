@@ -168,6 +168,22 @@ def test_batched_packets_maintain_clock_rate_through_delivery_delay(speed):
             assert abs(clock.zero + media - expected) < 1.0
 
 
+@pytest.mark.parametrize("duration", [20, 45])
+def test_temporary_slowdown_does_not_forget_an_existing_backlog(duration):
+    clock = ArrivalClock()
+    for tick in range(15000):
+        media = tick / 10
+        delay = 9.0 if media >= 600 else 0.0
+        # Another 40 ms per second, then drain just that extra delay.
+        elapsed = media - 1000
+        if 0 <= elapsed < duration + 2:
+            delay += min(elapsed * 0.04, (duration + 2 - elapsed) * 0.9)
+        clock.observe(math.ceil((media + delay) * 4) / 4, tick * 100000)
+        # A longer slowdown can suspend the clock, but must recover.
+        if elapsed >= (0 if duration == 20 else duration + 10):
+            assert clock.zero == pytest.approx(0, abs=1)
+
+
 def test_a_stall_does_not_move_the_clock():
     clock = ArrivalClock()
     for tick in range(2000):
@@ -337,8 +353,10 @@ def test_only_video_warnings_from_the_recording_command_revoke_its_clock(tmp_pat
         publisher.close()
 
 
-@pytest.mark.parametrize("delayed", ["report", "stderr", "late_warning"])
-def test_shutdown_accounts_for_both_clock_readers_before_releasing_lease(tmp_path, delayed):
+@pytest.mark.parametrize(("delayed", "published"), [
+    ("report", 5), ("stderr", 5), ("late_warning", 5), ("report", 3), ("stderr", 4),
+])
+def test_shutdown_accounts_for_both_clock_readers_before_releasing_lease(tmp_path, delayed, published):
     from survng.app.recording_names import read_clock_fault
 
     recorder = Recorder("ffmpeg", tmp_path)
@@ -352,8 +370,11 @@ def test_shutdown_accounts_for_both_clock_readers_before_releasing_lease(tmp_pat
     publisher.report.recording_cut.return_value = None
     for i in range(5):
         (publisher.directory / f"{i:09d}.mp4").write_bytes(bytes([i]) * 2048)
+        if i + 1 == published:
+            publisher.journal.write_text("".join(f"{j:09d}.mp4,{10*j},{10*j+10}\n" for j in range(i)))
+            publisher.publish()
+    # FFmpeg can close several more cuts before the publisher next polls.
     publisher.journal.write_text("".join(f"{i:09d}.mp4,{10*i},{10*i+10}\n" for i in range(5)))
-    publisher.publish()
     paths = list(publisher.published_paths)
     rows = recorder._recording_rows_for_files("gate", "main", paths, writer_closed=True)
     recorder._store_recording_rows("gate", "main", rows)
@@ -369,6 +390,12 @@ def test_shutdown_accounts_for_both_clock_readers_before_releasing_lease(tmp_pat
     publisher.report.join.assert_called_once()
     publisher.stderr_reader.join.assert_called_once()
     first = 3 if delayed == "late_warning" else 4
+    if published < 5:
+        recorder._recover_recording_segments("gate", "main")
+        paths = sorted(root.glob("????-??-??/??/*.mp4"))
+        assert len(paths) == 5
+        rows = recorder._recording_rows_for_files("gate", "main", paths, writer_closed=True)
+        recorder._store_recording_rows("gate", "main", rows)
     for reader in (recorder, Recorder("ffmpeg", tmp_path)):
         visible = reader.recording_rows_between("gate", start, start + 50, discover_missing=False)
         assert len(visible) == first
@@ -380,7 +407,8 @@ def test_shutdown_accounts_for_both_clock_readers_before_releasing_lease(tmp_pat
     if delayed != "late_warning":
         assert publisher.clock_health["clock_warning"] == "incomplete_reports"
         deferred.assert_called_once()
-        assert publisher.directory.exists()
+        if published == 5:
+            assert publisher.directory.exists()
 
 
 def test_clock_marker_retry_syncs_the_directory_and_never_relaxes_a_cutoff(tmp_path):
@@ -431,6 +459,39 @@ def test_unreadable_marker_suspends_cached_timing_and_a_verified_rescan_restores
     marker.rmdir()
     assert scan()
     assert len(available()) == 1
+
+
+@pytest.mark.parametrize("retry", ["periodic", "range"])
+@pytest.mark.parametrize("cutoff", [None, 2])
+def test_historical_marker_retry_restores_only_verified_files(tmp_path, retry, cutoff):
+    recorder = Recorder("ffmpeg", tmp_path, segment_seconds=10)
+    root = recorder._camera_dir("gate", "main")
+    directory = root / "2020-01-01" / "07"
+    directory.mkdir(parents=True)
+    generation = "d" * 32
+    for i in range(5):
+        name = f"20200101-0700{i}0.000000+0000-{generation}-{i:09d}.mp4"
+        (directory / name).write_bytes(b"x" * 2048)
+    start = recorder.recording_start_epoch(min(directory.iterdir()))
+
+    def visible(discover=False):
+        return recorder.recording_rows_between("gate", start, start + 50, discover_missing=discover)
+
+    recorder.reconcile_storage_index(full=True)
+    assert len(visible()) == 5
+    marker = root / f".survng-untimed-{generation}"
+    marker.mkdir()
+    recorder.reconcile_storage_index(full=True)
+    assert not visible()
+    marker.rmdir()
+    if cutoff is not None:
+        marker.write_text(f"{cutoff}\n")
+    assert not visible()  # An index-only lookup must not poll the volume.
+    if retry == "periodic":
+        recorder.refresh_recording_index({"gate": Mock(record=True, record_sub=False)}, run_maintenance=False)
+    else:
+        assert len(visible(discover=True)) == (5 if cutoff is None else cutoff)
+    assert len(visible()) == (5 if cutoff is None else cutoff)
 
 
 @pytest.mark.parametrize("replacement", [False, True])

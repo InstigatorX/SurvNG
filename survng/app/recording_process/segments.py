@@ -538,9 +538,13 @@ class SegmentPublisher:
             self.stderr_reader.join(timeout=max(0.0, deadline - time.monotonic()))
         if ((self.report is not None and self.report.reading is True)
                 or (self.stderr_reader is not None and self.stderr_reader.is_alive())):
-            # Only the last published cut was still open. An earlier
-            # measured fault, if any, keeps its stricter cutoff.
-            self.invalidate_clock(None, first_warning_cut=max(0, self.sequence - 1))
+            # FFmpeg has exited, but it may have opened more cuts since
+            # the last publication. Only its final cut was still open.
+            last = max(0, self.sequence - 1)
+            for path in self.directory.iterdir():
+                if re.fullmatch(r"[0-9]{9,10}\.mp4", path.name):
+                    last = max(last, int(path.stem))
+            self.invalidate_clock(None, first_warning_cut=last)
             self.clock_health["clock_warning"] = "incomplete_reports"
             self._persist_fault()
             raise OSError("incomplete final recording timestamp reports")

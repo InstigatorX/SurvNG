@@ -264,7 +264,7 @@ class ArrivalClock:
             # drift in the reference while the faster decline accumulates.
             if self._delay and self._previous_zero is not None and self.zero is not None:
                 self._previous_zero = max(self.zero, self._previous_zero - CLOCK_BUCKET_SECONDS / 1200)
-            else:
+            elif self.zero is not None or not self._delay:
                 self._previous_zero = self.zero
             self._buckets.append((arrival, zero))
             while arrival - self._buckets[0][0] > CLOCK_WINDOW_SECONDS:
@@ -273,12 +273,16 @@ class ArrivalClock:
         # FFmpeg may number a 10 fps MJPEG stream as 25 fps. The
         # resulting steady rise makes that clock unusable.
         best = [zero for _, zero in self._buckets]
-        latest = best[-CLOCK_SLOW_BUCKETS:]
-        if len(latest) == CLOCK_SLOW_BUCKETS and all(
+        # Once a backlog is known, give a transient slowdown a second
+        # window to clear before falling back to frame receipt time.
+        slow_buckets = CLOCK_SLOW_BUCKETS * (2 if self._delay else 1)
+        latest = best[-slow_buckets:]
+        if len(latest) == slow_buckets and all(
             later - earlier > CLOCK_SLOW_RISE_SECONDS for earlier, later in zip(latest, latest[1:])
         ):
+            # Withhold this estimate without forgetting a backlog already
+            # measured before the slowdown. A timestamp rollback resets both.
             self.zero = None
-            self._delay = 0.0
             return
         # Filter the window estimate, so a burst within a single read
         # cannot look like repeated steps in delivery delay.
