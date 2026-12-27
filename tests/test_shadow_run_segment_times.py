@@ -1,7 +1,8 @@
 """Replay-only correction of recording labels that crept during delayed delivery.
 
-The labels come from the recorder's own SegmentClock, fed as its publisher feeds it, with the timing
-noise and guessed durations the index really holds; the truth is the media time each label should have."""
+The labels come from the recorder's clocks as they were (v3.1's and v3.0's, with their 0.5 s and 0.02 s
+polls), fed as the publisher feeds them, with the timing noise and guessed durations the index really
+holds; the truth is the media time each label should have."""
 
 from __future__ import annotations
 
@@ -9,23 +10,24 @@ import random
 
 import pytest
 
-from survng.app.recording_process.segments import SegmentClock
 from survng.app.shadow_run import segment_times as st
 
 T0 = 1_797_768_000.0
 HOUR = 3600.0
 
 
-def _recorded(delay, *, hours=8.0, speed=1.0, generation="a" * 32, t0=T0, guessed=False, seconds=10.0, usual=0.3):
+def _recorded(delay, *, hours=8.0, speed=1.0, generation="a" * 32, t0=T0, guessed=False, seconds=10.0, usual=0.3,
+              clock=st._ClockV31):
     """(index rows, the true start of each) for media that arrives ``delay(t)`` seconds late."""
     noise = random.Random(7)
-    clock = SegmentClock()
+    poll = 0.02 if clock is st._ClockV30 else 0.5
+    clock = clock()
     rows, truth = [], []
     offset = 0.0
     for k in range(int(hours * HOUR / seconds)):
         real = offset / speed
         if k:
-            clock.observe(offset, real + delay(real) + usual + noise.uniform(0, 0.5))
+            clock.observe(offset, real + delay(real) + usual + noise.uniform(0, poll))
         start = t0 + offset + clock.shift
         length = seconds + noise.gauss(0, 0.02)
         offset += length
@@ -44,9 +46,10 @@ def _errors(rows, truth):
     return [abs(r["start_epoch"] - t) for r, t in zip(rows, truth)]
 
 
+@pytest.mark.parametrize("clock", [st._ClockV31, st._ClockV30])
 @pytest.mark.parametrize("guessed", [False, True])
-def test_delayed_delivery_is_undone_until_the_labels_are_back(guessed):
-    rows, truth = _recorded(lambda t: 9.0 if HOUR <= t < 5 * HOUR else 0.0, guessed=guessed)
+def test_delayed_delivery_is_undone_until_the_labels_are_back(guessed, clock):
+    rows, truth = _recorded(lambda t: 9.0 if HOUR <= t < 5 * HOUR else 0.0, guessed=guessed, clock=clock)
     assert max(_errors(rows, truth)) > 7.5  # the recorder's labels really did creep
     before = [dict(r) for r in rows]
     shifts, (episode,) = st.corrections(rows, "gate", "live")
@@ -59,10 +62,10 @@ def test_delayed_delivery_is_undone_until_the_labels_are_back(guessed):
     assert episode.end < T0 + 7.9 * HOUR  # and it ends once the clock has walked back
 
 
-@pytest.mark.parametrize("usual", [0.3, 0.8])
-def test_each_delay_is_its_own_episode_and_the_hours_between_are_untouched(usual):
+@pytest.mark.parametrize("clock, usual", [(st._ClockV31, 0.3), (st._ClockV31, 0.8), (st._ClockV30, 0.3)])
+def test_each_delay_is_its_own_episode_and_the_hours_between_are_untouched(clock, usual):
     late = lambda t: 9.0 if HOUR <= t % (12 * HOUR) < 4 * HOUR else 0.0  # noqa: E731
-    rows, truth = _recorded(late, hours=36, usual=usual)
+    rows, truth = _recorded(late, hours=36, usual=usual, clock=clock)
     shifts, episodes = st.corrections(rows, "gate", "live")
     assert len(episodes) == 3
     clean = [r for r in rows if 8 * HOUR <= (r["start_epoch"] - T0) % (12 * HOUR) < 11.9 * HOUR]
@@ -70,8 +73,14 @@ def test_each_delay_is_its_own_episode_and_the_hours_between_are_untouched(usual
     assert max(_errors(st.apply(rows, shifts), truth)) < usual + 0.45
 
 
-def test_a_genuinely_slow_camera_clock_is_left_alone():
-    rows, truth = _recorded(lambda t: 0.0, speed=0.9995)  # loses 1.8 s an hour: the clock is right to follow
+def test_labels_a_later_recorder_kept_on_the_media_clock_are_left_alone():
+    rows, truth = _recorded(lambda t: 9.0 if HOUR <= t < 5 * HOUR else 0.0, clock=st._Clock)
+    assert max(_errors(rows, truth)) < 0.01 and st.corrections(rows) == ({}, [])
+
+
+@pytest.mark.parametrize("clock", [st._ClockV31, st._ClockV30])
+def test_a_genuinely_slow_camera_clock_is_left_alone(clock):
+    rows, truth = _recorded(lambda t: 0.0, speed=0.9995, clock=clock)  # loses 1.8 s an hour: the clock is right to follow
     followed = rows[-1]["start_epoch"] - T0 - sum(r["duration_seconds"] for r in rows[:-1])
     assert followed > 10 and max(_errors(rows, truth)) < 2.5
     assert st.corrections(rows, "gate", "live") == ({}, [])
