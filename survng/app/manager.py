@@ -400,6 +400,7 @@ class AppManager:
             events_db_path=self.events.db_path,
             inference=lambda: self.detector,
             recording_rows=lambda *args, **kwargs: self.recorder.recording_rows_between(*args, **kwargs),
+            recording_time_uncertain=lambda path: self.recorder.recording_time_uncertain(path),
             on_identities=self._face_capture_identities,
             on_sync_queued=self._start_identity_sync,
         )

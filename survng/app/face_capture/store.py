@@ -7,7 +7,7 @@ import os
 import sqlite3
 import threading
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Collection, Iterable
 from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
@@ -132,7 +132,10 @@ class ClosingConnection(sqlite3.Connection):
 class FaceCaptureStore:
     DATABASE_NAME = "face-captures.sqlite3"
 
-    def __init__(self, database_dir: Path) -> None:
+    def __init__(
+        self, database_dir: Path, *, check_recording_index: Callable[[Collection[Path]], None] | None = None,
+    ) -> None:
+        self._check_recording_index = check_recording_index
         self.path = Path(database_dir).resolve() / self.DATABASE_NAME
         self.crop_dir = self.path.parent / "face-captures"
         self._lock = threading.Lock()
@@ -341,6 +344,8 @@ class FaceCaptureStore:
             if cancelled():
                 raise CaptureCancelled()
             verify_sources()
+            if self._check_recording_index is not None:
+                self._check_recording_index(result.recording_generations)
             connection.commit()
             return len(retired)
 

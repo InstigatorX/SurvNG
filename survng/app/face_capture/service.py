@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from . import pipeline
-from .events import person_events, plan_offsets, same_visit_events, stored_people
+from .events import iter_person_events, person_events, plan_offsets, same_visit_events, stored_people
 from .pipeline import (
     MAX_WINDOW_SECONDS,
     CaptureCancelled,
@@ -100,6 +100,7 @@ class FaceCaptureService:
         events_db_path: Path,
         inference: Callable[[], Any],
         recording_rows: Callable[..., list[dict[str, Any]]],
+        recording_time_uncertain: Callable[[Path], bool] = lambda _: False,
         on_identities: Callable[[int, str, float], None] | None = None,
         on_sync_queued: Callable[[], None] | None = None,
     ) -> None:
@@ -117,6 +118,7 @@ class FaceCaptureService:
         self._groups: FaceGroups | None = None
         self._inference = inference
         self._recording_rows = recording_rows
+        self._recording_time_uncertain = recording_time_uncertain
         self._stop = threading.Event()
         self._wake = threading.Event()
         self._thread: threading.Thread | None = None
@@ -399,11 +401,15 @@ class FaceCaptureService:
 
     def _unfinished_events(self, start: float, end: float, cameras: list[str] | None) -> Iterator[float]:
         """Yield pending event epochs, looking up attempts only for this page."""
-        for page in batched(self.seed_events(start, end, cameras), CANDIDATE_BATCH):
-            seen = self.store.attempts(event_id for event_id, *_ in page)
-            for event_id, _, epoch, _ in page:
-                if not self._finished(seen.get(event_id)):
-                    yield epoch
+        since = datetime.fromtimestamp(start, timezone.utc).isoformat()
+        until = datetime.fromtimestamp(end, timezone.utc).isoformat()
+        with self._events_connection() as connection:
+            events = iter_person_events(connection, since=since, until=until, cameras=cameras)
+            for page in batched(events, CANDIDATE_BATCH):
+                seen = self.store.attempts(event_id for event_id, *_ in page)
+                for event_id, _, epoch, _ in page:
+                    if not self._finished(seen.get(event_id)):
+                        yield epoch
 
     def next_seed_event(
         self, seed: dict[str, Any], now: datetime | None = None,
@@ -762,12 +768,20 @@ class FaceCaptureService:
             # event whose moments were all covered by the visit's other
             # events decoded nothing and is done.
             return self._fail(event_id, camera_id, epoch, "no main-stream frames in the event window")
+
+        def publication_cancelled() -> bool:
+            # A clock fault withdraws the cut in memory before its marker
+            # reaches the recording volume. This runs under the face writer.
+            if any(self._recording_time_uncertain(path) is True for path in result.recording_generations):
+                raise FrameSequenceChanged("recorder withdrew a clock before face publication")
+            return stopped()
+
         try:
             kept = self.store.record(
                 event_id=event_id, camera_id=camera_id, event_epoch=epoch, result=result,
                 embedding_model=Path(config.face_capture_embedding_model_path).stem,
                 seconds=time.monotonic() - started, covered_by=covered_by,
-                seed_id=seed_id, cancelled=stopped,
+                seed_id=seed_id, cancelled=publication_cancelled,
             )
         except CaptureCancelled:
             return None

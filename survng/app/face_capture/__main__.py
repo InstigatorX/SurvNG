@@ -15,6 +15,7 @@ import os
 import sqlite3
 import sys
 import time
+from collections.abc import Collection, Iterable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -22,7 +23,8 @@ from typing import Any
 import cv2
 import numpy as np
 
-from ..recording_names import untrusted_recording_path
+from ..recording_frame_runs import FrameSequenceChanged
+from ..recording_names import GENERATED_SUFFIX, uncertain_recording_time, untrusted_recording_path
 from .events import person_events, plan_offsets, stored_people
 from .pipeline import (
     CaptureResult,
@@ -37,20 +39,55 @@ from .pipeline import (
 THUMB_HEIGHT = 112
 
 
+def _clock_faults(index_path: Path, connection: sqlite3.Connection, paths: Iterable[str | Path]) -> dict[str, int]:
+    """Read pending cutoffs before committed ones so a flush cannot hide a fault."""
+    faults = {}
+    for generation in {m[1] for path in paths if (m := GENERATED_SUFFIX.search(str(path)))}:
+        pending = index_path.parent.glob(f".pending-clock-{generation}-*")
+        cuts = [int(seq) for path in pending if (seq := path.name.rsplit("-", 1)[1]).isdecimal()]
+        row = connection.execute(
+            "select value from recording_index_metadata where key=?", ("clock-fault:" + generation,),
+        ).fetchone()
+        if row:
+            cuts.append(int(row[0]))
+        if cuts:
+            faults[generation] = min(cuts)
+    return faults
+
+
+def _offline_store(directory: Path, index_path: Path):
+    from .store import FaceCaptureStore
+
+    # Only consult the local index at commit. Never wait on its writer
+    # or read recording media while holding the face database transaction.
+    connection = sqlite3.connect(f"file:{index_path}?mode=ro", uri=True, timeout=0)
+
+    def check(paths: Collection[Path]) -> None:
+        try:
+            faults = _clock_faults(index_path, connection, paths)
+        except sqlite3.OperationalError as exc:
+            raise FrameSequenceChanged(f"cannot verify recording clock: {exc}") from exc
+        if any(uncertain_recording_time(path, faults) for path in paths):
+            raise FrameSequenceChanged("recording clock withdrawn before face publication")
+
+    return FaceCaptureStore(directory, check_recording_index=check)
+
+
 def _rows_reader(index_path: Path, camera_id: str):
     connection = sqlite3.connect(f"file:{index_path}?mode=ro", uri=True)
 
     def rows(source: str, start: float, end: float) -> list[dict[str, Any]]:
+        found = connection.execute(
+            "select path, start_epoch, duration_seconds from recordings where camera_id = ? and source = ?"
+            " and start_epoch < ? and start_epoch > ? and end_epoch > ? order by start_epoch",
+            # No segment is anywhere near an hour long.
+            (camera_id, source, end, start - 3600.0, start),
+        ).fetchall()
+        faults = _clock_faults(index_path, connection, (row[0] for row in found))
         return [
             {"path": path, "start_epoch": begin, "duration_seconds": duration}
-            for path, begin, duration in connection.execute(
-                "select path, start_epoch, duration_seconds from recordings where camera_id = ? and source = ?"
-                " and start_epoch < ? and start_epoch > ? and end_epoch > ? order by start_epoch",
-                # The lower bound on start_epoch lets the range index work:
-                # no segment is anywhere near an hour long.
-                (camera_id, source, end, start - 3600.0, start),
-            )
-            if not untrusted_recording_path(path)
+            for path, begin, duration in found
+            if not uncertain_recording_time(path, faults) and not untrusted_recording_path(path)
         ]
 
     return rows
@@ -132,7 +169,6 @@ def main(argv: list[str] | None = None) -> int:
     from ..config import DetectorConfig
     from ..recording_media import mp4_video_dimensions
     from .engine import FaceCaptureEngine
-    from .store import FaceCaptureStore
 
     raw = json.loads(args.config.read_text())
     config = DetectorConfig.model_validate(raw["detector"])
@@ -145,7 +181,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     people = _People(config, args.device)
     settings = CaptureSettings.from_config(config)
-    store = FaceCaptureStore(args.store_dir) if args.store_dir else None
+    store = _offline_store(args.store_dir, args.recording_index) if args.store_dir else None
     if args.seed and store is None:
         parser.error("--seed needs --store-dir")
     events = sqlite3.connect(f"file:{args.database_dir / 'survng.sqlite3'}?mode=ro", uri=True)
@@ -179,6 +215,8 @@ def main(argv: list[str] | None = None) -> int:
                 try:
                     _seed_one(store, engine, people, settings, config, events, rows, ffmpeg, ffprobe, hardware,
                               event_id, camera_id, epoch, qualification)
+                except FrameSequenceChanged as exc:
+                    print(f"{camera_id} {event_id}: deferred: {exc}", flush=True)
                 except Exception as exc:  # one bad event must not stop seeding
                     store.record_failure(event_id=event_id, camera_id=camera_id, event_epoch=epoch, error=str(exc))
                     print(f"{camera_id} {event_id}: failed: {exc}", flush=True)

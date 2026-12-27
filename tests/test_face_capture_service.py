@@ -370,7 +370,28 @@ def test_backlog_shares_one_refresh_and_looks_up_only_window_pages(tmp_path, mon
     with ThreadPoolExecutor(max_workers=6) as callers:
         results = list(callers.map(service.backlog, [NOW] * 6))
     assert results == [{"events": 5, "oldest_epoch": (NOW - timedelta(minutes=50)).timestamp()}] * 6
-    assert pages == [[5, 4], [3, 2], [1]]
+    assert [len(page) for page in pages] == [2, 2, 1]
+    assert sorted(event_id for page in pages for event_id in page) == [1, 2, 3, 4, 5]
+
+
+def test_backlog_streams_the_indexed_window_once(tmp_path, monkeypatch):
+    service = _service(tmp_path, [(i, "gate", _person_event(), _at(15)) for i in range(1, 12)])
+    with sqlite3.connect(service._events_db_path) as conn:
+        conn.execute("create index idx_events_created_at on events(created_at desc)")
+    monkeypatch.setattr(service_module, "CANDIDATE_BATCH", 2)
+    statements = []
+    connect = service._events_connection
+
+    def traced():
+        connection = connect()
+        connection.set_trace_callback(statements.append)
+        return connection
+
+    monkeypatch.setattr(service, "_events_connection", traced)
+    assert service.backlog(NOW)["events"] == 11
+    reads = [sql for sql in statements if "from events" in sql.lower()]
+    assert len(reads) == 1
+    assert "order by id" not in reads[0].lower()
 
 
 def test_the_backlog_counts_only_due_events_that_still_need_a_search(tmp_path):
@@ -848,7 +869,7 @@ def test_replacement_before_publication_forces_a_fresh_lookup(tmp_path, monkeypa
 
 @pytest.mark.parametrize("change", [
     "uncertain", "clock", "during_size", "during_sub", "missing_sub", "empty_sub", "after_staging",
-    "during_publication", "clock_during_publication",
+    "during_publication", "clock_during_publication", "pending_clock_during_publication",
 ])
 def test_capture_checks_frozen_recordings_before_open_and_publication(tmp_path, monkeypatch, change):
     from survng.app.face_capture.pipeline import _StreamSource
@@ -899,14 +920,20 @@ def test_capture_checks_frozen_recordings_before_open_and_publication(tmp_path, 
             write_clock_fault(tmp_path, generation, 0)
         return replace(**kwargs)
 
-    if change in ("during_publication", "clock_during_publication"):
+    if change in ("during_publication", "clock_during_publication", "pending_clock_during_publication"):
         from survng.app.face_capture import crop_files
+        from survng.app.recording_process.recorder import Recorder
+
+        recorder = Recorder("ffmpeg", tmp_path)
+        service._recording_time_uncertain = recorder.recording_time_uncertain
 
         transfer = crop_files.publish
 
         def change_during_publication(*args):
             transfer(*args)
-            if change == "clock_during_publication":
+            if change == "pending_clock_during_publication":
+                recorder._remember_clock_fault(generation, 0)
+            elif change == "clock_during_publication":
                 write_clock_fault(tmp_path, generation, 0)
             else:
                 main.write_bytes(b"replaced")
@@ -920,6 +947,8 @@ def test_capture_checks_frozen_recordings_before_open_and_publication(tmp_path, 
     monkeypatch.setattr("survng.app.recording_frame_runs.stream_frames", decode)
     monkeypatch.setattr(service.store, "_replace_faces", publish)
     assert service.capture(*event) is None
+    if change == "pending_clock_during_publication":
+        assert service._deferred[1][0] == 0 and service._wake.is_set()
     if change in ("clock", "uncertain"):
         assert measured == []
     if change in ("clock", "uncertain", "during_size", "during_sub"):
@@ -928,6 +957,71 @@ def test_capture_checks_frozen_recordings_before_open_and_publication(tmp_path, 
         assert main in opened
     assert not service._paused and service.failed == 0 and not service.store.attempts([1])
     assert not list(service.store.crop_dir.rglob("*.jpg"))
+
+
+@pytest.mark.parametrize("persisted", [False, True])
+def test_offline_face_reader_respects_local_clock_cutoff_without_media_marker(tmp_path, persisted):
+    from survng.app.face_capture.__main__ import _rows_reader
+    from survng.app.recording_process.recorder import Recorder
+
+    recorder = Recorder("ffmpeg", tmp_path, segment_seconds=10)
+    root = recorder._camera_dir("gate", "main") / "2026-12-25" / "08"
+    root.mkdir(parents=True)
+    generation = "c" * 32
+    files = [root / f"20261225-0855{i:02d}.000000+0000-{generation}-{i:09d}.mp4" for i in (1, 2)]
+    for path in files:
+        path.write_bytes(b"x" * 2048)
+    rows = recorder._recording_rows_for_files("gate", "main", files, writer_closed=True)
+    recorder._store_recording_rows("gate", "main", rows)
+    read = _rows_reader(recorder.index_path, "gate")
+    start = recorder.recording_start_epoch(files[0])
+    assert len(read("main", start, start + 20)) == 2
+    recorder._remember_clock_fault(generation, 2)
+    if persisted:
+        recorder._persist_clock_fault(generation, 2)
+    assert [row["path"] for row in read("main", start, start + 20)] == [str(files[0])]
+
+
+@pytest.mark.parametrize("withdraw", ["after_capture", "before_commit"])
+def test_offline_seed_defers_a_clock_withdrawn_before_publication(tmp_path, monkeypatch, withdraw):
+    from survng.app.face_capture import __main__ as cli
+    from survng.app.recording_frame_runs import file_generation
+    from survng.app.recording_process.recorder import Recorder
+
+    recorder = Recorder("ffmpeg", tmp_path)
+    event = datetime.now(timezone.utc) - timedelta(hours=1)
+    _database(tmp_path, [(1, "gate", _person_event(), event.isoformat())])
+    config = tmp_path / "config.json"
+    config.write_text('{"detector": {}}')
+    generation = "c" * 32
+    path = tmp_path / f"20261225-085502.000000+0000-{generation}-000000002.mp4"
+    path.write_bytes(b"recording")
+
+    def capture(**kwargs):
+        result = CaptureResult(main_frames=1, recording_generations={path: file_generation(path)})
+        if withdraw == "after_capture":
+            recorder._remember_clock_fault(generation, 2)
+        return result
+
+    if withdraw == "before_commit":
+        upsert = FaceCaptureStore._upsert_event
+
+        def revoke(*args, **kwargs):
+            upsert(*args, **kwargs)
+            recorder._remember_clock_fault(generation, 2)
+
+        monkeypatch.setattr(FaceCaptureStore, "_upsert_event", staticmethod(revoke))
+
+    monkeypatch.setattr(cli.os, "nice", lambda _: None)
+    monkeypatch.setenv("OV_CPU_THREADS_NUM", "1")
+    monkeypatch.setattr(cli, "_People", Mock())
+    monkeypatch.setattr("survng.app.face_capture.engine.FaceCaptureEngine", Mock(return_value=Mock(
+        ready=True, embedding_model="m")))
+    monkeypatch.setattr(cli, "capture_event", capture)
+    assert cli.main([str(tmp_path), "--recording-index", str(recorder.index_path), "--config", str(config),
+                     "--store-dir", str(tmp_path), "--cameras", "all", "--seed"]) == 0
+    assert recorder.recording_time_uncertain(path)
+    assert not FaceCaptureStore(tmp_path).attempts([1])
 
 
 @pytest.mark.parametrize("cancel", ["seed", "stop", "before_commit"])
