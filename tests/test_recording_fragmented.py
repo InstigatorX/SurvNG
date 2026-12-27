@@ -1,6 +1,7 @@
 """Fragmented recording segments: written by the recorder, read like plain ones."""
 from __future__ import annotations
 
+import math
 import os
 import shutil
 import sqlite3
@@ -2105,6 +2106,59 @@ def test_a_long_delay_of_a_slow_camera_is_released_when_it_clears():
     clock, errors = _late_labels(lambda t: 9.0 if 7200 <= t < 25200 else 0.0, hours=10, speed=0.9995, seconds=60)
     assert clock.held == 0
     assert max(abs(error) for t, error in errors if t > 3600) < 2.0
+
+
+def _day_of_labels(delay, sigma=0.05, drift=12e-6):
+    """Label errors over a day of 10 s cuts, for a camera clock that drifts a second a day."""
+    import random
+
+    rng = random.Random(5)
+    clock = SegmentClock()
+    errors = []
+    for cut in range(1, 8640):
+        true = cut * 10 * (1 + drift)
+        shift = clock.observe(cut * 10, true + delay(true) + abs(rng.gauss(0, sigma)))
+        errors.append((true, cut * 10 + shift - true))
+    return clock, errors
+
+
+@pytest.mark.parametrize("sigma", [0.05, 0.3, 0.5])
+@pytest.mark.parametrize("held, drained", [(0, 0.5), (0, 3), (5, 1), (5, 0.01), (30, 1)])
+def test_a_delay_is_let_go_however_slowly_it_drains(held, drained, sigma):
+    begin, end = 4 * 3600, (4 + held) * 3600
+    clock, errors = _day_of_labels(
+        lambda t: 0.0 if t < begin else 9.0 * min(1.0, max(0.0, 1 - (t - end) / (drained * 3600))), sigma)
+    assert max(abs(error) for _, error in errors) < 1.2 + 2 * sigma
+    if held < 20:
+        assert clock.held == 0
+        # This clock leaves up to a second of lag alone, delay or not.
+        assert abs(errors[-1][1]) < 1.1 + sigma
+
+
+@pytest.mark.parametrize("sigma", [0.05, 0.3, 0.5])
+@pytest.mark.parametrize("period", [600, 3600, 4 * 3600])
+def test_a_delay_that_wobbles_is_never_held_as_more_than_it_was(period, sigma):
+    held = []
+
+    def delay(t):
+        held.append(clock_held())
+        return 0.0 if t < 4 * 3600 else 8.0 + 2.0 * math.sin(t * 2 * math.pi / period)
+
+    current = []
+    original = SegmentClock.__init__
+
+    def remember(self):
+        original(self)
+        current.append(self)
+
+    def clock_held():
+        return current[-1].held
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(SegmentClock, "__init__", remember)
+        _clock, errors = _day_of_labels(delay, sigma)
+    assert max(abs(error) for _, error in errors) < 1.1 + 2 * sigma
+    assert max(held) < 10.5 + sigma
 
 def test_a_second_delay_adds_to_the_first():
     clock, errors = _late_labels(lambda t: 0.0 if t < 3600 else 4.0 if t < 7200 else 9.0)
