@@ -72,40 +72,13 @@ DELAY_DRIFT_ERROR = 0.00005
 DELAY_DRIFT_ERROR_SECONDS = 1.5
 DELAY_HISTORY_SECONDS = 300.0  # one point of the drift history per this long
 DELAY_HISTORY_LEAST = 1800.0  # shorter histories say nothing about drift
-# A delay that lasts this long is worth a new connection, if it is the stream's.
-DELAY_PERSISTS_SECONDS = 300.0
-# FFmpeg waiting for a late stream has read all it received. Held up by our own
-# disk it stops reading, and unread video piles up in its socket.
-DELAY_UNREAD_BYTES = 4096
-DELAY_SLOW_PASS_SECONDS = 1.0  # a publisher this slow is late by itself
-DELAY_LEAST_SAMPLES = 5
-DELAY_STREAM_SHARE = 0.8
-
-
-def socket_unread(pid: int) -> int | None:
-    """The most bytes received but unread on one TCP connection of ``pid``, None if unknown."""
-    try:
-        inodes = set()
-        for link in Path(f"/proc/{pid}/fd").iterdir():
-            try:
-                name = os.readlink(link)
-            except OSError:
-                continue
-            if name.startswith("socket:["):
-                inodes.add(name[8:-1])
-        unread = []
-        for table in ("tcp", "tcp6"):
-            try:
-                lines = Path(f"/proc/{pid}/net/{table}").read_text().splitlines()[1:]
-            except FileNotFoundError:
-                continue  # no IPv6
-            for line in lines:
-                fields = line.split()
-                if fields[3] == "01" and fields[9] in inodes:
-                    unread.append(int(fields[4].split(":")[1], 16))
-        return max(unread, default=None)
-    except (OSError, ValueError, IndexError):
-        return None
+# Jitter alone fits some slope to any history, so the measured drift is reduced
+# by this many of its standard errors, and by more when few points say how large
+# those are. More than DELAY_LIKELY_DRIFT, which no camera crystal has, must
+# also add up to more than DELAY_JUMP_SECONDS.
+DELAY_DRIFT_DOUBT = 1.0
+DELAY_DRIFT_DOUBT_FEW = 15.0
+DELAY_LIKELY_DRIFT = 0.00005
 
 
 class SegmentClock:
@@ -127,10 +100,18 @@ class SegmentClock:
         self.drift = 0.0  # the drift a second measured before the delay
 
     def _measured_drift(self) -> float:
-        if not self.history or self.history[-1][0] - self.history[0][0] < DELAY_HISTORY_LEAST:
+        """The drift the history shows beyond its jitter; none if it is short or unclear."""
+        count = len(self.history)
+        span = self.history[-1][0] - self.history[0][0] if self.history else 0.0
+        if count < 3 or span < DELAY_HISTORY_LEAST:
             return 0.0
-        slope = statistics.linear_regression(*zip(*self.history, strict=True)).slope
-        return min(DELAY_MAX_DRIFT, max(-DELAY_MAX_DRIFT, slope))
+        times = [at for at, _error in self.history]
+        slope, start = statistics.linear_regression(times, [error for _at, error in self.history])
+        scatter = math.sqrt(sum((error - start - slope * at) ** 2 for at, error in self.history) / (count - 2))
+        doubt = (DELAY_DRIFT_DOUBT + DELAY_DRIFT_DOUBT_FEW / (count - 2)) * scatter / (
+            statistics.pstdev(times) * math.sqrt(count))
+        most = DELAY_MAX_DRIFT if abs(slope) * span > DELAY_JUMP_SECONDS else DELAY_LIKELY_DRIFT
+        return math.copysign(min(most, max(0.0, abs(slope) - doubt)), slope)
 
     def _undelayed(self, elapsed: float, error: float) -> float:
         """This cut's error without the delay, which it may first start or end."""
@@ -157,6 +138,9 @@ class SegmentClock:
         if error <= expected + DELAY_OVER_SECONDS + doubt:
             self.held = 0.0
             self.late.clear()
+            # The next cuts are compared with this one, not with expectations.
+            for index in range(1, min(DELAY_CUTS, len(self.samples) + 1)):
+                self.samples[-index] = (self.samples[-index][0], error)
             return error
         self.held = min(self.late) - expected
         return expected
@@ -229,13 +213,10 @@ class SegmentPublisher:
         self.checkpoint = directory / "tail-queued"
         self.last_closed: tuple[int, float, float, float] | None = None
         self.clock = SegmentClock()
-        # Called with the delay held (0 once it is over), and whether it has
-        # lasted and is the stream's own: once per cut, on the publisher thread.
-        self.delayed: Callable[[float, bool], None] | None = None
+        # Called with the delay held, once per cut while there is one, and with
+        # 0 when it is over. Runs on the publisher thread.
+        self.delayed: Callable[[float], None] | None = None
         self.delay_reported = 0.0
-        self.delay_since = 0.0
-        self.delay_sampled = -math.inf
-        self.delay_samples: deque[bool] = deque(maxlen=60)
         self.started: float | None = None
         self.adjustments: deque[tuple[int, float]] = deque(maxlen=66)
         self.last_offset: float | None = None
@@ -689,31 +670,11 @@ class SegmentPublisher:
             self.published_paths.append(target)
             self.sequence += 1
 
-    def _watch_delay(self, pid: int, published: bool, took: float) -> None:
-        """Report a held delay, and tell a late stream from our own slow disk."""
+    def _report_delay(self) -> None:
         held = self.clock.held
-        now = time.monotonic()
-        if held:
-            if not self.delay_reported:
-                self.delay_since = now
-                self.delay_samples.clear()
-            if took > DELAY_SLOW_PASS_SECONDS:
-                self.delay_samples.append(False)
-            elif now - self.delay_sampled >= 1.0:
-                # Late, but has FFmpeg anything left to read?
-                self.delay_sampled = now
-                unread = socket_unread(pid)
-                self.delay_samples.append(unread is not None and unread <= DELAY_UNREAD_BYTES)
-        if not published or not (held or self.delay_reported):
-            return
+        if (held or self.delay_reported) and self.delayed is not None:
+            self.delayed(held)
         self.delay_reported = held
-        streams_own = bool(
-            held >= DELAY_JUMP_SECONDS and now - self.delay_since >= DELAY_PERSISTS_SECONDS
-            and len(self.delay_samples) >= DELAY_LEAST_SAMPLES
-            and sum(self.delay_samples) >= DELAY_STREAM_SHARE * len(self.delay_samples)
-        )
-        if self.delayed is not None:
-            self.delayed(held, streams_own)
 
     def _checkpoint_and_cleanup(self, queue: Callable[[list[Path]], None]) -> bool:
         # The process has exited. Persist the work before removing the last
@@ -744,10 +705,10 @@ class SegmentPublisher:
             while True:
                 exited = process.poll() is not None
                 try:
-                    before, began = self.sequence, time.monotonic()
+                    before = self.sequence
                     self.publish()
-                    if not exited:
-                        self._watch_delay(process.pid, self.sequence != before, time.monotonic() - began)
+                    if not exited and self.sequence != before:
+                        self._report_delay()
                     if exited:
                         if not self._checkpoint_and_cleanup(queue):
                             defer()

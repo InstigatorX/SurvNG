@@ -248,81 +248,36 @@ class RecorderTest(unittest.TestCase):
             recorder.processes[key] = (Mock(pid=100 + index, **{"poll.return_value": None}), Mock(), Mock())
         return recorder
 
-    def test_a_lasting_delay_of_one_stream_asks_for_one_reconnect(self) -> None:
-        gate, porch = ("gate", "live"), ("porch", "live")
-        with tempfile.TemporaryDirectory() as tmpdir:
-            recorder = self._late_recorder(tmpdir, gate, porch)
-            with self.assertLogs("survng.app.recorder", level="WARNING") as captured:
-                for _ in range(5):
-                    recorder._note_delivery_delay(gate, 100, 9.0, False)
-                health = recorder.timestamp_health()[gate]
-                self.assertFalse(health["rollover_pending"])
-                self.assertEqual(health["delivery_delay_seconds"], 9.0)
-                self.assertIsNotNone(health["delivery_delayed_since"])
-                for _ in range(5):
-                    recorder._note_delivery_delay(gate, 100, 8.0, True)
-            health = recorder.timestamp_health()[gate]
-        self.assertTrue(health["rollover_pending"])
-        self.assertEqual(health["last_reason"], "delivery_delay")
-        self.assertEqual(health["discontinuities"], 0)
-        self.assertEqual(sum("arriving 9.0 s late" in line for line in captured.output), 1)
-        self.assertEqual(sum("scheduling an epoch rollover" in line for line in captured.output), 1)
-
     def test_a_delay_is_logged_once_and_leaves_the_health_when_it_ends(self) -> None:
         gate = ("gate", "live")
         with tempfile.TemporaryDirectory() as tmpdir:
             recorder = self._late_recorder(tmpdir, gate)
             with self.assertLogs("survng.app.recorder", level="WARNING") as captured:
-                for seconds in (4.0, 9.0, 2.0, 0.0, 0.0):
-                    recorder._note_delivery_delay(gate, 100, seconds, False)
+                for seconds in (4.0, 9.0, 2.0):
+                    recorder._note_delivery_delay(gate, 100, seconds)
+                late = recorder.timestamp_health()[gate]
+                for seconds in (0.0, 0.0):
+                    recorder._note_delivery_delay(gate, 100, seconds)
             health = recorder.timestamp_health()[gate]
+            self.assertEqual(recorder._timestamp_rollover_pending, {})
+        self.assertEqual(late["delivery_delay_seconds"], 2.0)
+        self.assertIsNotNone(late["delivery_delayed_since"])
+        self.assertEqual((late["discontinuities"], late["epoch_rollovers"], late["last_reason"]), (0, 0, ""))
         self.assertEqual(len(captured.output), 2)
+        self.assertIn("arriving 4.0 s late", captured.output[0])
         self.assertIn("at most 9.0 s late (deliveries caught up)", captured.output[1])
         self.assertEqual((health["delivery_delay_seconds"], health["delivery_delayed_since"]), (0.0, None))
         self.assertEqual(health["delivery_delays"], 1)
 
-    def test_streams_that_are_all_late_together_are_not_reconnected(self) -> None:
-        keys = [("gate", "live"), ("gate", "main"), ("porch", "live")]
-        with tempfile.TemporaryDirectory() as tmpdir:
-            recorder = self._late_recorder(tmpdir, *keys)
-            with self.assertLogs("survng.app.recorder", level="WARNING") as captured:
-                for streams_own in (False, True, True):
-                    for index, key in enumerate(keys):
-                        recorder._note_delivery_delay(key, 100 + index, 9.0, streams_own)
-            self.assertEqual(recorder._timestamp_rollover_pending, {})
-        self.assertEqual(sum("the cause is shared" in line for line in captured.output), 3)
-
-    def test_a_stream_late_again_after_its_reconnect_is_not_reconnected_in_a_loop(self) -> None:
-        camera = CameraConfig(id="gate", name="Gate", stream_url="rtsp://camera/main")
-        key = ("gate", "main")
-        starts = []
-        with tempfile.TemporaryDirectory() as tmpdir:
-            recorder = self._late_recorder(tmpdir, key)
-            clock = [10_000.0]
-
-            def start(_camera, _source):
-                starts.append(clock[0])
-                recorder.processes[key] = (Mock(pid=200 + len(starts), **{"poll.return_value": None}), Mock(), Mock())
-
-            with patch("survng.app.recording_process.recorder.time.monotonic", side_effect=lambda: clock[0]), patch.object(
-                recorder, "_stop_item"), patch.object(recorder, "_queue_final_index"), patch.object(
-                recorder, "_owned_ffmpeg_recorders", return_value={}), patch.object(
-                recorder, "start", side_effect=start), patch.object(recorder, "cleanup_duplicate_recorders"), self.assertLogs(
-                "survng.app.recorder", level="WARNING") as captured:
-                for _ in range(3 * 360):  # three hours of cuts, always late again
-                    clock[0] += 10
-                    recorder._note_delivery_delay(key, recorder.processes[key][0].pid, 9.0, True)
-                    recorder.reconcile({camera.id: camera})
-        self.assertEqual(len(starts), 3)
-        self.assertGreaterEqual(min(b - a for a, b in zip(starts, starts[1:])), 3600)
-        self.assertEqual(sum("already reconnected for a delay" in line for line in captured.output), 3)
-
-    def test_a_replaced_recorder_cannot_report_a_delay(self) -> None:
+    def test_a_replaced_recorder_neither_starts_nor_ends_a_delay(self) -> None:
         gate = ("gate", "live")
         with tempfile.TemporaryDirectory() as tmpdir:
             recorder = self._late_recorder(tmpdir, gate)
-            recorder._note_delivery_delay(gate, 999, 9.0, True)
+            recorder._note_delivery_delay(gate, 999, 9.0)
             self.assertEqual(recorder.timestamp_health(), {})
+            recorder._note_delivery_delay(gate, 100, 9.0)
+            recorder._note_delivery_delay(gate, 999, 0.0)
+            self.assertEqual(recorder.timestamp_health()[gate]["delivery_delay_seconds"], 9.0)
 
     def test_stale_timestamp_rollover_cannot_restart_a_replacement_process(self) -> None:
         camera = CameraConfig(id="gate", name="Gate", stream_url="rtsp://camera/main")
