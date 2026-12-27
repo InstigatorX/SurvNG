@@ -11,6 +11,7 @@ import json
 import math
 import time
 from collections.abc import Iterable, Mapping, Sequence
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from itertools import batched, groupby, islice
 from operator import itemgetter
@@ -108,7 +109,63 @@ create table if not exists object_classifier_ignored (
 );
 -- A scene join reconciles only these objects, across all classifiers.
 create index if not exists object_classifier_ignored_object on object_classifier_ignored(object_id);
+-- Preserve the observation membership at the time of the operator's answer.
+-- Deleting the ignore (including by tagging) ends its provenance too.
+create table if not exists object_classifier_ignore_origins (
+  object_id text not null, classifier_id integer not null,
+  observation_id text not null references scene_observations(id) on delete cascade,
+  created_at text not null,
+  primary key (object_id, classifier_id, observation_id),
+  foreign key (classifier_id, object_id) references object_classifier_ignored(classifier_id, object_id) on delete cascade
+);
+create index if not exists object_classifier_ignore_observation on object_classifier_ignore_origins(observation_id);
 """
+
+
+def remember_ignored_observations(conn, object_ids: Iterable[str]) -> None:
+    """Capture each answer once, before a direct attachment, join or split."""
+    conn.execute(
+        "insert into object_classifier_ignore_origins(object_id,classifier_id,observation_id,created_at) "
+        "select g.object_id,g.classifier_id,o.id,g.created_at from object_classifier_ignored g "
+        "cross join scene_observations o on o.object_id=g.object_id "
+        "where g.object_id in (select value from json_each(?)) and not exists("
+        "select 1 from object_classifier_ignore_origins h where h.object_id=g.object_id and h.classifier_id=g.classifier_id)",
+        (json.dumps(list(object_ids)),))
+
+
+@contextmanager
+def reconcile_object_ignores(conn, object_ids: Iterable[str]):
+    """Move ignores with their evidence in the scene correction's transaction."""
+    object_ids = list(object_ids)
+    subjects = (json.dumps(object_ids),)
+    if not conn.execute("select 1 from object_classifier_ignored where object_id in "
+                        "(select value from json_each(?)) limit 1", subjects).fetchone():
+        yield
+        return
+    # Older databases have per-object ignores without observation provenance.
+    remember_ignored_observations(conn, object_ids)
+    yield
+    # Create every destination before moving the foreign keys. Two ignored
+    # subjects can share one visible answer but keep independent timestamps.
+    conn.execute(
+        "insert into object_classifier_ignored(classifier_id,object_id,created_at) "
+        "select h.classifier_id,o.object_id,max(h.created_at) from object_classifier_ignore_origins h "
+        "cross join scene_observations o on o.id=h.observation_id "
+        "where h.object_id in (select value from json_each(?)) group by h.classifier_id,o.object_id "
+        "on conflict(classifier_id,object_id) do update set created_at=excluded.created_at "
+        "where created_at!=excluded.created_at", subjects)
+    conn.execute(
+        "update object_classifier_ignore_origins as h set object_id="
+        "(select o.object_id from scene_observations o where o.id=h.observation_id) "
+        "where h.object_id in (select value from json_each(?)) and h.object_id!="
+        "(select o.object_id from scene_observations o where o.id=h.observation_id)", subjects)
+    # Probe only affected observations, never the classifier's tag history.
+    conn.execute(
+        "delete from object_classifier_ignored as g where g.object_id in (select value from json_each(?)) and ("
+        "not exists(select 1 from object_classifier_ignore_origins h "
+        "where h.object_id=g.object_id and h.classifier_id=g.classifier_id) or exists("
+        "select 1 from scene_observations o cross join object_classifier_samples t on t.observation_id=o.id "
+        "where o.object_id=g.object_id and t.classifier_id=g.classifier_id))", subjects)
 
 
 def _display_sql(alias: str) -> str:
@@ -302,6 +359,12 @@ class EventStoreObjectClassMixin:
                 "select * from object_classifiers" + ("" if include_disabled else " where enabled=1") + " order by id")]
             classes = [dict(row) for row in conn.execute("select * from object_classifier_classes order by classifier_id, position, key")]
         return [(item, [c for c in classes if c["classifier_id"] == item["id"]]) for item in classifiers]
+
+    def object_classifier_labels(self, key: str, *, connection=None) -> list[str] | None:
+        """Resolve a classifier's label scope on the caller's search snapshot."""
+        with (self._connect() if connection is None else nullcontext(connection)) as conn:
+            row = conn.execute("select labels_json from object_classifiers where key=?", (key,)).fetchone()
+            return json.loads(row[0]) if row else None
 
     def create_object_classifier(self, definition: Mapping[str, Any]) -> int:
         with self._lock, self._connect() as conn:
@@ -607,7 +670,7 @@ class EventStoreObjectClassMixin:
         return answers
 
     def _visit_hits(
-        self, conn, observation_ids: Sequence[str], classifier_id: int, labels_json: str,
+        self, conn, observation_ids: Sequence[str], classifier_id: int, labels_json: str, seen: set[str],
     ) -> tuple[dict[tuple[str, str], str], dict[str, _Answer]]:
         """First visible hit for each (incident, object) pair, still in global search order."""
         ids = list(dict.fromkeys(observation_ids))
@@ -618,7 +681,9 @@ class EventStoreObjectClassMixin:
                     "join scene_episodes p on p.id=o.episode_id join scene_incidents i on i.id=p.incident_id "
                     f"where o.id in ({','.join('?' * len(chunk))}) and i.state!='unconfirmed' and {_display_sql('o')}", chunk):
                 places[row["id"]] = (row["incident_id"], row["object_id"])
-        answers = self._object_answers(conn, classifier_id, {obj for _, obj in places.values()}, labels_json=labels_json)
+        fresh = {obj for _, obj in places.values()} - seen
+        seen.update(fresh)
+        answers = self._object_answers(conn, classifier_id, fresh, labels_json=labels_json)
         hits: dict[tuple[str, str], str] = {}
         for observation_id in ids:
             if observation_id in places:
@@ -627,45 +692,64 @@ class EventStoreObjectClassMixin:
                     hits.setdefault((incident_id, object_id), observation_id)
         return hits, answers
 
-    def object_class_search(self, classifier_key: str, observation_ids: Sequence[str], limit: int = 100, *,
-                            generation: tuple[str, str] | None = None) -> dict | None:
+    def object_class_search(self, classifier_key: str, observation_ids: Iterable[str], limit: int = 100, *,
+                            generation: tuple[str, str] | None = None, connection=None) -> dict | None:
         """The visits of these Smart Search hits that are still to be tagged, best hit first.
 
         A visit shows the object of its best hit that has no answer yet, whatever
         its picture's size: another vehicle beside it is not what was searched
-        for. ``hidden`` counts the visits left out because every hit is answered.
+        for. ``hidden`` counts visits whose inspected hits are all answered.
+        Consume a supplied list in full. On the index's snapshot, stop the
+        ranked walk once a page of distinct, usable visits has been found.
         """
-        with self._connect() as conn:
-            conn.execute("begin")
+        with (self._connect() if connection is None else nullcontext(connection)) as conn:
+            if connection is None:
+                conn.execute("begin")
             classifier = conn.execute("select id, labels_json from object_classifiers where key=?", (classifier_key,)).fetchone()
             if classifier is None:
                 return None
             k = int(classifier["id"])
-            hits, answers = self._visit_hits(conn, observation_ids, k, classifier["labels_json"])
-            # A high-ranked answered hit does not lend its rank to another
-            # vehicle in the same visit. Count hidden visits before limiting.
-            pending = [(incident, obj) for incident, obj in hits if not answers[obj].answered]
-            hidden = len({incident for incident, _ in hits}) - len({incident for incident, _ in pending})
-            winners: dict[str, list[str]] = {}
-            crops = {}
-            # A crop may expire between inference and this read snapshot.
-            # Walk ranked batches until the page is full, reusing those reads.
-            for page in batched(pending, max(100, limit)):
+            winners, selected_answers, crops, hidden = self._ranked_visits(
+                conn, k, classifier["labels_json"], observation_ids, limit, generation,
+                ranked_stream=connection is not None,
+            )
+            visits = self._class_visits(conn, k, classifier_key, list(winners.items()), answers=selected_answers,
+                                        generation=generation, crops=crops)
+            return {"visits": visits, "hidden": hidden}
+
+    def _ranked_visits(self, conn, k: int, labels_json: str, observation_ids: Iterable[str], limit: int,
+                       generation: tuple[str, str] | None, *, ranked_stream: bool) -> tuple[dict, dict, dict, int]:
+        """Release walk state before hydrating the selected visits on the same snapshot."""
+        seen, answered_visits, pending_visits = set(), set(), set()
+        winners: dict[str, list[str]] = {}
+        crops, selected_answers = {}, {}
+        for page in batched(observation_ids, max(100, limit)):
+            hits, answers = self._visit_hits(conn, page, k, labels_json, seen)
+            # A high-ranked answered hit cannot lend its rank to a
+            # different vehicle, even across ranked batch boundaries.
+            answered_visits.update(incident for incident, obj in hits if answers[obj].answered)
+            pending = [key for key in hits if not answers[key[1]].answered]
+            pending_visits.update(incident for incident, _ in pending)
+            # Stale crops and additional hits in a chosen visit do not
+            # consume the last slot. Keep the more expensive crop reads
+            # proportional to the requested page and reuse them below.
+            for group in batched(pending, max(8, limit)):
                 if len(winners) >= limit:
                     break
-                objects = {obj for incident, obj in page if incident not in winners}
+                objects = {obj for incident, obj in group if incident not in winners}
                 if not objects:
                     continue
                 retained = self._visit_crops(conn, k, objects, 4, generation=generation)
-                for incident, obj in page:
+                for incident, obj in group:
                     if incident not in winners and obj in retained:
                         winners[incident] = [obj]
                         crops[obj] = retained[obj]
+                        selected_answers[obj] = answers[obj]
                         if len(winners) == limit:
                             break
-            visits = self._class_visits(conn, k, classifier_key, list(winners.items()), answers=answers,
-                                        generation=generation, crops=crops)
-            return {"visits": visits, "hidden": hidden}
+            if ranked_stream and len(winners) >= limit:
+                break
+        return winners, selected_answers, crops, len(answered_visits - pending_visits)
 
     def object_class_tagged(self, classifier_key: str, class_key: str, limit: int, offset: int) -> dict | None:
         """Visits with objects tagged ``class_key`` ("" = "Not any of these"), newest tag first."""
@@ -744,6 +828,7 @@ class EventStoreObjectClassMixin:
             if ignored:
                 conn.execute("insert or ignore into object_classifier_ignored(classifier_id,object_id,created_at) values(?,?,?)",
                              (int(classifier["id"]), object_id, _now()))
+                remember_ignored_observations(conn, (object_id,))
             else:
                 conn.execute("delete from object_classifier_ignored where classifier_id=? and object_id=?",
                              (int(classifier["id"]), object_id))

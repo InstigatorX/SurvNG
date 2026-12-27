@@ -15,6 +15,8 @@ from __future__ import annotations
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from collections.abc import Callable, Iterable
+from dataclasses import dataclass, field
+from itertools import chain
 from operator import itemgetter
 from typing import Any, NamedTuple
 
@@ -23,6 +25,9 @@ RECORDED_SOURCE = "recorded_main"
 # The recording is analyzed every half second around an event, so its nearest
 # frame is at most this far from a live look.
 LINK_SECONDS = 0.25
+# A partial detection needs a full look on either side, at most one
+# recording sample apart. These neighbors never compete for the live look.
+SAMPLE_SECONDS = 2 * LINK_SECONDS
 LINK_OVERLAP = 0.65
 # Another object that covers the place this well makes the match unclear.
 RIVAL_OVERLAP = 0.5
@@ -38,6 +43,17 @@ class Look(NamedTuple):
     object_id: str
     captured: float
     payload: dict[str, Any]
+    track_key: str = ""
+    observation_id: str = ""
+
+
+@dataclass
+class LinkContext:
+    """Additional evidence and constraints for the rest of one projection."""
+
+    stored_neighbors: Callable[[Look], Iterable[Look]]
+    withheld: set[tuple[str, str]] = field(default_factory=set)
+    partial_pairs: set[tuple[str, str]] = field(default_factory=set)
 
 
 class _ByMoment:
@@ -74,23 +90,51 @@ def same_live_look(look: Look, other: Look, overlap: Overlap) -> bool:
     )
 
 
-def live_links(looks: Iterable[Look], movable: set[str], overlap: Overlap) -> tuple[dict[str, str], set[tuple[str, str]]]:
+def contested(score: float, rival: float) -> bool:
+    """A nearby match must be the only passing edge with room above the runner-up."""
+    return rival >= RIVAL_OVERLAP and (rival >= LINK_OVERLAP or score - rival < LINK_OVERLAP - RIVAL_OVERLAP)
+
+
+def live_links(looks: Iterable[Look], movable: set[str], overlap: Overlap, *,
+               context: LinkContext | None = None) -> tuple[dict[str, str], set[tuple[str, str]]]:
     """Return ``{live-only object: the recorded object it is}`` and the pairs that are not one.
 
     ``movable`` names the live-only objects to place. ``looks`` holds all of
     theirs and every other look near those. A pair is not one when the two were
     in different places at a moment they were both seen. A pair in neither
     result is unclear: more than one fits, the overlap is poor, or no look of
-    the one is near a look of the other.
+    the one is near a look of the other. The context collects contested
+    pairs so the nearby rule cannot decide them from a partial frame.
     """
     looks = list(looks)
     recorded = _ByMoment(look for look in looks if look.payload.get("frame_source") == RECORDED_SOURCE)
     live = [look for look in looks if look.payload.get("frame_source") in LIVE_SOURCES]
     rivals = _ByMoment(live)
+    competing = set()
     placed: dict[str, dict[str, list[tuple[float, Look, Look]]]] = defaultdict(lambda: defaultdict(list))
     for look in live:
-        if look.object_id in movable and look.payload.get("frame_geometry_trusted") is True:
-            for target, (score, match) in _places(look, recorded, overlap).items():
+        if look.object_id not in movable:
+            continue
+        trusted = look.payload.get("frame_geometry_trusted") is True
+        if not trusted and context is None:
+            continue
+        places = _places(look, recorded, overlap, context)
+        for target, (score, match) in places.items():
+            if score >= RIVAL_OVERLAP:
+                # The same track support that admits a partial box must also
+                # count for every other subject claiming that box.
+                rival = max((_place_score(other, match, recorded, overlap, context)
+                             for _, _, other in rivals.near(look, SAME_FRAME_SECONDS)
+                             if other.object_id != look.object_id), default=0.0)
+                if rival >= RIVAL_OVERLAP:
+                    competing.add((look.object_id, target))
+                # An exact pair can still be clear to the nearby rule beside
+                # a second, weakly overlapping pair.
+                if context is not None and (contested(score, rival) or any(
+                    contested(score, other) for key, (other, _) in places.items() if key != target
+                )):
+                    context.withheld.add((look.object_id, target))
+            if trusted:
                 placed[look.object_id][target].append((score, look, match))
     links, apart = {}, set()
     for object_id, shared in placed.items():
@@ -98,9 +142,18 @@ def live_links(looks: Iterable[Look], movable: set[str], overlap: Overlap) -> tu
         for target, moments in shared.items():
             if min(moments, key=_score)[0] < RIVAL_OVERLAP:
                 apart.add((object_id, target))
-            elif len(fits) == 1 and max(moments, key=_score)[0] >= LINK_OVERLAP and not any(
-                _rival(look, match, rivals, overlap) for _, look, match in moments
-            ):
+            elif (len(fits) == 1 and max(moments, key=_score)[0] >= LINK_OVERLAP
+                  and (object_id, target) not in competing):
+                if context is not None:
+                    if (object_id, target) in context.withheld:
+                        continue
+                    # A later batch can complete the bracket after both
+                    # objects have been persisted. Exempt only the exact
+                    # observation pair corroborated here from the join veto.
+                    for score, look, match in moments:
+                        if (score >= LINK_OVERLAP and abs(look.captured - match.captured) <= .01
+                                and overlap(look.payload, match.payload) < RIVAL_OVERLAP):
+                            context.partial_pairs.add((match.observation_id, look.observation_id))
                 links[object_id] = target
     return links, apart
 
@@ -109,19 +162,66 @@ def _score(moment: tuple[float, Look, Look]) -> float:
     return moment[0]
 
 
-def _places(look: Look, recorded: _ByMoment, overlap: Overlap) -> dict[str, tuple[float, Look]]:
+def normalized_box(item: dict[str, Any]) -> list[float]:
+    box = item["box"]
+    width, height = float(item.get("detection_frame_width") or 1), float(item.get("detection_frame_height") or 1)
+    return [float(box[k]) / (width if k.startswith("x") else height) for k in ("x1", "y1", "x2", "y2")]
+
+
+def _centered_inside(small: dict[str, Any], large: dict[str, Any]) -> bool:
+    """A scale change alone: full containment and centers within a tenth of each side."""
+    try:
+        inner, outer = normalized_box(small), normalized_box(large)
+    except (KeyError, TypeError, ValueError):
+        return False
+    for axis in (0, 1):
+        start, end = outer[axis], outer[axis + 2]
+        left, right = inner[axis], inner[axis + 2]
+        if not (start <= left < right <= end and abs((left + right - start - end) / 2) <= (end - start) * .1):
+            return False
+    return True
+
+
+def _partial_score(look: Look, match: Look, recorded: _ByMoment, overlap: Overlap, context: LinkContext | None) -> float:
+    """A centered, cropped box needs independent support from the very same track."""
+    if (not match.track_key or match.payload.get("frame_timestamp_exact") is not True
+            or not _centered_inside(match.payload, look.payload)):
+        return 0.0
+    # The normal time-index read stops at LINK_SECONDS. Only a contained
+    # box on an existing track needs two additional indexed neighbors.
+    stored = context.stored_neighbors(match) if context and match.track_key != match.object_id else ()
+    nearby = (other for _, _, other in recorded.near(match, SAMPLE_SECONDS))
+    neighbors: dict[bool, tuple[float, Look]] = {}
+    for other in chain(nearby, stored):
+        distance = abs(other.captured - match.captured)
+        if (distance <= SAME_FRAME_SECONDS or other.object_id != match.object_id
+                or other.track_key != match.track_key):
+            continue
+        side = other.captured < match.captured
+        if side not in neighbors or distance < neighbors[side][0]:
+            neighbors[side] = distance, other
+    if len(neighbors) != 2 or any(
+        other.payload.get("frame_timestamp_exact") is not True or other.payload.get("frame_source") != RECORDED_SOURCE
+        or other.payload.get("label") != look.payload.get("label") for _, other in neighbors.values()
+    ):
+        return 0.0
+    support = min(overlap(look.payload, other.payload) for _, other in neighbors.values())
+    return support if support >= LINK_OVERLAP else 0.0
+
+
+def _place_score(look: Look, match: Look, recorded: _ByMoment, overlap: Overlap, context: LinkContext | None) -> float:
+    score = overlap(look.payload, match.payload)
+    if 0 < score < LINK_OVERLAP and look.payload.get("frame_geometry_trusted") is True:
+        return max(score, _partial_score(look, match, recorded, overlap, context))
+    return score
+
+
+def _places(look: Look, recorded: _ByMoment, overlap: Overlap, context: LinkContext | None) -> dict[str, tuple[float, Look]]:
     """Each recorded object near this moment: how well it covers the look, and its closest look."""
     nearest: dict[str, tuple[float, int, Look]] = {}
     for candidate in recorded.near(look, LINK_SECONDS):
         _, _, other = candidate
         if other.object_id not in nearest or candidate < nearest[other.object_id]:
             nearest[other.object_id] = candidate
-    return {object_id: (overlap(look.payload, other.payload), other) for object_id, (_, _, other) in nearest.items()}
-
-
-def _rival(look: Look, match: Look, live: _ByMoment, overlap: Overlap) -> bool:
-    """Whether another object in the same live frame could be the recorded one too."""
-    return any(
-        other.object_id != look.object_id and overlap(other.payload, match.payload) >= RIVAL_OVERLAP
-        for _, _, other in live.near(look, SAME_FRAME_SECONDS)
-    )
+    return {target: (_place_score(look, match, recorded, overlap, context), match)
+            for target, (_, _, match) in nearest.items()}

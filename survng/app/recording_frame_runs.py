@@ -12,13 +12,17 @@ import logging
 import re
 import subprocess
 import threading
+import time
 from collections import deque
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator, Iterator
+from contextlib import closing
 from dataclasses import dataclass
+from itertools import islice
 from pathlib import Path
 
 import numpy as np
 
+from .evidence_work import admission_budget, check_evidence_cancellation, evidence_wait_timeout
 from .recorded_decoder import (
     FAILURE_BITSTREAM,
     FAILURE_MISSING_INPUT,
@@ -42,6 +46,8 @@ from .recording_frame_steps import (
     parse_packet_listing,
     showinfo_times,
 )
+from .recording_media import recording_decode_seek
+from .recording_names import untrusted_recording_path
 from .security import redact_secret_text
 
 LOGGER = logging.getLogger(__name__)
@@ -66,6 +72,23 @@ class FrameRunError(RuntimeError):
         super().__init__(message)
         self.failure = failure
         self.hardware_failed = hardware_failed
+
+
+class FrameSequenceChanged(Exception):
+    """The recording no longer reproduces a previously decoded sequence."""
+
+
+FileGeneration = tuple[int, int, int, int, int] | None
+
+
+def file_generation(path: Path) -> FileGeneration:
+    try:
+        stat = path.stat()
+    except OSError:
+        # A missing segment is reported by the decoder. Its disappearance
+        # still invalidates a checkpoint made while the file was present.
+        return None
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,8 +120,15 @@ def raw_bgr_frames(stream, size: tuple[int, int]) -> list[np.ndarray]:
         frames.append(np.frombuffer(b"".join(chunks), dtype=np.uint8).reshape((height, width, 3)))
 
 
+def _check_timed_input(path: Path) -> None:
+    check_evidence_cancellation()
+    if untrusted_recording_path(path):
+        raise FrameRunError(FAILURE_UNREADABLE_INPUT, f"{path.name} has no reliable recording clock")
+
+
 def list_segment_frames(ffprobe_path: str, source_path: Path) -> SegmentFrames:
     """The frames one recording file presents, from its packet index (a demux, not a decode)."""
+    _check_timed_input(source_path)
     command = [
         ffprobe_path, "-v", "error", "-select_streams", "v:0",
         "-show_entries", "packet=pts_time,flags:format=start_time", "-of", "json", str(source_path),
@@ -111,6 +141,7 @@ def list_segment_frames(ffprobe_path: str, source_path: Path) -> SegmentFrames:
         raise FrameRunError(FAILURE_TIMEOUT, f"frame list of {source_path.name} timed out") from exc
     except OSError as exc:
         raise FrameRunError(FAILURE_SPAWN, f"frame list of {source_path.name} failed to start") from exc
+    _check_timed_input(source_path)
     frames = parse_packet_listing((result.stdout or b"").decode("utf-8", errors="replace"))
     if result.returncode != 0 or not frames.times:
         error = (result.stderr or b"").decode("utf-8", errors="replace").strip()
@@ -141,12 +172,15 @@ def decode_frame_run(
     With ``size`` frames come back at that size as raw bgr24; without it the
     CPU scales them to at most ``width`` and they travel as BMP.
     """
+    _check_timed_input(source_path)
     count = run_stop - run_start
     # Accurate seek: decoding starts at the keyframe before this time and
     # frames before it are dropped. FFmpeg seeks from the file's start time,
     # and -copyts -start_at_zero reports each frame's PTS from it too: the
     # same origin as the frame list.
-    seek = f"{max(0.0, frames.times[run_start] - FRAME_TIME_TOLERANCE_SECONDS):.6f}"
+    start = max(0.0, frames.times[run_start] - FRAME_TIME_TOLERANCE_SECONDS)
+    position = recording_decode_seek(source_path, frames.times[run_start], start)
+    seek = f"{position:.6f}"
     result = None
     hardware_failed = False
     for plan in plans:
@@ -155,6 +189,8 @@ def decode_frame_run(
             video_filter = f"{scale},showinfo"
         else:
             video_filter = f"{plan.download_filter},showinfo"
+        if position < start:
+            video_filter = f"trim=start={start:.6f},{video_filter}"
         command = build_decode_command(
             ffmpeg_path, source_path, plan=plan, loglevel="info", seek=seek, copyts=True,
             start_at_zero=True, first_video_stream=True, video_filter=video_filter,
@@ -163,6 +199,7 @@ def decode_frame_run(
             transport="raw" if size else "bmp",
         )
         on_gpu = plan.backend != "cpu"
+        _check_timed_input(source_path)
         result = run_decoder(
             command, backend=plan.backend,
             # A run takes well under a second on the GPU; one that takes this
@@ -171,6 +208,7 @@ def decode_frame_run(
             stdout_reader=(lambda stream: raw_bgr_frames(stream, size)) if size else read_bmp_frames,
         )
         warn_decoder_errors(consumer, source_path, plan.backend, result.stderr)
+        _check_timed_input(source_path)
         if result.ok and result.output and (not on_gpu or len(result.output) >= count):
             break
         if on_gpu:
@@ -199,6 +237,57 @@ def decode_frame_run(
 _SHOWINFO_FRAME = re.compile(rb"Parsed_showinfo[^\r\n]*\bn:\s*(\d+)[^\r\n]*\bpts_time:\s*([-+0-9.eE]+)")
 
 
+def resumable_frames(
+    open_at: Callable[[int], Generator[tuple[float | None, np.ndarray]]],
+) -> Iterator[tuple[float | None, np.ndarray]]:
+    """Release a stalled consumer's decoder, resuming at the last picture.
+
+    The cursor counts presented pictures from the original window, including
+    equal or missing times. Replay one anchor to verify alignment. No image or
+    iterator survives the synchronous call.
+    """
+    budget = admission_budget()
+    if budget is None:
+        yield from open_at(0)
+        return
+    count = 0
+    anchor = None
+    while True:
+        frames = open_at(max(0, count - 1))
+        released = False
+
+        def release() -> None:
+            nonlocal released
+            released = True
+            frames.close()
+
+        previous = budget.on_blocked
+        budget.on_blocked = release
+        try:
+            if anchor is not None:
+                try:
+                    replay = next(frames, None)
+                except (FrameRunError, OSError) as error:
+                    # A lost resume point makes even the prefix unsuitable
+                    # for publication as a completed window.
+                    raise FrameSequenceChanged("the decoder could not replay its resume position") from error
+                if replay is None or replay[0] != anchor[0] or not np.array_equal(replay[1], anchor[1]):
+                    raise FrameSequenceChanged("the decoder did not reproduce its resume position")
+                anchor = replay = None
+            for item in frames:
+                count += 1
+                yield item
+                if released:
+                    anchor = item
+                    break
+            if not released:
+                return
+        finally:
+            budget.on_blocked = previous
+            if not released:
+                frames.close()
+
+
 def stream_frames(
     ffmpeg_path: str,
     source_path: Path,
@@ -223,13 +312,48 @@ def stream_frames(
     before its first frame is retried on the CPU (``on_hardware_failure`` is
     told when the failure was not the file's).
     """
+    generation = file_generation(source_path)
+
+    def check_source() -> None:
+        check_evidence_cancellation()
+        if untrusted_recording_path(source_path) or file_generation(source_path) != generation:
+            raise FrameSequenceChanged(f"{source_path.name} changed during decode")
+
+    def open_at(skip: int) -> Generator[tuple[float | None, np.ndarray]]:
+        check_source()
+        with closing(_stream_with_plan(
+            ffmpeg_path, source_path, start_seconds, end_seconds, size, plan, consumer, last_pts,
+        )) as frames:
+            if last_pts is None:
+                # No time to trim to. Replay from the original window.
+                yield from islice(frames, skip, None)
+                return
+            ordinal = occurrences[last_pts] - 1
+            for item in frames:
+                if item[0] != last_pts:
+                    continue
+                if ordinal:
+                    ordinal -= 1
+                    continue
+                yield item
+                yield from frames
+                return
+
     plans = recorded_decode_plans(hardware_acceleration)
     for attempt, plan in enumerate(plans):
         yielded = False
+        last_pts = None
+        occurrences: dict[float, int] = {}
         try:
-            for item in _stream_with_plan(ffmpeg_path, source_path, start_seconds, end_seconds, size, plan, consumer):
+            for item in resumable_frames(open_at):
+                if not yielded:
+                    check_source()
                 yielded = True
+                last_pts = item[0]
+                if last_pts is not None:
+                    occurrences[last_pts] = occurrences.get(last_pts, 0) + 1
                 yield item
+            check_source()
             if not yielded and plan.backend != "cpu" and attempt < len(plans) - 1:
                 # A clean GPU exit with no frames: the CPU tries the window,
                 # and the GPU stays in use for other files.
@@ -244,8 +368,8 @@ def stream_frames(
 
 def _stream_with_plan(
     ffmpeg_path: str, source_path: Path, start_seconds: float, end_seconds: float,
-    size: tuple[int, int], plan: DecodePlan, consumer: str,
-) -> Iterator[tuple[float | None, np.ndarray]]:
+    size: tuple[int, int], plan: DecodePlan, consumer: str, resume_pts: float | None = None,
+) -> Generator[tuple[float | None, np.ndarray]]:
     width, height = size
     times: dict[int, float] = {}
     arrived = threading.Condition()
@@ -277,12 +401,17 @@ def _stream_with_plan(
     # scale keeps every raw frame exactly ``size`` even when the decoded size
     # differs from the probed one, so the pipe never falls out of frame.
     download = f"{plan.download_filter}," if plan.download_filter else ""
+    # Preserve the original seek for identical decoder history. Trim the
+    # prefix by time, not filter frame count (which resets on format changes).
+    # Include the anchor's full PTS group despite showinfo rounding.
+    trim_start = start_seconds if resume_pts is None else max(start_seconds, resume_pts - FRAME_TIME_TOLERANCE_SECONDS)
+    position = recording_decode_seek(source_path, start_seconds, start_seconds - FRAME_TIME_TOLERANCE_SECONDS)
     command = build_decode_command(
         ffmpeg_path, source_path, plan=plan, loglevel="info",
-        seek=f"{max(0.0, start_seconds - FRAME_TIME_TOLERANCE_SECONDS):.6f}", copyts=True, start_at_zero=True,
+        seek=f"{position:.6f}", copyts=True, start_at_zero=True,
         first_video_stream=True,
         video_filter=(
-            f"trim=start={start_seconds:.6f}:end={end_seconds:.6f},{download}scale={width}:{height},showinfo"
+            f"trim=start={trim_start:.6f}:end={end_seconds:.6f},{download}scale={width}:{height},showinfo"
         ),
         passthrough_timestamps=True, transport="raw",
     )
@@ -305,14 +434,24 @@ def _stream_with_plan(
         return index in times or -1 in times
 
     def release(force: bool) -> Iterator[tuple[float | None, np.ndarray]]:
+        deadline = None
         while pending:
             index, frame = pending[0]
-            with arrived:
-                if not ready(index):
+            while True:
+                with arrived:
+                    if ready(index):
+                        pts = times.pop(index, None)
+                        break
                     if not force and len(pending) < pending_limit:
                         return
-                    arrived.wait_for(lambda: ready(index), timeout=5.0)
-                pts = times.pop(index, None)
+                    if deadline is None:
+                        deadline = time.monotonic() + 5.0
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        pts = None
+                        break
+                    arrived.wait_for(lambda: ready(index), timeout=evidence_wait_timeout(remaining))
+                check_evidence_cancellation()
             pending.popleft()
             yield pts, frame
 

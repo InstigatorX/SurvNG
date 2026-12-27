@@ -30,8 +30,6 @@ MAX_SAMPLES_PER_TAG = 8
 # Classifier page: objects per bulk tag, visits per page.
 MAX_BULK_OBJECTS = 100
 MAX_PAGE = 100
-# Smart Search hits read per visit asked for: one visit has many crops.
-HITS_PER_VISIT = 4
 # Pictures kept per object by a bulk tag: each is a full snapshot decode.
 BULK_CROP_PICTURES = 2
 # Seconds a classifier's per-class counts are reused: the status line polls.
@@ -367,19 +365,37 @@ def create_object_class_router(deps: ObjectClassRouteDependencies) -> APIRouter:
     def search(key: str, request: SearchRequest) -> dict[str, Any]:
         """Visits Smart Search finds for a description that still need an answer."""
         with manager_generation_lease(deps.manager_access, deps.manager_lock, deps.get_manager) as active:
-            rows = {row["key"]: (row, classes) for row, classes in active.events.object_classifier_rows()}
-            if key not in rows:
-                raise HTTPException(status_code=404, detail="classifier was not found")
+            def search_labels(connection=None):
+                labels = active.events.object_classifier_labels(key, connection=connection)
+                if labels is None:
+                    raise HTTPException(status_code=404, detail="classifier was not found")
+                return labels
+
+            # Reject unknown keys before encoding. A classifier can be edited
+            # during encoding, so take the actual filter from the index read.
+            search_labels()
             limit = min(request.limit, active.config.semantic_search.max_results)
+            result = None
+
+            def read_ranked(connection, generation, observation_ids):
+                nonlocal result
+                result = active.events.object_class_search(
+                    key, observation_ids, limit, generation=generation, connection=connection)
+                if result is None:
+                    raise HTTPException(status_code=404, detail="classifier was not found")
+
             try:
                 hits = active.semantic_search.search_text(
-                    request.query, object_labels=list(spec_from_rows(*rows[key]).labels), start_at=request.start_at,
-                    limit=limit * HITS_PER_VISIT, classifier_crops=True)
+                    request.query, object_labels=search_labels, start_at=request.start_at,
+                    limit=limit, classifier_crops=True, ranked_observations=read_ranked)
             except (RuntimeError, ValueError) as exc:
                 raise HTTPException(status_code=503, detail=str(exc)) from exc
-            job = service(active)
-            result = active.events.object_class_search(
-                key, [hit.observation_id for hit in hits], limit, generation=job.generation if job else None)
+            if result is None:
+                # Providers returning an ordinary hit list have no index
+                # snapshot to lend. Hydrate their hits in a store snapshot.
+                job = service(active)
+                result = active.events.object_class_search(
+                    key, [hit.observation_id for hit in hits], limit, generation=job.generation if job else None)
             if result is None:
                 raise HTTPException(status_code=404, detail="classifier was not found")
             return result

@@ -70,6 +70,7 @@ class RouteDetectionWatch:
         self._maximum_watches = max(16, int(maximum_watches))
         self._maximum_route_hops = max(1, int(maximum_route_hops))
         self._watches: list[DetectionWatch] = []
+        self._consumed: deque[DetectionWatch] = deque(maxlen=self._maximum_watches)
         self._observed_events: set[tuple[str, int]] = set()
         self._observed_order: deque[tuple[str, int]] = deque()
         self._counters = {
@@ -102,6 +103,7 @@ class RouteDetectionWatch:
                 return
             self._set_routes(routes)
             self._watches.clear()
+            self._consumed.clear()
             self._observed_events.clear()
             self._observed_order.clear()
 
@@ -255,7 +257,28 @@ class RouteDetectionWatch:
                 watch for watch in self._watches if id(watch) not in consumed_ids
             ]
             self._counters["consumed"] += len(consumed)
+            self._consumed.extend(consumed)
             return consumed
+
+    def reopen_origin(
+        self, target_camera_id: str, origin_camera_id: str, origin_event_id: int, *, now: float,
+    ) -> tuple[DetectionWatch, ...]:
+        """A withdrawn provisional decision releases only its original, still-live windows."""
+        with self._lock:
+            restored = []
+            for _ in range(len(self._consumed)):
+                watch = self._consumed.popleft()
+                if watch.expires_at < now:
+                    continue
+                if (watch.target_camera_id, watch.origin_camera_id, watch.origin_event_id) == (
+                    target_camera_id, origin_camera_id, origin_event_id,
+                ):
+                    restored.append(watch)
+                else:
+                    self._consumed.append(watch)
+            self._watches.extend(restored)
+            self._trim(now)
+            return tuple(restored)
 
     def snapshot(self, now: float) -> tuple[dict[str, object], ...]:
         with self._lock:

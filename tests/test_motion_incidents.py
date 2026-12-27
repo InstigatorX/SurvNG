@@ -902,7 +902,8 @@ def test_durable_completion_failure_retries_until_handler_succeeds() -> None:
         assert replacement.wait_stopped(1.0)
 
 
-def test_transient_checkpoint_failure_reuses_inference() -> None:
+@pytest.mark.parametrize("audited", [False, True])
+def test_transient_checkpoint_failure_reuses_inference(audited) -> None:
     initial = MotionDecisionOutcome(
         event_id=None,
         snapshot_path="",
@@ -951,12 +952,13 @@ def test_transient_checkpoint_failure_reuses_inference() -> None:
             0.0,
         ):
             service.start(stop)
+            context = {"completion_id": "decision-9:refinement", **({"result": {}} if audited else {})}
             service.process(
                 "motion",
                 "person",
                 datetime.now(timezone.utc),
                 {"detection_intent_id": "gate:retry-checkpoint"},
-                refinement_completion_context={"completion_id": "decision-9:refinement"},
+                refinement_completion_context=context,
             )
             waiter = threading.Event()
             for _ in range(100):
@@ -964,18 +966,17 @@ def test_transient_checkpoint_failure_reuses_inference() -> None:
                     break
                 waiter.wait(0.01)
 
+        stop.set()
+        service.request_stop()
+        assert service.wait_stopped(1.0)
         assert decision.refine.call_count == 1
-        completion.assert_called_once_with(
-            refined,
-            {"completion_id": "decision-9:refinement"},
-        )
+        if audited:
+            context.update(live_object_detected=False, live_event_id=None, live_snapshot_path="", refinement_attempt=1)
+        completion.assert_called_once_with(refined, context)
         assert checkpoint_calls == 2
         assert retry_calls == 1
         assert service.status()["refinement_callback_failures"] == 1
         assert store.detection_job_status("gate")["completed"] == 1
-        stop.set()
-        service.request_stop()
-        assert service.wait_stopped(1.0)
 
 
 def test_reclaimed_job_prefers_newer_durable_refinement_progress() -> None:

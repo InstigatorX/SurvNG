@@ -425,6 +425,79 @@ class ManagerLifecycleTest(unittest.TestCase):
         target.consider_route_detection_watch.assert_called_once_with(watch)
         assert manager._restored_detection_watches == []
 
+    def test_withdrawn_route_replays_the_original_watch_once(self) -> None:
+        manager = object.__new__(AppManager)
+        watch = self._restored_route_watch(manager)
+        manager._restored_detection_watches = []
+        manager._restored_watch_retry_lock = threading.Lock()
+        manager.events = Mock()
+        target = Mock()
+        target.consider_route_detection_watch.return_value = True
+        manager.workers = {"back-left": target}
+        manager.events.route_target_admitted.return_value = True
+        assert manager._route_target_admitted("back-left", "gate", 88)
+        manager.events.route_target_admitted.return_value = False
+        manager._route_target_released("back-left", "gate", 88)
+        manager._route_target_released("back-left", "gate", 88)
+        assert not manager._route_target_admitted("back-left", "gate", 88)
+        manager.events.mark_route_watch_consumed.assert_called_once()
+        target.consider_route_detection_watch.assert_called_once_with(watch)
+        assert manager.detection_watch.is_active(watch, time.time())
+
+    def test_late_consumption_cannot_recreate_a_released_watch_receipt(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            manager = object.__new__(AppManager)
+            watch = self._restored_route_watch(manager)
+            manager._restored_detection_watches = []
+            manager._restored_watch_retry_lock = threading.Lock()
+            manager.events = EventStore(Path(root))
+            manager.workers = {"back-left": Mock()}
+            other = EventStore(Path(root), route_released=manager._route_target_released)
+            event = manager.events.add_event(
+                "back-left", "motion", detection_intent_id="route:back-left:gate:88",
+                route_origin_camera_id="gate", route_origin_event_id=88,
+            )
+            consume = manager.detection_watch.consume_origin
+
+            def pause_before_consumption(*args):
+                with other._connect() as conn:
+                    other._release_route_admission(conn, event["id"])
+                assert other.finish_released_route_watches() == 1
+                return consume(*args)
+
+            with patch.object(manager.detection_watch, "consume_origin", pause_before_consumption):
+                assert not manager._route_target_admitted("back-left", "gate", 88)
+            assert not other.route_watch_consumed("back-left", 88)
+            assert manager.detection_watch.is_active(watch, time.time())
+
+    def test_rejected_route_observation_cannot_open_the_next_hop_on_restart(self) -> None:
+        from survng.app.config import CameraTransitionRoute
+
+        manager = object.__new__(AppManager)
+        routes = [CameraTransitionRoute(from_camera="gate", to_camera="back-left")]
+        manager.config = AppConfig(
+            cameras=[
+                CameraConfig(id="gate", name="Gate", stream_url="rtsp://gate/main"),
+                CameraConfig(id="back-left", name="Back left", stream_url="rtsp://back-left/main"),
+            ],
+            detector={"camera_transition_routes": routes},
+        )
+        manager.detection_watch = RouteDetectionWatch(routes)
+        manager._restored_detection_watches = []
+        manager.events = Mock()
+        manager.events.route_event_admitted.return_value = False
+        manager.events.between.return_value = [{
+            "id": event_id, "camera_id": "gate", "created_at": datetime.now(timezone.utc).isoformat(),
+            "objects_json": json.dumps([person(), {"status": "motion_qualification", "motion_qualification": {
+                "features": {"route_detection_watch": watch},
+            }}]),
+        } for event_id, watch in (
+            (90, {"route_path": ["front", "gate"]}), (91, {"source_camera_id": "front", "source_event_id": 22}),
+        )]
+        manager._restore_detection_watches()
+        assert [call.args[0] for call in manager.events.route_event_admitted.call_args_list] == [90, 91]
+        assert manager.detection_watch.status(time.time())["active"] == 0
+
     def test_startup_route_replay_retries_false_and_exception_until_success(self) -> None:
         manager = object.__new__(AppManager)
         # A future eligibility window is still active and must remain retryable.

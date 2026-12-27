@@ -4,6 +4,7 @@ import json
 import tempfile
 import threading
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -171,6 +172,98 @@ class TrainingRoutesTest(unittest.TestCase):
         self.assertEqual(len(payload["samples"][0]["annotations"]), 1)
         self.assertEqual(payload["samples"][0]["annotations"][0]["label"], "person")
 
+    def test_route_extension_preserves_cover_time_and_observations_after_restart(self):
+        at = datetime(2026, 8, 10, 16, 0, 12, tzinfo=timezone.utc)
+        for index, (offset, exact) in enumerate(((1.5, True), (-1.5, False)), start=1):
+            with self.subTest(offset=offset):
+                camera = f"gate-{index}"
+                snapshot = Path(self.temporary.name) / "snapshots" / camera / "cover.webp"
+                snapshot.parent.mkdir(parents=True)
+                snapshot.write_bytes(b"cover")
+                shown = self.detected_object("person", .94, offset=offset)
+                other = self.detected_object("dog", .76, offset=offset)
+                hidden = dict(other, snapshot_visible=False, frame_captured_at_epoch=at.timestamp() - 10)
+                if exact:
+                    # The visible dog carries the absolute frame timestamp,
+                    # even when only the person's annotation is requested.
+                    other["frame_captured_at_epoch"] = at.timestamp() + offset
+                    shown["temporal_sample_offset_seconds"] = .25
+                origin = dict(camera_id=camera, kind="motion", route_origin_camera_id="foyer",
+                              route_origin_event_id=index)
+                winner = self.store.add_event(
+                    **origin, snapshot_path=str(snapshot), created_at=at.isoformat(),
+                    detection_intent_id=f"route:{camera}:foyer:{index}",
+                    objects_json=json.dumps([hidden, shown, other]),
+                )
+                before, = self.request(camera_ids=camera, object_labels="person")["samples"]
+                expected = (at + timedelta(seconds=offset)).isoformat()
+                self.assertEqual(before["captured_at"], expected)
+
+                def observations():
+                    with self.store._connect() as conn:
+                        return list(map(tuple, conn.execute(
+                            "select id,captured_epoch from scene_observations where event_id=? order by id",
+                            (winner["id"],),
+                        )))
+
+                original = observations()
+                self.assertTrue(original)
+                for seconds in (1, 7, 15):
+                    earlier = at - timedelta(seconds=seconds)
+                    extension = self.store.add_event(
+                        **origin, created_at=earlier.isoformat(), route_confirmation=earlier,
+                    )
+                    self.assertEqual(extension["id"], winner["id"])
+                    self.assertTrue(extension["route_start_extended"])
+                self.store = self.manager.events = EventStore(Path(self.temporary.name))
+                after, = self.request(camera_ids=camera, object_labels="person")["samples"]
+                self.assertEqual(after["event_at"], earlier.isoformat())
+                self.assertEqual(after["captured_at"], expected)
+                self.assertEqual(after["revision"], before["revision"])
+                self.assertEqual(after["image"], before["image"])
+                self.assertEqual(observations(), original)
+
+    def test_manifest_uses_filename_for_empty_cover_and_revises_changed_capture_time(self):
+        snapshot = Path(self.temporary.name) / "snapshots" / "gate" / "20260810-160002-123456-1.webp"
+        snapshot.parent.mkdir(parents=True)
+        snapshot.write_bytes(b"cover")
+        event = self.store.add_event("gate", "motion", snapshot_path=str(snapshot),
+                                     created_at="2026-08-10T16:00:00+00:00")
+        sample, = self.request(include_empty=True)["samples"]
+        self.assertEqual(sample["captured_at"], "2026-08-10T16:00:02.123456+00:00")
+        with self.store._connect() as conn:
+            conn.execute("update events set objects_json=? where id=?",
+                         (json.dumps([self.detected_object("person", .95, offset=.5)]), event["id"]))
+        before, = self.request()["samples"]
+        with self.store._connect() as conn:
+            conn.execute("update events set created_at='2026-08-10T16:00:02+00:00' where id=?", (event["id"],))
+        after, = self.request()["samples"]
+        self.assertNotEqual(after["captured_at"], before["captured_at"])
+        self.assertNotEqual(after["revision"], before["revision"])
+
+    def test_extension_observations_use_their_own_trigger_for_legacy_offsets(self):
+        at = datetime(2026, 8, 10, 16, 0, 12, tzinfo=timezone.utc)
+        earlier = at - timedelta(seconds=7)
+        origin = dict(camera_id="gate", kind="motion", route_origin_camera_id="foyer", route_origin_event_id=5)
+        winner = self.store.add_event(
+            **origin, created_at=at.isoformat(), objects_json=json.dumps([
+                self.detected_object("person", .9, offset=1),
+            ]),
+        )
+        self.store.add_event(
+            **origin, created_at=earlier.isoformat(), route_confirmation=earlier + timedelta(seconds=2),
+            objects_json=json.dumps([{"status": "scene_observations", "observations": [
+                self.detected_object("dog", .9, offset=2),
+            ]}]),
+        )
+        with self.store._connect() as conn:
+            self.assertEqual(
+                [row[0] for row in conn.execute(
+                    "select captured_epoch from scene_observations where event_id=? order by captured_epoch",
+                    (winner["id"],),
+                )], [earlier.timestamp() + 2, at.timestamp() + 1],
+            )
+
     def test_cursor_does_not_drop_unconsumed_rows_from_short_database_page(self) -> None:
         older = self.add_event(
             camera_id="gate",
@@ -297,6 +390,15 @@ class TrainingRoutesTest(unittest.TestCase):
         self.add_negative_audit(reason="route_target_already_admitted")
         self.assertEqual(self.request(sample_kinds="negative_candidate",
                                       image_source="main_recording")["count"], 0)
+
+    def test_unresolved_audits_are_excluded_from_negative_candidates_and_image_extraction(self):
+        audit = self.add_negative_audit(reason="recording_incomplete", object_detected=None)
+        self.assertEqual(self.request(sample_kinds="negative_candidate",
+                                      image_source="main_recording")["count"], 0)
+        with self.assertRaises(HTTPException) as error:
+            self.main_image(audit["id"])
+        self.assertEqual(error.exception.status_code, 422)
+        self.manager.recorder.recording_rows_between.assert_not_called()
 
     def test_main_images_reject_annotated_samples(self):
         with self.assertRaises(HTTPException) as error:

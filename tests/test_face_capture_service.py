@@ -560,6 +560,433 @@ def test_capacity_wait_is_cumulative_and_another_event_gets_a_turn(tmp_path, mon
     assert device.answered["capture_faces"] == 2 * (first["capture_faces"] - 1)
 
 
+def test_interleaved_events_keep_answers_within_the_checkpoint_limit(tmp_path, monkeypatch):
+    import weakref
+    from survng.app.face_capture import pipeline
+
+    service = _service(tmp_path, [(i, f"camera{i}", _person_event(), _at(10 * i)) for i in range(1, 5)])
+    answered = []
+    images = []
+    monotonic = 0.0
+    available = 0
+
+    def frames(*args, **kwargs):
+        def read(start, end):
+            for offset in (-0.1, 0.1):
+                frame = np.zeros((200, 200, 3), np.uint8)
+                images.append(weakref.ref(frame))
+                yield offset, frame
+        return read
+
+    def answer(kind):
+        nonlocal available
+        if not available:
+            raise InferenceShed("busy")
+        available -= 1
+        answered.append((service.last_event_id, kind))
+
+    def detect(frame, **kwargs):
+        answer("detect")
+        return [{"label": "person", "box": {"x1": 20, "y1": 10, "x2": 180, "y2": 190}}]
+
+    def capture(crop):
+        answer("face")
+        return [{"box": (10.0, 10.0, 70.0, 80.0), "landmarks": [[20.0, 20.0]] * 5, "confidence": 0.9,
+                 "norm": 17.0, "embedding": np.ones(512, np.float32)}]
+
+    monkeypatch.setattr(service_module, "main_stream_source", frames)
+    monkeypatch.setattr(service_module, "time", SimpleNamespace(monotonic=lambda: monotonic))
+    monkeypatch.setattr(service_module, "plan_offsets", lambda *args: [0.0])
+    monkeypatch.setattr(pipeline, "MAX_CANDIDATE_BYTES", 1024)
+    inference = SimpleNamespace(detect_enrichment=detect, capture_faces=capture)
+    service._inference = lambda: inference
+    peak = jpeg_peak = 0
+    for _ in range(24):
+        available = 1
+        service.run_once(NOW)
+        peak = max(peak, len(service._paused or {}))
+        jpeg_peak = max(jpeg_peak, sum(len(entry[-1]) for paused in (service._paused or {}).values()
+                                      for entry in paused.progress.checkpoint.found))
+        assert all(ref() is None for ref in images)
+        if service.processed == 4:
+            break
+        if available:
+            monotonic = min(until for _, until in service._deferred.values() if until > monotonic)
+    assert peak == 4 and service.processed == 4 and service.failed == 0
+    assert 1024 < jpeg_peak <= 2048
+    for event_id in (1, 2, 3, 4):
+        assert [kind for event, kind in answered if event == event_id] == ["detect", "face"] * 2
+        assert service.store.attempts([event_id])[event_id][:2] == ("done", 1)
+        assert len(service.store.faces(event_id)) == 1
+    assert not service._paused and not service._deferred
+
+
+@pytest.mark.parametrize("change", ["unchanged", "plan", "model", "recording", "workers", "stop"])
+def test_only_matching_capture_inputs_can_resume_a_saved_answer(tmp_path, monkeypatch, change):
+    device = _BusyDevice(monkeypatch, busy=True)
+    service = _service(tmp_path, [(1, "gate", _person_event(), _at(30))])
+    service._inference = lambda: device.supervisor
+    event = service.next_event(NOW)
+    row = {"start_epoch": event[2] - 1, "duration_seconds": 2, "path": str(tmp_path / "clip.mp4")}
+    service._recording_rows = lambda *args, **kw: [row] if args[3] == "main" else []
+    plan = [0.0]
+    monkeypatch.setattr(service_module, "plan_offsets", lambda *args: plan)
+    monkeypatch.setattr(service_module, "CAPTURE_WAIT_SECONDS", 0.01)
+    monkeypatch.setattr(service_module, "main_stream_source", lambda *args: (
+        lambda start, end: [(0.0, np.zeros((200, 200, 3), np.uint8))]))
+    assert service.capture(*event) is None
+    assert device.answered == {"detect": 1, "capture_faces": 0} and service._paused
+    device.busy = False
+    device.release()
+    if change == "stop":
+        service.stop()
+        assert not service._paused and not service.store.attempts([1])
+        return
+    if change == "plan":
+        plan[0] = 0.05
+    elif change == "model":
+        service._config().detector.face_capture_embedding_model_path = "new-model.xml"
+    elif change == "recording":
+        row["duration_seconds"] = 3
+    elif change == "workers":
+        with patch.object(device.supervisor, "_reconfigure_roles_unfenced"):
+            device.supervisor.reconfigure_roles(device.supervisor.config, {"face"})
+    assert service.capture(*event) == 1
+    assert device.answered == {"detect": 1 if change == "unchanged" else 2, "capture_faces": 1}
+    assert not service._paused and service.store.attempts([1])[1][:2] == ("done", 1)
+
+
+@pytest.mark.parametrize("pressure", ["idle", "pulses", 239.9, 240.0, 240.1, 260.799, 260.8])
+def test_three_cameras_drain_without_repeating_work_or_holding_decoders(tmp_path, monkeypatch, pressure):
+    from survng.app.inference_runtime import supervisor as runtime
+
+    device = _BusyDevice(monkeypatch)
+    service = _searchable_service(tmp_path, monkeypatch, device.supervisor)
+    with sqlite3.connect(service._events_db_path) as conn:
+        conn.executemany("insert into events values (?,?,?,?)", [
+            (2, "back", _person_event(), _at(25)), (3, "front", _person_event(), _at(20)),
+        ])
+    clock = 0.0
+    decoders = 0
+    held = 0.0
+    incident = InferenceWorkload.INCIDENT_INITIAL
+    gate = device.supervisor._device_condition
+    release = device.supervisor._leave_device_workload
+    periods = []
+    if pressure == "pulses":
+        periods = [(round(4.2 * i, 3), round(4.2 * i + 4, 3)) for i in range(60)]
+    elif pressure != "idle":
+        periods = [(0.0, pressure)]
+    end = periods[-1][1] if periods else 0.0
+    busy_until = None
+
+    def advance(seconds):
+        nonlocal clock, busy_until
+        clock = round(clock + seconds, 8)
+        if busy_until is not None and clock >= busy_until:
+            release(incident)
+            busy_until = None
+        while periods and periods[0][0] <= clock:
+            _, until = periods.pop(0)
+            if clock < until:
+                assert device.supervisor._enter_device_workload(incident)
+                busy_until = until
+
+    def leave(workload, route=None):
+        release(workload, route)
+        if workload is InferenceWorkload.ENRICHMENT:
+            assert busy_until is None
+            advance(0.02)
+
+    def wait(timeout):
+        nonlocal held
+        assert busy_until is not None
+        delay = min(timeout, busy_until - clock)
+        if decoders:
+            held += delay
+        gate.release()
+        try:
+            advance(max(1e-8, delay))
+        finally:
+            gate.acquire()
+
+    def source(*args, **kwargs):
+        def frames(start, end):
+            nonlocal decoders
+            decoders += 1
+            try:
+                for step in range(10):
+                    yield start + step * (end - start) / 10, np.full((200, 200, 3), step, np.uint8)
+            finally:
+                decoders -= 1
+        return frames
+
+    for module in (service_module, runtime):
+        monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: clock))
+    monkeypatch.setattr(service_module, "sub_stream_source", source)
+    monkeypatch.setattr(service_module, "main_stream_source", source)
+    monkeypatch.setattr(device.supervisor, "_leave_device_workload", leave)
+    monkeypatch.setattr(gate, "wait", wait)
+    advance(0)
+    turns = []
+    for _ in range(30):
+        worked = service.run_once(NOW + timedelta(seconds=clock))
+        turns.append(service.last_event_id)
+        assert not decoders
+        if service.processed == 3:
+            break
+        if not service._wake.is_set():
+            advance(service_module.BETWEEN_EVENTS_SECONDS if worked else service_module.IDLE_SECONDS)
+        service._wake.clear()
+    assert service.processed == 3 and not service.failed
+    assert sorted(turns[:3]) == [1, 2, 3]
+    assert device.answered == {"detect": 270, "capture_faces": 270}
+    assert clock <= end + 12.81
+    assert held <= (3.01 if pressure == "pulses" else 0.26)
+    assert not service._paused and not service._deferred
+    assert all(service.store.attempts([i])[i][:2] == ("done", 1) for i in (1, 2, 3))
+    assert all(service.store.faces(i) for i in (1, 2, 3))
+
+
+def test_waiting_loop_observes_a_due_retry_before_the_next_idle_poll(tmp_path, monkeypatch):
+    service = _service(tmp_path, [(1, "gate", _person_event(), _at(30))])
+    clock = 100.0
+    waits = []
+    monkeypatch.setattr(service_module, "time", SimpleNamespace(monotonic=lambda: clock))
+    service._hold(1, 0, 0.001)
+    monkeypatch.setattr(service, "run_once", lambda: False)
+
+    def wait(delay):
+        waits.append(delay)
+        service._stop.set()
+
+    monkeypatch.setattr(service._wake, "wait", wait)
+    service._run()
+    assert waits == pytest.approx([0.001])
+
+
+def test_immediate_sheds_without_answers_do_not_block_a_fifth_event(tmp_path, monkeypatch):
+    service = _service(tmp_path, [(i, f"camera{i}", _person_event(), _at(10 * i)) for i in range(1, 6)])
+    device = _BusyDevice(monkeypatch)
+    service._inference = lambda: device.supervisor
+    seen = []
+
+    def detect(*args, **kwargs):
+        seen.append(service.last_event_id)
+        if len(seen) <= 4:
+            raise InferenceShed("busy")
+        return []
+
+    monkeypatch.setattr(service_module, "time", SimpleNamespace(monotonic=lambda: 0.0))
+    monkeypatch.setattr(service_module, "main_stream_source", lambda *a, **k: (
+        lambda start, end: [(0.0, np.zeros((200, 200, 3), np.uint8))]))
+    monkeypatch.setattr(service_module, "plan_offsets", lambda *a: [0.0])
+    monkeypatch.setattr(device.supervisor, "detect_enrichment", detect)
+    for _ in range(4):
+        assert not service.run_once(NOW)
+    assert len(set(seen)) == 4
+    assert service.run_once(NOW)
+    assert set(seen) == set(range(1, 6))
+    assert service.store.attempts([service.last_event_id])[service.last_event_id][:2] == ("done", 1)
+
+
+def test_model_downtime_preserves_all_held_events_until_capacity_returns(tmp_path, monkeypatch):
+    device = _BusyDevice(monkeypatch, busy=True)
+    service = _searchable_service(tmp_path, monkeypatch, device.supervisor)
+    with sqlite3.connect(service._events_db_path) as conn:
+        conn.executemany("insert into events values (?,?,?,?)", [
+            (2, "back", _person_event(), _at(25)), (3, "front", _person_event(), _at(20)),
+        ])
+    monkeypatch.setattr(service_module, "CAPTURE_WAIT_SECONDS", 0.01)
+    for event_id in (3, 2, 1):
+        assert not service.run_once(NOW)
+        assert service.last_event_id == event_id
+        device.release()
+    device.busy = False
+    service._deferred.clear()
+    with patch.object(device.supervisor, "face_capture_unavailable", return_value="model offline"):
+        for _ in range(3):
+            assert not service.run_once(NOW)
+    assert not service.store.attempts([1, 2, 3])
+    assert set(service._paused) == {1, 2, 3}
+    assert device.answered == {"detect": 3, "capture_faces": 0}
+    assert all(service.run_once(NOW) for _ in range(3))
+    assert device.answered == {"detect": 270, "capture_faces": 270}
+    assert not service._paused and not service._deferred
+
+
+def test_replacement_before_publication_forces_a_fresh_lookup(tmp_path, monkeypatch):
+    from survng.app.face_capture.pipeline import _StreamSource
+
+    device = _BusyDevice(monkeypatch)
+    service = _service(tmp_path, [(1, "gate", _person_event(), _at(30))])
+    service._inference = lambda: device.supervisor
+    event = service.next_event(NOW)
+    path = tmp_path / "file.mp4"
+    path.write_bytes(b"a")
+    row = {"path": str(path), "start_epoch": event[2] - 1, "duration_seconds": 2}
+    lookup = Mock(side_effect=lambda *args, **kw: [row] if args[3] == "main" else [])
+    service._recording_rows = lookup
+    monkeypatch.setattr(service_module, "plan_offsets", lambda *args: [0.0])
+    monkeypatch.setattr(_StreamSource, "_size", lambda *_: (200, 200))
+
+    def frames(*args, **kwargs):
+        yield 1.0, np.zeros((200, 200, 3), np.uint8)
+        if path.read_bytes() == b"a":
+            new = tmp_path / "new.mp4"
+            new.write_bytes(b"b")
+            new.replace(path)
+
+    monkeypatch.setattr("survng.app.recording_frame_runs.stream_frames", frames)
+    assert service.capture(*event) is None
+    assert not service.store.attempts([1]) and not service._paused
+    assert service.capture(*event) == 1
+    assert lookup.call_count == 4
+    assert device.answered == {"detect": 2, "capture_faces": 2}
+    assert service.store.attempts([1])[1][:2] == ("done", 1)
+
+
+@pytest.mark.parametrize("change", [
+    "uncertain", "clock", "during_size", "during_sub", "missing_sub", "empty_sub", "after_staging",
+    "during_publication", "clock_during_publication",
+])
+def test_capture_checks_frozen_recordings_before_open_and_publication(tmp_path, monkeypatch, change):
+    from survng.app.face_capture.pipeline import _StreamSource
+    from survng.app.recording_names import write_clock_fault
+
+    service = _service(tmp_path, [(1, "gate", _person_event(), _at(30))])
+    device = _BusyDevice(monkeypatch)
+    service._inference = lambda: device.supervisor
+    event = service.next_event(NOW)
+    generation = "c" * 32
+    main = tmp_path / "2026-12-25" / "08" / f"20261225-085501.000000+0000-{generation}-000000000.mp4"
+    main.parent.mkdir(parents=True)
+    main.write_bytes(b"main")
+    sub = tmp_path / "sub.mp4"
+    if change != "missing_sub":
+        sub.write_bytes(b"sub")
+    if change == "clock":
+        write_clock_fault(tmp_path, generation, 0)
+    opened = []
+    measured = []
+
+    def rows(camera, low, high, source, **kwargs):
+        path = main if source == "main" else sub
+        return [{"path": str(path), "start_epoch": event[2] - 1, "duration_seconds": 2,
+                 "timing_uncertain": source == "main" and change == "uncertain"}]
+
+    def dimensions(path):
+        measured.append(path)
+        if change == "during_size":
+            main.write_bytes(b"replacement")
+        return 200, 200
+
+    def decode(_ffmpeg, path, *args, **kwargs):
+        opened.append(path)
+        if path == sub:
+            if change == "during_sub":
+                main.write_bytes(b"replacement")
+            return
+        if change in ("missing_sub", "empty_sub"):
+            sub.write_bytes(b"new file")
+        yield 1.0, np.zeros((200, 200, 3), np.uint8)
+
+    replace = service.store._replace_faces
+
+    def publish(**kwargs):
+        if change == "after_staging":
+            assert kwargs["written"]
+            write_clock_fault(tmp_path, generation, 0)
+        return replace(**kwargs)
+
+    if change in ("during_publication", "clock_during_publication"):
+        from survng.app.face_capture import crop_files
+
+        transfer = crop_files.publish
+
+        def change_during_publication(*args):
+            transfer(*args)
+            if change == "clock_during_publication":
+                write_clock_fault(tmp_path, generation, 0)
+            else:
+                main.write_bytes(b"replaced")
+
+        monkeypatch.setattr(crop_files, "publish", change_during_publication)
+
+    service._recording_rows = rows
+    monkeypatch.setattr(service_module, "plan_offsets", lambda *args: [0.0])
+    monkeypatch.setattr("survng.app.recording_media.mp4_video_dimensions", dimensions)
+    monkeypatch.setattr(_StreamSource, "_size", lambda _, path: (200, 200) if path.exists() else None)
+    monkeypatch.setattr("survng.app.recording_frame_runs.stream_frames", decode)
+    monkeypatch.setattr(service.store, "_replace_faces", publish)
+    assert service.capture(*event) is None
+    if change in ("clock", "uncertain"):
+        assert measured == []
+    if change in ("clock", "uncertain", "during_size", "during_sub"):
+        assert main not in opened and not any(device.answered.values())
+    else:
+        assert main in opened
+    assert not service._paused and service.failed == 0 and not service.store.attempts([1])
+    assert not list(service.store.crop_dir.rglob("*.jpg"))
+
+
+@pytest.mark.parametrize("cancel", ["seed", "stop", "before_commit"])
+def test_cancellation_after_staging_preserves_previous_crops_and_attempts(tmp_path, monkeypatch, cancel):
+    service = _service(tmp_path, [(1, "gate", _person_event(), _at(1500))])
+    seed = service.store.create_seed(start_epoch=NOW.timestamp() - 2 * 86400,
+                                     end_epoch=NOW.timestamp(), cameras=["gate"], total=1)
+    face = CapturedFace(0, 0.5, (0, 0, 60, 60), [], 0.9, 17.0, np.ones(512, np.float32),
+                        np.zeros((50, 50, 3), np.uint8))
+    if cancel == "before_commit":
+        from survng.app.face_capture import crop_files
+
+        service.store.record(event_id=1, camera_id="gate", event_epoch=NOW.timestamp(),
+                             result=CaptureResult(faces=[face]), embedding_model="old", seconds=1)
+        with sqlite3.connect(service.store.path) as connection:
+            connection.execute("update face_capture_events set capture_version=0 where event_id=1")
+        transfer = crop_files.publish
+
+        def stop_after_transfer(*args):
+            transfer(*args)
+            service._stop.set()
+
+        monkeypatch.setattr(crop_files, "publish", stop_after_transfer)
+    before = service.store.attempts([1])
+    original = list(service.store.crop_dir.rglob("*.jpg"))
+    monkeypatch.setattr(service_module, "capture_event", lambda **kwargs: CaptureResult(faces=[face], main_frames=1))
+    replace = service.store._replace_faces
+
+    def publish(**kwargs):
+        assert kwargs["written"]
+        if cancel == "seed":
+            service.store.set_seed_state(seed, "cancelled")
+        elif cancel == "stop":
+            service._stop.set()
+        return replace(**kwargs)
+
+    monkeypatch.setattr(service.store, "_replace_faces", publish)
+    assert not service.run_once(NOW)
+    assert not service._paused and not service.failed and service.store.attempts([1]) == before
+    assert list(service.store.crop_dir.rglob("*.jpg")) == original
+    assert [Path(row["crop_path"]) for row in service.store.faces(1)] == original
+    assert service.store.seeds()[0]["state"] == "cancelled" if cancel == "seed" else service._stop.is_set()
+    assert service.store.seeds()[0]["processed"] == 0
+
+
+def test_a_seed_cancelled_during_the_last_model_call_cannot_publish(tmp_path, monkeypatch):
+    service = _service(tmp_path, [(1, "gate", _person_event(), _at(1500))])
+    seed = service.store.create_seed(start_epoch=NOW.timestamp() - 2 * 86400,
+                                     end_epoch=NOW.timestamp(), cameras=["gate"], total=1)
+
+    def cancel(**kwargs):
+        service.store.set_seed_state(seed, "cancelled")
+        return CaptureResult(main_frames=1)
+
+    monkeypatch.setattr(service_module, "capture_event", cancel)
+    assert not service.run_once(NOW)
+    assert not service._paused and not service._deferred and not service.store.attempts([1])
+
+
 def test_a_cancelled_seed_cannot_resume_an_old_checkpoint(tmp_path, monkeypatch):
     device = _BusyDevice(monkeypatch, busy=True)
     service = _searchable_service(tmp_path, monkeypatch, device.supervisor)

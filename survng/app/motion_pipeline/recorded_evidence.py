@@ -47,6 +47,7 @@ class _RecordedDetectionSample:
     recording_path: str
     requested_offset: float | None = None
     exact_timestamp: bool = False
+    decoder_damage: bool = False
 
 
 @dataclass
@@ -843,6 +844,7 @@ def _select_temporal_cover(
             "offset_seconds": observation_sample.offset,
             "recording_path": observation_sample.recording_path,
             "frame_timestamp_exact": observation_sample.exact_timestamp,
+            **({"decoder_damage": True} if observation_sample.decoder_damage else {}),
             "temporal_requested_sample_offset_seconds": (
                 observation_sample.requested_offset
                 if observation_sample.requested_offset is not None
@@ -880,7 +882,8 @@ def _select_temporal_cover(
             # an earlier alert. Keep this once on its representative.
             enriched["temporal_first_confirmed_offset_seconds"] = min((
                 samples[index].offset for index, item in track.observations.items()
-                if samples[index].exact_timestamp and _eligible_detection(item)
+                if samples[index].exact_timestamp and not samples[index].decoder_damage
+                and _eligible_detection(item)
                 and _is_confirming_detection(item) and item.get("label") == track.winning_label
             ), default=None)
         motion = analysis.motion(track)

@@ -953,6 +953,62 @@ class RecorderTest(unittest.TestCase):
             self.assertEqual(row["start_epoch"], base + 11.0)
             self.assertEqual(at_start["path"], str(second))
 
+    def test_unindexed_clocks_need_a_current_fragment_owner(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            recorder = Recorder("ffmpeg", Path(tmpdir), segment_seconds=10)
+            key = ("gate", "main")
+            first, second = Path(tmpdir, "first.mp4"), Path(tmpdir, "second.mp4")
+            published = deque([first, second])
+            recorder.processes[key] = (Mock(), threading.Event(), SimpleNamespace(published_paths=published))
+            recorder._fragmented_keys.add(key)
+            recorder._previous_segments[key] = (first, 1000, 1040, True)
+            recorder._open_segments[key] = (second, 1010, 1012)
+            clocks = {str(first): 1000, str(second): 1010}
+            self.assertTrue(recorder.recording_clocks_current("gate", clocks, fresh=True))
+            self.assertFalse(recorder.recording_clocks_current("gate", clocks, fresh=False))
+            published.append(Path(tmpdir, "third.mp4"))
+            self.assertFalse(recorder.recording_clocks_current("gate", clocks, fresh=True))
+            recorder.processes.pop(key)
+            self.assertFalse(recorder.recording_clocks_current("gate", {str(second): 1010}, fresh=True))
+            first.write_bytes(b"closed")
+            recorder._store_recording_rows("gate", "main", [self._row(first, start_epoch=1000)])
+            self.assertTrue(recorder.recording_clocks_current("gate", {str(first): 1000}, fresh=False))
+
+    def test_open_fragment_does_not_answer_for_a_packet_timed_gap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            recorder = Recorder("ffmpeg", Path(tmpdir), segment_seconds=10)
+            key = ("gate", "main")
+            first, second = (
+                Path(tmpdir, f"20261225-0855{seconds}+0000-{'a' * 32}-{i:09d}.mp4")
+                for i, seconds in ((1, "00.000000"), (2, "10.300000"))
+            )
+            start = recorder.recording_start_epoch(first)
+            process = Mock()
+            process.poll.return_value = None
+            recorder.processes[key] = (process, threading.Event(), SimpleNamespace(published_paths=deque([first, second])))
+            recorder._fragmented_keys.add(key)
+            recorder._previous_segments[key] = (first, start, start + 40, True)
+            recorder._open_segments[key] = (second, start + 10.3, start + 12)
+            recorder._closed_segment_lengths[key] = (first, 10)
+            with patch("time.time", return_value=start + 12), patch.object(recorder, "_open_segment_row", return_value={}):
+                self.assertIsNone(recorder.open_recording("gate", start + 10.1))
+
+    def test_packet_timed_cuts_do_not_bridge_a_short_index_gap(self) -> None:
+        from survng.app.recording_names import segment_name
+
+        for generation, sequence in (("b", 0), ("a", 7), ("a", 6)):
+            with self.subTest(generation=generation, sequence=sequence), tempfile.TemporaryDirectory() as tmpdir:
+                recorder = Recorder("ffmpeg", Path(tmpdir), segment_seconds=10)
+                base = 1_784_000_000.0
+                for start, owner, number in ((base, "a", 5), (base + 10.3, generation, sequence)):
+                    stamp = datetime.fromtimestamp(start).astimezone()
+                    path = Path(tmpdir, segment_name(stamp, owner * 32, number, uncertain_start=False))
+                    path.write_bytes(b"segment")
+                    recorder._store_recording_rows("gate", "main", [self._row(path, start_epoch=start)])
+                with patch("survng.app.recording_process.index.mp4_playback_metadata", return_value=("", 10.0)):
+                    self.assertIsNone(recorder.recording_for_index_hole("gate", base + 10.1))
+                self.assertEqual(recorder.recording_at("gate", base + 10.3)["path"], str(path))
+
     def test_a_short_outage_or_an_unmeasured_file_is_not_bridged(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             recorder = Recorder("ffmpeg", Path(tmpdir), segment_seconds=10)

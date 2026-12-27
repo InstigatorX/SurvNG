@@ -32,6 +32,9 @@ class AdmissionBudget:
     """Seconds this synchronous attempt can still spend waiting for capacity."""
 
     remaining: float
+    # Release an expensive producer during sustained contention. Invoked
+    # once on the caller's thread, outside the device lock.
+    on_blocked: Callable[[], None] | None = None
 
 
 _admission_budget: ContextVar[AdmissionBudget | None] = ContextVar("admission_budget", default=None)
@@ -60,9 +63,13 @@ def evidence_cancelled() -> bool:
     return bool(callback and callback())
 
 
+def evidence_cancellable() -> bool:
+    return _cancelled.get() is not None
+
+
 def evidence_wait_timeout(timeout: float) -> float:
     """Poll cancellation when scoped; unscoped admission is unchanged."""
-    return min(timeout, 0.05) if _cancelled.get() is not None else timeout
+    return min(timeout, 0.05) if evidence_cancellable() else timeout
 
 
 def check_evidence_cancellation() -> None:

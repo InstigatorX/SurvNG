@@ -20,7 +20,10 @@ from typing import TYPE_CHECKING, Callable
 
 from ..config import CameraConfig, RecordingRetentionConfig
 from ..main_database import connect_database, create_index_logged
-from ..recording_names import GENERATED_STEM, uncertain_recording_time
+from ..recording_names import (
+    GENERATED_STEM, GENERATED_SUFFIX, read_clock_fault, sync_clock_directory, uncertain_recording_time,
+    write_clock_fault,
+)
 from ..media_storage import path_presence
 from ..volume_identity import VolumeGate, VolumeIdentityStore, identity_db_path
 from ..recording_retention import RECENT_RECORDING_PROTECTION_SECONDS, RETENTION_TOTALS_INDEX
@@ -32,6 +35,7 @@ from ..recording_media import (
     fragmented_readable_seconds,
     mp4_playback_metadata,
     mp4_stream_fingerprint,
+    recording_video_lead,
 )
 
 if TYPE_CHECKING:
@@ -192,7 +196,113 @@ class RecordingIndexMixin:
     def _index_connection(self) -> sqlite3.Connection:
         return connect_database(self.index_path, "recording_index")
 
+    def recording_time_uncertain(self, path: Path | str) -> bool:
+        """Index-only reads, including the availability grid, never poll media."""
+        if self._unverified_clocks and (match := GENERATED_SUFFIX.search(str(path))):
+            if match[1] in self._unverified_clocks:
+                return True
+        return uncertain_recording_time(path, self._clock_faults)
+
+    def recording_clocks_current(
+        self, camera_id: str, clocks: dict[str, float], *, fresh: bool,
+    ) -> bool:
+        """Check only the files used for inference, without media I/O or discovery."""
+        if not clocks:
+            return False
+        with self._index_connection() as conn:
+            rows = conn.execute(
+                f"select path,start_epoch,playable from recordings where path in ({','.join('?' for _ in clocks)}) "
+                "and camera_id=? and source='main'", (*clocks, camera_id),
+            ).fetchall()
+        if any(not r["playable"] for r in rows):
+            return False
+        starts = {r["path"]: r["start_epoch"] for r in rows}
+        key = camera_id, "main"
+        # The publisher sees the closing timestamp before its deferred index
+        # write. Never wait for the database while holding the recorder lock.
+        with self._lock:
+            if fresh:
+                generation = self._recorder_generation.get(key, 0)
+                for recent in (self._open_segments.get(key), self._previous_segments.get(key)):
+                    if (recent and recent[0] is not None and str(recent[0]) in clocks
+                            and self._current_fragment_locked(key, recent[0], generation)):
+                        starts.setdefault(str(recent[0]), recent[1])
+            item = self.processes.get(key)
+            closed = getattr(item[2], "closed_starts", None) if item else None
+            for name in clocks:
+                if name not in starts:
+                    return False
+                measured = self._closed_cut_result_locked(key, Path(name))
+                if measured is not None:
+                    if measured[2] <= 0:
+                        return False
+                    starts[name] = measured[1]
+            if isinstance(closed, deque):
+                for path, start in list(closed):
+                    if first_cut_epoch(path) is None:
+                        starts[str(path)] = start
+        return all(math.isclose(
+            starts[name] - recording_video_lead({"path": name, "start_epoch": starts[name]}),
+            origin, rel_tol=0, abs_tol=1e-6,
+        ) for name, origin in clocks.items())
+
+    def _remember_clock_fault(self, generation: str, first: int) -> None:
+        """Withdraw cached reads immediately, before disk or SQLite waits."""
+        with self._clock_fault_lock:
+            if self._clock_faults.get(generation, first + 1) <= first:
+                return
+            self._clock_faults[generation] = first
+        # A local empty file is the write-ahead record until *both* the
+        # volume and the recording index acknowledge the cutoff. No media
+        # access or database transaction in either FFmpeg drain thread.
+        pending = self.index_path.parent / f".pending-clock-{generation}-{first}"
+        try:
+            pending.touch(mode=0o600)
+            sync_clock_directory(pending.parent)
+        except OSError:
+            LOGGER.exception("Could not journal recording clock fault locally")
+
+    def _persist_clock_fault(self, generation: str, first: int) -> None:
+        # Keep the clock verdict separate from validation and timing upserts.
+        with self._index_connection() as db:
+            db.execute(
+                "INSERT INTO recording_index_metadata(key,value) VALUES (?,?) "
+                "ON CONFLICT(key) DO UPDATE SET value=MIN(CAST(value AS INTEGER), CAST(excluded.value AS INTEGER))",
+                ("clock-fault:" + generation, str(first)),
+            )
+        for path in self.index_path.parent.glob(f".pending-clock-{generation}-*"):
+            seq = path.name.rsplit("-", 1)[1]
+            if seq.isdecimal() and int(seq) >= first:
+                path.unlink(missing_ok=True)
+
+    def _restore_clock_fault(self, directory: Path, generation: str) -> None:
+        """Reconcile an interrupted publication under the recovered lease."""
+        self._load_clock_fault(directory, generation, repair=True)
+
+    def _load_clock_fault(self, directory: Path, generation: str, *, repair: bool = False) -> None:
+        try:
+            media = read_clock_fault(directory, generation)
+        except OSError:
+            # Also suspend rows that were already in SQLite. A transient
+            # failure must not become a permanent cutoff on verified media.
+            self._unverified_clocks.add(generation)
+            raise
+        known = self._clock_faults.get(generation)
+        if known is None and media is None:
+            self._unverified_clocks.discard(generation)
+            return
+        first = min(v for v in (known, media) if v is not None)
+        if first != known:
+            self._remember_clock_fault(generation, first)
+        self._unverified_clocks.discard(generation)
+        if repair and media != first:
+            write_clock_fault(directory, generation, first)
+        if repair or first != known:
+            self._persist_clock_fault(generation, first)
+
     def _init_recording_index(self) -> None:
+        self._clock_fault_lock = threading.Lock()
+        self._unverified_clocks: set[str] = set()
         # Only the active writer's two newest paths can answer fragment
         # requests. Keep independent verdicts when both are suspended.
         self._first_cut_results: dict[RecorderKey, tuple[Path, float, float]] = {}
@@ -274,6 +384,18 @@ class RecordingIndexMixin:
                 """
             )
             migrate_schema(connection, "recordings")
+            self._clock_faults = {
+                key.removeprefix("clock-fault:"): int(value)
+                for key, value in connection.execute(
+                    "SELECT key,value FROM recording_index_metadata WHERE key GLOB 'clock-fault:*'"
+                )
+            }
+
+        for path in self.index_path.parent.glob(".pending-clock-*"):
+            match = re.fullmatch(r"[.]pending-clock-([0-9a-f]{32})-([0-9]{1,10})", path.name)
+            if match:
+                generation, first = match[1], int(match[2])
+                self._clock_faults[generation] = min(first, self._clock_faults.get(generation, first))
 
     def _rebase_recording_index_paths(self) -> None:
         """Rebase absolute media paths when the same index is used under a new mount."""
@@ -423,7 +545,7 @@ class RecordingIndexMixin:
         payloads = [dict(row) for row in reversed(rows)]
         for row in payloads:
             self._bound_recording_availability(row)
-            if uncertain_recording_time(row["path"]):
+            if self.recording_time_uncertain(row["path"]):
                 row["timing_uncertain"] = True
             row["start_at"] = datetime.fromtimestamp(
                 float(row["start_epoch"]), timezone.utc
@@ -479,7 +601,7 @@ class RecordingIndexMixin:
             return [
                 row
                 for row in rows
-                if not uncertain_recording_time(row["path"])
+                if not self.recording_time_uncertain(row["path"])
                 and float(row["end_epoch"]) > start_epoch
                 and float(row["start_epoch"]) < end_epoch
             ]
@@ -554,6 +676,7 @@ class RecordingIndexMixin:
             self._store_recording_rows(camera_id, source, discovered)
             self.queue_recording_validation(discovered)
             rows = indexed_rows()
+        rows = [row for row in rows if not self.recording_time_uncertain(row["path"])]
         for row in rows:
             row["start_at"] = datetime.fromtimestamp(float(row["start_epoch"]), timezone.utc).isoformat()
         return rows
@@ -857,7 +980,7 @@ class RecordingIndexMixin:
 
         def available(rows: sqlite3.Cursor) -> Iterable[dict]:
             for raw in rows:
-                if uncertain_recording_time(raw["name"]):
+                if self.recording_time_uncertain(raw["name"]):
                     continue
                 row = self._bound_recording_availability(dict(raw))
                 # Match recording_rows_between's overlap and UTC checks
@@ -931,7 +1054,7 @@ class RecordingIndexMixin:
         # merger directly without retaining a second copy of the full grid.
         def available(rows: Iterable[sqlite3.Row]) -> Iterable[sqlite3.Row | dict]:
             for row in rows:
-                if uncertain_recording_time(row["name"]):
+                if self.recording_time_uncertain(row["name"]):
                     continue
                 if row["playback_duration_seconds"] is None:
                     yield row
@@ -1463,7 +1586,7 @@ class RecordingIndexMixin:
         # the wall-clock origin unknowable. A duration probe cannot recover
         # that clock. Use the same zero-coverage result for open and previous
         # reads, without treating the file as corrupt or deleting it.
-        if uncertain_recording_time(path):
+        if self.recording_time_uncertain(path):
             return path, 0.0, 0.0
         first = self._first_cut_results.get(key)
         if first and first[0] == path:
@@ -1550,6 +1673,8 @@ class RecordingIndexMixin:
             files = files[:-1]
         rows: list[dict] = []
         locations_by_directory: dict[Path, str] = {}
+        checked_clocks: set[str] = set()
+        unavailable_clocks: set[str] = set()
 
         def location_id(file_path: Path) -> str:
             if self.media_storage is None:
@@ -1564,6 +1689,19 @@ class RecordingIndexMixin:
             return locations_by_directory[directory]
 
         for index, file_path in enumerate(files):
+            # Discovery also covers a completely new index and recordings
+            # copied to a new mount. Read at most one marker per generation.
+            match = GENERATED_SUFFIX.search(file_path.name)
+            if match and match[1] not in checked_clocks and len(file_path.parents) >= 3:
+                generation = match[1]
+                checked_clocks.add(generation)
+                try:
+                    self._load_clock_fault(file_path.parents[2], generation)
+                except OSError:
+                    self._log_index_exception("clock-fault", "Cannot verify recording clock marker")
+                    unavailable_clocks.add(generation)
+            if match and match[1] in unavailable_clocks:
+                continue
             try:
                 stat = file_path.stat()
             except OSError:
@@ -2812,14 +2950,17 @@ class RecordingIndexMixin:
             ).fetchall()
         excluded = False
         for row in rows:
-            if uncertain_recording_time(row["path"]):
+            if self.recording_time_uncertain(row["path"]):
                 excluded = True
                 continue
             payload = self._bound_recording_availability(dict(row))
             if float(payload["start_epoch"]) <= epoch < float(payload["end_epoch"]):
                 verdict = self._file_verdict(str(payload["path"]))
                 if verdict == "present":
-                    return payload
+                    if not self.recording_time_uncertain(payload["path"]):
+                        return payload
+                    excluded = True
+                    continue
                 if verdict == "confirmed_absent":
                     self._delete_index_paths([str(payload["path"])])
                 # Unavailable or unknown storage keeps the row and is not playable.
@@ -2958,6 +3099,8 @@ class RecordingIndexMixin:
             and epoch >= closed_row["end_epoch"]
             and start_epoch - closed_row["end_epoch"] <= RECORDING_INDEX_HOLE_SECONDS
         ):
+            if GENERATED_SUFFIX.search(path.name) or GENERATED_SUFFIX.search(previous[0].name):
+                return None
             # Past the closed file's video and before the open file's name:
             # the name landed late, and the open file starts with this frame.
             # The index cannot say so until that file closes.
@@ -3150,7 +3293,7 @@ class RecordingIndexMixin:
             ).fetchone()
         if previous is None or following is None:
             return None
-        if uncertain_recording_time(previous["path"]) or uncertain_recording_time(following["path"]):
+        if self.recording_time_uncertain(previous["path"]) or self.recording_time_uncertain(following["path"]):
             return None
         earlier_start = float(previous["start_epoch"])
         earlier = self._bound_recording_availability(dict(previous))
@@ -3171,6 +3314,8 @@ class RecordingIndexMixin:
             # is only an estimate, and trusting it could bridge a real outage.
             return None
         video_end = earlier_start + min(float(measured), horizon)
+        if self.recording_time_uncertain(previous["path"]) or self.recording_time_uncertain(following["path"]):
+            return None
         if epoch < video_end:
             earlier["end_epoch"] = video_end
             earlier["duration_seconds"] = video_end - earlier_start
@@ -3178,15 +3323,14 @@ class RecordingIndexMixin:
         later = self._bound_recording_availability(dict(following))
         if float(later["start_epoch"]) - video_end > RECORDING_INDEX_HOLE_SECONDS:
             return None
-        # A closed cut whose muxer start is later than its provisional
-        # filename has a known discontinuity. Do not supply a future frame
-        # to recorded detection via the legacy late-filename tolerance.
-        later_path = Path(str(later["path"]))
-        if GENERATED_STEM.fullmatch(later_path.stem):
-            provisional = self.recording_start_epoch(later_path)
-            if provisional is not None and float(later["start_epoch"]) > provisional + 1e-6:
-                return None
+        # This instant is past the measured video and before the next
+        # start. Only legacy whole-second names can explain that gap by
+        # rounding. A packet-timed cut cannot answer for a future frame.
+        if GENERATED_SUFFIX.search(earlier["path"]) or GENERATED_SUFFIX.search(later["path"]):
+            return None
         if self._file_verdict(str(later["path"])) != "present":
+            return None
+        if self.recording_time_uncertain(previous["path"]) or self.recording_time_uncertain(following["path"]):
             return None
         return later
 

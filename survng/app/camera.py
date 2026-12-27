@@ -419,9 +419,15 @@ class CameraWorker:
             spatial_alignment=self._effective_spatial_alignment,
             route_admission_callback=route_target_admitted,
         )
+        def sampled_look_current(at, qualification, look):
+            # A replaced detector must validate the earlier detector's work.
+            validate = getattr(self.motion_object_detector, "sampled_look_current", None)
+            return callable(validate) and validate(at, qualification, look) is True
+
         self.motion_incidents = MotionIncidentService(
             camera_id=camera.id,
             decision_processor=self.motion_decision_handler,
+            sampled_look_current=sampled_look_current,
             evidence_ready_at=getattr(
                 self.motion_object_detector, "recorded_evidence_ready_at", None,
             ),

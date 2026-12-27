@@ -175,6 +175,111 @@ def test_an_ignored_object_stays_ignored(scene):
         assert [row[0] for row in conn.execute("select object_id from object_classifier_ignored")] == [subject["id"]]
 
 
+def ignore(scene, object_id, *, legacy):
+    if legacy:
+        # A previous release recorded only the object, without provenance.
+        with scene.store._connect() as conn:
+            conn.execute("insert into object_classifier_ignored select id, ?, 'now' from object_classifiers "
+                         "where key='delivery_vehicle'", (object_id,))
+    else:
+        assert scene.store.set_object_class_ignored("delivery_vehicle", object_id, True)
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("live_first", [False, True])
+def test_separating_later_sightings_keeps_only_the_original_ignored_evidence(scene, live_first, legacy):
+    live, recorded = [look(0, 100)], track("R", PASSING)
+    first, later = (live, recorded) if live_first else (recorded, live)
+    scene.add(first)
+    original = scene.incident["scene_objects"][0]["id"]
+    ignore(scene, original, legacy=legacy)
+    # A direct attachment can bypass an explicit two-object join entirely.
+    scene.add(later)
+    incident = scene.incident
+    (subject,) = incident["scene_objects"]
+    live_id = next(o["id"] for o in subject["observations"] if o["frame_source"].startswith("live"))
+    separated = scene.store.correct_scene_incident(incident["id"], incident["revision"], {
+        "operation": "separate", "observation_ids": [live_id]})
+    expected = next(obj["id"] for obj in separated["scene_objects"]
+                    if obj["observations"][0]["frame_source"].startswith("live") == live_first)
+    with scene.store._connect() as conn:
+        assert [row[0] for row in conn.execute("select object_id from object_classifier_ignored")] == [expected]
+
+
+@pytest.mark.parametrize("ignored,legacy", [({"R"}, False), ({"S"}, False), ({"R", "S"}, False), ({"S"}, True)])
+def test_manual_merge_and_separation_carry_the_original_ignores(scene, ignored, legacy, tmp_path):
+    recorded = track("R", {0: 100, .4: 101}) + track("S", {0: 600, .4: 601})
+    scene.add(recorded)
+    objects = {obj["observations"][0]["scene_track_key"]: obj["id"] for obj in scene.incident["scene_objects"]}
+    for key in ignored:
+        ignore(scene, objects[key], legacy=legacy)
+
+    def assert_ignored(expected):
+        with scene.store._connect() as conn:
+            marked = {row[0] for row in conn.execute("select object_id from object_classifier_ignored")}
+        subjects = scene.incident["scene_objects"]
+        assert marked == {obj["id"] for obj in subjects if obj["observations"][0]["scene_track_key"] in expected}
+        assert list(scene.store.object_class_ignored_visits().values()) == [1]
+
+    incident = scene.incident
+    merged = scene.store.correct_scene_incident(incident["id"], incident["revision"], {
+        "operation": "associate", "object_ids": [objects["R"], objects["S"]]})
+    assert len(merged["scene_objects"]) == 1
+    assert_ignored({"R", "S"})
+    scene.store = EventStore(tmp_path)
+    moved = [item["id"] for item in merged["scene_objects"][0]["observations"] if item["scene_track_key"] == "S"]
+    scene.store.correct_scene_incident(merged["id"], merged["revision"], {
+        "operation": "separate", "observation_ids": moved})
+    assert_ignored(ignored)
+    scene.add(recorded, track("R", {.6: 102}) + track("S", {.6: 602}))
+    assert scene.objects() == [["R"] * 3, ["S"] * 3]
+    assert_ignored(ignored)
+
+
+@pytest.mark.parametrize("tag_first", [False, True])
+def test_a_tag_supersedes_the_ignore_on_the_other_manually_joined_object(scene, tag_first):
+    scene.add([look(0, 100, "R"), look(0, 600, "S")])
+    incident = scene.incident
+    tagged, ignored = incident["scene_objects"]
+    assert scene.store.set_object_class_ignored("delivery_vehicle", ignored["id"], True)
+    sample = {"observation_id": tagged["observations"][0]["id"], "camera_id": "yard",
+              "captured_epoch": BASE, "embedding_blob": b"example"}
+    assert scene.store.tag_scene_object_class(
+        incident["id"], incident["revision"], tagged["id"], "delivery_vehicle", "", [sample], SIGLIP2_GENERATION,
+    )[0] == "ok"
+    keys = [tagged["id"], ignored["id"]]
+    merged = scene.store.correct_scene_incident(incident["id"], scene.incident["revision"], {
+        "operation": "associate", "object_ids": keys if tag_first else keys[::-1]})
+    assert scene.store.object_class_tag("delivery_vehicle", merged["scene_objects"][0]["id"]) == ""
+    with scene.store._connect() as conn:
+        assert not conn.execute("select * from object_classifier_ignored").fetchall()
+        assert not conn.execute("select * from object_classifier_ignore_origins").fetchall()
+
+
+def test_ignore_follows_the_camera_when_manually_associated_episodes_split(scene):
+    scene.add([look(0, 100, "R")])
+    left = scene.incident
+    event = scene.store.add_event("drive", "motion", created_at=datetime.fromtimestamp(BASE, timezone.utc).isoformat(),
+                                  objects_json=json.dumps([{"status": "scene_observations",
+                                                            "observations": [look(0, 600, "S")]}]))
+    right = scene.store.scene_incident(event_id=event["id"])
+    origin = right["scene_objects"][0]["id"]
+    assert scene.store.set_object_class_ignored("delivery_vehicle", origin, True)
+    merged = scene.store.correct_scene_incident(left["id"], left["revision"], {
+        "operation": "merge", "incident_ids": [right["id"]], "expected_revisions": {right["id"]: right["revision"]}})
+    combined = scene.store.correct_scene_incident(left["id"], merged["revision"], {
+        "operation": "associate", "object_ids": [left["scene_objects"][0]["id"], origin]})
+    scene.store.correct_scene_incident(left["id"], combined["revision"], {
+        "operation": "split", "episode_ids": [right["episodes"][0]["id"]]})
+    moved = scene.store.scene_incident(event_id=event["id"])["scene_objects"][0]["id"]
+    assert moved != origin
+    with scene.store._connect() as conn:
+        assert [row[0] for row in conn.execute("select object_id from object_classifier_ignored")] == [moved]
+    assert scene.store.set_object_class_ignored("delivery_vehicle", moved, False)
+    with scene.store._connect() as conn:
+        assert not conn.execute("select * from object_classifier_ignore_origins").fetchall()
+
+
 @pytest.mark.parametrize("tag_live", [True, False])
 def test_a_tag_clears_the_other_objects_ignore_in_either_direction(scene, tag_live):
     recorded = track("R", PASSING)
@@ -275,6 +380,124 @@ def test_two_people_who_overlap_and_were_checked_twice_stay_two(scene, order):
              "R": track("R", {-.5: 98, .09: 101, .5: 100}) + track("S", {-.5: 140, .09: 139, .5: 138})}
     scene.add(*(sum((parts[name] for name in batch), []) for batch in order))
     assert sorted(sorted(seen) for seen in scene.objects()) == [["R"] * 3 + ["live"] * 2, ["S"] * 3 + ["live"] * 2]
+
+
+@pytest.mark.parametrize("order", list(permutations("LMR")), ids="-".join)
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("decision", ["tag", "ignore"])
+def test_competing_tracks_cannot_take_a_live_answer(scene, order, reverse, decision):
+    live = look(0, 120)
+    records = [track(key, {-.5: x, .09: x, .5: x}) for key, x in (("R", 100), ("S", 140))]
+    parts = {"L": [live], "M": [again(live)], "R": sum(records[::-1] if reverse else records, [])}
+    original = None
+    for name in order:
+        scene.add(parts[name])
+        if name != "R" and original is None:
+            incident = scene.incident
+            subject, sighting = next((obj, obs) for obj in incident["scene_objects"] for obs in obj["observations"]
+                                     if obs["frame_source"].startswith("live"))
+            original = subject["id"]
+            if decision == "ignore":
+                assert scene.store.set_object_class_ignored("delivery_vehicle", original, True)
+            else:
+                sample = {"observation_id": sighting["id"], "camera_id": "yard",
+                          "captured_epoch": BASE, "embedding_blob": b"example"}
+                assert scene.store.tag_scene_object_class(
+                    incident["id"], incident["revision"], original, "delivery_vehicle", "ups", [sample], SIGLIP2_GENERATION,
+                )[0] == "ok"
+    before = scene.incident
+    assert scene.objects() == [["R"] * 3, ["S"] * 3, ["live"] * 2]
+    scene.add(*(parts[name] for name in order))
+    assert scene.incident["scene_objects"] == before["scene_objects"]
+    with scene.store._connect() as conn:
+        ignored = {row[0] for row in conn.execute("select object_id from object_classifier_ignored")}
+    assert ignored == ({original} if decision == "ignore" else set())
+    for obj in before["scene_objects"]:
+        assert (obj["id"] == original) == all(o["frame_source"].startswith("live") for o in obj["observations"])
+        assert scene.store.object_class_tag("delivery_vehicle", obj["id"]) == (
+            "ups" if decision == "tag" and obj["id"] == original else None)
+
+
+@pytest.mark.parametrize("live_first", [False, True])
+@pytest.mark.parametrize("offset", [.09, .5])
+@pytest.mark.parametrize("second_x", [140, 145])
+def test_nearby_fallback_requires_a_unique_match_in_both_frames(scene, live_first, offset, second_x):
+    # At 145 only one live box exceeds 0.65, but the other still covers 0.60.
+    live = [look(0, 100, frame_geometry_trusted=False), look(0, second_x, frame_geometry_trusted=False)]
+    recorded = track("R", {offset: 120})
+    scene.add(*((live, recorded) if live_first else (recorded, live)))
+    assert scene.objects() == [["R"], ["live"], ["live"]]
+
+
+@pytest.mark.parametrize("live_first", [False, True])
+def test_unique_track_ends_do_not_override_a_tie_at_the_live_frame(scene, live_first):
+    live = [look(0, 120)]
+    recorded = track("R", {-.5: 120, .09: 100, .5: 120}) + track("S", {-.5: 350, .09: 140, .5: 350})
+    scene.add(*((live, recorded) if live_first else (recorded, live)))
+    assert scene.objects() == [["R"] * 3, ["S"] * 3, ["live"]]
+
+
+def centered(at, side, key="", *, x=500, **kwargs):
+    return look(at, 0, key, box={"x1": x - side / 2, "x2": x + side / 2,
+                                "y1": 250 - side / 2, "y2": 250 + side / 2}, **kwargs)
+
+
+@pytest.mark.parametrize("order", [*permutations("LMR"), "LR", "RL"], ids="-".join)
+@pytest.mark.parametrize("side,span,label", [(60, .16, "car"), (70, .5, "person")])
+def test_partial_recorded_box_is_supported_by_both_neighbors(scene, order, side, span, label):
+    live = centered(0, 100, label=label)
+    recorded = [centered(.01617 + dt, 100 if dt else side, "R", label=label) for dt in (-span, 0, span)]
+    parts = {"L": [live], "M": [again(live)], "R": recorded}
+    scene.add(*(parts[name] for name in order))
+    assert [sorted(seen) for seen in scene.objects()] == [["R"] * 3 + ["live"] * (len(order) - 1)]
+
+
+@pytest.mark.parametrize("order", ["LR", "RL", ["LR"], ["RL"]], ids=["live", "recorded", "together", "reversed"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_two_live_subjects_cannot_share_one_partial_track(scene, order, reverse):
+    # Both fit the surrounding recorded boxes equally well. Neither has a
+    # high raw overlap with the small middle box, including as a rival.
+    live = [centered(0, 100, x=x) for x in (492, 508)]
+    recorded = [centered(.02 + dt, 100 if dt else 60, "R") for dt in (-.5, 0, .5)]
+    parts = {"L": live[::-1] if reverse else live, "R": recorded}
+    batches = [sum((parts[name] for name in batch), []) for batch in order]
+    scene.add(*batches)
+    assert scene.objects() == [["R"] * 3, ["live"], ["live"]]
+    before = scene.incident["scene_objects"]
+    scene.add(*batches)
+    assert scene.incident["scene_objects"] == before
+
+
+@pytest.mark.parametrize("offset", [0, .01617])
+def test_late_support_for_a_partial_box_can_resolve_two_existing_objects(scene, offset):
+    live = centered(0, 100)
+    recorded = [centered(offset + dt, 100 if dt else 60, "R") for dt in (-.5, 0, .5)]
+    scene.add([live], recorded[:2])
+    assert len(scene.objects()) == 2
+    scene.add(recorded[2:])
+    assert [sorted(seen) for seen in scene.objects()] == [["R"] * 3 + ["live"]]
+
+
+@pytest.mark.parametrize("live_first", [True, False])
+@pytest.mark.parametrize("side", [60, 80])
+@pytest.mark.parametrize("both_live", [True, False])
+def test_independent_nested_tracks_are_kept_distinct(scene, live_first, side, both_live):
+    live = [centered(0, 100)] + ([centered(0, side)] if both_live else [])
+    recorded = [centered(.01617 + dt, size, key) for key, size in (("A", 100), ("B", side)) for dt in (-.5, 0, .5)]
+    scene.add(*((live, recorded) if live_first else (recorded, live)))
+    assert len(scene.objects()) == 2
+    for subject in scene.incident["scene_objects"]:
+        assert len({obs["box"]["x2"] - obs["box"]["x1"] for obs in subject["observations"]}) == 1
+
+
+@pytest.mark.parametrize("problem", ["shifted", "inexact", "unpaired", "other_track", "moved"])
+def test_partial_look_needs_independent_support_on_the_same_track(scene, problem):
+    first = centered(-.48, 100, "R")
+    partial = centered(.02, 60, "R", x=547 if problem == "shifted" else 500,
+                       frame_timestamp_exact=problem != "inexact")
+    last = centered(.52, 100, "S" if problem == "other_track" else "R", x=700 if problem == "moved" else 500)
+    scene.add([centered(0, 100)], [first, partial] + ([] if problem == "unpaired" else [last]))
+    assert not any("R" in seen and "live" in seen for seen in scene.objects())
 
 
 @pytest.mark.parametrize("order", list(permutations("LMR")), ids="-".join)

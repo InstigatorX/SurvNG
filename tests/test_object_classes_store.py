@@ -896,6 +896,47 @@ class ObjectClassStoreTest(unittest.TestCase):
                          ([[self.owner(next_hit)]], 0))
         self.assertEqual(self.search(first, other, next_hit, limit=1), ([[self.owner(other)]], 0))
 
+    def test_ranked_search_and_hydration_share_the_same_snapshot(self):
+        event = self.add()
+        [hit] = self.index_crops(event)
+        obj = self.owner(hit)
+        with self.store._connect() as conn:
+            conn.execute("update scene_observations set snapshot_path='snap.jpg' where id=?", (hit,))
+        loaded = []
+
+        def read_ranked(connection, generation, ids):
+            self.assertEqual(generation, SIGLIP2_GENERATION)
+            self.assertTrue(self.store.set_object_class_ignored("delivery_vehicle", obj, True))
+            result = self.store.object_class_search("delivery_vehicle", ids, 1, generation=generation, connection=connection)
+            loaded.extend(result["visits"])
+
+        self.index.search(np.eye(8)[0], IDENTITY, classifier_crops=True, ranked_observations=read_ranked)
+        self.assertEqual([v["incident_id"] for v in loaded], [self.incident(event)["id"]])
+        self.assertEqual(self.search(hit, limit=1), ([], 1))
+
+    def test_ranked_walk_counts_mixed_visits_once_and_stops_when_full(self):
+        top, weak = self.index_crops(self.add(objects=[car(), car(400)]))
+        [better] = self.index_crops(self.add(3600))
+        self.assertTrue(self.store.set_object_class_ignored("delivery_vehicle", self.owner(top), True))
+        # The answered crop and the eligible one beside it span several
+        # validation batches. A different visit has the best pending hit.
+        consumed = []
+
+        def stream():
+            for hit in [top] * 550 + [better, weak] + [better] * 10_000:
+                consumed.append(hit)
+                yield hit
+
+        with self.store._connect() as conn:
+            conn.execute("begin")
+            result = self.store.object_class_search(
+                "delivery_vehicle", stream(), 2, generation=SIGLIP2_GENERATION, connection=conn)
+        visits = result["visits"]
+        self.assertEqual([v["objects"][0]["object_id"] for v in visits], [self.owner(better), self.owner(weak)])
+        self.assertEqual([v["answered"] for v in visits], [False, True])
+        self.assertEqual(result["hidden"], 0)
+        self.assertLess(len(consumed), 1100)
+
     def test_search_ranks_visits_by_the_best_unanswered_hit(self):
         top, weak = self.index_crops(self.add(objects=[car(), car(400)]))
         [better] = self.index_crops(self.add(3600))

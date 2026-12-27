@@ -22,7 +22,7 @@ from itertools import islice
 from pathlib import Path
 
 from ..packet_report import CUT_GAP_SECONDS, PacketReport
-from ..recording_names import segment_name
+from ..recording_names import segment_name, write_clock_fault
 
 LOGGER = logging.getLogger("survng.app.recorder")
 STAGE = r"\.survng-[0-9a-f]{32}"
@@ -136,6 +136,15 @@ class SegmentPublisher:
         # The first file's start came from the report, not from its appearance.
         self.start_measured = False
         self.uncertain_start = False
+        self.unanchored = False
+        self.clock_fault: Callable[[str, int], None] | None = None
+        self.persist_clock: Callable[[str, int], None] | None = None
+        self._fault_lock = threading.Lock()
+        self.wake = threading.Event()
+        self.stderr_reader: threading.Thread | None = None
+        self._untimed_from: int | None = None
+        self._fault_pending = False
+        self._published_offsets: deque[tuple[int, float]] = deque(maxlen=64)
         self.first_seen: tuple[float, float] | None = None
         self.adjustments: deque[tuple[int, float, float]] = deque(maxlen=66)
         self.last_offset: float | None = None
@@ -166,7 +175,12 @@ class SegmentPublisher:
                 anchor = contents[len(self.header):].strip()
                 # The lease and the first link must reconstruct the same
                 # provenance even across a crash between link and unlink.
-                if layout is _ADJUSTMENT and anchor.startswith(b"approximate "):
+                if anchor.startswith(b"unanchored "):
+                    # A recovered v1 lease may itself have been interrupted
+                    # between publishing its first link and unlinking it.
+                    self.unanchored = True
+                    anchor = anchor.removeprefix(b"unanchored ")
+                elif layout is _ADJUSTMENT and anchor.startswith(b"approximate "):
                     self.uncertain_start = True
                     anchor = anchor.removeprefix(b"approximate ")
                 self.anchor = float(anchor) if anchor else None
@@ -208,6 +222,7 @@ class SegmentPublisher:
         correct: Callable[[Path, float, float], None] | None = None,
         segment_seconds: float | None = None,
         drain: bool = True,
+        restore_clock: Callable[[Path, str], None] | None = None,
     ) -> bool:
         retry = False
         failure: Exception | None = None
@@ -230,6 +245,8 @@ class SegmentPublisher:
                 failure = error
                 continue
             try:
+                if restore_clock is not None:
+                    restore_clock(camera_dir, old.generation)
                 pending = sorted(path for path in directory.iterdir() if re.fullmatch(r"[0-9]{9,10}\.mp4", path.name))
                 if pending:
                     old.sequence = int(pending[0].stem)
@@ -472,6 +489,55 @@ class SegmentPublisher:
         shift = next((value for cut, value, _ in reversed(self.adjustments) if cut <= sequence), 0.0)
         return self.anchor + offset + shift
 
+    def invalidate_clock(self, offset: float | None, *, first_warning_cut: int | None = None) -> None:
+        """Withdraw the damaged cut and descendants until a new writer anchors.
+
+        The packet list can trail publication. Locate the last known good
+        DTS in the muxer timeline. Without usable DTS, start with the cut
+        open at the first sustained video warning, never a later rollover.
+        """
+        with self._fault_lock:
+            if offset is not None:
+                first = next((seq for seq, start in reversed(list(self._published_offsets))
+                              if start <= offset), 0)
+            else:
+                first = first_warning_cut if first_warning_cut is not None else 0
+            if self._untimed_from is not None and first >= self._untimed_from:
+                return
+            self._untimed_from = first
+            self._fault_pending = True
+            if self.clock_fault is not None:
+                self.clock_fault(self.generation, first)
+            self.wake.set()
+        LOGGER.warning("Recorder clock invalid from cut %d until the next generation", first)
+
+    def _persist_fault(self) -> None:
+        # Only the publisher touches the volume and SQLite. The independent
+        # drains can report a lower cutoff even during a stalled flush.
+        while self._fault_pending:
+            with self._fault_lock:
+                first = self._untimed_from
+            assert first is not None
+            write_clock_fault(self.directory.parent, self.generation, first)
+            if self.persist_clock is not None:
+                self.persist_clock(self.generation, first)
+            with self._fault_lock:
+                self._fault_pending = first != self._untimed_from
+
+    def _drain_reports(self) -> None:
+        # A last burst may still be buffered in either pipe after wait().
+        # Do not discard the lease before the last possible clock report.
+        deadline = time.monotonic() + 1.0
+        if self.report is not None:
+            self.report.join(timeout=1.0)
+        if self.stderr_reader is not None:
+            self.stderr_reader.join(timeout=max(0.0, deadline - time.monotonic()))
+        if ((self.report is not None and self.report.reading is True)
+                or (self.stderr_reader is not None and self.stderr_reader.is_alive())):
+            self.invalidate_clock(None)
+            self._persist_fault()
+            raise OSError("incomplete final recording timestamp reports")
+
     def _calibrate(self, offset: float) -> None:
         if self.started is None or not self.sequence:
             return
@@ -515,7 +581,10 @@ class SegmentPublisher:
     def _named_path(self, sequence: int, epoch: float) -> Path:
         stamp = datetime.fromtimestamp(epoch).astimezone()
         folder = self.directory.parent / stamp.strftime("%Y-%m-%d") / stamp.strftime("%H")
-        return folder / segment_name(stamp, self.generation, sequence, uncertain_start=self.uncertain_start)
+        return folder / segment_name(
+            stamp, self.generation, sequence, uncertain_start=self.uncertain_start,
+            unanchored=self.unanchored,
+        )
 
     def close(self) -> None:
         with self.timing_lock:
@@ -583,13 +652,14 @@ class SegmentPublisher:
         FFmpeg examines the stream for seconds before it opens the first file,
         so that moment is late by a different amount after every start. The
         packet report shows when the video really arrived. ``None`` while that
-        is still settling. Without a report the file's appearance has to do.
+        is still settling. File times are only a hint for browsing.
         """
         if self.recovering:
             # A crash before the anchor was written. The recorder and a remote
             # filesystem may have different clocks, so stay with file times.
             # The lease was last written just before the recorder started; the
             # file itself may have been growing for a whole segment since.
+            self.unanchored = True
             return min(info.st_mtime, os.fstat(self.fd).st_mtime), 0.0
         if self.first_seen is None:
             self.first_seen = time.monotonic(), time.time()
@@ -605,11 +675,13 @@ class SegmentPublisher:
                 if self.uncertain_start:
                     LOGGER.warning("Recording started across an unresolved clock gap; first cut time is approximate")
                 return self.started + time.time() - time.monotonic(), origin
-            LOGGER.warning("No packet times for a new recording; its start is approximate")
+        LOGGER.warning("No packet clock for this recording generation. Timed evidence is unavailable")
+        self.unanchored = True
         self.started = seen
         return seen_epoch, 0.0
 
     def publish(self, *, final: bool = False) -> None:
+        self._persist_fault()
         while True:
             staged = self.directory / f"{self.sequence:09d}.mp4"
             try:
@@ -630,6 +702,8 @@ class SegmentPublisher:
                 # crash leaves either all of this or no start at all.
                 adjustments = ((0, origin, 0.0), (1, 0.0, 0.0)) if origin >= 0.001 else ()
                 provenance = b"approximate " if self.uncertain_start else b""
+                if self.unanchored:
+                    provenance = b"unanchored "
                 data = (provenance + str(anchor).encode()).ljust(128 - len(self.header))
                 data += b"".join(_ADJUSTMENT.pack(*adjustment) for adjustment in adjustments)
                 try:
@@ -658,6 +732,7 @@ class SegmentPublisher:
                 self.cursor = cursor
                 raise
             self.last_offset = offset
+            self._published_offsets.append((self.sequence, self._provisional(self.sequence, offset)))
             self.published_paths.append(target)
             self.sequence += 1
 
@@ -688,8 +763,11 @@ class SegmentPublisher:
         last_error = -math.inf
         try:
             while True:
+                self.wake.clear()
                 exited = process.poll() is not None
                 try:
+                    if exited:
+                        self._drain_reports()
                     self.publish(final=exited)
                     if exited:
                         if not self._checkpoint_and_cleanup(queue):
@@ -712,7 +790,9 @@ class SegmentPublisher:
                         LOGGER.error("Recording publication deferred at cut %d (%s)", self.sequence, type(error).__name__)
                         last_error = time.monotonic()
                     delay = 1.0
-                if stop.wait(delay):
+                if not stop.is_set():
+                    self.wake.wait(delay)
+                if stop.is_set():
                     # The owner may signal shutdown just before SIGTERM.
                     try:
                         process.wait(timeout=11)
@@ -720,6 +800,7 @@ class SegmentPublisher:
                         defer()
                         LOGGER.error("Recorder still running at publisher shutdown")
                         return
+                    self._drain_reports()
                     self.publish(final=True)
                     if not self._checkpoint_and_cleanup(queue):
                         defer()

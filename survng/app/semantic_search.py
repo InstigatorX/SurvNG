@@ -1636,11 +1636,12 @@ class SemanticIndex:
         query_plan: SemanticQueryPlan | None = None,
         priority: str = "",
         camera_ids: Sequence[str] = (),
-        object_labels: Sequence[str] = (),
+        object_labels: Sequence[str] | Callable[[sqlite3.Connection], Sequence[str]] = (),
         source_kinds: Sequence[str] = (),
         exclude_event_ids: Sequence[int] = (),
         unique_events: bool = False,
         classifier_crops: bool = False,
+        ranked_observations: Callable[[sqlite3.Connection, tuple[str, str], Iterable[str]], None] | None = None,
         start_at: str = "",
         end_at: str = "",
         limit: int = 100,
@@ -1648,7 +1649,12 @@ class SemanticIndex:
         timing: dict[str, float] | None = None,
         attributes: SemanticAttributeQuery | None = None,
     ) -> list[SemanticSearchHit]:
-        """Rank evidence for a query; ``timing`` receives per-phase milliseconds."""
+        """Rank evidence for a query. Timing receives per-phase milliseconds.
+
+        A classifier can consume ranked observation IDs on this read snapshot
+        instead of receiving a capped hit list. It decides how many scores to
+        walk because only it knows which visits still need an answer.
+        """
         started = time.perf_counter()
         marks = {"cache": started, "score": started, "database": started}
         scan_seconds = 0.0
@@ -1686,11 +1692,6 @@ class SemanticIndex:
             normalized_cameras = sorted({str(value) for value in camera_ids if str(value)})
             clauses.append(f"camera_id in ({','.join('?' for _ in normalized_cameras)})")
             parameters.extend(normalized_cameras)
-        if object_labels:
-            normalized_labels = sorted({str(value).strip().lower() for value in object_labels if str(value).strip()})
-            label_clause = len(clauses)
-            clauses.append(f"object_label in ({','.join('?' for _ in normalized_labels)})")
-            parameters.extend(normalized_labels)
         if source_kinds:
             normalized_source_kinds = sorted({
                 str(value).strip().lower()
@@ -1760,6 +1761,14 @@ class SemanticIndex:
                 cache_held.enter_context(self._cache_lock)
             connection.execute("begin")
             effective_label, scope_clauses = self.evidence_scope(connection)
+            # A classifier's labels are mutable. Use the same read as the
+            # ranked validation and the visit selection, even for zero hits.
+            labels = object_labels(connection) if callable(object_labels) else object_labels
+            if labels:
+                normalized_labels = sorted({str(value).strip().lower() for value in labels if str(value).strip()})
+                label_clause = len(clauses)
+                clauses.append(f"object_label in ({','.join('?' for _ in normalized_labels)})")
+                parameters.extend(normalized_labels)
             # The vector read without the cache uses only filters SQLite can
             # check from the row itself. Label corrections and current-evidence
             # checks run later, on the ranked candidates only. A corrected row
@@ -1776,7 +1785,9 @@ class SemanticIndex:
             scan_parameters = list(parameters)
             if corrected and label_clause is not None:
                 scan_clauses[label_clause] = f"({scan_clauses[label_clause]} or {corrected})"
-            clauses = [clause.replace("object_label in", f"{effective_label} in") for clause in clauses]
+                # Preserve the operator's capitalization on the hit, but
+                # compare the corrected label like the classifier store does.
+                clauses[label_clause] = clauses[label_clause].replace("object_label in", f"lower(trim({effective_label})) in")
             clauses.extend(scope_clauses)
             if priority:
                 # Validate ranked hits before either top-k cutoff. Membership and
@@ -1865,72 +1876,39 @@ class SemanticIndex:
                 scored_ids = scored_ids[keep]
                 all_components = all_components[keep]
             marks["score"] = time.perf_counter()
+            # Look the ranked ids up by rowid. Otherwise SQLite walks the
+            # generation index (every row in the date range) for each batch.
+            select_sql = f"select {selected_columns} from semantic_embeddings not indexed where {where}"
+            target = max(1, int(limit))
+            anchors = {}
             if plan.composed:
-                candidates, component_matrix = self._composed_candidates(
-                    connection,
-                    # NOT INDEXED: look the ranked ids up by rowid. Otherwise
-                    # SQLite walks the generation index (every row in the
-                    # date range) for each batch: ~200 ms a batch live.
-                    f"select {selected_columns} from semantic_embeddings not indexed where {where}",
-                    parameters,
-                    plan,
-                    component_names,
-                    all_components,
-                    scored_ids,
-                    minimum_score=minimum_score,
-                    target=max(1, min(int(limit), 500)),
-                    unique_events=unique_events,
+                target = min(target, 500)
+                anchors, ranked = self._composed_candidates(
+                    connection, select_sql, parameters, plan, component_names, all_components, scored_ids,
+                    minimum_score=minimum_score, target=target,
                 )
             else:
-                # Score every retained-generation vector first, then ask
-                # SQLite to validate ranked IDs in batches. This proves the
-                # exact top-k without transferring metadata for the whole
-                # generation on the common single-vector query path.
-                scores = all_components[:, component_names.index("full")]
-                ranked_positions = np.argsort(scores)[::-1]
-                selected_components: list[np.ndarray] = []
-                selected_event_ids: set[int] = set()
-                target = max(1, int(limit))
-                available = 0
-                for start, end in self._validation_batches(
-                    len(ranked_positions), target + target // 4 + 8,
-                ):
-                    positions = ranked_positions[start:end]
-                    if len(positions) == 0 or float(scores[positions[0]]) < minimum_score:
-                        break
-                    positions = positions[scores[positions] >= minimum_score]
-                    if len(positions) == 0:
-                        break
-                    ids = [int(scored_ids[position]) for position in positions]
-                    placeholders = ",".join("?" for _ in ids)
-                    # NOT INDEXED: look the ranked ids up by rowid, not by
-                    # walking the generation index for each batch.
-                    rows = connection.execute(
-                        f"select {selected_columns} from semantic_embeddings not indexed "
-                        f"where {where} and id in ({placeholders})",
-                        (*parameters, *ids),
-                    ).fetchall()
-                    rows_by_id = {int(row["id"]): row for row in rows}
-                    for position, row_id in zip(positions, ids, strict=True):
-                        row = rows_by_id.get(row_id)
-                        if row is None:
-                            continue
-                        candidates.append(row)
-                        selected_components.append(all_components[position])
-                        selected_event_ids.add(int(row["event_id"]))
-                        available = (
-                            len(selected_event_ids) if unique_events
-                            else len(candidates)
-                        )
-                        if available >= target:
-                            break
-                    if available >= target:
-                        break
-                component_matrix = (
-                    np.stack(selected_components)
-                    if selected_components
-                    else np.empty((0, len(component_names)), dtype=np.float32)
+                ranked = self._plain_candidates(
+                    connection, select_sql, parameters, all_components[:, component_names.index("full")],
+                    scored_ids, minimum_score=minimum_score, target=target,
                 )
+            if ranked_observations is not None:
+                ranked_observations(connection, identity.vector_key, (str(row["observation_id"]) for _, row in ranked))
+            else:
+                selected: dict[int, sqlite3.Row] = {}
+                selected_event_ids: set[int] = set()
+                for position, row in ranked:
+                    selected[position] = row
+                    selected_event_ids.add(int(row["event_id"]))
+                    if (len(selected_event_ids) if unique_events else len(selected)) >= target:
+                        break
+                selected.update(anchors)
+                positions = list(selected)
+                if plan.composed:
+                    # Match the full-scan order so equal scores tie-break the same way.
+                    positions.sort(key=lambda p: (str(selected[p]["captured_at"]), int(selected[p]["id"])), reverse=True)
+                candidates = [selected[p] for p in positions]
+                component_matrix = all_components[positions]
             marks["database"] = time.perf_counter()
         if timing is not None:
             timing.update({
@@ -2275,6 +2253,35 @@ class SemanticIndex:
         scores = gated_probabilities(bank, class_probabilities(bank, similarities))
         return attribute_mask(bank, scores, required)
 
+    def _plain_candidates(
+        self,
+        connection: sqlite3.Connection,
+        select_sql: str,
+        parameters: Sequence[Any],
+        scores: np.ndarray,
+        scored_ids: np.ndarray,
+        *,
+        minimum_score: float,
+        target: int,
+    ) -> Iterator[tuple[int, sqlite3.Row]]:
+        """Validate ranked IDs in batches, transferring metadata only as needed."""
+        ranked_positions = np.argsort(scores)[::-1]
+        for start, end in self._validation_batches(len(ranked_positions), target + target // 4 + 8):
+            positions = ranked_positions[start:end]
+            if float(scores[positions[0]]) < minimum_score:
+                break
+            positions = positions[scores[positions] >= minimum_score]
+            if not len(positions):
+                break
+            ids = [int(scored_ids[position]) for position in positions]
+            rows = connection.execute(
+                f"{select_sql} and id in ({','.join('?' for _ in ids)})", (*parameters, *ids),
+            )
+            rows_by_id = {int(row["id"]): row for row in rows}
+            for position, row_id in zip(positions, ids, strict=True):
+                if row_id in rows_by_id:
+                    yield int(position), rows_by_id[row_id]
+
     def _composed_candidates(
         self,
         connection: sqlite3.Connection,
@@ -2287,17 +2294,15 @@ class SemanticIndex:
         *,
         minimum_score: float,
         target: int,
-        unique_events: bool,
-    ) -> tuple[list[sqlite3.Row], np.ndarray]:
+    ) -> tuple[dict[int, sqlite3.Row], Iterator[tuple[int, sqlite3.Row]]]:
         """Validate only the candidates a composed ranking can return.
 
         The composed ranking keeps candidates near the best valid rank and
         near each required component's best valid score. Scores are exact in
         memory, so walking them in descending order and validating in batches
         finds those maxima, and then the eligible window, without asking
-        SQLite to filter the whole generation. The returned subset contains
-        every row that determines those maxima, so the shared ranking below
-        produces the same hits as ranking every valid candidate.
+        SQLite to filter the whole generation. Return the maxima separately
+        for ordinary hit scoring. Only eligible rows enter the ranked walk.
         """
         index = {name: position for position, name in enumerate(component_names)}
         full = all_components[:, index["full"]]
@@ -2340,7 +2345,7 @@ class SemanticIndex:
 
         best = best_valid(rank)
         if best is None:
-            return [], np.empty((0, len(component_names)), dtype=np.float32)
+            return {}, iter(())
         anchors = [best]
         for column in range(required.shape[1]):
             anchor = best_valid(required[:, column])
@@ -2355,32 +2360,18 @@ class SemanticIndex:
             & (full[pool] >= minimum_score)
         ]
         window = window[np.argsort(rank[window])[::-1]]
-        selected: list[int] = []
-        event_ids: set[int] = set()
-        for start, end in self._validation_batches(len(window), target + target // 4 + 8):
-            batch = window[start:end]
-            validate(batch)
-            for position in batch:
-                row = valid.get(int(position))
-                if row is None:
-                    continue
-                selected.append(int(position))
-                event_ids.add(int(row["event_id"]))
-                if (len(event_ids) if unique_events else len(selected)) >= target:
-                    break
-            if (len(event_ids) if unique_events else len(selected)) >= target:
-                break
-        positions = list(dict.fromkeys([*anchors, *selected]))
-        # Match the full-scan path's candidate order so equal scores tie-break
-        # the same way.
-        positions.sort(
-            key=lambda position: (str(valid[position]["captured_at"]), int(valid[position]["id"])),
-            reverse=True,
-        )
-        return (
-            [valid[position] for position in positions],
-            all_components[positions].astype(np.float32, copy=False),
-        )
+
+        def ranked() -> Iterator[tuple[int, sqlite3.Row]]:
+            for start, end in self._validation_batches(len(window), target + target // 4 + 8):
+                batch = window[start:end]
+                validate(batch)
+                for position in batch:
+                    checked.discard(int(position))
+                    row = valid.pop(int(position), None)
+                    if row is not None:
+                        yield int(position), row
+
+        return {position: valid[position] for position in anchors}, ranked()
 
     @staticmethod
     def coverage_query(identity: SemanticModelIdentity | None) -> tuple[str, tuple[Any, ...]]:

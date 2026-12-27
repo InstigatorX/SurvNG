@@ -39,9 +39,9 @@ from .evidence import EventStoreEvidenceMixin, EventSnapshotChangedError
 from .motion_history import MotionHistory
 from .motion_intelligence import EventStoreMotionIntelligenceMixin, _motion_qualification
 from .gallery import EventStoreGalleryMixin
-from .scenes import SCENE_INGEST_PROFILE_FIELDS, EventStoreSceneMixin
+from .scenes import SCENE_INGEST_PROFILE_FIELDS, EventStoreSceneMixin, _epoch
 from .scene_acquisition import EventStoreSceneAcquisitionMixin
-from .scene_admission import EventStoreSceneAdmissionMixin
+from .scene_admission import EventStoreSceneAdmissionMixin, _event_observation_epoch
 from .scene_review import EventStoreSceneReviewMixin
 from .object_classes import EventStoreObjectClassMixin
 from .priority_rules import EventStorePriorityRuleMixin
@@ -427,7 +427,7 @@ class EventStore(
     SNAPSHOT_SIZE_BACKFILL_WORK_KEY = "snapshot_size_backfill_sweep_work"
     SNAPSHOT_SIZE_IDLE_SCAN_SECONDS = 3600.0
     COMPACT_COLUMNS = (
-        "id, camera_id, kind, snapshot_path, recording_path, objects_json, created_at, evidence_revision"
+        "id, camera_id, kind, snapshot_path, recording_path, objects_json, created_at, evidence_at, evidence_revision"
     )
     # Compact rows still carry objects_json, and callers read whole days across
     # every camera, so an uncapped window can materialize enough of the table to
@@ -440,6 +440,7 @@ class EventStore(
         media_storage: MediaStorageRegistry | None = None,
         database_write_lock: threading.RLock | None = None,
         zone_alert_rules: Callable[[str], dict[str, bool]] | None = None,
+        route_released: Callable[[str, str, int], None] | None = None,
     ) -> None:
         self.storage_dir = storage_dir
         # Capture both roots before any writer runs. All claim and adoption
@@ -450,6 +451,7 @@ class EventStore(
         self.media_storage = media_storage
         self.snapshot_rollup_timing = RetentionTiming()
         self._zone_alert_rules = zone_alert_rules
+        self._route_released = route_released
         self.db_path = (database_dir or storage_dir) / "survng.sqlite3"
         self.jobs_db_path = self.db_path.parent / "detection-jobs.sqlite3"
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -486,6 +488,8 @@ class EventStore(
             self._initialize_event_database()
         with schema_bootstrap(self.jobs_db_path):
             self._init_jobs_db()
+        self.finish_released_route_watches()
+        self.reconcile_motion_audits()
 
     def _initialize_event_database(self) -> None:
         self._init_db()
@@ -501,6 +505,7 @@ class EventStore(
         with self._connect() as conn:
             conn.execute(MEDIA_FAILURE_TABLE)
             migrate_schema(conn, "main")
+            self._legacy_route_last_event = int(self._metadata_value(conn, "route_legacy_last_event") or 0)
             for table in _RECORDING_TABLES:
                 index = f"{table}_recording_aliases"
                 create_index_logged(
@@ -745,6 +750,14 @@ class EventStore(
             qualification = self._qualification_from_objects(str(row["objects_json"] or ""))
             if not qualification:
                 continue
+            # A durable occurrence owns its own audit even if startup
+            # interrupted the handoff between event commit and checkpoint.
+            # A retained rejection never owns an incident.
+            features = qualification.get("features")
+            if (isinstance(features, dict) and features.get("route_detection_watch")
+                    and (qualification.get("route_occurrence_id")
+                         or not self._route_established(conn, row["id"], require_claim=True))):
+                continue
             visual_backup = qualification.get("trigger_source") == "visual_backup"
             if not qualification.get("would_suppress") and not visual_backup:
                 continue
@@ -758,8 +771,7 @@ class EventStore(
                 and item.get("incident_eligible") is not False
                 for item in objects
             ) if isinstance(objects, list) else False
-            raw_features = qualification.get("features")
-            features = dict(raw_features) if isinstance(raw_features, dict) else {}
+            features = dict(features) if isinstance(features, dict) else {}
             reason = str(qualification.get("reason") or "rejected")
             category = "qualification"
             if visual_backup:
@@ -808,6 +820,7 @@ class EventStore(
         route_origin_camera_id: str | None = None,
         route_origin_event_id: int | None = None,
         route_confirmation: datetime | None = None,
+        route_result: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         if created_at is None:
             created_at = datetime.now(timezone.utc).isoformat()
@@ -817,9 +830,12 @@ class EventStore(
         route_origin_camera = str(route_origin_camera_id or "").strip()
         route_origin_event = int(route_origin_event_id or 0)
         route_admission = bool(route_origin_camera and route_origin_event > 0)
-        discarded_snapshot_path = ""
+        occurrence_key = None
+        if route_admission and route_result and route_result.get("occurrence_id"):
+            occurrence_key = camera_id, str(route_result["occurrence_id"]), bool(route_result["recorded"])
         duplicate_route_admission: dict[str, Any] | None = None
         created = False
+        route_admission_created = False
         canonical_detection_intent_id = str(detection_intent_id or "")
         with self._recording_write(recording_path, objects_json) as conn:
             offered_recording = recording_path
@@ -832,11 +848,21 @@ class EventStore(
                 if snapshot_path and self._snapshot_deletion_claimed(conn, snapshot_path):
                     snapshot_path = ""
                     snapshot_size_bytes = 0
-            # A route admission is the authoritative identity for a routed
-            # occurrence.  Resolve it before checking the intent ID: a
+            if occurrence_key:
+                # A second owner can reach this writer after its initial
+                # read missed a result. Fence that race inside the commit.
+                prior = self._route_occurrence_result(conn, *occurrence_key)
+                if prior is not None:
+                    event_id = prior["acquisition_event_id"]
+                    duplicate_route_admission = {
+                        "id": event_id, "created": False, "route_occurrence_result": prior,
+                        "route_admitted": prior["event_id"] is not None, "route_admission_created": False,
+                    }
+            # A route admission is the authoritative identity for a shared
+            # incident. Resolve it before checking the intent ID: a
             # coalesced camera-primary batch can carry the route job's stable
             # ID while selecting a later camera timestamp for its event.
-            if route_admission:
+            if route_admission and duplicate_route_admission is None:
                 admitted = conn.execute(
                     "select admission.event_id, event.detection_intent_id, event.created_at "
                     "from route_incident_admissions as admission "
@@ -846,6 +872,9 @@ class EventStore(
                     "and admission.target_camera_id = ?",
                     (route_origin_camera, route_origin_event, camera_id),
                 ).fetchone()
+                if admitted is not None and not self._route_established(conn, admitted["event_id"]):
+                    self._release_route_admission(conn, int(admitted["event_id"]))
+                    admitted = None
                 if admitted is not None:
                     event_id = int(admitted["event_id"])
                     canonical_detection_intent_id = str(
@@ -854,18 +883,31 @@ class EventStore(
                     # An earlier check may have been waiting for footage when
                     # a later one alerted. Extend the same incident atomically,
                     # preserving its cover, original notification and identity.
-                    extended = route_confirmation is not None and (
-                        route_confirmation < datetime.fromisoformat(admitted["created_at"])
-                    )
+                    winner_at = _epoch(admitted["created_at"])
+                    confirmed = None
+                    if route_confirmation is not None and route_confirmation.timestamp() < winner_at:
+                        confirmed = self._route_confirmation_epoch(conn, {
+                            "id": event_id, "camera_id": camera_id, "created_at": created_at,
+                            "objects_json": objects_json, "snapshot_path": snapshot_path, "recording_path": recording_path,
+                        }, route_confirmation.timestamp())
+                    extended = confirmed is not None and confirmed < winner_at
                     if extended:
-                        created_at = route_confirmation.isoformat()
-                        conn.execute("update events set created_at=? where id=?", (created_at, event_id))
+                        earlier_trigger = _epoch(created_at)
+                        created_at = datetime.fromtimestamp(confirmed, timezone.utc).isoformat()
+                        # Legacy frame offsets are relative to the original
+                        # trigger, even across multiple earlier confirmations.
+                        conn.execute(
+                            "update events set evidence_at=coalesce(evidence_at,created_at), created_at=? where id=?",
+                            (created_at, event_id),
+                        )
                         row = conn.execute("select * from events where id=?", (event_id,)).fetchone()
                         observations = [
-                            {**item, **({"snapshot_path": snapshot_path} if snapshot_path
+                            {**item, "captured_at_epoch": _event_observation_epoch(item, earlier_trigger),
+                             **({"snapshot_path": snapshot_path} if snapshot_path
                                       and item.get("snapshot_visible") is not False and not item.get("snapshot_path") else {})}
                             for batch in json.loads(objects_json) if batch.get("status") == "scene_observations"
                             for item in batch.get("observations", [])
+                            if _event_observation_epoch(item, earlier_trigger) >= confirmed
                         ]
                         self._scene_ingest(
                             conn, row, notify=False, activity=False, force_revision=True,
@@ -892,6 +934,7 @@ class EventStore(
                         ),
                         "created": False,
                         "route_admission_created": False,
+                        "route_admitted": True,
                     }
             if duplicate_route_admission is None:
                 cursor = conn.execute(
@@ -941,49 +984,47 @@ class EventStore(
                         self._finish_evidence_commit(conn, event_id, row, reason="recording_attached")
                 else:
                     raise RuntimeError("event insert failed")
-                route_admission_created = False
+                if created:
+                    if reason:
+                        self._recordings.record_issue(conn, "event_id", int(event_id), offered_recording, reason)
+                    if route_admission:
+                        self._admit_event_evidence(conn, int(event_id), route=True)
+                    else:
+                        self._admit_event_evidence(conn, int(event_id))
                 if route_admission:
-                    admission = conn.execute(
-                        "insert or ignore into route_incident_admissions "
-                        "(origin_camera_id, origin_event_id, target_camera_id, "
-                        "event_id, admitted_at) values (?, ?, ?, ?, ?)",
-                        (
-                            route_origin_camera,
-                            route_origin_event,
-                            camera_id,
-                            event_id,
-                            datetime.now(timezone.utc).isoformat(),
-                        ),
+                    # BEGIN IMMEDIATE serializes this claim across store
+                    # instances, including the scene assessment above.
+                    if self._route_established(conn, event_id):
+                        conn.execute(
+                            "insert into route_incident_admissions "
+                            "(origin_camera_id, origin_event_id, target_camera_id, event_id, admitted_at) "
+                            "values (?, ?, ?, ?, ?)",
+                            (route_origin_camera, route_origin_event, camera_id, event_id,
+                             datetime.now(timezone.utc).isoformat()),
+                        )
+                        route_admission_created = True
+                    else:
+                        # Keep the observation and its original qualification.
+                        # Only a winner may own the watch's unique intent.
+                        conn.execute("update events set detection_intent_id=null where id=?", (event_id,))
+                        detection_intent_id = None
+                        canonical_detection_intent_id = ""
+            extended = bool(duplicate_route_admission and duplicate_route_admission.get("route_start_extended"))
+            if occurrence_key and route_result and (created or extended):
+                established = route_admission_created or extended
+                detected = True if extended else route_result["object_detected"]
+                # An incomplete, unsupported pass still needs a genuine
+                # retry. A complete rejection owns its retained acquisition.
+                if established or (detected is not None and not route_result.get("sampling_failure")):
+                    result = {
+                        "admitted": established, "extended": extended, "object_detected": detected,
+                        "refinement_pending": bool(route_result.get("refinement_pending")),
+                        "refinement_attempt": route_result.get("refinement_attempt"),
+                    }
+                    conn.execute(
+                        "insert into route_occurrence_results values(?,?,?,?,?)",
+                        (*occurrence_key, event_id, json.dumps(result)),
                     )
-                    route_admission_created = bool(admission.rowcount)
-                    if not route_admission_created:
-                        admitted = conn.execute(
-                            "select event_id from route_incident_admissions "
-                            "where origin_camera_id = ? and origin_event_id = ? "
-                            "and target_camera_id = ?",
-                            (route_origin_camera, route_origin_event, camera_id),
-                        ).fetchone()
-                        if admitted is None:
-                            raise RuntimeError(
-                                "route target admission conflict was not recoverable"
-                            )
-                        admitted_event_id = int(admitted["event_id"])
-                        if created and admitted_event_id != int(event_id):
-                            conn.execute("delete from events where id = ?", (event_id,))
-                            discarded_snapshot_path = snapshot_path
-                        event_id = admitted_event_id
-                        created = False
-                        canonical = conn.execute(
-                            "select detection_intent_id from events where id = ?",
-                            (event_id,),
-                        ).fetchone()
-                        canonical_detection_intent_id = str(
-                            canonical["detection_intent_id"] or ""
-                        ) if canonical is not None else ""
-            if created and duplicate_route_admission is None:
-                if reason:
-                    self._recordings.record_issue(conn, "event_id", int(event_id), offered_recording, reason)
-                self._admit_event_evidence(conn, int(event_id))
             revision_row = conn.execute(
                 "select evidence_revision, recording_path from events where id=?", (event_id,),
             ).fetchone()
@@ -995,8 +1036,6 @@ class EventStore(
         if duplicate_route_admission is not None:
             self._delete_snapshot_if_unreferenced(snapshot_path)
             return duplicate_route_admission
-        if discarded_snapshot_path:
-            self._delete_snapshot_if_unreferenced(discarded_snapshot_path)
         return {
             "id": event_id,
             "camera_id": camera_id,
@@ -1012,8 +1051,170 @@ class EventStore(
             "canonical_detection_intent_id": canonical_detection_intent_id,
             "created": created,
             "route_admission_created": route_admission_created,
+            **({"route_admitted": route_admission_created} if route_admission else {}),
             "evidence_revision": evidence_revision,
         }
+
+    @staticmethod
+    def _route_established(conn: sqlite3.Connection, event_id: int, *, require_claim: bool = False) -> bool:
+        # The admission history also contains decisions superseded by a
+        # later look. Only the event's current verdict owns the target.
+        if require_claim and not conn.execute(
+            "select 1 from route_incident_admissions where event_id=?", (event_id,),
+        ).fetchone():
+            return False
+        return conn.execute(
+            "select 1 from scene_event_establishment x join scene_activity_decisions d on d.id=x.decision_id "
+            "join scene_event_membership m on m.event_id=x.event_id where x.event_id=? and d.verdict='supported'",
+            (event_id,),
+        ).fetchone() is not None
+
+    def route_event_admitted(self, event_id: int) -> bool:
+        with self._connect() as conn:
+            return self._route_established(conn, event_id, require_claim=True)
+
+    def _legacy_route_receipt(
+        self, conn: sqlite3.Connection, camera_id: str, watch_id: str | None,
+    ) -> tuple[str, str, bool, int, str] | None:
+        """Recover one interrupted v8 acquisition using its indexed watch key."""
+        if not self._legacy_route_last_event or not watch_id:
+            return None
+        # Until release acknowledgement a rejected acquisition's key lives
+        # in the release ledger. A supported owner keeps its original intent.
+        row = conn.execute(
+            "select id,objects_json from events where camera_id=:camera and id=coalesce("
+            "(select event_id from route_admission_releases where target_camera_id=:camera "
+            "and watch_id=:watch and event_id<=:last),"
+            "(select e.id from events e join route_incident_admissions a on a.event_id=e.id "
+            "where a.target_camera_id=:camera and e.detection_intent_id=:watch and e.id<=:last))",
+            {"camera": camera_id, "watch": watch_id, "last": self._legacy_route_last_event},
+        ).fetchone()
+        if row is None:
+            return None
+        try:
+            objects = json.loads(row["objects_json"])
+        except (TypeError, ValueError):
+            return None
+        saved = _motion_qualification(objects)
+        if (not saved or saved.get("detection_intent_id") != watch_id
+                or not isinstance(saved.get("scene_evidence_present"), bool)):
+            return None
+        occurrence = saved.get("route_occurrence_id")
+        if not isinstance(occurrence, str) or not occurrence or occurrence == watch_id:
+            return None
+        features = saved.get("features")
+        watch = features.get("route_detection_watch") if isinstance(features, dict) else None
+        if not isinstance(watch, dict) or watch.get("target_camera_id", camera_id) != camera_id:
+            return None
+        # The v8 worker compacted every recorded qualification. A live
+        # decision did not include this marker, even if a recording was next.
+        recorded = saved.get("refinement_payload_compacted") is True
+        if not recorded and ("refinement_payload_compacted" in saved or "refinement_split_allowed" in saved):
+            return None
+        result = {
+            "admitted": self._route_established(conn, row["id"], require_claim=True),
+            "extended": False, "object_detected": True if saved.get("scene_evidence_present") is True else None,
+            "refinement_pending": any(isinstance(item, dict) and item.get("status") == "face_evidence_pending"
+                                      for item in objects),
+        }
+        return camera_id, occurrence, recorded, row["id"], json.dumps(result)
+
+    def route_occurrence_result(
+        self, camera_id: str, occurrence_id: str, recorded: bool, *, watch_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        """A replay owns its acquisition, independently of later winners on this watch."""
+        key = camera_id, occurrence_id, recorded
+        with self._connect() as conn:
+            if self._legacy_route_last_event and watch_id:
+                # A concurrent release can replace its legacy association
+                # with a receipt. Read both alternatives in one snapshot.
+                conn.execute("begin")
+            result = self._route_occurrence_result(conn, *key)
+            if result is not None:
+                return result
+            legacy = self._legacy_route_receipt(conn, camera_id, watch_id)
+            if legacy is None or legacy[:3] != key:
+                return None
+        with self._lock, self._connect() as conn:
+            conn.execute("begin immediate")
+            current = self._legacy_route_receipt(conn, camera_id, watch_id)
+            if current is not None and current[:3] == key:
+                conn.execute("insert or ignore into route_occurrence_results values(?,?,?,?,?)", current)
+            return self._route_occurrence_result(conn, *key)
+
+    def _route_occurrence_result(
+        self, conn: sqlite3.Connection, camera_id: str, occurrence_id: str, recorded: bool,
+    ) -> dict[str, Any] | None:
+        row = conn.execute(
+            "select r.event_id,r.result_json,e.snapshot_path,e.objects_json from route_occurrence_results r "
+            "join events e on e.id=r.event_id where r.camera_id=? and r.occurrence_id=? and r.recorded=?",
+            (camera_id, occurrence_id, recorded),
+        ).fetchone()
+        if row is None:
+            return None
+        result = json.loads(row["result_json"])
+        event_id = row["event_id"]
+        current = result.pop("admitted") and self._route_established(conn, event_id, require_claim=True)
+        result.update(
+            acquisition_event_id=event_id, event_id=event_id if current else None,
+            rejection_reason="" if current else "scene_activity_unsupported",
+            snapshot_path="" if result.pop("extended") else row["snapshot_path"],
+        )
+        if not recorded:
+            result["qualification"] = self._qualification_from_objects(row["objects_json"])
+        return result
+
+    @staticmethod
+    def _release_route_admission(conn: sqlite3.Connection, event_id: int) -> None:
+        released = conn.execute(
+            "insert or ignore into route_admission_releases "
+            "select a.event_id,a.origin_camera_id,a.origin_event_id,a.target_camera_id,e.detection_intent_id "
+            "from route_incident_admissions a join events e on e.id=a.event_id where a.event_id=?",
+            (event_id,),
+        )
+        if released.rowcount:
+            conn.execute("delete from route_incident_admissions where event_id=?", (event_id,))
+            conn.execute("update events set detection_intent_id=null where id=?", (event_id,))
+            conn.execute(
+                "update event_evidence_outbox set publication_done=1 where event_id=? "
+                "and kind='evidence_updated' and json_valid(payload_json) "
+                "and json_extract(payload_json,'$.reason')='incident_admitted'",
+                (event_id,),
+            )
+
+    def finish_released_route_watches(self, *, limit: int = 100) -> int:
+        """Recover invalidated admissions without holding both database writers."""
+        with self._connect() as conn:
+            if not conn.execute(
+                "select 1 from sqlite_schema where name='route_admission_releases'"
+            ).fetchone():
+                return 0
+            rows = conn.execute("select * from route_admission_releases order by event_id desc limit ?",
+                                (max(1, min(int(limit), 1000)),)).fetchall()
+        for row in rows:
+            target = row["target_camera_id"]
+            origin = row["origin_camera_id"], row["origin_event_id"]
+            # One origin can reach this target through several intermediate
+            # cameras. The callback consumed all of those watches together.
+            with self._connect() as conn:
+                sources = [origin, *conn.execute(
+                    "select target_camera_id,event_id from route_incident_admissions "
+                    "where origin_camera_id=? and origin_event_id=?", origin,
+                )]
+            if not self.route_target_admitted(*origin, target):
+                self.restore_route_checks(target, sources, row["watch_id"])
+                if self._route_released is not None:
+                    self._route_released(target, *origin)
+            with self._lock, self._connect() as conn:
+                if row["event_id"] <= self._legacy_route_last_event:
+                    # Preserve an interrupted raw acquisition before dropping
+                    # the last association with its pre-upgrade watch key.
+                    conn.execute("begin immediate")
+                    receipt = self._legacy_route_receipt(conn, target, row["watch_id"])
+                    if receipt is not None and receipt[3] == row["event_id"]:
+                        conn.execute("insert or ignore into route_occurrence_results values(?,?,?,?,?)", receipt)
+                conn.execute("delete from route_admission_releases where event_id=?", (row["event_id"],))
+        return len(rows)
 
     def route_target_admitted(
         self,
@@ -1027,6 +1228,9 @@ class EventStore(
         with self._connect() as conn:
             row = conn.execute(
                 "select e.created_at from route_incident_admissions a join events e on e.id=a.event_id "
+                "join scene_event_establishment x on x.event_id=e.id "
+                "join scene_activity_decisions d on d.id=x.decision_id and d.verdict='supported' "
+                "join scene_event_membership m on m.event_id=e.id "
                 "where a.origin_camera_id=? and a.origin_event_id=? and a.target_camera_id=?",
                 (str(origin_camera_id), int(origin_event_id), str(target_camera_id)),
             ).fetchone()
@@ -1492,6 +1696,7 @@ class EventStore(
         recording_path: str,
         objects_json: str,
         expected_revision: int | None = None,
+        context_only: bool = False,
     ) -> dict[str, Any] | None:
         """Atomically replace delayed evidence without losing stored state."""
         try:
@@ -1532,13 +1737,15 @@ class EventStore(
                 if previous_area and replacement_area and replacement_area < previous_area:
                     # Do not install smaller pixels over an already improved cover.
                     return None
-                # A frame with nothing drawn on it does not replace a picture
-                # of the subject. Its evidence is still recorded; whatever it
-                # holds was not seen on the picture that stays.
+                # Empty frames and partial context that omits a visible
+                # subject cannot replace its picture. Retain the observations
+                # separately from the detections drawn on the kept cover.
+                visible = self._cover_labels(existing)
+                proposed = self._cover_labels(replacement)
                 kept_cover = bool(
                     replaced_snapshot
-                    and self._cover_shows_detection(existing)
-                    and not self._cover_shows_detection(replacement)
+                    and visible
+                    and (not proposed or (context_only and not visible.issubset(proposed)))
                     and not self._snapshot_deletion_claimed(conn, replaced_snapshot)
                 )
                 if kept_cover:
@@ -1578,6 +1785,16 @@ class EventStore(
                 after_objects=[*replacement, *preserved],
                 cover_satisfied=bool(portable_snapshot and not kept_cover and any(item.get("label") and item.get("frame_source") == "recorded_main" and item.get("snapshot_visible") is not False and item.get("incident_eligible") is not False for item in replacement)),
             )
+            released = row["detection_intent_id"] and conn.execute(
+                "select 1 from route_admission_releases where event_id=?", (event_id,),
+            ).fetchone()
+        if released:
+            try:
+                self.finish_released_route_watches()
+            except Exception:
+                # Maintenance will retry the durable release. Do not replay
+                # a refinement that already committed in the main database.
+                LOGGER.exception("Route watch release pending for event %d", event_id)
         if kept_cover:
             self._delete_snapshot_if_unreferenced(portable_snapshot)
             return {**dict(updated), "cover_kept": True} if updated is not None else None

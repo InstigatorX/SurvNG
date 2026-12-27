@@ -223,6 +223,38 @@ MIGRATIONS: dict[str, tuple[Migration, ...]] = {
             "drop index if exists idx_event_classifier_gallery_revision",
             "drop index if exists idx_event_evidence_unpaused",
         )),
+        Migration("preserve route evidence and release unestablished admissions", additions=(
+            ("events", "evidence_at", "text"),
+        ), sql=(
+            # A shared target admission cannot say which trigger acquired
+            # evidence. Retain that association until its event is retired.
+            "create table if not exists route_occurrence_results ("
+            "camera_id text not null,occurrence_id text not null,recorded integer not null,"
+            "event_id integer not null references events(id) on delete cascade,result_json text not null,"
+            "primary key(camera_id,occurrence_id,recorded))",
+            "create index if not exists idx_route_occurrence_results_event on route_occurrence_results(event_id)",
+            # Read old occurrence payloads on demand, never scan the event
+            # history or infer a receipt for an incomplete post-upgrade look.
+            "insert or ignore into survng_metadata(key,value) "
+            "select 'route_legacy_last_event',coalesce(max(event_id),0) from route_incident_admissions",
+            # Keep the jobs-ledger correction durable until its separate
+            # transaction commits. Retain the raw events and their samples.
+            "create table if not exists route_admission_releases ("
+            "event_id integer primary key,origin_camera_id text not null,origin_event_id integer not null,"
+            "target_camera_id text not null,watch_id text)",
+            "create index if not exists idx_route_releases_watch "
+            "on route_admission_releases(target_camera_id,watch_id,event_id)",
+            "insert or ignore into route_admission_releases "
+            "select a.event_id,a.origin_camera_id,a.origin_event_id,a.target_camera_id,e.detection_intent_id "
+            "from route_incident_admissions a join events e on e.id=a.event_id where not exists ("
+            "select 1 from scene_event_establishment x join scene_activity_decisions d on d.id=x.decision_id "
+            "join scene_event_membership m on m.event_id=x.event_id where x.event_id=a.event_id and d.verdict='supported')",
+            "update events set detection_intent_id=null where id in (select event_id from route_admission_releases)",
+            "update event_evidence_outbox set publication_done=1 where kind='evidence_updated' "
+            "and event_id in (select event_id from route_admission_releases) "
+            "and json_valid(payload_json) and json_extract(payload_json,'$.reason')='incident_admitted'",
+            "delete from route_incident_admissions where event_id in (select event_id from route_admission_releases)",
+        )),
     ),
     "jobs": (_baseline(
         ("detection_jobs", "id camera_id dedupe_key payload_json state attempts available_at "
@@ -252,7 +284,18 @@ MIGRATIONS: dict[str, tuple[Migration, ...]] = {
             "create index if not exists idx_motion_trigger_receipts on motion_trigger_jobs(updated_at) "
             "where state='completed'",
         ),
-    )),
+    ), Migration("recover failed motion audits and bound route redelivery", additions=(
+        ("detection_jobs", "audit_ack_attempt", "integer"),
+        ("detection_jobs", "redelivery_deadline", "real"),
+    ), sql=(
+        # Negative one cannot be an attempt. It asks the main database to
+        # correct a pre-upgrade provisional negative, without changing leases.
+        "update detection_jobs set audit_ack_attempt=-1 where state in ('queued','running') "
+        "and json_valid(payload_json) "
+        "and json_type(payload_json,'$.completion_context.decision_id') is 'text' "
+        "and json_type(payload_json,'$.completion_context.event_at') is 'text' "
+        "and json_type(payload_json,'$.completion_context.result') is 'object'",
+    ))),
     "recordings": (_baseline(
         ("recordings", "path camera_id source name size_bytes modified_at start_epoch duration_seconds "
          "end_epoch playable health_error validated stream_fingerprint fingerprint_checked "
@@ -422,6 +465,10 @@ _ADOPTED_REQUIREMENTS = {
     ),
     ("main", 5): (("recording_attachment_issues", "event_id acquired_id scene_id attempted_path reason"),),
     ("main", 6): (("semantic_cache_blocks", "block revision"),),
+    ("main", 9): (
+        ("route_admission_releases", "event_id origin_camera_id origin_event_id target_camera_id watch_id"),
+        ("route_occurrence_results", "camera_id occurrence_id recorded event_id result_json"),
+    ),
     ("recordings", 2): (("recording_total_days", "day revision"),),
     ("face", 2): (("face_captures", "crop_witness"), ("face_crop_deletions", "crop_path witness attempts")),
     ("speech", 1): (("speech_metadata", "key value"),),

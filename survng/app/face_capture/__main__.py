@@ -22,7 +22,7 @@ from typing import Any
 import cv2
 import numpy as np
 
-from ..recording_names import uncertain_recording_time
+from ..recording_names import untrusted_recording_path
 from .events import person_events, plan_offsets, stored_people
 from .pipeline import (
     CaptureResult,
@@ -50,7 +50,7 @@ def _rows_reader(index_path: Path, camera_id: str):
                 # no segment is anywhere near an hour long.
                 (camera_id, source, end, start - 3600.0, start),
             )
-            if not uncertain_recording_time(path)
+            if not untrusted_recording_path(path)
         ]
 
     return rows

@@ -46,8 +46,14 @@ _TABLES = {
         "survng_metadata": _METADATA,
         "media_deletion_claims": Table("path", "path role claimed_at"),
         "events": Table(
-            "id", "camera_id kind topic message snapshot_path recording_path objects_json created_at detection_intent_id",
+            "id", "camera_id kind topic message snapshot_path recording_path objects_json created_at evidence_at detection_intent_id",
             "id snapshot_size_bytes evidence_revision scene_media_revision", rowid=True,
+        ),
+        "route_admission_releases": Table(
+            "event_id", "origin_camera_id target_camera_id watch_id", "event_id origin_event_id",
+        ),
+        "route_occurrence_results": Table(
+            "camera_id occurrence_id recorded", "camera_id occurrence_id result_json", "recorded event_id",
         ),
         "motion_audits": Table(
             "id", "decision_id camera_id snapshot_path created_at mode sensitivity reason features_json category",
@@ -88,8 +94,9 @@ _TABLES = {
     },
     "jobs": {
         "detection_jobs": Table("id", "id camera_id dedupe_key payload_json state lease_owner last_error created_at "
-                                "updated_at route_watch_id route_policy", "attempts event_id",
-                                "available_at lease_expires_at requested_from requested_to sampled_from sampled_to released_at"),
+                                "updated_at route_watch_id route_policy", "attempts event_id audit_ack_attempt",
+                                "available_at lease_expires_at requested_from requested_to sampled_from sampled_to "
+                                "released_at redelivery_deadline"),
         "motion_trigger_jobs": Table("id", "id camera_id payload_json state lease_owner last_error created_at updated_at",
                                      "attempts", "available_at lease_expires_at"),
         "route_watch_consumptions": Table("target_camera_id source_event_id", "target_camera_id consumed_at",
@@ -157,6 +164,7 @@ _POSITIONAL_LINKS: dict[str, tuple[str, dict[str, str]]] = {
                                    {"candidate_id": "scene_candidate_jobs", "decision_id": "scene_activity_decisions",
                                     "event_id": "events"}),
     "scene_event_establishment": ("event_id decision_id", {"event_id": "events", "decision_id": "scene_activity_decisions"}),
+    "route_occurrence_results": ("camera_id occurrence_id recorded event_id result_json", {"event_id": "events"}),
 }
 
 
@@ -266,7 +274,7 @@ def _validate_table(conn: sqlite3.Connection, table: str, spec: Table, sql: str)
             for r in conn.execute(f"pragma main.foreign_key_list({table})")
         )
         expected = sorted((key, owner, "id", "NO ACTION", "CASCADE" if key == "event_id"
-                           and table == "scene_event_establishment" else "NO ACTION")
+                           and table in {"scene_event_establishment", "route_occurrence_results"} else "NO ACTION")
                           for key, owner in targets.items())
         if foreign != expected:
             raise SchemaMigrationError(f"incompatible {table} references")

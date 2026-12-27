@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from ..media_storage import MediaStorageRegistry
-from ..recording_names import GENERATED_STEM, uncertain_recording_time
+from ..recording_names import GENERATED_STEM, uncertain_recording_time, untrusted_recording_path
 from ..recording_ownership import RecordingLocks
 from ..volume_identity import VolumeGate
 
@@ -106,6 +106,8 @@ class RecordingLinks:
             for key in canonical:
                 try:
                     verdicts[key] = gate.verdict(key) if key in held else "busy"
+                    if verdicts[key] == "present" and untrusted_recording_path(key):
+                        verdicts[key] = "unverified"
                 except OSError:
                     verdicts[key] = "unavailable"
             yield verdicts

@@ -19,7 +19,9 @@ Failure classes separate what the caller can act on:
 from __future__ import annotations
 
 import logging
+import os
 import re
+import select
 import subprocess
 import threading
 import time
@@ -34,6 +36,7 @@ import numpy as np
 
 from .evidence_work import (
     check_evidence_cancellation,
+    evidence_cancellable,
     evidence_wait_timeout,
     report_evidence_stage,
 )
@@ -76,6 +79,23 @@ _CODEC_ERROR = re.compile(
     rb"\[(hevc|h264)(?:_[A-Za-z0-9]+)? @",
     re.IGNORECASE,
 )
+# A decoder can conceal errors, output every requested picture and exit
+# successfully. A codec log prefix alone can also identify a normal reinit.
+_DAMAGED_PICTURE = re.compile(
+    rb"CABAC_MAX_BIN|cabac decode of qscale diff failed|cu_qp_delta[^\r\n]*(?:range|invalid)|error while decoding"
+    rb"|invalid NAL unit|corrupt(?:ed)? (?:decoded )?(?:frame|picture|packet)"
+    rb"|concealing \d+ [^\r\n]*errors|could not find ref with POC"
+    rb"|error submitting packet to decoder|decode_slice_header error"
+    rb"|missing reference picture|invalid data found when processing input",
+    re.IGNORECASE,
+)
+
+
+def decoder_reported_damage(stderr: bytes) -> bool:
+    """Whether this decode explicitly reported lost or corrupt video data."""
+    return _DAMAGED_PICTURE.search(stderr) is not None
+
+
 # Ordered: an input that never opened explains everything after it, and a
 # hardware device that never started is not a statement about the stream.
 _FAILURE_PATTERNS: tuple[tuple[str, re.Pattern[bytes]], ...] = (
@@ -421,6 +441,8 @@ class StreamingDecode:
         self._tail_bytes = 0
         self._read_started: float | None = None
         self._closed = threading.Event()
+        self._poll = None
+        check_evidence_cancellation()
         self._process = subprocess.Popen(
             command,
             stdout=subprocess.PIPE,
@@ -481,17 +503,38 @@ class StreamingDecode:
         stdout = self._process.stdout
         if stdout is None:
             raise RuntimeError("recorded decoder output is unavailable")
+        # Only the owner thread can consult the attempt's cancellation
+        # context. A partial read must not block it until the stall timeout.
+        # Drain buffered bytes first, polling only when the pipe is empty.
+        if self._poll is None and evidence_cancellable():
+            os.set_blocking(stdout.fileno(), False)
+            self._poll = select.poll()
+            self._poll.register(stdout, select.POLLIN)
+        check_evidence_cancellation()
         payload = bytearray()
         try:
+            self._read_started = time.monotonic()
+            next_check = self._read_started + evidence_wait_timeout(0.25)
             while len(payload) < size:
-                self._read_started = time.monotonic()
-                chunk = stdout.read(size - len(payload))
+                # Bound temporary allocations on partial pipe reads. A
+                # trickle of bytes can keep poll() continuously readable.
+                remaining = size - len(payload)
+                chunk = stdout.read(min(remaining, 256 * 1024) if self._poll is not None else remaining)
+                now = time.monotonic()
+                if self._poll is not None and now >= next_check:
+                    check_evidence_cancellation()
+                    next_check = now + evidence_wait_timeout(0.25)
+                if chunk is None and self._poll is not None:
+                    self._poll.poll(max(1, round(1000 * (next_check - now))))
+                    continue
                 if not chunk:
                     break
                 self._produced = True
+                self._read_started = now
                 payload.extend(chunk)
         finally:
             self._read_started = None
+        check_evidence_cancellation()
         return bytes(payload)
 
     def stderr_tail(self) -> bytes:

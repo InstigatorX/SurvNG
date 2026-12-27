@@ -12,7 +12,7 @@ from itertools import batched
 from .incident_priority import IncidentPriorityEvidenceMixin, record_priority
 from .scenes import (
     CONTEXT_SPAN_SECONDS, LONG_CONTEXT_EPISODE, MAX_SCENE_EPISODE_SECONDS, SCENE_PROFILE_FIELDS,
-    _display_confidence, _epoch, _json, _objects, timed_scene_phase,
+    _display_confidence, _epoch, _evidence_epoch, _json, _objects, timed_scene_phase,
 )
 from .scene_acquisition import SampleBatch, insert_rows, packed_rows
 from ..incident_utils import DEFAULT_INCIDENT_GAP_SECONDS
@@ -185,7 +185,7 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
         # subject in this event may have earned a different priority.
         index = next(i for i, item in enumerate(objects) if item is target)
         _, candidates, _ = self._scene_candidates(row, objects)
-        at = _epoch(row["created_at"])
+        at = _evidence_epoch(row)
         sources = {observation_identity(row["camera_id"], _event_observation_epoch(item, at), item)
                    for position, item in candidates if position == index}
         if not sources:
@@ -219,7 +219,7 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
         if not rejected:
             return set()
         _, candidates, _ = self._scene_candidates(row, objects)
-        at = _epoch(row["created_at"])
+        at = _evidence_epoch(row)
         vetoes = set()
         for index in rejected:
             vetoes.update(_presentation_sources(row["camera_id"], at, objects[index]))
@@ -249,7 +249,7 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
     def _acquire_event_samples(self, conn, row, objects=None):
         """Compatibility sources also acquire before incident projection."""
         row = dict(row)
-        at = _epoch(row["created_at"])
+        at = _evidence_epoch(row)
         objects, candidates, _ = self._scene_candidates(row, objects)
         groups = {}
         for index, original in candidates:
@@ -279,13 +279,14 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
         for (captured, source), observations in groups.items():
             batch, metadata = frame_metadata.get((captured, source), ({}, {}))
             sample_id = batch.get("id") or "sample-event-" + _identity([row["id"], captured, source, observations])
-            planned.append((sample_id, captured, source, observations, batch, metadata))
+            identities = tuple(observation_identity(row["camera_id"], captured, item) for item in observations)
+            planned.append((sample_id, captured, source, observations, batch, metadata, identities))
         # An event replays every look it has had. Most are already stored.
         stored = SampleBatch(
             self, conn, [plan[0] for plan in planned], row.get("recording_path") or "",
-            {observation_identity(row["camera_id"], plan[1], item) for plan in planned for item in plan[3]},
+            {key for *_, identities in planned for key in identities},
         )
-        for sample_id, captured, source, observations, batch, metadata in planned:
+        for sample_id, captured, source, observations, batch, metadata, identities in planned:
             # A failed retry must not inherit detections from earlier successful
             # analyses. Retain those separately below without erasing the failure.
             sample = self._acquire_scene_sample(
@@ -301,8 +302,7 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
             # original acquisition and append the extra analysis explicitly.
             # This also supports replay of sample IDs persisted by older code.
             retained = set(sample["observation_ids"])
-            additional = [item for item in observations
-                          if observation_identity(row["camera_id"], captured, item) not in retained]
+            additional = [item for key, item in zip(identities, observations) if key not in retained]
             if additional:
                 variant_id = "sample-analysis-" + _identity([
                     sample_id, analysis_observation_ids(row["camera_id"], captured, additional)])
@@ -433,7 +433,7 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
         if not rules:
             return False
         _, candidates, presentation = self._scene_candidates(row, objects)
-        at = _epoch(row["created_at"])
+        at = _evidence_epoch(row)
         eligible = {}
         for index, item in (*candidates, *presentation):
             explicit = "alert_eligible" in item
@@ -476,6 +476,99 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
                 if sample is not None:
                     yield sample
 
+    def _assess_scene_samples(self, conn, row, objects, qualification, samples):
+        at = _epoch(row["created_at"])
+        policy = qualification.get("establishment_zone_policy")
+        notice = None
+        if not qualification.get("scene_discovery") and not qualification.get("scene_confirmation"):
+            trigger_source = qualification.get("trigger_source", "camera")
+            notice = {"source": trigger_source if trigger_source in {"camera", "speech", "doorbell"} else "motion", "epoch": at}
+            # Motion regions place an unexplained notice against the zones
+            # even when no motion-correlation policy was recorded.
+            notice["features"] = qualification.get("features") if isinstance(qualification.get("features"), dict) else {}
+            if isinstance(qualification.get("notice_activity_policy"), dict):
+                notice["activity_policy"] = qualification["notice_activity_policy"]
+            if isinstance(qualification.get("camera_semantics"), dict):
+                notice["camera_semantics"] = qualification["camera_semantics"]
+            if isinstance(qualification.get("camera_notice_admission"), dict):
+                notice["camera_admission"] = qualification["camera_notice_admission"]
+
+        memory = None
+        if callable(getattr(type(self), "scene_context_snapshot", None)):
+            memory = self.scene_context_snapshot(conn, str(row.get("camera_id") or ""))
+        created = row.get("created_at")
+        event_key = created.isoformat() if hasattr(created, "isoformat") else str(created or "")
+        samples = self._mark_pending_look(samples, objects)
+        samples = self._mark_pending_confirmation(conn, samples)
+        assessment = evaluate_scene_establishment(
+            samples,
+            policy=policy if isinstance(policy, dict) else None,
+            notice=notice,
+            scene_context_memory=memory,
+            event_key=event_key,
+            observed_at_epoch=at,
+        )
+        return assessment, samples, notice
+
+    def _route_confirmation_epoch(self, conn, candidate, proposed):
+        """An earlier check must establish activity under its own frozen policy."""
+        objects = _objects(candidate["objects_json"])
+        saved = next((o for o in objects
+                      if "motion_qualification" in o or o.get("status") == "motion_qualification"), None)
+        if saved is None:
+            # Legacy store callers pass an already verified instant directly.
+            return proposed
+        qualification = saved.get("motion_qualification")
+        if not isinstance(qualification, dict):
+            return None
+        trigger = _epoch(candidate["created_at"])
+        acquired = self._acquire_event_samples(conn, candidate, objects)
+        # The acquisition key identifies a box, independent of score and
+        # timing quality. A previous analysis of the same box cannot supply
+        # those facts for the check being assessed.
+        _, candidates, _ = self._scene_candidates(candidate, objects)
+        current = {}
+        for _, item in candidates:
+            at = _event_observation_epoch(item, trigger)
+            key = observation_identity(candidate["camera_id"], at, item)
+            current[key] = {**item, "id": key, "captured_at_epoch": at}
+        # Acquisition retains even failed slots and their extra analyses.
+        # Neither those frames nor detections at a nominal seek offset are
+        # evidence of an earlier sighting.
+        failed = {s["id"] for s in acquired
+                  if s["status"] == "failed" or s["metadata"].get("decoder_damage")}
+        # A localized arrival references its empty comparison frame. Sample
+        # IDs do not encode timing quality, so verify it on this pass too.
+        baselines = set()
+        if isinstance(qualification.get("establishment_zone_policy"), dict):
+            for batch in objects:
+                if batch.get("status") != "scene_observations":
+                    continue
+                for frame in batch.get("samples") or ():
+                    metadata = frame.get("metadata") or {}
+                    if (frame.get("status") == "complete" and metadata.get("frame_timestamp_exact") is True
+                            and not metadata.get("decoder_damage")
+                            and not frame.get("observations") and not frame.get("observation_refs")):
+                        baselines.add(frame.get("id"))
+        samples = []
+        for sample in acquired:
+            if sample["id"] in failed or sample["metadata"].get("analysis_of_sample_id") in failed:
+                continue
+            clean = [current[key] for key in sample["observation_ids"] if key in current
+                     and not current[key].get("decoder_damage") and current[key].get("frame_timestamp_exact") is True]
+            if clean or (sample["id"] in baselines and sample["source"] == "recorded_main"
+                         and not sample["observation_ids"]):
+                samples.append({**sample, "observations": clean, "observation_ids": [o["id"] for o in clean]})
+        if not samples:
+            return None
+        assessment, samples, _ = self._assess_scene_samples(conn, candidate, objects, qualification, samples)
+        if assessment["status"] != "supported":
+            return None
+        supporting = set(assessment.get("supporting_observation_ids") or ())
+        instants = (max(trigger, sample["captured_epoch"]) for sample in samples
+                    if supporting.intersection(sample["observation_ids"]))
+        return min((at for at in instants if at >= proposed), default=None)
+
     @timed_scene_phase("scene_ingest_ms", "scene_ingest_sql_ms")
     def _scene_ingest(self, conn, row, *, historical=False, notify=True, activity=True, force_revision=False,
                       objects=None, zone_alert_objects=None):
@@ -500,7 +593,6 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
         if previous and (decision is None or (previous.get("activity_epoch") or 0) >= (decision.get("activity_epoch") or 0)):
             decision = previous
             decision_id = decision["id"]
-        policy = qualification.get("establishment_zone_policy")
         notice = None
         if historical:
             # Historical import keeps the decision recorded with the evidence.
@@ -515,34 +607,7 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
                 assessment.update(status="incomplete", reason="historical_activity_unverified",
                                   summary="Activity could not be established from retained historical observations.")
         else:
-            if not qualification.get("scene_discovery") and not qualification.get("scene_confirmation"):
-                trigger_source = qualification.get("trigger_source", "camera")
-                notice = {"source": trigger_source if trigger_source in {"camera", "speech", "doorbell"} else "motion", "epoch": at}
-                # Motion regions place an unexplained notice against the zones
-                # even when no motion-correlation policy was recorded.
-                notice["features"] = qualification.get("features") if isinstance(qualification.get("features"), dict) else {}
-                if isinstance(qualification.get("notice_activity_policy"), dict):
-                    notice["activity_policy"] = qualification["notice_activity_policy"]
-                if isinstance(qualification.get("camera_semantics"), dict):
-                    notice["camera_semantics"] = qualification["camera_semantics"]
-                if isinstance(qualification.get("camera_notice_admission"), dict):
-                    notice["camera_admission"] = qualification["camera_notice_admission"]
-
-            memory = None
-            if callable(getattr(type(self), "scene_context_snapshot", None)):
-                memory = self.scene_context_snapshot(conn, str(row.get("camera_id") or ""))
-            created = row.get("created_at")
-            event_key = created.isoformat() if hasattr(created, "isoformat") else str(created or "")
-            samples = self._mark_pending_look(samples, objects)
-            samples = self._mark_pending_confirmation(conn, samples)
-            assessment = evaluate_scene_establishment(
-                samples,
-                policy=policy if isinstance(policy, dict) else None,
-                notice=notice,
-                scene_context_memory=memory,
-                event_key=event_key,
-                observed_at_epoch=at,
-            )
+            assessment, samples, notice = self._assess_scene_samples(conn, row, objects, qualification, samples)
         # A qualifying object found after motion established the event makes
         # it an object incident, whatever the times of the two looks: motion
         # is often placed before the recorded pass finds who moved.
@@ -659,6 +724,8 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
             candidate = self.assert_scene_candidate_lease(conn, qualification["scene_candidate_id"],
                 lease_owner=qualification["scene_candidate_lease_owner"], lease_token=qualification["scene_candidate_lease_token"])
         supported = decision["verdict"] == "supported"
+        if not supported and previous is not None and previous["verdict"] == "supported":
+            self._release_route_admission(conn, row["id"])
         if membership is None and not supported:
             # Existing raw event links may exist from older deployments; they
             # remain queryable acquisitions without manufacturing an episode.

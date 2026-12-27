@@ -103,6 +103,31 @@ class RecordingApiTest(unittest.TestCase):
             self.assertAlmostEqual(json.loads(b.with_suffix(".json").read_text())["actual_epoch"],
                                    100.809733, places=8)
 
+    def test_hevc_preview_decodes_history_without_shifting_source_pts(self):
+        from tests.test_recording_media import recording_file, video_entry
+
+        runtime = main._recording_media_runtime
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / self._first_cut
+            source.write_bytes(recording_file(video_entry(b"hev1", b"config")))
+            manager = SimpleNamespace(database_dir=root, recorder=SimpleNamespace(recordings_dir=root))
+            row = dict(path=str(source), start_epoch=100.800333, end_epoch=103.800333)
+
+            def create_preview(command, **kwargs):
+                self.assertEqual(command[command.index("-ss") + 1], "0.800333")
+                self.assertIn("trim=start=1.000000,showinfo@preview", command[command.index("-vf") + 1])
+                Path(command[-1]).write_bytes(b"jpeg")
+                return SimpleNamespace(returncode=0, stderr=b"[showinfo@preview] pts_time:1.009\n")
+
+            with (
+                patch("survng.app.recording_media_runtime.subprocess.run", side_effect=create_preview),
+                patch.object(runtime, "_maintain_recording_preview_cache"),
+            ):
+                preview = runtime._recording_preview_path(row, 101.800333, exact=True, active_manager=manager)
+            self.assertAlmostEqual(json.loads(preview.with_suffix(".json").read_text())["actual_epoch"],
+                                   101.809333, places=8)
+
     def test_first_cut_clip_revision_includes_measurement_without_start_change(self):
         runtime = main._recording_media_runtime
         with tempfile.TemporaryDirectory() as directory:

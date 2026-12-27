@@ -165,6 +165,7 @@ class MemoryDetectionJobStore:
                             and route_policy(prior["payload"]) == route_policy(payload)
                             and window[0] <= requested[0] and requested[1] <= window[1]):
                         claimed["sampled_by"] = prior["id"]
+                        claimed["sampled_look"] = (prior["payload"].get("refined_outcome") or {}).get("sampled_look")
                         break
             return claimed
 

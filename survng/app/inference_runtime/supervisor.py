@@ -38,6 +38,8 @@ MAX_ENRICHMENT_SOURCES = 16
 # and a short incident drain. Bound both the frame references and their age.
 MAX_OPTIONAL_OBJECT_WAITERS = 16
 OPTIONAL_OBJECT_WAIT_SECONDS = 0.65
+# Ignore peer notifications during the first cancellation interval.
+PRODUCER_HOLD_SECONDS = 0.05
 
 
 @dataclass
@@ -76,6 +78,7 @@ class InferenceSupervisor:
         self._object_route_cursor = 0
         self._device_condition = threading.Condition(threading.Lock())
         self._device_accepting = True
+        self._face_capture_generation = object()
         self._object_model_unavailable = False
         self._stopping = False
         # Only restoration of every affected role may release a rollback fence.
@@ -234,8 +237,8 @@ class InferenceSupervisor:
     def _optional_wait_locked(self, workload: InferenceWorkload, deadline: float):
         """One wait per admission, including both priority and peer contention.
 
-        Only time blocked on the condition consumes the caller's budget. The
-        cancellation callback may read application state outside the gate.
+        Only a blocked admission consumes the caller's budget. Callbacks may
+        read application state or close a producer outside the gate.
         """
         budget = admission_budget() if workload is InferenceWorkload.ENRICHMENT else None
         started = None
@@ -244,18 +247,35 @@ class InferenceSupervisor:
 
         def wait():
             nonlocal started
-            remaining = deadline - time.monotonic()
+            now = time.monotonic()
+            remaining = deadline - now
             if remaining <= 0:
                 return False
+            # The next wake may be for another worker. Bound the hold by
+            # elapsed time so brief contention does not restart a decoder.
+            release = None
             if started is None:
-                started = time.monotonic()
-            self._device_condition.wait(evidence_wait_timeout(remaining))
+                started = now
+            if budget is not None and budget.on_blocked is not None:
+                release_at = started + PRODUCER_HOLD_SECONDS
+                if now >= release_at:
+                    release, budget.on_blocked = budget.on_blocked, None
+                else:
+                    remaining = min(remaining, release_at - now)
+            if release is None:
+                self._device_condition.wait(evidence_wait_timeout(remaining))
             self._device_condition.release()
             try:
+                if release is not None:
+                    release()
                 check_evidence_cancellation()
             finally:
                 self._device_condition.acquire()
-            return time.monotonic() < deadline
+            # Recheck both the admission predicate and the generation after
+            # every unlock. Capacity signalled exactly at the budget boundary
+            # can be used immediately but there is no further wait.
+            now = time.monotonic()
+            return now < deadline or (budget is not None and now == deadline)
 
         try:
             yield wait
@@ -568,6 +588,7 @@ class InferenceSupervisor:
         self._device_accepting = False
         # Invalidate queued routes even if admission reopens before wakeup.
         self._optional_object_waiters = []
+        self._face_capture_generation = object()
         self._device_condition.notify_all()
 
     def reconfigure_roles(
@@ -1111,6 +1132,11 @@ class InferenceSupervisor:
             "status": "detector_unavailable",
             "error": f"{workload.name.lower()} inference admission timed out",
         }]
+
+    @property
+    def face_capture_generation(self) -> object:
+        """Opaque identity of the currently admitted set of inference roles."""
+        return self._face_capture_generation
 
     def face_capture_unavailable(self) -> str:
         """Why face capture cannot run, from the face worker's last status; "" when it may.

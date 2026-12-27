@@ -31,6 +31,7 @@ import subprocess
 import threading
 import time
 from collections import deque
+from collections.abc import Callable
 from concurrent.futures import Future
 from typing import Literal, NamedTuple
 
@@ -192,6 +193,8 @@ class ArrivalClock:
         self._last_micros: int | None = None
         self._held = 0
         self._held_since = self._held_until = 0.0
+        self._held_at = 0
+        self.rollback_at: float | None = None
 
     def observe(self, arrival: float, micros: int) -> None:
         previous, self._last_micros = self._last_micros, micros
@@ -201,8 +204,14 @@ class ArrivalClock:
             # last one, over and over, until the stream has passed it.
             if not self._held:
                 self._held_since = arrival
+                self._held_at = previous
             self._held_until = arrival
             self._held += 1
+            # A sustained run already invalidates wall time. A rollover can
+            # close the file before the next advancing timestamp ever arrives.
+            if (self.rollback_at is None and self._held >= CLOCK_HELD_PACKETS
+                    and arrival - self._held_since >= CLOCK_HELD_SECONDS):
+                self.rollback_at = self._held_at / 1e6
             return
         if self._held >= CLOCK_HELD_PACKETS and self._held_until - self._held_since >= CLOCK_HELD_SECONDS:
             self._buckets.clear()
@@ -286,6 +295,7 @@ class PacketReport:
         self.first_audio_micros: int | None = None
         # Preserve both sides of a clock step for late or batched cuts.
         self._recording_since = recording_since
+        self.on_rollback: Callable[[float], None] | None = None
         self.uncertain_start = False
         self._gaps: deque[_PacketGap] = deque(maxlen=64)
         self._next_dts: int | None = None
@@ -324,6 +334,10 @@ class PacketReport:
             if self._thread is None:
                 pipe.close()
 
+    @property
+    def reading(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
     def join(self, timeout: float) -> None:
         if self._thread is not None:
             self._thread.join(timeout)
@@ -349,6 +363,11 @@ class PacketReport:
                         for line in lines:
                             self._note(line, arrival, pipe)
                         self._ready.notify_all()
+                    if self.on_rollback is not None and self.clock.rollback_at is not None:
+                        # Persist once, without holding the clock reader lock.
+                        notify, self.on_rollback = self.on_rollback, None
+                        offset = self.clock.rollback_at + (self._csv_shift - self._decode_shift) / 1e6
+                        notify(offset)
                 if self._settled():
                     # Only the clock is wanted. A few looks a second find the
                     # earliest packets as well as one wake-up per packet.
@@ -490,7 +509,11 @@ class PacketReport:
                     return None
                 if not known and now - seen < START_UNKNOWN_SECONDS:
                     return None
-            first = min(known, default=0)
+            if not known:
+                # The report contains packets but none of them is known to
+                # have been written into the file.
+                return False
+            first = min(known)
             origin = first / 1e6
             if self._recording_since is not None:
                 # An entire file can be remuxed in one burst. Without

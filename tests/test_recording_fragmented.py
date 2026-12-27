@@ -545,6 +545,15 @@ def test_recovery_retries_a_late_mount_and_temporary_queue_failure_without_a_new
         assert recorder.recording_start_epoch(paths[1]) - recorder.recording_start_epoch(paths[0]) == 10000
 
 
+def _timed_publisher(root: Path) -> SegmentPublisher:
+    """Fixtures for media offsets have a known packet origin at handover."""
+    publisher = SegmentPublisher.start(root)
+    publisher.report = Mock(uncertain_start=False)
+    publisher.report.recording_start.side_effect = lambda *, seen, final: (seen, 0.0)
+    publisher.report.recording_cut.return_value = None
+    return publisher
+
+
 def _stage_cut(publisher: SegmentPublisher, cut: int) -> Path:
     path = publisher.directory / f"{cut:09d}.mp4"
     path.write_bytes(b"fixture")
@@ -591,7 +600,7 @@ def test_first_cut_video_range_survives_rediscovery_and_replay(tmp_path, first_c
     recorder = Recorder("ffmpeg", tmp_path, segment_seconds=2)
     root = recorder._camera_dir("gate", "live")
     root.mkdir(parents=True)
-    publisher = SegmentPublisher.start(root)
+    publisher = _timed_publisher(root)
     publisher.correct = lambda *args: recorder._store_segment_timing("gate", "live", *args)
     try:
         shutil.copyfile(source, _stage_cut(publisher, 0))
@@ -690,13 +699,13 @@ def cut_probe(tmp_path, request):
     recorder = Recorder("ffmpeg", tmp_path, segment_seconds=2)
     root = recorder._camera_dir("gate", "main")
     root.mkdir(parents=True)
-    publisher = SegmentPublisher.start(root)
+    publisher = _timed_publisher(root)
     publisher.correct = lambda *args: recorder._store_segment_timing("gate", "main", *args)
     try:
         _stage_cut(publisher, 0)
         first_end = 0 if getattr(request, "param", None) == "zero_end" else 3.8
         publisher.journal.write_text(f"000000000.mp4,0,{first_end}\n")
-        with patch("time.time", return_value=1_735_689_600.0):
+        with patch("time.time", return_value=1_735_689_600.0), patch("time.monotonic", return_value=50.0):
             publisher.publish()
             _stage_cut(publisher, 1)
             if getattr(request, "param", None) == "delayed_link":
@@ -777,14 +786,14 @@ def long_cut(tmp_path, request):
     recorder = Recorder("ffmpeg", tmp_path, segment_seconds=nominal)
     root = recorder._camera_dir("gate", "live")
     root.mkdir(parents=True)
-    publisher = SegmentPublisher.start(root)
+    publisher = _timed_publisher(root)
     publisher.segment_seconds = recorder.segment_seconds
     publisher.correct = lambda *args: recorder._store_segment_timing("gate", "live", *args)
     try:
         publisher.sequence = 321
         publisher.journal.write_text("000000320.mp4,3200,3210\n")
         _stage_cut(publisher, 321).write_bytes(b"video" * 500)
-        with patch("time.time", return_value=1_735_689_600.0):
+        with patch("time.time", return_value=1_735_689_600.0), patch("time.monotonic", return_value=50.0):
             publisher.publish()
         path = publisher.published_paths[-1]
         start = recorder.recording_start_epoch(path)
@@ -1882,7 +1891,7 @@ def test_first_cut_remux_and_concat_keep_all_frames(tmp_path, first_cut_video):
     recorder = Recorder(ffmpeg, tmp_path, segment_seconds=2)
     root = recorder._camera_dir("gate", "live")
     root.mkdir(parents=True)
-    publisher = SegmentPublisher.start(root)
+    publisher = _timed_publisher(root)
     try:
         shutil.copyfile(source, _stage_cut(publisher, 0))
         publisher.publish()
@@ -1949,7 +1958,7 @@ def test_closed_cut_uses_its_own_start_and_keeps_its_path(tmp_path, jump, recove
     recorder = Recorder("ffmpeg", tmp_path)
     root = recorder._camera_dir("gate", "main")
     root.mkdir(parents=True)
-    publisher = SegmentPublisher.start(root)
+    publisher = _timed_publisher(root)
     publisher.correct = lambda *args: recorder._store_segment_timing("gate", "main", *args)
     try:
         _stage_cut(publisher, 0)
@@ -1976,6 +1985,9 @@ def test_closed_cut_uses_its_own_start_and_keeps_its_path(tmp_path, jump, recove
             _opened, closed = recorder._find_open_segment("gate", "main", anchor + 20)
             assert closed[0] == provisional
             assert closed[1] - anchor == pytest.approx(8 + jump, abs=1e-6)
+            # The file did not change names. A worker can still be running
+            # against the old mapping while the correction is queued.
+            assert not recorder.recording_clocks_current("gate", {str(provisional): anchor + 8}, fresh=True)
             recorder._drain_segment_timings()
         # Both delayed discovery and a final probe carry the filename time.
         recorder._store_recording_rows("gate", "main", initial)
@@ -1985,6 +1997,8 @@ def test_closed_cut_uses_its_own_start_and_keeps_its_path(tmp_path, jump, recove
         rows = sorted(restarted.recording_rows("gate"), key=lambda r: r["start_epoch"])
         assert [r["path"] for r in rows] == [str(previous), str(provisional)]
         assert rows[1]["start_epoch"] - anchor == pytest.approx(8 + jump, abs=1e-6)
+        assert not restarted.recording_clocks_current("gate", {str(provisional): anchor + 8}, fresh=False)
+        assert restarted.recording_clocks_current("gate", {str(provisional): anchor + 8 + jump}, fresh=False)
         assert rows[1]["end_epoch"] - anchor == pytest.approx(17 + jump, abs=1e-6)
         assert rows[1]["duration_seconds"] == 9.0
         groups, gaps = MediaExportManager._continuous_groups(rows, anchor, anchor + 30)
@@ -2115,7 +2129,10 @@ def test_muxer_gap_precedes_the_cut_in_real_playback_and_export(tmp_path):
     with (
         patch.object(recorder, "_audio_output_args", return_value=[]),
         patch.object(recorder, "_owned_ffmpeg_recorders", return_value={}),
-        patch("survng.app.recording_process.recorder.ffmpeg_input_args", return_value=["-i", str(source)]),
+        # Pace packets like the camera. A whole remux in one burst has no
+        # wall-clock anchor against which to verify this seek.
+        patch("survng.app.recording_process.recorder.ffmpeg_input_args",
+              return_value=["-readrate", "1", "-readrate_initial_burst", "0", "-i", str(source)]),
     ):
         recorder.start(camera)
         try:

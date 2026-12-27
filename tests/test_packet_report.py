@@ -141,6 +141,281 @@ def test_frames_that_share_one_time_do_not_restart_the_clock():
         late = 0.3 if tick // 8 % 2 else 0.0
         clock.observe(tick // 8 * 0.8 + late, tick // 8 * 800_000)
         assert clock.zero == pytest.approx(0.0, abs=1e-6)
+    assert clock.rollback_at is None
+
+
+def test_paced_repaired_dts_invalidates_the_clock_before_it_resumes():
+    report = _report()
+    _feed(report, b"#tb 0: 1/1000", 10)
+    for frame in range(80):
+        dts = frame * 100
+        _feed(report, b"0,%d,%d,100,8,0xab" % (dts, dts), 10 + frame / 10)
+    assert report.clock.rollback_at is None
+    for i in range(1, 9):
+        _feed(report, b"0,%d,%d,100,8,0xab" % (7900 + i, 7900 + i), 17.9 + i / 10)
+    assert report.clock.rollback_at == pytest.approx(7.9)
+    _feed(report, b"0,8000,8000,100,8,0xab", 26)
+    assert report.clock.rollback_at == pytest.approx(7.9)
+    assert report.zero() == pytest.approx(18)
+
+
+def test_video_rollback_revokes_only_affected_cuts_through_replay_and_rediscovery(tmp_path):
+    recorder = Recorder("ffmpeg", tmp_path, segment_seconds=10)
+    key = ("gate", "main")
+    root = recorder._camera_dir(*key)
+    root.mkdir(parents=True)
+    publisher = SegmentPublisher.start(root)
+    publisher.report = Mock(uncertain_start=False)
+    publisher.report.recording_start.return_value = (50.0, 0.0)
+    publisher.report.recording_cut.return_value = None
+    publisher.clock_fault = recorder._remember_clock_fault
+    recorder.processes[key] = (Mock(**{"poll.return_value": None}), threading.Event(), publisher)
+    recorder._fragmented_keys.add(key)
+    try:
+        for seq in (0, 1):
+            (publisher.directory / f"{seq:09d}.mp4").write_bytes(bytes([seq]) * 2048)
+        publisher.journal.write_text("000000000.mp4,0,10\n")
+        with patch("time.monotonic", return_value=50.0):
+            publisher.publish()
+        first, damaged = publisher.published_paths
+        anchor = first_cut_epoch(first)
+        rows = recorder._recording_rows_for_files(*key, [first, damaged], writer_closed=True)
+        recorder._store_recording_rows(*key, rows)
+        assert recorder.recording_at("gate", anchor + 17.901)["path"] == str(damaged)
+        recorder._later_cut_results[key] = {damaged: (damaged, anchor + 10, 10)}
+        assert recorder.open_recording("gate", anchor + 17.901)
+        # The existing lease, stale validated row and closed probe all
+        # predate the warning. None may reinstate the rejected clock.
+        def invalidate_while_reading(_path):
+            publisher.invalidate_clock(17.9)
+            return "present"
+
+        with patch.object(recorder, "_file_verdict", side_effect=invalidate_while_reading):
+            assert recorder.recording_at("gate", anchor + 17.901) is None
+        assert recorder.open_recording("gate", anchor + 17.901) is None
+        assert recorder.recording_at("gate", anchor + 4)["path"] == str(first)
+        (publisher.directory / "000000002.mp4").write_bytes(b"2" * 2048)
+        publisher.journal.write_text("000000000.mp4,0,10\n000000001.mp4,10,20\n")
+        publisher.publish(final=True)
+        paths = list(publisher.published_paths)
+        recorder._store_recording_rows(*key, rows)
+        publisher.cleanup()
+    finally:
+        publisher.close()
+    assert not publisher.directory.exists()
+    for index in (tmp_path, tmp_path / "rebuilt"):
+        reader = Recorder("ffmpeg", tmp_path, index_dir=index, segment_seconds=10)
+        if index == tmp_path:
+            assert reader.recording_at("gate", anchor + 17.901) is None
+        reader._store_recording_rows(*key, reader._recording_rows_for_files(*key, paths, writer_closed=True))
+        again = Recorder("ffmpeg", tmp_path, index_dir=index, segment_seconds=10)
+        listing = again.recording_rows("gate")
+        assert [r.get("timing_uncertain", False) for r in listing] == [False, True, True]
+        assert all(r["playable"] and Path(r["path"]).stat().st_size == 2048 for r in listing)
+        assert again.recording_at("gate", anchor + 4)["path"] == str(first)
+        for t in (10, 17.900, 17.901, 22):
+            assert again.recording_at("gate", anchor + t, request_refresh=False) is None
+            assert again.recording_for_index_hole("gate", anchor + t) is None
+        assert not again.recording_ranges_for_windows("gate", anchor + 12, anchor + 18, [(anchor + 12, anchor + 18)])
+        grid = again.recording_grid_availability_between(["gate"], anchor + 10, anchor + 30)
+        assert grid["gate"]["main"]["segment_count"] == 0
+        assert again.recording_rows_between("gate", anchor + 10, anchor + 30, discover_missing=False) == []
+
+
+@pytest.mark.parametrize("report_first", [True, False])
+@pytest.mark.parametrize("failure", ["none", "media", "index"])
+def test_late_rollback_uses_earliest_affected_cut_even_after_an_interrupted_flush(tmp_path, report_first, failure):
+    from survng.app.recording_names import read_clock_fault
+
+    recorder = Recorder("ffmpeg", tmp_path)
+    root = recorder._camera_dir("gate", "main")
+    root.mkdir(parents=True)
+    publisher = SegmentPublisher.start(root)
+    publisher.report = Mock(uncertain_start=False)
+    publisher.report.recording_start.return_value = (50.0, 0.0)
+    publisher.report.recording_cut.return_value = None
+    publisher.clock_fault = recorder._remember_clock_fault
+    publisher.persist_clock = recorder._persist_clock_fault
+    for seq in range(3):
+        (publisher.directory / f"{seq:09d}.mp4").write_bytes(bytes([seq]) * 2048)
+    publisher.journal.write_text("000000000.mp4,0,10\n000000001.mp4,10,20\n")
+    with patch("time.monotonic", return_value=50):
+        publisher.publish()
+    first, second, third = publisher.published_paths
+    rows = recorder._recording_rows_for_files("gate", "main", [first, second, third], writer_closed=True)
+    recorder._store_recording_rows("gate", "main", rows)
+    anchor = first_cut_epoch(first)
+    publisher.invalidate_clock(17.9 if report_first else None, first_warning_cut=2)
+    publisher.publish()
+    publisher.invalidate_clock(None if report_first else 17.9, first_warning_cut=2)
+    try:
+        if failure == "none" or report_first:
+            publisher.publish()
+        else:
+            broken = (patch("survng.app.recording_process.segments.write_clock_fault", side_effect=OSError("offline"))
+                      if failure == "media" else patch.object(recorder, "_index_connection", side_effect=OSError("busy")))
+            with broken, pytest.raises(OSError):
+                publisher.publish()
+    finally:
+        publisher.close()
+    fresh = Recorder("ffmpeg", tmp_path)
+    assert fresh.recording_at("gate", anchor + 17.9) is None
+    assert fresh.recording_at("gate", anchor + 4)["path"] == str(first)
+    fresh._recover_recording_segments("gate", "main")
+    assert not publisher.directory.exists()
+    assert read_clock_fault(root, publisher.generation) == 1
+    assert third.is_file() and second.is_file()
+
+
+@pytest.mark.parametrize("stream,damaged", [
+    ("vist#0:1/h264", True), ("vost#0:0/copy", True),
+    ("aist#0:0/aac", False), ("aost#0:1/copy", False), ("vost#1:0/copy", False),
+])
+def test_only_video_warnings_from_the_recording_command_revoke_its_clock(tmp_path, stream, damaged):
+    recorder = Recorder("ffmpeg", tmp_path)
+    publisher = SegmentPublisher.start(tmp_path)
+    publisher.clock_fault = recorder._remember_clock_fault
+    try:
+        lines = [f"[{stream} @ 0x1] DTS {i}, next:999 st:0 invalid dropping\n" for i in range(12)]
+        recorder._monitor_ffmpeg_stderr(("gate", "main"), Mock(pid=1, stderr=iter(lines)), publisher=publisher)
+        assert (publisher.generation in recorder._clock_faults) is damaged
+    finally:
+        publisher.close()
+
+
+@pytest.mark.parametrize("delayed", ["report", "stderr", "late_warning"])
+def test_shutdown_accounts_for_both_clock_readers_before_releasing_lease(tmp_path, delayed):
+    from survng.app.recording_names import read_clock_fault
+
+    recorder = Recorder("ffmpeg", tmp_path)
+    root = recorder._camera_dir("gate", "main")
+    root.mkdir(parents=True)
+    publisher = SegmentPublisher.start(root)
+    publisher.clock_fault = recorder._remember_clock_fault
+    publisher.persist_clock = recorder._persist_clock_fault
+    publisher.report = Mock(reading=delayed == "report")
+    publisher.stderr_reader = Mock()
+    publisher.stderr_reader.is_alive.return_value = delayed == "stderr"
+    if delayed == "late_warning":
+        publisher.stderr_reader.join.side_effect = lambda **kw: publisher.invalidate_clock(None, first_warning_cut=3)
+    deferred = Mock()
+    process = Mock()
+    process.poll.return_value = 0
+    publisher.run(process, threading.Event(), 10, Mock(), deferred)
+    publisher.report.join.assert_called_once()
+    publisher.stderr_reader.join.assert_called_once()
+    first = 3 if delayed == "late_warning" else 0
+    assert read_clock_fault(root, publisher.generation) == first
+    assert Recorder("ffmpeg", tmp_path)._clock_faults[publisher.generation] == first
+    assert not list(recorder.index_path.parent.glob(".pending-clock-*"))
+    if delayed != "late_warning":
+        deferred.assert_called_once()
+        assert publisher.directory.exists()
+
+
+def test_clock_marker_retry_syncs_the_directory_and_never_relaxes_a_cutoff(tmp_path):
+    from survng.app.recording_names import read_clock_fault, untrusted_recording_path, write_clock_fault
+
+    generation = "b" * 32
+    directory = tmp_path / "2026-12-27" / "07"
+    directory.mkdir(parents=True)
+    path = directory / f"20261227-070000.000000+0000-{generation}-000000002.mp4"
+    with patch("os.fsync", side_effect=[None, OSError("directory unavailable")]), pytest.raises(OSError):
+        write_clock_fault(tmp_path, generation, 2)
+    assert untrusted_recording_path(path)
+    with patch("os.fsync", wraps=os.fsync) as sync:
+        write_clock_fault(tmp_path, generation, 3)
+        sync.assert_called_once()
+    assert read_clock_fault(tmp_path, generation) == 2
+    assert not untrusted_recording_path(path.with_name(path.name.replace(generation, "c" * 32)))
+    assert not list(tmp_path.glob(".clock-*"))
+    marker = tmp_path / f".survng-untimed-{generation}"
+    marker.write_bytes(b"99")
+    assert read_clock_fault(tmp_path, generation) == 0
+    marker.unlink()
+    marker.mkdir()
+    assert untrusted_recording_path(path)
+
+
+def test_unreadable_marker_suspends_cached_timing_and_a_verified_rescan_restores_it(tmp_path):
+    recorder = Recorder("ffmpeg", tmp_path, segment_seconds=10)
+    root = recorder._camera_dir("gate", "main")
+    generation = "e" * 32
+    path = root / "2026-12-27" / "07" / f"20261227-070000.000000+0000-{generation}-000000001.mp4"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"x" * 2048)
+    anchor = recorder.recording_start_epoch(path)
+
+    def scan():
+        return recorder._recording_rows_for_files("gate", "main", [path], writer_closed=True)
+
+    def available():
+        return recorder.recording_rows_between("gate", anchor, anchor + 5, discover_missing=False)
+
+    recorder._store_recording_rows("gate", "main", scan())
+    assert len(available()) == 1
+    marker = root / f".survng-untimed-{generation}"
+    marker.mkdir()
+    assert not scan()
+    assert not available()
+    marker.rmdir()
+    assert scan()
+    assert len(available()) == 1
+
+
+@pytest.mark.parametrize("replacement", [False, True])
+def test_fourth_rollback_is_deferred_until_budget_recovers_for_the_same_writer(tmp_path, replacement):
+    from collections import deque
+
+    recorder = Recorder("ffmpeg", tmp_path)
+    key = ("gate", "main")
+    wanted = {key: Mock()}
+    recorder._timestamp_rollover_history[key] = deque([10.0, 20.0, 30.0])
+    recorder.processes[key] = (Mock(pid=101), threading.Event(), Mock())
+    with (
+        patch("time.monotonic", return_value=35.0) as now,
+        patch.object(recorder, "stop") as stop,
+        patch.object(recorder, "start") as start,
+    ):
+        assert recorder._request_timestamp_rollover(key, 101, "compressed_dts")
+        assert recorder._request_timestamp_rollover(key, 101, "invalid_dts")
+        now.return_value = 309.9
+        recorder._apply_timestamp_rollovers(wanted)
+        stop.assert_not_called()
+        assert recorder.timestamp_health()[key]["rollover_pending"]
+        assert recorder.timestamp_health()[key]["rate_limited"] == 1
+        if replacement:
+            recorder.processes[key] = (Mock(pid=102), threading.Event(), Mock())
+        now.return_value = 310.1
+        recorder._apply_timestamp_rollovers(wanted)
+        recorder._apply_timestamp_rollovers(wanted)
+        assert stop.call_count == start.call_count == int(not replacement)
+        assert not recorder.timestamp_health()[key]["rollover_pending"]
+
+
+def test_early_rollback_survives_reconcile_during_process_registration(tmp_path):
+    recorder = Recorder("ffmpeg", tmp_path)
+    key = ("gate", "main")
+    wanted = {key: Mock()}
+    recorder._starting.add(key)
+    recorder._request_timestamp_rollover(key, 101, "compressed_dts")
+    with patch.object(recorder, "stop") as stop, patch.object(recorder, "start") as start:
+        recorder._apply_timestamp_rollovers(wanted)
+        stop.assert_not_called()
+        recorder.processes[key] = (Mock(pid=101), threading.Event(), Mock())
+        recorder._starting.clear()
+        recorder._apply_timestamp_rollovers(wanted)
+        stop.assert_called_once_with("gate", "main")
+        start.assert_called_once_with(wanted[key], "main")
+
+
+def test_late_old_clock_report_cannot_replace_a_live_rollover_request(tmp_path):
+    recorder = Recorder("ffmpeg", tmp_path)
+    key = ("gate", "main")
+    recorder.processes[key] = (Mock(pid=2), threading.Event(), Mock())
+    recorder._request_timestamp_rollover(key, 2, "invalid_dts")
+    recorder._request_timestamp_rollover(key, 1, "compressed_dts")
+    assert recorder._timestamp_rollover_pending[key] == (2, "invalid_dts")
 
 
 def test_a_stream_that_falls_behind_for_good_is_followed_before_the_window_ends():
@@ -551,6 +826,60 @@ def test_a_crash_before_the_anchor_uses_when_the_recorder_started(tmp_path):
     queued: list[Path] = []
     SegmentPublisher.recover(tmp_path, verified=lambda _: True, queue=queued.extend)
     assert [first_cut_epoch(path) for path in queued] == [1_800_000_000.0]
+    assert uncertain_recording_time(queued[0])
+
+
+@pytest.mark.parametrize("source", ["absent", "silent", "crash", "legacy_crash"])
+def test_unanchored_generation_is_playable_but_never_timed_after_recovery(tmp_path, source):
+    recorder = Recorder("ffmpeg", tmp_path, segment_seconds=10)
+    root = recorder._camera_dir("gate", "main")
+    root.mkdir(parents=True)
+    publisher = SegmentPublisher.start(root)
+    directory = publisher.directory
+    for i in range(2):
+        (directory / f"{i:09d}.mp4").write_bytes(bytes([i]) * 2048)
+    publisher.journal.write_text("000000000.mp4,0,10\n000000001.mp4,10,20\n")
+    if source == "silent":
+        publisher.report = _report()
+    if source.endswith("crash"):
+        publisher.close()
+        if source == "legacy_crash":
+            publisher.owner.write_bytes(publisher.header.replace(b" v2 ", b" v1 "))
+        publisher = SegmentPublisher(directory, create=False)
+    # A published link must already identify the gap even before the
+    # publisher removes the private file or writes its index checkpoint.
+    try:
+        with patch.object(Path, "unlink", side_effect=OSError("crash after link")), pytest.raises(OSError):
+            publisher.publish(final=True)
+        first, = root.glob("????-??-??/??/*.mp4")
+        assert uncertain_recording_time(first)
+    finally:
+        publisher.close()
+    queued = []
+    SegmentPublisher.recover(root, verified=lambda _: True, queue=queued.extend)
+    assert len(queued) == 2 and queued[0] == first
+    assert len(list(root.glob("????-??-??/??/*.mp4"))) == 2
+    assert all(uncertain_recording_time(path) for path in queued)
+    assert [path.read_bytes() for path in queued] == [bytes([i]) * 2048 for i in range(2)]
+    rows = recorder._recording_rows_for_files("gate", "main", queued, writer_closed=True)
+    recorder._store_recording_rows("gate", "main", rows)
+    start = first_cut_epoch(first)
+    reader = Recorder("ffmpeg", tmp_path, segment_seconds=10)
+    assert all(r["timing_uncertain"] and r["playable"] for r in reader.recording_rows("gate"))
+    assert len(reader.recording_rows("gate")) == 2
+    assert reader.recording_rows_between("gate", start, start + 20, discover_missing=False) == []
+    for offset in (1, 3, 5, 9, 11, 19):
+        assert reader.recording_at("gate", start + offset, request_refresh=False) is None
+        assert reader.recording_for_index_hole("gate", start + offset) is None
+
+
+def test_uncertain_provenance_is_not_inferred_from_legacy_recording_names():
+    stamp = "20261225-085501.000000+0000"
+    suffix = f"-{'f' * 32}-000000001.mp4"
+    assert not uncertain_recording_time(stamp + suffix)
+    assert not uncertain_recording_time(stamp + "-approximate" + suffix)
+    assert not uncertain_recording_time("/tmp/unanchored/" + stamp + suffix)
+    assert not uncertain_recording_time("gate-unanchored" + suffix)
 
 
 # --- The recorder's command ---------------------------------------------------
@@ -701,6 +1030,10 @@ def test_a_recorder_is_not_held_up_when_nobody_reads_the_report(tmp_path, ffmpeg
     paths = sorted(tmp_path.glob("recordings/gate/main/????-??-??/??/*.mp4"))
     assert len(paths) >= 3
     for path in paths:
+        assert uncertain_recording_time(path)
+        assert recorder.recording_at(
+            "gate", recorder.recording_start_epoch(path) + 0.2, request_refresh=False,
+        ) is None
         assert recorder._probe_recording(path)[1] == ""
 
 

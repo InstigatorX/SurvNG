@@ -304,7 +304,7 @@ def _track_stream_descriptor(data: bytes, payload: int, box_end: int) -> bytes:
     return handler + timescale + sample_description
 
 
-def _track_video_dimensions(data: bytes, payload: int, box_end: int) -> tuple[int, int] | None:
+def _track_video_description(data: bytes, payload: int, box_end: int) -> tuple[int, int, bytes] | None:
     handler = b""
     sample_description_box: tuple[int, int] | None = None
     for box_type, _, child_payload, child_end in iter_mp4_boxes(data, payload, box_end):
@@ -330,14 +330,14 @@ def _track_video_dimensions(data: bytes, payload: int, box_end: int) -> tuple[in
     if handler != b"vide" or sample_description_box is None:
         return None
     stsd_payload, stsd_end = sample_description_box
-    for _entry_type, _, entry_payload, entry_end in iter_mp4_boxes(
+    for entry_type, _, entry_payload, entry_end in iter_mp4_boxes(
         data, stsd_payload + 8, stsd_end
     ):
         if entry_payload + 28 > entry_end:
             continue
         width, height = struct.unpack_from(">HH", data, entry_payload + 24)
         if width > 0 and height > 0:
-            return width, height
+            return width, height, entry_type
     return None
 
 
@@ -653,12 +653,14 @@ def mp4_playback_metadata(path: Path, *, fresh: bool = False) -> tuple[str, floa
 
 
 @lru_cache(maxsize=4096)
-def _cached_mp4_video_dimensions(
+def _cached_mp4_video_description(
     path_value: str,
     modified_ns: int,
     size: int,
-) -> tuple[int, int] | None:
-    del modified_ns, size
+    inode: int,
+    changed_ns: int,
+) -> tuple[int, int, bytes] | None:
+    del modified_ns, size, inode, changed_ns
     moov = _read_mp4_box(Path(path_value), b"moov")
     if not moov:
         return None
@@ -668,21 +670,41 @@ def _cached_mp4_video_dimensions(
         for child_type, _, child_payload, child_end in iter_mp4_boxes(moov, payload, box_end):
             if child_type != b"trak":
                 continue
-            dimensions = _track_video_dimensions(moov, child_payload, child_end)
-            if dimensions is not None:
-                return dimensions
+            description = _track_video_description(moov, child_payload, child_end)
+            if description is not None:
+                return description
     return None
 
 
-def mp4_video_dimensions(path: Path) -> tuple[int, int] | None:
-    """Return cached video dimensions from a finalized MP4, if available."""
+def _mp4_video_description(path: Path) -> tuple[int, int, bytes] | None:
     try:
         stat = path.stat()
     except OSError:
         return None
-    return _cached_mp4_video_dimensions(
-        str(path.resolve()), stat.st_mtime_ns, stat.st_size
+    return _cached_mp4_video_description(
+        str(path.absolute()), stat.st_mtime_ns, stat.st_size, stat.st_ino, stat.st_ctime_ns,
     )
+
+
+def mp4_video_dimensions(path: Path) -> tuple[int, int] | None:
+    """Return cached video dimensions from a finalized MP4, if available."""
+    description = _mp4_video_description(path)
+    return description[:2] if description else None
+
+
+def recording_decode_seek(path: Path, target: float, seek: float) -> float:
+    """Allow one second of decoder history on HEVC before selecting a frame.
+
+    A seek just after a random access point can produce different pixels
+    with the right PTS and no FFmpeg warning. Start decoding earlier while
+    keeping the caller's precise trim or selection on the source clock.
+    """
+    if seek <= 0 or target - seek >= 1.0:
+        return max(0.0, seek)
+    description = _mp4_video_description(path)
+    if description and description[2] in (b"hev1", b"hvc1"):
+        return max(0.0, target - 1.0)
+    return seek
 
 
 def resolve_stream_fingerprints(values: list[str | None]) -> list[str]:

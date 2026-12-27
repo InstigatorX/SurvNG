@@ -14,6 +14,7 @@ from typing import Any, Callable, Protocol
 from .config import MotionQualificationConfig
 from .database_polling import database_polling_session
 from .motion import MotionQualificationResult
+from .motion_audits import AUDITED_MODES, refinement_audit
 from .motion_topics import (
     MotionTriggerKind,
     is_doorbell_topic,
@@ -37,8 +38,7 @@ LOGGER = logging.getLogger(__name__)
 # Durable refinement jobs replay a completion shortly after it lands, so recent
 # ids are all that must be remembered to stay idempotent across a restart.
 COMPLETED_REFINEMENT_MEMORY = 512
-ENFORCING_MODES = frozenset({"camera", "camera_rescue", "adaptive"})
-AUDITED_MODES = ENFORCING_MODES
+ENFORCING_MODES = AUDITED_MODES
 
 
 class MotionAuditRecorder(Protocol):
@@ -192,6 +192,13 @@ def audit_features(result: MotionQualificationResult) -> dict[str, Any]:
     features = dict(result.features)
     if result.telemetry:
         features["pipeline_telemetry"] = result.telemetry
+    return features
+
+
+def _live_audit_features(result: MotionQualificationResult, outcome: dict[str, Any]) -> dict[str, Any]:
+    features = audit_features(result)
+    if outcome.get("refinement_pending"):
+        features.update(refinement_pending=True, live_object_detected=outcome.get("object_detected"))
     return features
 
 
@@ -1021,6 +1028,10 @@ class MotionDecisionOrchestrator:
                         expected_sequence=episode_sequence,
                     )
             object_outcome = outcome.get("object_detected")
+            if object_outcome is False and (
+                outcome.get("refinement_pending") or outcome.get("rejection_reason") == "route_target_already_admitted"
+            ):
+                object_outcome = None
             found_object = object_outcome is True
             if borderline_candidate and found_object:
                 self._state.increment_stat("borderline_rescues", 1)
@@ -1080,7 +1091,7 @@ class MotionDecisionOrchestrator:
                     object_detected=object_outcome,
                     trigger_count=len(triggers),
                     features={
-                        **audit_features(result),
+                        **_live_audit_features(result, outcome),
                         "suppression_verification": suppression_verification_candidate,
                         "object_detection_timing": outcome.get("processing_timing"),
                         "object_activity_attribution": outcome.get("object_activity"),
@@ -1095,88 +1106,12 @@ class MotionDecisionOrchestrator:
             self._events.set_active(None)
 
     def _record_refined_outcome(
-        self,
-        refined: Any,
-        *,
-        decision_id: str,
-        event_at: datetime,
-        mode: str,
-        sensitivity: str,
-        result: MotionQualificationResult,
-        trigger_count: int,
-        visual_backup: bool,
-        active_followup: bool,
-        borderline_candidate: bool,
-        suppression_verification_candidate: bool,
-        episode_sequence: int,
-        episode_managed: bool,
+        self, refined: Any, *, event_at: datetime, result: MotionQualificationResult, **context: Any,
     ) -> None:
-        outcome = refined.as_dict()
-        event_id = outcome.get("event_id")
-        object_outcome = outcome.get("object_detected")
-        found_object = object_outcome is True
-        correlation = outcome.get("motion_correlation")
-        reason = str(outcome.get("rejection_reason") or result.reason)
-        if reason == "route_target_already_admitted":
-            # Its result was not wanted, so it is neither a find nor a miss.
-            object_outcome = None
-        features = {
-            **audit_features(result),
-            "late_object_refinement": True,
-            "motion_correlation": correlation,
-            "suppression_verification": suppression_verification_candidate,
-            "object_detection_timing": outcome.get("processing_timing"),
-            "object_activity_attribution": outcome.get("object_activity"),
-        }
-        depth_attribution = outcome.get("depth_attribution")
-        if isinstance(depth_attribution, dict):
-            features["depth_attribution"] = depth_attribution
-        if visual_backup:
-            features["visual_backup_original_reason"] = result.reason
-            reason = str(outcome.get("rejection_reason") or "visual_backup_trigger")
-        elif active_followup:
-            reason = str(outcome.get("rejection_reason") or "active_event_followup")
-        if visual_backup or active_followup or (mode in AUDITED_MODES and not result.accepted):
-            self._audit_recorder.record_audit(
-                event_id=int(event_id) if event_id is not None else None,
-                decision_id=decision_id,
-                snapshot_path=str(outcome.get("snapshot_path") or ""),
-                event_at=event_at,
-                mode=mode,
-                sensitivity=sensitivity,
-                score=result.score,
-                threshold=result.threshold,
-                reason=reason,
-                object_detected=object_outcome,
-                trigger_count=trigger_count,
-                features=features,
-                category=(
-                    "visual_backup"
-                    if visual_backup
-                    else "active_followup"
-                    if active_followup
-                    else "qualification"
-                ),
-            )
-        # Complete all fallible durable writes before mutating process-local
-        # counters. Durable retries may safely replay the audit by decision_id
-        # and incident linkage without double-counting runtime statistics.
-        if event_id is not None and episode_managed:
-            self._events.link_incident(
-                int(event_id),
-                expected_sequence=episode_sequence,
-            )
-        if found_object:
-            self._state.increment_stat("late_object_rescues", 1)
-            if borderline_candidate:
-                self._state.increment_stat("borderline_rescues", 1)
-            if suppression_verification_candidate:
-                self._state.increment_stat("suppression_verification_rescues", 1)
-        if active_followup:
-            if object_outcome is True:
-                self._state.increment_stat("active_followup_objects", 1)
-            elif object_outcome is False:
-                self._state.increment_stat("active_followup_no_object", 1)
+        """Compatibility callback for callers without durable job completion."""
+        self._record_refined_outcome_from_context_once(
+            refined, {**context, "event_at": event_at.isoformat(), "result": result.as_dict()},
+        )
 
     def _record_refined_outcome_from_context(
         self,
@@ -1189,6 +1124,8 @@ class MotionDecisionOrchestrator:
         )
         if not completion_id:
             raise ValueError("durable refinement completion is missing an id")
+        if context.get("refinement_attempt"):
+            completion_id = f"{completion_id}:{context['refinement_attempt']}"
         with self._refinement_completion_lock:
             if completion_id in self._completed_refinement_contexts:
                 return
@@ -1204,34 +1141,30 @@ class MotionDecisionOrchestrator:
         refined: Any,
         context: dict[str, Any],
     ) -> None:
-        raw_result = dict(context.get("result") or {})
-        result = MotionQualificationResult(
-            accepted=bool(raw_result.get("accepted")),
-            score=float(raw_result.get("score", 0.0)),
-            threshold=float(raw_result.get("threshold", 0.0)),
-            reason=str(raw_result.get("reason") or "refinement"),
-            frame_count=int(raw_result.get("frame_count", 0)),
-            features=dict(raw_result.get("features") or {}),
-            telemetry=dict(raw_result.get("telemetry") or {}),
-        )
-        event_at = datetime.fromisoformat(str(context["event_at"]))
-        self._record_refined_outcome(
-            refined,
-            decision_id=str(context.get("decision_id") or ""),
-            event_at=event_at,
-            mode=str(context.get("mode") or ""),
-            sensitivity=str(context.get("sensitivity") or ""),
-            result=result,
-            trigger_count=int(context.get("trigger_count", 0)),
-            visual_backup=bool(context.get("visual_backup")),
-            active_followup=bool(context.get("active_followup")),
-            borderline_candidate=bool(context.get("borderline_candidate")),
-            suppression_verification_candidate=bool(
-                context.get("suppression_verification_candidate")
-            ),
-            episode_sequence=int(context.get("episode_sequence", 0)),
-            episode_managed=bool(context.get("episode_managed")),
-        )
+        outcome = refined.as_dict()
+        audit = refinement_audit(context, outcome)
+        if audit is not None:
+            event_at = datetime.fromisoformat(audit.pop("created_at"))
+            self._audit_recorder.record_audit(event_at=event_at, **audit)
+        # Complete all fallible durable writes before mutating process-local
+        # counters. A replay of this attempt can safely repeat the audit.
+        event_id = outcome.get("event_id")
+        if event_id is not None and context.get("episode_managed"):
+            self._events.link_incident(
+                int(event_id), expected_sequence=int(context.get("episode_sequence") or 0),
+            )
+        if outcome.get("object_detected") is True:
+            self._state.increment_stat("late_object_rescues", 1)
+            if context.get("borderline_candidate"):
+                self._state.increment_stat("borderline_rescues", 1)
+            if context.get("suppression_verification_candidate"):
+                self._state.increment_stat("suppression_verification_rescues", 1)
+        if context.get("active_followup") and audit:
+            recorded = audit["features"]["recorded_object_detected"]
+            if recorded is True:
+                self._state.increment_stat("active_followup_objects", 1)
+            elif recorded is False:
+                self._state.increment_stat("active_followup_no_object", 1)
 
     def _record_active_followup_audit(
         self,
@@ -1268,7 +1201,7 @@ class MotionDecisionOrchestrator:
             object_detected=object_outcome,
             trigger_count=len(triggers),
             features={
-                **audit_features(result),
+                **_live_audit_features(result, outcome),
                 "motion_correlation": correlation,
                 "object_detection_timing": outcome.get("processing_timing"),
                 "object_activity_attribution": outcome.get("object_activity"),
@@ -1314,7 +1247,7 @@ class MotionDecisionOrchestrator:
             object_detected=object_outcome,
             trigger_count=len(triggers),
             features={
-                **audit_features(result),
+                **_live_audit_features(result, outcome),
                 "visual_backup_original_reason": result.reason,
                 "motion_correlation": correlation,
                 "object_detection_timing": outcome.get("processing_timing"),
