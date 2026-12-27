@@ -2194,6 +2194,34 @@ def test_a_delay_that_wobbles_is_never_held_as_more_than_it_was(period, sigma):
     assert max(abs(error) for _, error in errors) < 0.4 + 2 * sigma
     assert max(held) < 10.5 + sigma
 
+@pytest.mark.parametrize("late_start", [0.0, 3.0])
+@pytest.mark.parametrize("hours, steps", [
+    # The delays of the gate's sub-stream on 23 and 25 Dec: steps of one cut that add up and never go.
+    (20, [(52064, 1.1), (52409, 2.7), (52632, 3.8)]),
+    (22, [(1717, 2.9), (5702, 1.9), (8093, 3.3), (8154, 1.1)]),
+])
+def test_a_delay_that_arrives_in_steps_is_held_to_the_end(hours, steps, late_start):
+    import random
+
+    def labels(delayed):
+        rng = random.Random(5)
+        clock = SegmentClock()
+        shifts = []
+        for cut in range(1, hours * 360):
+            true = cut * 10 * (1 + 12e-6)
+            late = sum(size for at, size in steps if delayed and true >= at)
+            shifts.append(clock.observe(cut * 10, true - late_start + late + abs(rng.gauss(0, 0.05))))
+        return clock, shifts
+
+    prompt, expected = labels(False)
+    clock, shifts = labels(True)
+    assert prompt.held == 0
+    # A first step of about 1 s can still pass for jitter, and drift is unknown to a clock that is late
+    # within its first half hour (a second a day here). The rest of the delay never reaches the labels.
+    assert clock.held == pytest.approx(sum(size for _at, size in steps), abs=1.3)
+    assert max(abs(a - b) for a, b in zip(shifts, expected)) < 1.3
+
+
 def test_a_second_delay_adds_to_the_first():
     clock, errors = _late_labels(lambda t: 0.0 if t < 3600 else 4.0 if t < 7200 else 9.0)
     assert max(abs(error) for _, error in errors) < 0.2
