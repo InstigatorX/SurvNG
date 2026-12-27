@@ -125,3 +125,27 @@ def test_chunks_with_a_warm_up_give_the_same_boxes_and_change_times_as_one_pass(
     split = mr.motion_pass(camera, motion, rows, T0, T0 + 180, tmp_path / "split", "d", chunks=3, warmup_s=30.0)
     assert len(one.samples) > 200 and sum(1 for s in one.samples if s.region) >= 15
     assert split.samples == one.samples  # boxes, reasons and change times, including across chunk boundaries
+
+
+def test_corrected_labels_redo_only_the_motion_they_touch(tmp_path, monkeypatch):
+    camera, motion = _camera_and_config()
+    raw = [_moving_recording(tmp_path, T0 + 20 * i, 20, f"{i}.mp4", enter=8.0) for i in range(12)]
+    # The recorder labelled segments 4 to 6 three seconds late.
+    moved = [dict(r, start_epoch=r["start_epoch"] - 3, end_epoch=r["end_epoch"] - 3, label_correction_s=3.0)
+             if 4 <= i <= 6 else r for i, r in enumerate(raw)]
+    before = mr.motion_pass(camera, motion, raw, T0, T0 + 240, tmp_path / "reuse", "d")
+    analysed = []
+    real = mr._analyse
+    monkeypatch.setattr(mr, "_analyse", lambda c, m, rows, a, b, keep, *rest: analysed.append((keep - T0, b - T0))
+                        or real(c, m, rows, a, b, keep, *rest))
+    logs = []
+    spliced = mr.motion_pass(camera, motion, moved, T0, T0 + 240, tmp_path / "reuse", "d", log=logs.append,
+                             warmup_s=30.0, uncorrected_rows=raw)
+    assert analysed == [(47.0, 170.0)] and "the rest reused" in logs[0]
+    whole = mr.motion_pass(camera, motion, moved, T0, T0 + 240, tmp_path / "whole", "d")
+    # Up to the end of what is redone it is the full pass exactly. After it the earlier analysis stands,
+    # whose twice-a-second samples can fall on another 0.2 s tick than a full pass's.
+    assert [s for s in spliced.samples if s.t < T0 + 170] == [s for s in whole.samples if s.t < T0 + 170]
+    assert [s for s in spliced.samples if s.t >= T0 + 170] == [s for s in before.samples if s.t >= T0 + 170]
+    assert sum(1 for s in spliced.samples if s.region and 60 < s.t - T0 < 140) > 5
+    assert spliced.gaps == whole.gaps

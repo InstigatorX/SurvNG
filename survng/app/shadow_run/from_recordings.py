@@ -68,6 +68,7 @@ from typing import Any
 
 import numpy as np
 
+from . import segment_times
 from .engine import ShadowEngine
 from .model import LOOK_FAILED, LOOK_OK, Look
 from .report import day_bounds
@@ -297,8 +298,12 @@ class RecordingFrames:
 
     def __init__(self, index_path: Path, ffmpeg: str, widths: dict[str, int], settings: ReplaySettings,
                  hardware: str | None = None, open_until: dict[str, float] | None = None,
-                 sources: tuple[str, ...] = ("live", "main")) -> None:
+                 sources: tuple[str, ...] = ("live", "main"), correct_labels: bool = True) -> None:
         self.index_path = index_path
+        # Recorder labels that crept during delayed delivery are moved back (segment_times);
+        # the index and the files are never written.
+        self.correct_labels = correct_labels
+        self._label_corrections: dict[tuple[str, str], tuple[dict[str, float], list[Any], float]] = {}
         # Recording sources in order of preference: the sub-stream ("live")
         # first, else the main one; ("main",) for main-stream close-ups.
         self.sources = sources
@@ -313,14 +318,19 @@ class RecordingFrames:
         self.decoded_runs = 0
         self.errors: list[str] = []
 
-    def _rows(self, camera: str, start: float, end: float) -> list[dict[str, Any]]:
+    def _rows(self, camera: str, start: float, end: float, corrected: bool = True) -> list[dict[str, Any]]:
         conn = _ro(self.index_path)
         try:
             for source in self.sources:
+                shifts, _episodes, widen = self._corrections(conn, camera, source) if corrected else ({}, [], 0.0)
                 rows = [dict(r) for r in conn.execute(
                     "select path, source, start_epoch, duration_seconds, end_epoch from recordings where camera_id=? "
                     "and source=? and start_epoch < ? and start_epoch > ? and end_epoch > ? order by start_epoch",
-                    (camera, source, end, start - 3600.0, start))]
+                    (camera, source, end + widen, start - 3600.0, start))]
+                if shifts:
+                    rows = [r for r in segment_times.apply(rows, shifts)
+                            if float(r["start_epoch"]) < end and float(r["end_epoch"]) > start]
+                    rows.sort(key=lambda r: float(r["start_epoch"]))
                 opened = self._open_row(conn, camera, source, start, end)
                 if opened is not None:
                     rows.append(opened)
@@ -329,6 +339,31 @@ class RecordingFrames:
             return []
         finally:
             conn.close()
+
+    def _corrections(self, conn: sqlite3.Connection, camera: str,
+                     source: str) -> tuple[dict[str, float], list[segment_times.Episode], float]:
+        """One stream's label corrections by path, the episodes, and the largest (read once from the whole index)."""
+        key = (camera, source)
+        if key not in self._label_corrections:
+            shifts: dict[str, float] = {}
+            episodes: list[segment_times.Episode] = []
+            columns = {row[1] for row in conn.execute("pragma table_info(recordings)")}
+            if self.correct_labels and "modified_at" in columns:
+                shifts, episodes = segment_times.corrections(
+                    (dict(r) for r in conn.execute(
+                        "select path, start_epoch, end_epoch, modified_at from recordings "
+                        "where camera_id=? and source=?", (camera, source))), camera, source)
+            self._label_corrections[key] = (shifts, episodes, max(shifts.values(), default=0.0))
+        return self._label_corrections[key]
+
+    def corrected_episodes(self, camera: str, source: str) -> list[segment_times.Episode]:
+        """The episodes of one stream whose labels are moved back."""
+        with closing(_ro(self.index_path)) as conn:
+            return self._corrections(conn, camera, source)[1]
+
+    def correction_at(self, camera: str, t: float) -> float:
+        """How far back the label of the recording at (corrected) time t was moved."""
+        return max((float(row.get("label_correction_s") or 0.0) for row in self._rows(camera, t, t + 0.001)), default=0.0)
 
     def _open_row(self, conn: sqlite3.Connection, camera: str, source: str, start: float,
                   end: float) -> dict[str, Any] | None:

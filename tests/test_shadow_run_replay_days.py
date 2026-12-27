@@ -108,11 +108,12 @@ def test_the_batch_calibrates_replays_every_variant_and_packs_one_tgz(host, caps
     (results,) = (out / "results").iterdir()  # one run, named by its key
     calibration = json.loads((results / "calibration.json").read_text())
     assert calibration["live"]["parts"] >= 1
+    assert calibration["hours"] == ["12:00:00-12:01:00"] or calibration["hours"] == ["12:00-12:01"]
     assert calibration["stored_sweeps"]["matched_share"] == 1.0 and calibration["calibrated"] is True
     assert calibration["stored_sweeps"]["replay_matched_share"] == 1.0
     assert calibration["stored_sweeps"]["looks"]["share"] == 1.0  # the pass mark: looks agree
     assert set(calibration["luck"]["runs"]) == {"+0.0 s", "+0.2 s", "-0.2 s"} and "spread" in calibration["luck"]
-    assert set(calibration["luck"]["self_agreement"]) == {"+0.2 s", "-0.2 s"}
+    assert set(calibration["luck"]["self_agreement"]["normal"]["per_camera"]) == {"door"}
     stability = calibration["stability"]
     assert stability["moments"] >= 1 and {"time", "jitter"} <= set(stability["zoom"])
     assert stability["main_closeup"]["missing_frames"] >= 1  # no main-stream recording in this index: said so
@@ -571,3 +572,147 @@ def test_timing_twice_in_one_out_dir_reports_the_same_motion_cost(host):
     (run,) = state["runs"].values()
     motion = [t["motion_s_per_recorded_hour"] for t in run["timing"].values()]
     assert len(motion) == 2 and motion[0] > 0 and motion[0] == motion[1]
+
+
+def _agreement(overall, **cameras):
+    """look_agreement's shape from (agree, pairs) per camera."""
+    def measure(pair):
+        return {"agree": pair[0], "pairs": pair[1], "share": round(pair[0] / pair[1], 3) if pair[1] else None}
+    return ({**measure(overall), "min_pairs": 50, "per_camera": {c: {"normal": measure(p)} for c, p in cameras.items()}},
+            {"overall": measure(overall), "per_camera": {c: measure(p) for c, p in cameras.items()}})
+
+
+def test_the_pass_mark_is_the_replays_own_agreement_less_three_points_per_camera():
+    _, itself = _agreement((186, 200), gate=(93, 100), new=(93, 100), idle=(0, 0))
+    good, _ = _agreement((180, 200), gate=(90, 100), new=(90, 100), idle=(0, 0))
+    assert rd.judge(good, itself) == (True, "")  # exactly 3 points below; a camera that saw nothing is not judged
+    gate_low, _ = _agreement((184, 200), gate=(85, 100), new=(99, 100))
+    ok, why = rd.judge(gate_low, itself)
+    assert not ok and "gate's normal pass agrees on 85.0%" in why and "new" not in why  # overall alone would pass
+    few, _ = _agreement((140, 149), gate=(94, 100), new=(46, 49))
+    ok, why = rd.judge(few, itself)
+    assert not ok and "new's normal pass: too few to judge, 49 pairs" in why
+
+
+def test_calibration_uses_chosen_hours_and_each_other_cameras_busiest():
+    from types import SimpleNamespace
+
+    def look(camera, hour, minute):
+        return {"camera": camera, "t": datetime(2026, 12, 20, hour, minute).timestamp(), "status": "ok",
+                "detections": [{"label": "person", "confidence": 0.9, "found_by": "full"}]}
+    args = SimpleNamespace(window=None, calibration_hours="12:00-15:00,17:00-18:00", gate_camera="gate",
+                           min_calibration_pairs=5)
+    looks = [look("gate", 12, m) for m in range(10)] + [look("gate", 3, m) for m in range(30)] \
+        + [look("new", 13, m) for m in range(10)] + [look("new", 9, m) for m in range(20)]
+    at = lambda h: datetime(2026, 12, 20, h).timestamp()  # noqa: E731
+    windows = rd.calibration_windows(DAY, args, looks, ShadowSettings())
+    assert windows == [(at(9), at(10)), (at(12), at(15)), (at(17), at(18))]
+    args.window = "12:00-13:00"
+    assert rd.calibration_windows(DAY, args, looks, ShadowSettings()) == [(at(12), at(13))]
+
+
+@pytest.mark.parametrize("late, walking, result", [(8.0, True, "holds"), (0.0, True, "fails"), (8.0, False, "not shown")])
+def test_a_correction_is_checked_against_live_looks(monkeypatch, tmp_path, late, walking, result):
+    """The recorder's labels were ``late`` s late; the correction takes 8 s off either way (a real clock
+    jump looks the same in the index, and then the correction is what is wrong)."""
+    from types import SimpleNamespace
+
+    from survng.app.shadow_run.segment_times import Episode
+
+    def picture(true_t):
+        frame = np.zeros((90, 160, 3), np.uint8)
+        x = int((true_t - T0) * 20 % 600) if walking else 60  # crosses the view, once every 30 s
+        frame[20:70, min(x, 160):min(x + 30, 160)] = 255
+        return frame
+
+    def detect(frame):
+        return _bright_person(frame)
+
+    def look(t):
+        (found,) = detect(picture(t))
+        b = found["box"]
+        return {"type": "look", "camera": "gate", "t": t, "status": "ok", "detections": [
+            {"label": "person", "confidence": 0.9, "found_by": "full",
+             "box": [b["x1"] / 160, b["y1"] / 90, b["x2"] / 160, b["y2"] / 90]}]}
+    monkeypatch.setattr(rd, "read_store", lambda path, day: [look(T0 + 303 + 30 * i) for i in range(6)])
+    (tmp_path / "shadow").touch()
+    runner = SimpleNamespace(
+        settings=ShadowSettings(), shadow_path=tmp_path / "shadow", detect=detect, main_frame_at=None, main_frames=None,
+        frames=SimpleNamespace(correction_at=lambda camera, t: 8.0),
+        frame_at=lambda camera, t: (t, picture(t + 8.0 - late)))  # corrected time t was labelled t + 8
+    (proof,) = rd.prove_corrections(runner, [Episode("gate", "live", "a" * 32, T0 + 100, T0 + 900, 8.0, 9.0)])
+    assert proof["result"] == result
+    if result == "holds":
+        assert abs(proof["after_median_s"]) <= 0.2 and proof["before_median_s"] == pytest.approx(8.0, abs=0.2)
+    if result == "fails":
+        assert abs(proof["before_median_s"]) <= 0.2 and proof["after_median_s"] == pytest.approx(-8.0, abs=0.2)
+
+
+def test_a_failed_check_stops_before_anything_long(host, monkeypatch):
+    proof = {"camera": "gate", "stream": "live", "from": T0, "result": "fails", "looks_matched": 5, "looks_tried": 6,
+             "before_median_s": 0.1, "after_median_s": -8.0}
+    monkeypatch.setattr(rd, "prove_corrections", lambda runner, episodes: [proof])
+    assert rd.main(_argv(host, "--skip-closeups")) == 5
+    log = (host["out"] / "progress.log").read_text()
+    assert "do not match the live looks" in log and "timing:" not in log and "calibration on" not in log
+
+
+def test_detections_away_from_corrected_times_are_reused(tmp_path):
+    from types import SimpleNamespace
+
+    raw = [{"path": f"/r/{i}", "start_epoch": T0 + 10 * i, "end_epoch": T0 + 10 * i + 10} for i in range(30)]
+    moved = [dict(r, start_epoch=r["start_epoch"] - 4, end_epoch=r["end_epoch"] - 4, label_correction_s=4.0)
+             if 10 <= i < 15 else r for i, r in enumerate(raw)]
+    config = AppConfig.model_validate({"cameras": []})
+    runner = SimpleNamespace(
+        cameras=["gate"], out=tmp_path, config=config, settings=ShadowSettings(), args=SimpleNamespace(main_width=1920),
+        replay=fr.ReplaySettings(), log=lambda text: None, cache_files={}, cache_saved={}, main_frames=SimpleNamespace(
+            _rows=lambda *a, **k: []),
+        frames=SimpleNamespace(widths={}, _rows=lambda camera, a, b, corrected=True: raw if not corrected else moved))
+    key = rd.detections_key(config, runner.settings.floor_confidence, raw, [None, 1920])
+    old = {("gate", T0 + t, "full"): [{"t": t}] for t in (5.0, 94.0, 120.0, 151.0, 200.0)}
+    rd.save_detections(tmp_path / "detections-cache" / f"gate-{DAY.isoformat()}-{key}.jsonl.gz", old)
+    caches = rd.Runner.day_caches(runner, DAY, T0, T0 + 300)
+    assert {k[1] - T0 for k in caches["gate"]} == {5.0, 94.0, 200.0}  # 96..150 s moved, and a little around it
+
+
+def _late_labels(host):
+    """The door's recording as the recorder would have labelled it four hours into a 9 s delivery delay."""
+    from tests.test_shadow_run_segment_times import HOUR, _recorded
+
+    rows, truth = _recorded(lambda t: 9.0 if t >= HOUR else 0.0, hours=5, seconds=60.0, t0=T0 - 4 * HOUR)
+    at = min(range(len(rows)), key=lambda i: abs(truth[i] - T0))
+    with closing(sqlite3.connect(host["index"])) as conn:
+        (real,) = conn.execute("select path from recordings where camera_id='door'").fetchone()
+        conn.execute("alter table recordings add column modified_at real")
+        conn.execute("delete from recordings where camera_id='door'")
+        for i, row in enumerate(rows):
+            path = host["index"].parent / row["path"].rsplit("/", 1)[1]
+            if i == at:
+                path.write_bytes(open(real, "rb").read())
+            moved = T0 - truth[at]
+            conn.execute("insert into recordings values (?,?,?,?,?,?,?)", (
+                str(path), "door", "live", row["start_epoch"] + moved, row["duration_seconds"],
+                row["end_epoch"] + moved, row["modified_at"] + moved))
+        conn.commit()
+
+
+@pytest.mark.parametrize("correct", [True, False])
+def test_a_day_with_late_labels_calibrates_only_when_they_are_corrected(host, monkeypatch, correct):
+    _late_labels(host)
+    if not correct:
+        monkeypatch.setattr(fr.segment_times, "corrections", lambda *a, **k: ({}, []))
+    before = _digests(host["data"])
+    code = rd.main(_argv(host, "--calibrate-only", "--min-calibration-pairs", "3"))
+    assert _digests(host["data"]) == before
+    log = (host["out"] / "progress.log").read_text()
+    (results,) = (host["out"] / "results").iterdir()
+    calibration = json.loads((results / "calibration.json").read_text())
+    if correct:
+        assert code == 0 and calibration["calibrated"], calibration["why"]
+        assert "recording labels corrected: door live" in log and "check against live, door live" in log
+        (proof,) = json.loads((results / "label-corrections.json").read_text())
+        assert proof["result"] != "fails" and proof["looks_matched"] >= 1
+        assert abs(proof["after_median_s"]) <= 0.5 and proof["before_median_s"] > 7
+    else:
+        assert code == 3 and not calibration["calibrated"] and "corrected: none" in log
