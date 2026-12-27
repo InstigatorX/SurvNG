@@ -15,6 +15,7 @@ ONVIF notice can never hide an EMA rescue whose work was actually lost.
 from __future__ import annotations
 
 import math
+import re
 import threading
 import uuid
 from collections import deque
@@ -271,6 +272,25 @@ class MotionSource(StrEnum):
     SPEECH = "speech"
 
 
+# Some cameras (Tapo) repeat "motion is on" every second instead of sending it
+# once. From this many identical notices, each within the gap of the one before,
+# they are one continuing motion rather than new starts.
+CAMERA_REPEAT_MINIMUM_NOTICES = 3
+CAMERA_REPEAT_GAP_SECONDS = 5.0
+CAMERA_REPEAT_MAXIMUM_KEYS = 32
+# Raw XML only. The parsed fallback text embeds object addresses, so repeats
+# rarely look identical there and keep being checked each time.
+_NOTICE_TIME = re.compile(r"""\bUtcTime\s*=\s*(?:"[^"]*"|'[^']*')""")
+
+
+@dataclass(slots=True)
+class _CameraRepeat:
+    count: int
+    seen_monotonic: float
+    # When this very notice last started a request; None while it never has.
+    checked_monotonic: float | None = None
+
+
 class DetectionRequestStatus(StrEnum):
     RESERVED = "reserved"
     ADMITTED = "admitted"
@@ -392,6 +412,7 @@ class MotionEpisodeController:
         followup_minimum_center_distance: float = 0.10,
         maximum_live_probes: int = 12,
         live_probe_interval_seconds: float = 3.0,
+        camera_repeat_interval_seconds: float = 3.0,
         incarnation_id: str | None = None,
     ) -> None:
         self.camera_id = camera_id
@@ -417,6 +438,13 @@ class MotionEpisodeController:
         self.live_probe_interval_seconds = max(
             0.0, float(live_probe_interval_seconds)
         )
+        # How often a continuing camera motion is checked again. Short, because
+        # motion that ends sooner gets no further check from the camera.
+        self.camera_repeat_interval_seconds = max(
+            0.0, float(camera_repeat_interval_seconds)
+        )
+        # Identical running notices, by topic and message without its time.
+        self._camera_repeats: dict[tuple[str, str], _CameraRepeat] = {}
         self._lock = threading.RLock()
         self._generation = 0
         self._sequence = 0
@@ -437,6 +465,7 @@ class MotionEpisodeController:
                 self._episode = None
                 self._last_completed_monotonic = None
                 self._ema_admitted_times.clear()
+                self._camera_repeats.clear()
 
     def configure_rescue_policy(self, policy: EmaPolicy) -> None:
         """Apply effective per-camera EMA limits at the admission boundary."""
@@ -515,8 +544,10 @@ class MotionEpisodeController:
             )
             if ema is not None:
                 episode.ema = ema
+            repeat = None
             if camera_notice is not None:
                 episode.camera_notice = camera_notice
+                repeat = self._count_camera_repeat(camera_notice)
             if speech_notice is not None:
                 episode.speech_notice = speech_notice
             bypass_ema_limits = bool(
@@ -568,6 +599,22 @@ class MotionEpisodeController:
                     # Camera-only notices after a terminal request must be able
                     # to reserve new work. Merging them only refreshed the gap
                     # clock and swallowed later intrusions while EMA was quiet.
+                    # Only a notice the camera keeps repeating is paced, and
+                    # only against the last check that it started itself.
+                    if (
+                        episode.status is DetectionRequestStatus.COMPLETED
+                        and repeat is not None
+                        and self._camera_repeat_too_soon(
+                            repeat, observed_monotonic
+                        )
+                    ):
+                        return self._decision(
+                            EpisodeDecisionReason.FOLLOWUP_RATE_LIMITED,
+                            source,
+                            observed_monotonic,
+                            episode,
+                            episode.intent,
+                        )
                     return self._reserve_intent(
                         episode,
                         source=source,
@@ -752,6 +799,12 @@ class MotionEpisodeController:
         episode.admission_acknowledged = False
         episode.pending_sources = pending_sources
         episode.last_request_monotonic = observed_monotonic
+        if source is MotionSource.CAMERA and episode.camera_notice is not None:
+            repeat = self._camera_repeats.get(
+                self._camera_repeat_key(episode.camera_notice)
+            )
+            if repeat is not None:
+                repeat.checked_monotonic = observed_monotonic
         if live_probe:
             episode.live_probe_count += 1
         elif followup:
@@ -1058,6 +1111,7 @@ class MotionEpisodeController:
             self._episode = None
             self._last_completed_monotonic = None
             self._ema_admitted_times.clear()
+            self._camera_repeats.clear()
             self._sequence += 1
 
     def reset(self) -> None:
@@ -1065,6 +1119,7 @@ class MotionEpisodeController:
             self._episode = None
             self._last_completed_monotonic = None
             self._ema_admitted_times.clear()
+            self._camera_repeats.clear()
             self._transitions.clear()
 
     def note_motion_inactive(
@@ -1078,11 +1133,13 @@ class MotionEpisodeController:
         Terminal episodes are cleared so the next motion start opens a fresh
         episode instead of extending a completed request's gap window.
         In-flight requests are left alone; their lifecycle owns completion.
+        The next notice is a new start, never a repeat of the ended motion.
         """
         del observed_monotonic  # reserved for future end-signal telemetry
         with self._lock:
             if generation != self._generation:
                 return
+            self._camera_repeats.clear()
             episode = self._episode
             if episode is None:
                 return
@@ -1092,6 +1149,44 @@ class MotionEpisodeController:
                 DetectionRequestStatus.ABORTED,
             }:
                 self._episode = None
+
+    @staticmethod
+    def _camera_repeat_key(notice: CameraNotice) -> tuple[str, str]:
+        return notice.topic, _NOTICE_TIME.sub("", notice.message)
+
+    def _count_camera_repeat(self, notice: CameraNotice) -> _CameraRepeat | None:
+        """Count how often in a row the camera has sent this notice.
+
+        Only the camera's timestamp may differ. Another topic, rule, source or
+        class is counted on its own, so it is never taken for a repeat.
+        """
+        if notice.manual:
+            return None
+        now = notice.observed_monotonic
+        self._camera_repeats = {
+            key: repeat
+            for key, repeat in self._camera_repeats.items()
+            if 0.0 <= now - repeat.seen_monotonic <= CAMERA_REPEAT_GAP_SECONDS
+        }
+        key = self._camera_repeat_key(notice)
+        repeat = self._camera_repeats.get(key)
+        if repeat is not None:
+            repeat.count += 1
+            repeat.seen_monotonic = now
+        elif len(self._camera_repeats) < CAMERA_REPEAT_MAXIMUM_KEYS:
+            repeat = self._camera_repeats[key] = _CameraRepeat(1, now)
+        return repeat
+
+    def _camera_repeat_too_soon(
+        self, repeat: _CameraRepeat, observed_monotonic: float
+    ) -> bool:
+        return (
+            repeat.count >= CAMERA_REPEAT_MINIMUM_NOTICES
+            and repeat.checked_monotonic is not None
+            and 0.0
+            <= observed_monotonic - repeat.checked_monotonic
+            < self.camera_repeat_interval_seconds
+        )
 
     def _episode_for(self, observed_monotonic: float) -> _Episode:
         episode = self._episode

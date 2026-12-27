@@ -874,3 +874,113 @@ def test_motion_inactive_clears_terminal_episode() -> None:
     assert second.reason is EpisodeDecisionReason.REQUEST_RESERVED
     assert second.intent is not None
     assert second.intent.followup is False
+
+
+_TAPO_TOPIC = "tns1:RuleEngine/CellMotionDetector/Motion"
+
+
+def _tapo_motion(second: int, rule: str = "MyMotionDetectorRule") -> str:
+    return (
+        f'<tt:Message UtcTime="2026-12-01T16:43:{second:02d}Z" PropertyOperation="Changed">'
+        f'<tt:Source><tt:SimpleItem Name="Rule" Value="{rule}"/></tt:Source>'
+        '<tt:Data><tt:SimpleItem Name="IsMotion" Value="true"/></tt:Data></tt:Message>'
+    )
+
+
+class _InstantChecks:
+    """A controller whose checks finish 0.2 s after they start."""
+
+    def __init__(self, *, incident: bool = False) -> None:
+        self.controller = MotionEpisodeController("gate")
+        self.controller.start_generation(1)
+        self.incident = incident
+
+    def notice(self, at: float, message: str, *, topic: str = _TAPO_TOPIC, fail: bool = False, manual: bool = False) -> bool:
+        decision = self.controller.observe_camera(
+            CameraNotice("gate", at, 1000.0 + at, topic, message, manual=manual), generation=1
+        )
+        if decision.reason not in {
+            EpisodeDecisionReason.REQUEST_RESERVED, EpisodeDecisionReason.FOLLOWUP_RESERVED,
+        }:
+            assert decision.reason is EpisodeDecisionReason.FOLLOWUP_RATE_LIMITED
+            return False
+        assert decision.intent is not None
+        intent_id = decision.intent.intent_id
+        self.controller.acknowledge_admission(intent_id, admitted=True, occurred_monotonic=1000.1 + at)
+        finish = self.controller.fail if fail else self.controller.complete
+        finish(intent_id, occurred_monotonic=1000.2 + at)
+        if self.incident:
+            self.controller.link_incident(7)
+        return True
+
+    def run(self, seconds: range, **options: object) -> list[int]:
+        return [at for at in seconds if self.notice(at, _tapo_motion(at), **options)]
+
+
+@pytest.mark.parametrize("incident", [False, True])
+def test_a_repeated_camera_notice_is_paced_while_motion_lasts(incident) -> None:
+    assert _InstantChecks(incident=incident).run(range(25)) == [0, 1, 4, 7, 10, 13, 16, 19, 22]
+
+
+def test_motion_after_an_end_is_checked_at_once() -> None:
+    checks = _InstantChecks(incident=True)
+    checks.run(range(5))
+    checks.controller.note_motion_inactive(observed_monotonic=1005.0, generation=1)
+    assert checks.run(range(5, 8)) == [5, 6]
+
+
+def test_an_end_during_a_check_still_ends_the_repeats() -> None:
+    checks = _InstantChecks()
+    checks.run(range(4))
+    decision = checks.controller.observe_camera(
+        CameraNotice("gate", 4, 1004.0, _TAPO_TOPIC, _tapo_motion(4)), generation=1
+    )
+    assert decision.intent is not None
+    checks.controller.acknowledge_admission(decision.intent.intent_id, admitted=True, occurred_monotonic=1004.1)
+    checks.controller.note_motion_inactive(observed_monotonic=1004.5, generation=1)
+    checks.controller.complete(decision.intent.intent_id, occurred_monotonic=1004.8)
+    assert checks.notice(5, _tapo_motion(5))
+
+
+def test_another_rule_or_topic_is_not_a_repeat() -> None:
+    checks = _InstantChecks(incident=True)
+    assert checks.run(range(5)) == [0, 1, 4]
+    assert checks.notice(5, _tapo_motion(5, rule="Driveway"))
+    assert not checks.notice(6, _tapo_motion(6))
+    assert checks.notice(6.5, _tapo_motion(6), topic="tns1:RuleEngine/PeopleDetector/People")
+
+
+def test_a_notice_that_began_during_another_check_gets_its_own_check() -> None:
+    checks = _InstantChecks(incident=True)
+    checks.run(range(4))
+    people = "tns1:RuleEngine/PeopleDetector/People"
+    running = checks.controller.observe_camera(
+        CameraNotice("gate", 4, 1004.0, _TAPO_TOPIC, _tapo_motion(4)), generation=1
+    )
+    assert running.intent is not None
+    checks.controller.acknowledge_admission(running.intent.intent_id, admitted=True, occurred_monotonic=1004.1)
+    for at in (5, 6, 7):
+        merged = checks.controller.observe_camera(
+            CameraNotice("gate", at, 1000.0 + at, people, _tapo_motion(at)), generation=1
+        )
+        assert merged.reason is EpisodeDecisionReason.MERGED_WITH_REQUEST
+    checks.controller.complete(running.intent.intent_id, occurred_monotonic=1007.5)
+    assert checks.notice(8, _tapo_motion(8), topic=people)
+    assert not checks.notice(9, _tapo_motion(9), topic=people)
+
+
+def test_a_refused_camera_request_does_not_hold_back_the_next_notice() -> None:
+    checks = _InstantChecks()
+    checks.run(range(4))
+    refused = checks.controller.observe_camera(
+        CameraNotice("gate", 4, 1004.0, _TAPO_TOPIC, _tapo_motion(4)), generation=1
+    )
+    assert refused.intent is not None
+    checks.controller.acknowledge_admission(refused.intent.intent_id, admitted=False, occurred_monotonic=1004.1)
+    assert checks.notice(5, _tapo_motion(5))
+
+
+def test_spaced_notices_and_failed_or_manual_checks_are_not_paced() -> None:
+    assert _InstantChecks(incident=True).run(range(0, 40, 4)) == list(range(0, 40, 4))
+    assert _InstantChecks().run(range(6), fail=True) == list(range(6))
+    assert _InstantChecks(incident=True).run(range(6), manual=True) == list(range(6))
