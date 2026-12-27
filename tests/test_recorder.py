@@ -242,6 +242,43 @@ class RecorderTest(unittest.TestCase):
         self.assertFalse(health["rollover_pending"])
         self.assertEqual(sum("rate-limited" in line for line in captured.output), 1)
 
+    def _late_recorder(self, tmpdir: str, *keys):
+        recorder = Recorder("ffmpeg", Path(tmpdir), segment_seconds=10)
+        for index, key in enumerate(keys):
+            recorder.processes[key] = (Mock(pid=100 + index, **{"poll.return_value": None}), Mock(), Mock())
+        return recorder
+
+    def test_a_delay_is_logged_once_and_leaves_the_health_when_it_ends(self) -> None:
+        gate = ("gate", "live")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            recorder = self._late_recorder(tmpdir, gate)
+            with self.assertLogs("survng.app.recorder", level="WARNING") as captured:
+                for seconds in (4.0, 9.0, 2.0):
+                    recorder._note_delivery_delay(gate, 100, seconds)
+                late = recorder.timestamp_health()[gate]
+                for seconds in (0.0, 0.0):
+                    recorder._note_delivery_delay(gate, 100, seconds)
+            health = recorder.timestamp_health()[gate]
+            self.assertEqual(recorder._timestamp_rollover_pending, {})
+        self.assertEqual(late["delivery_delay_seconds"], 2.0)
+        self.assertIsNotNone(late["delivery_delayed_since"])
+        self.assertEqual((late["discontinuities"], late["epoch_rollovers"], late["last_reason"]), (0, 0, ""))
+        self.assertEqual(len(captured.output), 2)
+        self.assertIn("arriving 4.0 s late", captured.output[0])
+        self.assertIn("at most 9.0 s late (deliveries caught up)", captured.output[1])
+        self.assertEqual((health["delivery_delay_seconds"], health["delivery_delayed_since"]), (0.0, None))
+        self.assertEqual(health["delivery_delays"], 1)
+
+    def test_a_replaced_recorder_neither_starts_nor_ends_a_delay(self) -> None:
+        gate = ("gate", "live")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            recorder = self._late_recorder(tmpdir, gate)
+            recorder._note_delivery_delay(gate, 999, 9.0)
+            self.assertEqual(recorder.timestamp_health(), {})
+            recorder._note_delivery_delay(gate, 100, 9.0)
+            recorder._note_delivery_delay(gate, 999, 0.0)
+            self.assertEqual(recorder.timestamp_health()[gate]["delivery_delay_seconds"], 9.0)
+
     def test_stale_timestamp_rollover_cannot_restart_a_replacement_process(self) -> None:
         camera = CameraConfig(id="gate", name="Gate", stream_url="rtsp://camera/main")
         key = ("gate", "main")
