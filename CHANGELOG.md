@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **A camera that repeats "motion is on" no longer starts a check each time.**
+  Tapo cameras send it every second while motion lasts, and each one that
+  followed a finished check started another. From the third identical notice
+  in a row, a finished check is repeated at most every 3 seconds. Motion after
+  an end, another rule or another topic is not held back.
 - **Adding an event no longer reads a camera's whole incident history.** With
   no incident open, the search for one read every past episode of that camera
   while other writers waited, and took longer as history grew.

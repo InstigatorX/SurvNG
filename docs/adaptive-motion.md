@@ -110,6 +110,7 @@ EMA produces one qualified edge per burst rather than detector work for every sa
 - Each controller generation has its own durable namespace, so a restart or a replaced camera runtime cannot reuse an old episode, refinement job or event key. Exact retries coalesce; a conflicting reuse is an error.
 - Queue pressure defers admitted work durably instead of dropping it. Cooldowns and request budgets still protect against nuisance motion; only a one-shot confirmed route watch bypasses them.
 - Accepted EMA route candidates are kept for ten minutes in a separate bounded cache database, so a restart during delayed upstream confirmation keeps downstream evidence.
+- Some cameras (Tapo) repeat the same motion notice every second while motion lasts. From the third identical notice in a row, that notice repeats a finished check at most every 3 seconds. Motion after an end, another topic, rule or source, and a failed check are not held back.
 - Detector retry exhaustion is recorded separately from nuisance rejection.
 
 Runtime camera status reports analyzed frames, accepted candidates, dropped scheduling requests, delivered triggers, pipeline failures and per-stage timing.
