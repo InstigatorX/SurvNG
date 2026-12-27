@@ -1204,7 +1204,13 @@ class MotionIncidentService:
                             "refinement_resume_stage": outcome.refinement_resume_stage,
                             "sampled_look": outcome.sampled_look,
                             **(
-                                {"evidence_sampling": outcome.refinement_resume_sampling}
+                                {
+                                    "evidence_sampling": outcome.refinement_resume_sampling,
+                                    # The second look may be the first pass to
+                                    # reach an unindexed tail. Start its budget
+                                    # when the recording is expected to exist.
+                                    "route_gap_since": outcome.refinement_resume_at,
+                                }
                                 if outcome.refinement_resume_sampling
                                 else {}
                             ),

@@ -698,7 +698,7 @@ class RecordedMotionObjectDetector:
         self._last_frame_bytes = 0
         # A failed route lookup can share its discovery wait, never a
         # detection result. The hint is local to this camera and worker.
-        self._route_gaps: dict[int, tuple[str, float]] = {}
+        self._route_gaps: dict[tuple[str, int], float] = {}
 
     def stop_requested(self) -> bool:
         return self._camera_stop_requested() or evidence_cancelled()
@@ -980,15 +980,33 @@ class RecordedMotionObjectDetector:
         if route_probe:
             # A retry can overtake a new request. Keep one hint for each
             # round so interleaving cannot repeatedly restart discovery.
-            round_id = min(2, attempt)
+            gap_key = (watch, min(2, attempt))
             plan = _flatten_refinement_stages(stages[start_stage:])
             epoch = event_at.timestamp()
             tail = epoch + max(plan)
-            recent = self._route_gaps.get(round_id)
+            recent_until = self._route_gaps.get(gap_key, 0.0)
             started = time.monotonic()
+            # A late index entry is indistinguishable from an outage until
+            # the retry budget expires. Poll only availability, backing off
+            # between claims, and keep the final discovery round intact.
+            # A second look already sampled a prefix. Check the far end
+            # independently so an indexed prefix cannot hide a missing tail.
+            second = isinstance(sampling, dict) and sampling.get("second_look")
+            since = qualification.get("route_gap_since")
+            now = time.time()
             if (
-                not start_stage and not sampling and recent and recent[0] == watch
-                and started < recent[1]
+                qualification.get("refinement_split_allowed") and (second or not sampling)
+                and isinstance(since, (int, float)) and 0 <= now - since < retry_seconds
+                and self._route_media_missing(epoch, (max(plan),) if second else plan)
+            ):
+                wake = min(since + retry_seconds, now + max(2.0, now - since))
+                return replace(
+                    self._result(None, [], "", {}, started, refinement_pending=False),
+                    resume_stage=start_stage, resume_at=wake,
+                    sampled_look=previous if start_stage else None,
+                )
+            if (
+                not start_stage and not sampling and started < recent_until
                 and (resumable or tail + settle_seconds <= time.time())
                 and self._route_media_missing(epoch, plan)
             ):
@@ -1032,7 +1050,11 @@ class RecordedMotionObjectDetector:
         ) and self._route_media_missing(epoch, plan):
             # Bound sharing to one discovery budget, measured from a real
             # probe. A follower can never extend the hint by itself.
-            self._route_gaps[round_id] = (watch, time.monotonic() + RECORDED_EVENT_RETRY_SECONDS)
+            # Alternating watches must not evict one another on every turn.
+            # Bound the cache to 64 watch and retry round pairs.
+            if gap_key not in self._route_gaps and len(self._route_gaps) >= 64:
+                del self._route_gaps[min(self._route_gaps, key=self._route_gaps.get)]
+            self._route_gaps[gap_key] = time.monotonic() + RECORDED_EVENT_RETRY_SECONDS
             if result.resume_at is None and tail + settle_seconds <= time.time():
                 result = replace(result, recording_gap=True)
         if result.sampled_offsets and not confirming_scene and not (qualification or {}).get("scene_discovery"):

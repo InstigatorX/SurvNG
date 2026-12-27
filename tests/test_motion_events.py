@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import queue
 import tempfile
 import threading
@@ -669,3 +670,82 @@ def test_failed_batch_is_coordinator_owned_until_retry_finishes() -> None:
     batch = MotionTriggerBatch((_trigger(topic="adaptive/visual_backup"),))
     coordinator.set_active(batch)
     assert coordinator.take_failed_active() is batch
+
+
+def test_recorded_route_yields_after_one_claim_and_keeps_its_place(tmp_path: Path) -> None:
+    store = EventStore(tmp_path)
+
+    def handoff(job: str, watch: str = "") -> None:
+        payload = {"qualification": {"detection_intent_id": watch}}
+        store.enqueue_detection_job(job_id=job, camera_id="gate", dedupe_key=job, payload=payload)
+
+    def review(expected: str) -> None:
+        row = store.claim_detection_job("gate", lease_owner="worker")
+        assert row is not None and row["id"] == expected
+        assert store.complete_detection_job(row["id"], None, lease_owner="worker")
+
+    # Live delivery gave the unrelated miss a turn after the first route
+    # trigger. The recorded worker has been busy throughout that burst.
+    handoff("a1", "route:a")
+    handoff("unrelated")
+    handoff("a2", "route:a")
+    handoff("a3", "route:a")
+    review("a1")
+    review("unrelated")
+    # A continuing stream of new misses must give the watch a turn too.
+    handoff("fresh")
+    review("a2")
+    handoff("b1", "route:b")
+    handoff("a4", "route:a")
+    review("fresh")
+    review("b1")
+    review("a3")
+    review("a4")
+
+
+@pytest.mark.parametrize("after_route", ["", "route:a"])
+@pytest.mark.parametrize("broken", ["{", "[]"])
+def test_malformed_trigger_does_not_block_valid_claims(
+    tmp_path: Path, after_route: str, broken: str,
+) -> None:
+    store = EventStore(tmp_path)
+    # A broken second row affects backlog lookahead. A broken third row
+    # is only seen by the search for other notices after a route turn.
+    jobs = ("a1", "a2", "broken", "notice") if after_route else ("a1", "broken", "a2", "notice")
+    for job in jobs:
+        store.enqueue_motion_trigger(
+            job_id=job, camera_id="gate",
+            payload={"detection_intent_id": "route:a" if job.startswith("a") else ""},
+        )
+    with store._connect_jobs() as conn:
+        conn.execute("update motion_trigger_jobs set payload_json=? where id='broken'", (broken,))
+    expected = ["notice", "a1", "a2"] if after_route else ["a1", "a2", "notice"]
+    for i, job in enumerate(expected):
+        claim = store.claim_motion_trigger("gate", after_route=after_route if not i else "")
+        assert claim is not None and claim["id"] == job
+        store.complete_motion_trigger(job)
+    assert store.motion_trigger_status("gate") == {"failed": 1}
+
+
+@pytest.mark.parametrize("bad_position", [0, 1])
+@pytest.mark.parametrize("field", ["event_at", "prequalified", "retry_qualification_result"])
+def test_invalid_trigger_does_not_strand_a_coalesced_batch(tmp_path: Path, bad_position: int, field: str) -> None:
+    store = EventStore(tmp_path)
+    events = MotionEventCoordinator(queue_size=4, retry_limit=2, camera_id="gate", durable_store=store)
+    for i in range(3):
+        assert events.enqueue(_trigger(i, topic="Motion"))
+    broken = _trigger(bad_position, topic="Motion").durable_payload()
+    broken[field] = "invalid" if field == "event_at" else {
+        "accepted": True, "score": 1, "threshold": .5, "reason": "motion", "frame_count": 1, "features": None,
+    }
+    with store._connect_jobs() as conn:
+        conn.execute(
+            "update motion_trigger_jobs set payload_json=? where json_extract(payload_json, '$.message')=?",
+            (json.dumps(broken), str(bad_position)),
+        )
+    first = events.next_trigger(timeout=0.5)
+    assert first is not None
+    batch = events.coalesce(first, quiet_seconds=0.1, stop_event=threading.Event())
+    assert [t.message for t in batch] == [str(i) for i in range(3) if i != bad_position]
+    events.complete_deliveries(batch)
+    assert store.motion_trigger_status("gate") == {"failed": 1}

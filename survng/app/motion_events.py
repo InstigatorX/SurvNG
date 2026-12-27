@@ -227,6 +227,9 @@ class MotionTrigger:
         prequalified = payload.get("prequalified")
         retry_qualification = payload.get("retry_qualification_result")
         timing = payload.get("event_timing")
+        for result in (prequalified, retry_qualification):
+            if result and (not isinstance(result, dict) or not isinstance(result.get("features"), dict)):
+                raise ValueError("invalid motion qualification features")
         return cls(
             topic=str(payload["topic"]),
             message=str(payload.get("message") or ""),
@@ -466,20 +469,35 @@ class MotionEventCoordinator:
                     raise
             if self.durable_store is None or (from_queue and item is None):
                 return item
-            claimed = self.durable_store.claim_motion_trigger(
-                self.camera_id, lease_owner=self._lease_owner, after_route=self._last_route,
-            )
-            if claimed is not None:
-                trigger = MotionTrigger.from_durable_payload(
-                    dict(claimed["payload"]),
-                    str(claimed["id"]),
-                    retry_count=max(0, int(claimed.get("attempts") or 1) - 1),
-                )
-                trigger.overtook_route = bool(claimed.get("overtook_route"))
-                trigger.route_backlog = bool(claimed.get("route_backlog"))
+            trigger = self._claim_trigger(after_route=self._last_route)
+            if trigger is not None:
                 return trigger
             if time.monotonic() >= deadline:
                 raise queue.Empty
+
+    def _claim_trigger(self, *, after_route: str = "") -> MotionTrigger | None:
+        assert self.durable_store is not None
+        claimed = self.durable_store.claim_motion_trigger(
+            self.camera_id, lease_owner=self._lease_owner, after_route=after_route,
+        )
+        if claimed is None:
+            return None
+        job_id = str(claimed["id"])
+        try:
+            trigger = MotionTrigger.from_durable_payload(
+                dict(claimed["payload"]), job_id,
+                retry_count=max(0, int(claimed.get("attempts") or 1) - 1),
+            )
+        except (KeyError, TypeError, ValueError, OverflowError):
+            # A valid JSON object can still be an unreadable trigger. Fail
+            # only its lease, keeping any batch already being assembled.
+            self.durable_store.fail_motion_trigger(
+                job_id, "invalid_motion_trigger_payload", maximum_attempts=1, lease_owner=self._lease_owner,
+            )
+            return None
+        trigger.overtook_route = bool(claimed.get("overtook_route"))
+        trigger.route_backlog = bool(claimed.get("route_backlog"))
+        return trigger
 
     def complete_deliveries(self, triggers: MotionTriggerBatch) -> None:
         if self.durable_store is None:
@@ -549,17 +567,9 @@ class MotionEventCoordinator:
                 self.release_deliveries(MotionTriggerBatch(tuple(triggers)))
                 return None
             if self.durable_store is not None:
-                claimed = self.durable_store.claim_motion_trigger(
-                    self.camera_id,
-                    lease_owner=self._lease_owner,
-                )
-                if claimed is None:
+                item = self._claim_trigger()
+                if item is None:
                     continue
-                item = MotionTrigger.from_durable_payload(
-                    dict(claimed["payload"]),
-                    str(claimed["id"]),
-                    retry_count=max(0, int(claimed.get("attempts") or 1) - 1),
-                )
             if _starts_own_route_decision(item, triggers, self.recorded_window):
                 # It keeps its claim and is the very next one decided.
                 with self._lock:

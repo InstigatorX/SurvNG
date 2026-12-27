@@ -286,6 +286,8 @@ class EventStoreJobsMixin:
 
     def _init_jobs_db(self) -> None:
         """Initialize the small local security-work ledger independently."""
+        # Scheduling hints only, under _jobs_lock. The durable queue owns leases.
+        self._last_probe_turn: dict[str, tuple[bool, str | None]] = {}
         with self._connect_jobs() as conn:
             preflight_schema(conn, "jobs")
             conn.execute("pragma journal_mode = wal")
@@ -869,6 +871,7 @@ class EventStoreJobsMixin:
                 now=now,
                 now_iso=now_iso,
             )
+            last_route, last_watch = self._last_probe_turn.get(camera_id, (None, None))
             # Reclaim expired/owned running leases before LIFO queued work.
             # Otherwise continuous fresh enqueue can starve zombie running rows
             # forever (expire_stale only fails queued jobs).
@@ -891,11 +894,16 @@ class EventStoreJobsMixin:
                     "when json_extract(payload_json, '$.qualification.scene_discovery') = 1 then 2 "
                     "when json_extract(payload_json, '$.existing_event_id') is not null then 1 "
                     "else 0 end, "
+                    # Alternate live misses with route checks when both are due.
+                    # Otherwise the newest handoff of one busy watch keeps
+                    # promoting its oldest sibling until unrelated misses expire.
+                    # Remember the previous watch across an ordinary turn.
+                    "(route_watch_id is not null) = ?, route_watch_id = ?, "
                     # Refinement is time-sensitive evidence, not a FIFO batch.
                     # After restart, processing an old backlog before a current
                     # incident makes the current event unrecoverably stale.
                     "created_at desc, id desc limit 1",
-                    (camera_id, now),
+                    (camera_id, now, last_route, last_watch),
                 ).fetchone()
                 if row is not None:
                     row = self._first_due_check_of_route_watch(conn, row, now)
@@ -914,6 +922,8 @@ class EventStoreJobsMixin:
                 result = dict(row)
                 result["attempts"] = int(row["attempts"]) + 1
                 result["payload"] = json.loads(str(row["payload_json"]))
+                watch = row["route_watch_id"]
+                self._last_probe_turn[camera_id] = (watch is not None, watch or last_watch)
                 if (
                     row["requested_from"] is not None and not result["payload"].get("refined_outcome")
                     and row["route_policy"] and row["route_policy"] == route_policy(result["payload"])
@@ -1183,15 +1193,20 @@ class EventStoreJobsMixin:
             if row is None:
                 return None
             retry = int(row["attempts"]) < maximum_attempts
-            available_at = time.time() + max(0.0, retry_delay_seconds)
+            now = time.time()
+            # Persist the first miss with the lease release. A stop before
+            # the next lookup can replace both last_error and released_at.
             cursor = conn.execute(
                 "update detection_jobs set state = ?, available_at = ?, released_at = ?, "
+                "payload_json = case when route_watch_id is not null and ? then "
+                "json_insert(payload_json, '$.qualification.route_gap_since', ?) else payload_json end, "
                 "lease_expires_at = null, lease_owner = '', last_error = ?, updated_at = ? "
                 "where id = ? and state = 'running' "
                 "and (lease_owner = ? or ? = '')",
                 (
                     "queued" if retry else "failed",
-                    available_at, time.time(),
+                    now + max(0.0, retry_delay_seconds), now,
+                    retry and error == "recording_not_ready", now,
                     str(error)[:1000],
                     now_iso,
                     job_id,
@@ -1488,6 +1503,25 @@ class EventStoreJobsMixin:
                         )
             return False
 
+    @staticmethod
+    def _due_trigger_payload(
+        conn: sqlite3.Connection, row: sqlite3.Row, now_iso: str,
+    ) -> dict[str, Any] | None:
+        try:
+            payload = json.loads(row["payload_json"])
+        except (ValueError, TypeError):
+            payload = None
+        if isinstance(payload, dict):
+            return payload
+        # Quarantine only the malformed due job in this claim transaction.
+        # Keep its payload for diagnosis and never touch an unexpired lease.
+        conn.execute(
+            "update motion_trigger_jobs set state='failed', last_error='invalid_motion_trigger_payload', "
+            "lease_owner='', lease_expires_at=null, updated_at=? where id=?",
+            (now_iso, row["id"]),
+        )
+        return None
+
     def claim_motion_trigger(
         self,
         camera_id: str,
@@ -1532,6 +1566,8 @@ class EventStoreJobsMixin:
                     "(state = 'running' and lease_expires_at <= ?))",
                     (job_id, camera_id, now_epoch, now_epoch),
                 ).fetchone()
+                if row is None or (payload := self._due_trigger_payload(conn, row, now_iso)) is None:
+                    return None
             else:
                 due_sql = (
                     "select * from motion_trigger_jobs where camera_id = ? and state in ('queued','running') and "
@@ -1539,26 +1575,32 @@ class EventStoreJobsMixin:
                     "(state = 'running' and lease_expires_at <= ?)) "
                 )
                 args = (camera_id, now_epoch, now_epoch)
-                head = conn.execute(due_sql + "order by created_at, id limit 2", args).fetchall()
-                row = head[0] if head else None
-                if len(head) == 2:
-                    watch = _route_motion_trigger_identity(row["id"], json.loads(row["payload_json"]))
+                head = [
+                    (item, decoded)
+                    for item in conn.execute(due_sql + "order by created_at, id limit 2", args).fetchall()
+                    if (decoded := self._due_trigger_payload(conn, item, now_iso)) is not None
+                ]
+                if not head:
+                    return None
+                row, payload = head[0]
+                if len(head) == 2 or after_route:
+                    watch = _route_motion_trigger_identity(row["id"], payload)
                     if watch and after_route:
                         # One busy watch must yield to unrelated motion, even
                         # after the in-memory wake queue has overflowed.
                         other = conn.execute(
-                            due_sql + "and json_extract(payload_json,'$.detection_intent_id') is not ? "
+                            due_sql + "and case when json_valid(payload_json) then "
+                            "json_type(payload_json)='object' and "
+                            "json_extract(payload_json,'$.detection_intent_id') is not ? end "
                             "order by coalesce(json_extract(payload_json,'$.detection_intent_id'),'') "
                             "glob 'route:*', created_at, id limit 1", (*args, after_route),
                         ).fetchone()
                         if other is not None and other["id"] != row["id"]:
                             row = other
+                            payload = json.loads(row["payload_json"])
                             overtook_route = True
-                    if watch and not overtook_route and not row["attempts"]:
-                        route_backlog = json.loads(head[1]["payload_json"]).get("detection_intent_id") == watch
-            if row is None:
-                return None
-            payload = json.loads(str(row["payload_json"]))
+                    if watch and not overtook_route and not row["attempts"] and len(head) == 2:
+                        route_backlog = head[1][1].get("detection_intent_id") == watch
             if (
                 row["attempts"] and _route_motion_trigger_identity(row["id"], payload)
                 and conn.execute(

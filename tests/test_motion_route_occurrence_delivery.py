@@ -1135,6 +1135,85 @@ def test_recording_outage_shares_waits_without_claiming_coverage(tmp_path, monke
                "sampled_window" not in job["refined_outcome"] for job in camera.jobs().values())
 
 
+@pytest.mark.parametrize("prefix", [None, "empty", "ignored"])
+def test_late_route_recording_survives_a_second_miss(tmp_path, monkeypatch, prefix):
+    from tests.test_recorded_object_detection import detected
+
+    camera = _WatchedCamera(tmp_path, _nothing_seen_live(), age=45)
+    camera.route_motion(0)
+    camera.decide("adaptive/visual_backup")
+    detector = _burst_detector(camera)
+    epoch = camera.opened_at.timestamp()
+    _fast_retries(camera, monkeypatch)
+
+    # Publication follows the second empty lookup. The durable queue must
+    # release the worker while it waits, without using up another attempt.
+    published = False
+    early = [dict(path="early.mp4", start_epoch=epoch - 1, end_epoch=epoch + 1.6)] if prefix else []
+    late = dict(path="late.mp4", start_epoch=epoch + 1.6 if prefix else epoch - 1, end_epoch=epoch + 20)
+    detector.recorder.recording_rows_between = lambda *a, **kw: early + ([late] if published else [])
+    detector.recorder.recording_plan_missing = lambda _, slots: not published and min(slots) >= late["start_epoch"]
+
+    def infer(frame, **kw):
+        tick = int(frame[0, 0, 0])
+        # Offsets on the early segment are multiples of five ticks.
+        if not published or (prefix and tick % 5 == 0):
+            if prefix == "ignored":
+                return [dict(detected("car", .94, (20, 50, 75, 85)),
+                             incident_eligible=False, zone_admission_reason="ignored_zone")]
+            return []
+        return [detected("person", .96, (5 + tick, 5, 55 + tick, 70))]
+
+    detector._detect_objects.side_effect = infer
+    original = camera.store.reschedule_detection_job
+
+    def release(*args, **kwargs):
+        nonlocal published
+        if kwargs["available_at"] > time.time():
+            published = True
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(camera.store, "reschedule_detection_job", release)
+    camera.incidents.decision_processor = MotionDecisionHandler(
+        "downstairs", camera.store, detector.detect, lambda *_: "", json.dumps,
+        establishment_zone_policy=_full_frame_policy,
+    )
+    _run_worker(camera)
+    assert camera.store.route_target_admitted("foyer", 222271, "downstairs")
+    assert published and detector._detect.call_count == 2
+    assert not camera.store.pending_detection_job_ids("downstairs")
+
+
+def test_route_recording_wait_keeps_its_start_across_shutdown(tmp_path):
+    camera = _WatchedCamera(tmp_path, _nothing_seen_live())
+    camera.route_motion(0)
+    camera.decide("adaptive/visual_backup")
+    store = camera.store
+    first = store.claim_detection_job("downstairs", lease_owner="original")
+    assert store.retry_detection_job(
+        first["id"], SamplingFailure.NOT_READY, retry_delay_seconds=0, lease_owner="original",
+    )
+    retry = store.claim_detection_job("downstairs", lease_owner="original")
+    assert store.defer_detection_job(retry["id"], lease_owner="original")
+    restarted = EventStore(tmp_path).claim_detection_job("downstairs", lease_owner="replacement")
+    since = retry["payload"]["qualification"]["route_gap_since"]
+    assert since == pytest.approx(retry["released_at"], abs=1e-5, rel=0)
+    assert restarted["payload"]["qualification"]["route_gap_since"] == since
+
+
+def test_alternating_route_watches_share_discovery_within_each_watch(tmp_path):
+    camera = _WatchedCamera(tmp_path, _nothing_seen_live(), age=45)
+    detector = _burst_detector(camera, outage_root=tmp_path / "recordings")
+    at = camera.opened_at
+    for watch in ("route:a", "route:b") * 3:
+        result = detector.detect(at, {
+            "route_requested_window": [at.timestamp()] * 2, "detection_intent_id": watch,
+            "route_refinement_attempt": 1,
+        })
+        assert result.recording_gap and result.frame is None
+    assert detector._detect.call_count == 2
+
+
 def test_fresh_outage_releases_worker_until_each_tail_is_due(tmp_path, monkeypatch):
     camera = _WatchedCamera(tmp_path, _nothing_seen_live())
     detector = _burst_detector(camera, outage_root=tmp_path / "recordings")
