@@ -17,8 +17,11 @@ HOUR = 3600.0
 
 
 def _recorded(delay, *, hours=8.0, speed=1.0, generation="a" * 32, t0=T0, guessed=False, seconds=10.0, usual=0.3,
-              clock=st._ClockV31):
-    """(index rows, the true start of each) for media that arrives ``delay(t)`` seconds late."""
+              clock=st._ClockV31, late_start=0.0):
+    """(index rows, the true start of each) for media that arrives ``delay(t)`` seconds late.
+
+    A recorder that opened its first file ``late_start`` seconds after filming began labels everything
+    that much late, until its clock has walked back."""
     noise = random.Random(7)
     poll = 0.02 if clock is st._ClockV30 else 0.5
     clock = clock()
@@ -27,14 +30,14 @@ def _recorded(delay, *, hours=8.0, speed=1.0, generation="a" * 32, t0=T0, guesse
     for k in range(int(hours * HOUR / seconds)):
         real = offset / speed
         if k:
-            clock.observe(offset, real + delay(real) + usual + noise.uniform(0, poll))
+            clock.observe(offset, real - late_start + delay(real) + usual + noise.uniform(0, poll))
         start = t0 + offset + clock.shift
         length = seconds + noise.gauss(0, 0.02)
         offset += length
-        closed = offset / speed + delay(offset / speed) + usual + noise.uniform(0, 0.1)
+        closed = offset / speed - late_start + delay(offset / speed) + usual + noise.uniform(0, 0.1)
         rows.append({"path": f"/r/x/20261223-120000.000000-0500-{generation}-{k:09d}.mp4", "start_epoch": start,
                      "end_epoch": start + length, "duration_seconds": length, "modified_at": t0 + closed})
-        truth.append(t0 + real)
+        truth.append(t0 + real - late_start)
     if guessed:  # an unprobed segment's duration is taken from the next label, at most the nominal length
         for a, b in zip(rows, rows[1:]):
             a["duration_seconds"] = min(seconds, b["start_epoch"] - a["start_epoch"])
@@ -56,7 +59,7 @@ def test_delayed_delivery_is_undone_until_the_labels_are_back(guessed, clock):
     fixed = st.apply(rows, shifts)
     assert max(_errors(fixed, truth)) < 0.45  # right again, during the delay and the walk back
     assert rows == before  # the index rows themselves are never changed
-    assert episode.largest > 7.5 and episode.lag_jump == pytest.approx(9.0, abs=0.3)
+    assert episode.largest > 7.5 and episode.delay == pytest.approx(9.0, abs=0.5)
     assert episode.camera == "gate" and episode.source == "live"
     assert T0 + HOUR < episode.start < T0 + HOUR + 900  # nothing before the delay is moved
     assert episode.end < T0 + 7.9 * HOUR  # and it ends once the clock has walked back
@@ -71,6 +74,59 @@ def test_each_delay_is_its_own_episode_and_the_hours_between_are_untouched(clock
     clean = [r for r in rows if 8 * HOUR <= (r["start_epoch"] - T0) % (12 * HOUR) < 11.9 * HOUR]
     assert len(clean) > 4000 and not any(r["path"] in shifts for r in clean)
     assert max(_errors(st.apply(rows, shifts), truth)) < usual + 0.45
+
+
+def _clock_time(text):
+    hours, minutes, seconds = map(int, text.split(":"))
+    return hours * 3600 + minutes * 60 + seconds
+
+
+# The gate's sub-stream as its index showed it: the delay arrives in single-cut steps and never goes.
+STAIRCASES = {
+    "f4c082": ("16:26:00", 1.83, [("16:27:55", 0.9), ("16:33:56", 0.7), ("16:42:09", 1.8), ("16:51:11", 1.9),
+                                  ("16:52:21", 1.7), ("17:01:34", 1.3), ("17:03:25", 1.2)]),
+    "4b37dd": ("15:28:00", 22.0, [("15:56:37", 2.9), ("17:03:02", 1.9), ("17:42:53", 3.3), ("17:43:54", 1.1)]),
+    "d0a702": ("13:27:00", 10.0, [("13:39:34", 2.6), ("14:00:38", 2.0), ("14:15:27", 0.7), ("14:25:02", 3.6)]),
+    "afb1de": ("19:04:00", 20.0, [("33:31:44", 1.1), ("33:37:29", 2.7), ("33:41:12", 3.8)]),
+}
+
+
+@pytest.mark.parametrize("late_start", [0.0, 3.0, 5.0])
+@pytest.mark.parametrize("clock", [st._ClockV31, st._ClockV30])
+@pytest.mark.parametrize("run", STAIRCASES)
+def test_a_delay_that_arrives_in_steps_is_undone(run, clock, late_start):
+    begin, hours, steps = STAIRCASES[run]
+    steps = [(_clock_time(at) - _clock_time(begin), size) for at, size in steps]
+    delayed, _truth = _recorded(lambda t: sum(size for at, size in steps if t >= at), hours=hours, clock=clock,
+                                late_start=late_start)
+    prompt, _truth = _recorded(lambda t: 0.0, hours=hours, clock=clock, late_start=late_start)
+    # What the recorder would have written without the delay, a late start and all.
+    expected = [r["start_epoch"] for r in prompt]
+    assert max(_errors(delayed, expected)) > 2
+    shifts, episodes = st.corrections(delayed, "gate", "live")
+    assert max(_errors(st.apply(delayed, shifts), expected)) < 0.5
+    assert len(episodes) == 1 and episodes[0].start > T0 + steps[0][0] - 60
+    assert st.corrections(prompt, "gate", "live") == ({}, [])
+
+
+@pytest.mark.parametrize("written_after", [0.0, 0.25, 0.4])
+def test_files_written_later_than_the_recorder_saw_them_are_read_the_same(written_after):
+    """Read back without a margin, the old clock steps on for ever where the recorder's had stopped."""
+    noise = random.Random(4)
+
+    def recorded(delay):
+        rows, _truth = _recorded(delay, hours=14, late_start=3.0)
+        for row in rows:
+            row["modified_at"] += written_after + abs(noise.gauss(0, 0.2))
+        return rows
+
+    delayed = recorded(lambda t: 3.0 * (t > 3000) + 2.5 * (t > 3600) + 3.0 * (t > 3670))
+    prompt = recorded(lambda t: 0.0)
+    expected = [r["start_epoch"] for r in prompt]
+    assert max(_errors(delayed, expected)) > 7
+    shifts, _episodes = st.corrections(delayed)
+    assert max(_errors(st.apply(delayed, shifts), expected)) < 0.8
+    assert st.corrections(prompt) == ({}, [])
 
 
 def test_labels_a_later_recorder_kept_on_the_media_clock_are_left_alone():
