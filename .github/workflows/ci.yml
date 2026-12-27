@@ -151,7 +151,7 @@ jobs:
             tests/test_async_manager_guard.py \
             tests/test_calibration_followup_monitor.py \
             tests/test_retention_plan_queries.py
-      - name: Run scene and evidence regression tests
+      - name: Run scene and incident query regression tests
         if: matrix.group == 'scene'
         run: |
           scripts/run-tests.sh \
@@ -160,7 +160,11 @@ jobs:
             tests/test_live_links.py \
             tests/test_incident_reviews.py \
             tests/test_incident_queries.py \
-            tests/test_scene_zone_admission.py \
+            tests/test_scene_zone_admission.py
+      - name: Run incident activity, evidence and classifier regression tests
+        if: matrix.group == 'scene'
+        run: |
+          scripts/run-tests.sh \
             tests/test_zone_rules_table.py \
             tests/test_incident_activity.py \
             tests/test_incident_ai_artifacts.py \
