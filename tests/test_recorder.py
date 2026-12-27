@@ -974,6 +974,41 @@ class RecorderTest(unittest.TestCase):
             recorder._store_recording_rows("gate", "main", [self._row(first, start_epoch=1000)])
             self.assertTrue(recorder.recording_clocks_current("gate", {str(first): 1000}, fresh=False))
 
+    def test_multi_segment_clock_check_seeks_only_the_selected_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            recorder = Recorder("ffmpeg", root, segment_seconds=10)
+            starts = [1000, 1010, 1020]
+            paths = self._indexed_segments(recorder, root, starts)
+            clocks = {str(path): start for path, start in zip(paths, starts)}
+            queries = []
+            conn = recorder._index_connection()
+            conn.set_trace_callback(queries.append)
+            with patch.object(recorder, "_index_connection", return_value=conn):
+                self.assertTrue(recorder.recording_clocks_current("gate", clocks, fresh=False))
+            query, = [q for q in queries if "from recordings" in q.lower()]
+            with recorder._index_connection() as db:
+                plan = [row[3] for row in db.execute("explain query plan " + query)]
+            self.assertTrue(any("SEARCH recordings" in row and "(path=?)" in row for row in plan), plan)
+
+    def test_conflicting_index_entry_overrides_an_open_clock(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            recorder = Recorder("ffmpeg", root, segment_seconds=10)
+            starts = [1000, 1010, 1020]
+            paths = self._indexed_segments(recorder, root, starts)
+            clocks = {str(path): start for path, start in zip(paths, starts)}
+            key = ("gate", "main")
+            recorder.processes[key] = (Mock(), threading.Event(), SimpleNamespace(published_paths=deque(paths[1:])))
+            recorder._fragmented_keys.add(key)
+            recorder._open_segments[key] = (paths[1], 1010, 1012)
+            for camera, source, playable in (("other", "main", 1), ("gate", "live", 1), ("gate", "main", 0)):
+                with self.subTest(camera=camera, source=source, playable=playable):
+                    with recorder._index_connection() as db:
+                        db.execute("update recordings set camera_id=?, source=?, playable=? where path=?",
+                                   (camera, source, playable, str(paths[1])))
+                    self.assertFalse(recorder.recording_clocks_current("gate", clocks, fresh=True))
+
     def test_open_fragment_does_not_answer_for_a_packet_timed_gap(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             recorder = Recorder("ffmpeg", Path(tmpdir), segment_seconds=10)

@@ -209,12 +209,15 @@ class RecordingIndexMixin:
         """Check only the files used for inference, without media I/O or discovery."""
         if not clocks:
             return False
+        # Including camera and source in the predicate can turn a few
+        # primary-key lookups into a scan of this camera's entire history.
+        # A conflicting row must not look like an unindexed open fragment.
         with self._index_connection() as conn:
             rows = conn.execute(
-                f"select path,start_epoch,playable from recordings where path in ({','.join('?' for _ in clocks)}) "
-                "and camera_id=? and source='main'", (*clocks, camera_id),
+                "select path,camera_id,source,start_epoch,playable from recordings "
+                f"where path in ({','.join('?' for _ in clocks)})", tuple(clocks),
             ).fetchall()
-        if any(not r["playable"] for r in rows):
+        if any(r["camera_id"] != camera_id or r["source"] != "main" or not r["playable"] for r in rows):
             return False
         starts = {r["path"]: r["start_epoch"] for r in rows}
         key = camera_id, "main"
