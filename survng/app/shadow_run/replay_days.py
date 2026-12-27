@@ -12,15 +12,19 @@ What it does, in order:
 
 1. Finds the days that still have recordings, per camera, and says which it
    skips or has only partly. Refuses to start if free space is low.
-2. Times one recorded hour per camera (motion analysis and looks) and prints
-   the projected total for every day found.
-3. Calibration (default 23 Dec): replays the day from its recordings with
-   the live motion and compares it with the live looks the shadow store
-   holds for it: parts matched, only live, only replay, sounds, zoomed-pass
-   counts, agreement on the motion flag, change-driven sweeps. Twice: with
-   the stored sweep times, and with sweeps from the replayed change signal
-   (the honest test for days without a store). Below 95 % of parts matched,
-   every table is marked "not calibrated" with the reason; nothing is tuned.
+2. Moves back recording labels that crept during delayed delivery
+   (segment_times; the recordings and the index are not written), logs each
+   such episode, and checks it on a few live looks: if the recorded frames
+   still do not match live, it stops. Then it times one recorded hour and
+   prints the projected total for every day found.
+3. Calibration (default 23 Dec, --calibration-hours plus the busiest hour of
+   each other camera): replays those hours from the recordings with the live
+   motion and compares them with the live looks the shadow store holds.
+   Twice: with the stored sweep times, and with sweeps from the replayed
+   change signal (the honest test for days without a store). The normal pass
+   must agree with live to within 3 points of how well the replay agrees
+   with itself 0.2 s apart, per camera and overall; otherwise every table is
+   marked "not calibrated" with the reason; nothing is tuned.
 4. Every other day (22, 21, 20 Dec first, then the rest: oldest first when
    the recordings volume is nearly full, since those expire next), in every
    variant: current rules; sweep follow-ups +1, +2, +4 s; look-back -2, -1,
@@ -68,6 +72,7 @@ from typing import Any, Callable, Iterable
 
 import numpy as np
 
+from . import segment_times
 from .engine import replay as replay_engine
 from .from_recordings import (
     CameraFacts,
@@ -93,7 +98,8 @@ PRIORITY_DAYS = (date(2026, 12, 22), date(2026, 12, 21), date(2026, 12, 20))
 V31_SINCE = date(2026, 12, 23)  # today's incidents before this came from v3.0 (tracking, 5 s lead-in)
 # v3.0's tracking window kept every part at least ~45 s long; a much shorter one is v3.1's.
 V31_SHORT_PART_S = 2.0
-CALIBRATED_SHARE = 0.95
+CALIBRATION_HOURS = "12:00-15:00,17:00-18:00"  # a corrected delay and a clean stretch
+CALIBRATION_MARGIN = 0.03  # how far below the replay's own agreement 0.2 s apart the normal pass may be
 MATCH_SLACK_S = 30.0
 LONG_PART_S = 150.0
 PARTLY_SHARE = 0.9  # a camera-day with less recording than this is "partly"
@@ -469,10 +475,16 @@ def run_key(window: str | None, settings: ShadowSettings, config: Any, variants:
     return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()[:12]
 
 
-def detections_key(config: Any, floor: float, rows: list[dict[str, Any]], widths: Any) -> str:
-    """Raw detections are reusable while the detector, its floor, the recordings and the frame widths stay."""
+def detections_key(config: Any, floor: float, rows: list[dict[str, Any]], widths: Any,
+                   main_rows: Iterable[dict[str, Any]] = ()) -> str:
+    """Raw detections are reusable while the detector, its floor, the recordings, their label corrections
+    (the main stream's too, for close-ups) and the frame widths stay."""
     payload = {"detector": detector_fingerprint(config), "floor": floor, "widths": widths,
                "files": [_file_stamp(str(row["path"])) for row in rows]}
+    corrected = [[str(row["path"]), row["label_correction_s"]] for row in (*rows, *main_rows)
+                 if row.get("label_correction_s")]
+    if corrected:  # corrected labels move the frame times the detections are keyed by
+        payload["label_corrections"] = corrected
     return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()[:12]
 
 
@@ -560,6 +572,50 @@ def span(day: date, window: str | None) -> tuple[float, float]:
         hours, _, minutes = text.partition(":")
         return datetime(day.year, day.month, day.day, int(hours), int(minutes or 0)).timestamp()
     return at(a), (at(b) if b not in ("", "24:00") else end)
+
+
+def parse_hours(day: date, text: str) -> list[tuple[float, float]]:
+    return [span(day, part.strip()) for part in text.split(",") if part.strip()]
+
+
+def merge_windows(windows: Iterable[tuple[float, float]]) -> list[tuple[float, float]]:
+    out: list[tuple[float, float]] = []
+    for a, b in sorted(windows):
+        if out and a <= out[-1][1]:
+            out[-1] = (out[-1][0], max(out[-1][1], b))
+        else:
+            out.append((a, b))
+    return out
+
+
+def within(windows: Iterable[tuple[float, float]], t: float) -> bool:
+    return any(a <= t < b for a, b in windows)
+
+
+def calibration_windows(day: date, args: argparse.Namespace, live_looks: list[dict[str, Any]],
+                        settings: ShadowSettings) -> list[tuple[float, float]]:
+    """--window if given, else --calibration-hours plus the busiest hour of every camera but the gate, and up to
+    two more for a camera whose live looks there would be too few to judge."""
+    if args.window:
+        return [span(day, args.window)]
+    windows = merge_windows(parse_hours(day, args.calibration_hours))
+    seen: dict[str, list[float]] = defaultdict(list)
+    for look in live_looks:
+        if look.get("status", "ok") == "ok" and _strong_kinds(look, settings, "full"):
+            seen[look["camera"]].append(float(look["t"]))
+    day_start = day_bounds(day)[0]
+    for camera, times in sorted(seen.items()):
+        for extra in range(3):
+            left = [t for t in times if not within(windows, t)]
+            enough = len(times) - len(left) >= 1.2 * args.min_calibration_pairs
+            if not left or (enough and (extra or camera == args.gate_camera)):
+                break
+            hours: dict[int, int] = defaultdict(int)
+            for t in left:
+                hours[int((t - day_start) // 3600)] += 1
+            busiest = max(sorted(hours), key=lambda h: hours[h])
+            windows = merge_windows([*windows, (day_start + 3600 * busiest, day_start + 3600 * (busiest + 1))])
+    return windows
 
 
 class Runner:
@@ -652,7 +708,8 @@ class Runner:
         try:
             return motion_pass(self.by_id[camera], self.config.motion_qualification, rows, start, end,
                                self.out / "motion-cache", day.isoformat(), self.ffmpeg, log=self.log,
-                               chunks=self.args.motion_workers, warmup_s=self.args.motion_warmup_s)
+                               chunks=self.args.motion_workers, warmup_s=self.args.motion_warmup_s,
+                               uncorrected_rows=self.frames._rows(camera, start, end, corrected=False))
         finally:
             self.stages["motion_s"] += time.monotonic() - began
 
@@ -672,6 +729,23 @@ class Runner:
         self.last_stats[camera] = {"frame_offsets": sim.frame_offsets, "missing_frames": sim.missing_frames,
                                    "missing_ring_frames": sim.missing_ring_frames}
         return records, list(sim.engine.records), sim.passes
+
+    def run_windows(self, camera: str, windows: list[tuple[float, float]], inputs: list[Any],
+                    sweep_times: list[float] | None, track: MotionTrack | None, cache: dict,
+                    look_shift_s: float = 0.0) -> dict[str, Any]:
+        """The current rules on one camera over the calibration hours, each from a fresh start."""
+        out: dict[str, Any] = {"records": [], "engine": [], "passes": 0, "frame_offsets": [], "missing_frames": 0,
+                               "missing_ring_frames": 0}
+        for a, b in windows:
+            records, engine_records, passes = self.run_variant(
+                VARIANTS[0], camera, a, b, [i for i in inputs if a <= float(i.t) < b],
+                None if sweep_times is None else [t for t in sweep_times if a <= t < b], track, cache, look_shift_s)
+            out["records"] += records
+            out["engine"] += engine_records
+            out["passes"] += passes
+            for name in ("frame_offsets", "missing_frames", "missing_ring_frames"):
+                out[name] += self.last_stats[camera][name]
+        return out
 
     def each_camera(self, work: Callable[[str], Any]) -> dict[str, Any]:
         """work(camera) for every camera side by side (threads; the detector is one call at a time)."""
@@ -696,10 +770,22 @@ class Runner:
         caches: dict[str, dict] = {}
         for camera in self.cameras:
             rows = self.frames._rows(camera, start, end)
-            dkey = detections_key(self.config, self.settings.floor_confidence, rows,
-                                  [self.frames.widths.get(camera), self.args.main_width])
-            path = self.out / "detections-cache" / f"{camera}-{day.isoformat()}-{dkey}.jsonl.gz"
+            main_rows = self.main_frames._rows(camera, start, end)
+            widths = [self.frames.widths.get(camera), self.args.main_width]
+
+            def cache_path(rows: list[dict[str, Any]], main_rows: Iterable[dict[str, Any]] = (),
+                           camera: str = camera, widths: list[Any] = widths) -> Path:
+                dkey = detections_key(self.config, self.settings.floor_confidence, rows, widths, main_rows)
+                return self.out / "detections-cache" / f"{camera}-{day.isoformat()}-{dkey}.jsonl.gz"
+
+            path = cache_path(rows, main_rows)
             caches[camera] = load_detections(path)
+            spans = segment_times.corrected_spans([*rows, *main_rows], 2 * self.replay.frame_tolerance_s)
+            if spans and not path.is_file():
+                # Detections made under the uncorrected labels stay good away from the corrected times.
+                old = load_detections(cache_path(self.frames._rows(camera, start, end, corrected=False)))
+                caches[camera] = {key: objects for key, objects in old.items()
+                                  if not any(a <= float(key[1]) <= b for a, b in spans)}
             self.cache_files[camera] = (path, caches[camera])
             self.cache_saved[camera] = time.monotonic()
             if caches[camera]:
@@ -778,7 +864,7 @@ def render_tables(results: dict[str, Any]) -> str:
             lines.append("  " + f"{name:22}" + "".join(cells))
         spread = body.get("luck_spread")
         if spread:
-            lines.append("  luck spread (looks 0.2 s later or earlier, calibration day): "
+            lines.append("  luck spread (looks 0.2 s later or earlier, calibration hours only): "
                          + ", ".join(f"{k} {v}" for k, v in spread.items())
                          + "; ~ marks a difference from current no larger than that")
         lines.append("")
@@ -859,7 +945,7 @@ def look_agreement(live_looks: list[dict[str, Any]], replay_looks: list[dict[str
     """Live and replayed looks paired one to one within ``within`` s, compared three ways:
 
     - normal: the normal (full-frame) pass's strong kinds, on pairs where either side saw something:
-      the pass mark (95 %, at least NORMAL_MIN_PAIRS such pairs);
+      the pass mark (see judge; at least NORMAL_MIN_PAIRS such pairs);
     - zoom: the zoomed pass's strong kinds, on pairs where both ran it and either saw something:
       reported, no pass mark;
     - overall: every pair, all kinds; for information only (mostly empty looks on both sides).
@@ -962,9 +1048,10 @@ def brief_visit_windows(runner: Runner, day: date, start: float, end: float, inp
 
 def calibrate(runner: Runner, day: date) -> dict[str, Any]:
     """23 Dec from recordings against the live looks in the shadow store."""
-    start, end = span(day, runner.args.window)
-    live_inputs = [r for r in (read_store(runner.shadow_path, day) if runner.shadow_path.is_file() else [])
-                   if start <= float(r["t"]) < end]
+    start, end = span(day, runner.args.window)  # motion and detections are the whole day's, which reuses them
+    stored = read_store(runner.shadow_path, day) if runner.shadow_path.is_file() else []
+    windows = calibration_windows(day, runner.args, [r for r in stored if r["type"] == "look"], runner.settings)
+    live_inputs = [r for r in stored if within(windows, float(r["t"]))]
     if not live_inputs:
         return {"calibrated": False, "why": f"no live looks for {day.isoformat()} in the shadow store"}
     live_records = list(replay_engine(live_inputs, runner.settings).records)
@@ -973,10 +1060,12 @@ def calibrate(runner: Runner, day: date) -> dict[str, Any]:
     live_looks = [r for r in live_inputs if r["type"] == "look"]
     inputs, _source, _stored = runner.day_inputs(day, start, end)
     stored_sweeps = sweeps_from_shadow(runner.shadow_path, start, end, runner.cameras)
-    out: dict[str, Any] = {"day": day.isoformat(), "live": {
-        "parts": len(live_parts), "sounds": live_sounds,
-        "zoomed_passes": sum(1 for r in live_looks if r.get("crop")),
-        "sweeps": sum(len(v) for v in stored_sweeps.values())}}
+    out: dict[str, Any] = {
+        "day": day.isoformat(), "hours": [f"{_clock(a)}-{_clock(b)}" for a, b in windows], "live": {
+            "parts": len(live_parts), "sounds": live_sounds,
+            "zoomed_passes": sum(1 for r in live_looks if r.get("crop")),
+            "sweeps": sum(within(windows, t) for v in stored_sweeps.values() for t in v)}}
+    runner.log(f"calibration hours: {', '.join(out['hours'])}")
     tracks = {camera: runner.motion(camera, day, start, end) for camera in runner.cameras}
     caches = runner.day_caches(day, start, end)  # the day's detections: calibration and the day share them
     agree = total = 0
@@ -991,24 +1080,24 @@ def calibrate(runner: Runner, day: date) -> dict[str, Any]:
     for label, sweeps in (("stored_sweeps", stored_sweeps), ("replayed_sweeps", None)):
         # The cameras side by side, as on a day (and as the projection assumes).
         def calibration_run(camera: str, sweeps: dict[str, list[float]] | None = sweeps) -> Any:
-            return runner.run_variant(VARIANTS[0], camera, start, end, inputs.get(camera, []),
+            return runner.run_windows(camera, windows, inputs.get(camera, []),
                                       None if sweeps is None else sweeps.get(camera, []), tracks[camera],
                                       caches[camera])
 
         runs = runner.each_camera(calibration_run)
-        per_camera = {camera: runs[camera][0] for camera in runner.cameras}
-        engines: list[dict[str, Any]] = [r for camera in runner.cameras for r in runs[camera][1]]
-        passes = sum(runs[camera][2] for camera in runner.cameras)
+        per_camera = {camera: runs[camera]["records"] for camera in runner.cameras}
+        engines: list[dict[str, Any]] = [r for camera in runner.cameras for r in runs[camera]["engine"]]
+        passes = sum(runs[camera]["passes"] for camera in runner.cameras)
         merged, looks = _merge_cameras(per_camera, runner.settings)
         replay_parts = stretch_rows(merged)
         match = match_parts(live_parts, replay_parts, end)
-        offsets = sorted(abs(o) for stats in runner.last_stats.values() for o in stats["frame_offsets"])
+        offsets = sorted(abs(o) for stats in runs.values() for o in stats["frame_offsets"])
         match["frames"] = {
             "offset_median_s": round(statistics.median(offsets), 3) if offsets else None,
             "offset_p90_s": round(offsets[int(0.9 * (len(offsets) - 1))], 3) if offsets else None,
             "offset_max_s": round(offsets[-1], 3) if offsets else None,
-            "looks_without_a_recorded_frame": sum(s["missing_frames"] for s in runner.last_stats.values()),
-            "ring_looks_without_a_recorded_frame": sum(s["missing_ring_frames"] for s in runner.last_stats.values()),
+            "looks_without_a_recorded_frame": sum(s["missing_frames"] for s in runs.values()),
+            "ring_looks_without_a_recorded_frame": sum(s["missing_ring_frames"] for s in runs.values()),
         }
         replay_looks = [r for r in looks if r.get("type") == "look"]
         match["looks"] = look_agreement(live_looks, replay_looks, runner.settings,
@@ -1023,29 +1112,37 @@ def calibrate(runner: Runner, day: date) -> dict[str, Any]:
                       "zoomed_passes": sum(1 for r in looks if r.get("type") == "look" and r.get("crop")),
                       "sweeps": sum(1 for r in engines if r.get("type") == "window" and r.get("outcome") == "sweep"),
                       "detector_passes": passes}
+    out["luck"] = luck(runner, windows, inputs, stored_sweeps, tracks, caches)
     # The pass mark is look agreement: looks paired within 0.3 s seeing the same kinds at strong
-    # confidence. Parts are for information (a brief subject seen 0.2 s apart can make or lose one).
+    # confidence, against how well the replay agrees with itself 0.2 s apart in the same hours.
+    # Parts are for information (a brief subject seen 0.2 s apart can make or lose one).
     # Days with a shadow store use the stored-sweeps verdict, days without one the replayed one.
     for label in ("stored_sweeps", "replayed_sweeps"):
-        run = out[label]
-        looks = run["looks"]
-        share = looks["share"]
-        ok = bool(looks["enough_pairs"] and share is not None and share >= CALIBRATED_SHARE)
-        run["calibrated"] = ok
-        if ok:
-            run["why"] = ""
-        elif not looks["enough_pairs"]:
-            run["why"] = (f"too few to judge: {looks['pairs']} pairs where either side's normal pass saw "
-                          f"something (needs {looks['min_pairs']})")
-        else:
-            run["why"] = (f"the normal pass agrees on {share:.0%} of {looks['pairs']} pairs where either side saw "
-                          f"something (needs {CALIBRATED_SHARE:.0%})")
+        out[label]["calibrated"], out[label]["why"] = judge(out[label]["looks"], out["luck"]["self_agreement"]["normal"])
     out["calibrated"] = out["stored_sweeps"]["calibrated"]
     out["why"] = out["stored_sweeps"]["why"]
-    out["luck"] = luck(runner, day, start, end, inputs, stored_sweeps, tracks, caches)
     for camera in runner.cameras:
         runner.save_cache(camera)
     return out
+
+
+def judge(looks: dict[str, Any], itself: dict[str, Any]) -> tuple[bool, str]:
+    """(calibrated, why not): the normal pass within CALIBRATION_MARGIN of the replay's own agreement 0.2 s
+    apart, overall and on every camera where either side saw something, each on enough pairs."""
+    needs = looks["min_pairs"]
+    checks = [("the normal pass", looks["share"], looks["pairs"], itself["overall"])]
+    checks += [(f"{camera}'s normal pass", c["normal"]["share"], c["normal"]["pairs"],
+                itself["per_camera"].get(camera) or {"share": None})
+               for camera, c in looks["per_camera"].items() if c["normal"]["pairs"]]
+    problems = []
+    for name, share, pairs, own in checks:
+        if pairs < needs or share is None or own["share"] is None:
+            problems.append(f"{name}: too few to judge, {pairs} pairs where either side saw something (needs {needs})")
+        elif share < own["share"] - CALIBRATION_MARGIN - 1e-9:
+            problems.append(f"{name} agrees on {share:.1%} of {pairs} pairs where either side saw something (needs "
+                            f"{own['share'] - CALIBRATION_MARGIN:.1%}: the replay agrees with itself on "
+                            f"{own['share']:.1%} at 0.2 s)")
+    return not problems, "; ".join(problems)
 
 
 JITTERS = ((4, 0, 1.0), (-4, 0, 1.0), (0, 4, 1.0), (0, -4, 1.0), (0, 0, 1.05), (0, 0, 0.95))  # px at 640 wide
@@ -1190,11 +1287,96 @@ def clock_offset(runner: Runner, live_looks: list[dict[str, Any]], samples: int 
                      "median is a timestamp slip between live capture and the recording")}
 
 
-def luck(runner: Runner, day: date, start: float, end: float, inputs: dict[str, list[Any]],
+PROOF_REACH_S = 15.0
+PROOF_MIN_SHIFT_S = 1.5  # a smaller correction cannot be told from a live frame's own lateness
+PROOF_LOOKS = 12  # live looks tried per episode
+PROOF_MIN_MATCHES = 3
+PROOF_WITHIN_S = 1.0
+
+
+def best_match(reader: Callable[[str, float], Any], detect: Callable[[Any], list[dict[str, Any]]], camera: str,
+               t: float, kind: str, live_box: tuple[float, ...], settings: ShadowSettings) -> float | None:
+    """The time of the recorded frame whose box of this kind overlaps the live one most, within PROOF_REACH_S;
+    None when nothing overlaps well, or when frames seconds apart match alike (someone standing still)."""
+    def overlap(at: float) -> tuple[float, float]:
+        frame = reader(camera, at)
+        if frame is None:
+            return 0.0, at
+        height, width = frame[1].shape[:2]
+        return max((_iou(live_box, (o["box"]["x1"] / width, o["box"]["y1"] / height, o["box"]["x2"] / width,
+                                    o["box"]["y2"] / height)) for o in detect(frame[1])
+                    if settings.kind_of(str(o.get("label") or "")) == kind), default=0.0), frame[0]
+
+    steps = int(PROOF_REACH_S / 0.5)
+    coarse = [overlap(t + 0.5 * k) for k in range(-steps, steps + 1)]
+    top, near = max(coarse, key=lambda item: item[0])
+    alike = [at for share, at in coarse if share >= 0.9 * top]
+    if top < 0.3 or max(alike) - min(alike) > 2.0:
+        return None
+    share, at = max(((top, near), *(overlap(near + 0.1 * k) for k in range(-4, 5) if k)), key=lambda item: item[0])
+    return at if share >= 0.5 else None
+
+
+def prove_corrections(runner: Runner, episodes: list[segment_times.Episode]) -> list[dict[str, Any]]:
+    """For each corrected episode, live looks with one strong box against the recorded frame that matches best,
+    before and after the correction. A camera clock that really jumped leaves the same trace in the index as
+    delayed delivery, and only this tells them apart."""
+    settings = runner.settings
+    out = []
+    looks_by_day: dict[date, list[dict[str, Any]]] = {}
+    for episode in episodes:
+        reader, frames = ((runner.frame_at, runner.frames) if episode.source == "live"
+                          else (runner.main_frame_at, runner.main_frames))
+        a, b = episode.start - episode.largest, episode.end
+        chosen = []
+        day = datetime.fromtimestamp(a).date()
+        while day <= datetime.fromtimestamp(b).date():
+            if day not in looks_by_day:
+                looks_by_day[day] = [r for r in read_store(runner.shadow_path, day) if r["type"] == "look"] \
+                    if runner.shadow_path.is_file() else []
+            for look in looks_by_day[day]:
+                boxes = [d for d in look.get("detections") or () if _found_by(d, look) == "full" and d.get("box")
+                         and float(d.get("confidence") or 0) >= settings.strong_confidence
+                         and settings.kind_of(d.get("label", ""))]
+                if (look["camera"] == episode.camera and look.get("status", "ok") == "ok" and len(boxes) == 1
+                        and a <= float(look["t"]) <= b):
+                    chosen.append((float(look["t"]), boxes[0]))
+            day += timedelta(days=1)
+        chosen = [item for item in chosen if frames.correction_at(episode.camera, item[0]) >= PROOF_MIN_SHIFT_S]
+        if len(chosen) > PROOF_LOOKS:
+            chosen = [chosen[int(i * len(chosen) / PROOF_LOOKS)] for i in range(PROOF_LOOKS)]
+        matches = []
+        before: list[float] = []
+        after: list[float] = []
+        for t, det in chosen:
+            at = best_match(reader, runner.detect, episode.camera, t, str(settings.kind_of(det["label"])),
+                            tuple(float(v) for v in det["box"]), settings)
+            if at is not None:
+                shift = frames.correction_at(episode.camera, at)
+                before.append(round(at + shift - t, 2))
+                after.append(round(at - t, 2))
+                matches.append({"live": _clock_ms(t), "correction_s": round(shift, 2), "before_s": before[-1],
+                                "after_s": after[-1]})
+        if len(matches) < PROOF_MIN_MATCHES:
+            result = "not shown"
+        else:
+            result = "holds" if (abs(statistics.median(after)) <= PROOF_WITHIN_S
+                                 and sum(abs(v) <= PROOF_WITHIN_S for v in after) * 3 >= 2 * len(after)) else "fails"
+        out.append({**episode.to_record(), "result": result, "looks_tried": len(chosen), "looks_matched": len(matches),
+                    "before_median_s": round(statistics.median(before), 2) if before else None,
+                    "after_median_s": round(statistics.median(after), 2) if after else None, "matches": matches})
+    return out
+
+
+def _when(t: float) -> str:
+    return datetime.fromtimestamp(t).strftime("%d %b %H:%M:%S")
+
+
+def luck(runner: Runner, windows: list[tuple[float, float]], inputs: dict[str, list[Any]],
          sweeps: dict[str, list[float]], tracks: dict[str, Any], caches: dict[str, dict] | None = None) -> dict[str, Any]:
-    """How far the day's numbers move when every look is LUCK_SHIFT_S later or earlier: two live runs
+    """How far the calibration hours' numbers move when every look is LUCK_SHIFT_S later or earlier: two live runs
     looking a fraction of a second apart differ this much, so smaller differences are noise."""
-    today = today_parts(runner.main_db, start, end)
+    today = [part for a, b in windows for part in today_parts(runner.main_db, a, b)]
     rows = {}
     looks_by_shift: dict[float, list[dict[str, Any]]] = {}
     caches = caches if caches is not None else {}
@@ -1202,30 +1384,33 @@ def luck(runner: Runner, day: date, start: float, end: float, inputs: dict[str, 
         for camera in runner.cameras:
             caches.setdefault(camera, {})
         def luck_run(camera: str, shift: float = shift) -> list[dict[str, Any]]:
-            return runner.run_variant(VARIANTS[0], camera, start, end, inputs.get(camera, []),
-                                      sweeps.get(camera, []), tracks[camera], caches[camera], look_shift_s=shift)[0]
+            return runner.run_windows(camera, windows, inputs.get(camera, []), sweeps.get(camera, []),
+                                      tracks[camera], caches[camera], look_shift_s=shift)["records"]
 
         per_camera = runner.each_camera(luck_run)
         merged, looks = _merge_cameras(per_camera, runner.settings)
         looks_by_shift[shift] = [r for r in looks if r.get("type") == "look"]
-        table = day_table(merged, today, runner.gate, end, 0, None)
+        table = day_table(merged, today, runner.gate, windows[-1][1], 0, None)
         rows[f"{shift:+.1f} s"] = {m: table[m] for m in LUCK_METRICS}
     spread = {m: max(r[m] for r in rows.values()) - min(r[m] for r in rows.values()) for m in LUCK_METRICS}
     # The replay against itself 0.2 s apart: how steady each pass is from look timing alone.
-    self_agreement = {}
+    pairs: dict[str, list[tuple[dict, dict]]] = defaultdict(list)
     for shift in (LUCK_SHIFT_S, -LUCK_SHIFT_S):
-        pairs = [p for item in pair_looks(looks_by_shift[0.0], looks_by_shift[shift], LOOK_PAIR_S + 0.05).values()
-                 for p in item["pairs"]]
-        self_agreement[f"{shift:+.1f} s"] = {
-            "normal": _measure(pairs, runner.settings, "full"),
-            "zoom": _measure(pairs, runner.settings, "crop", both_ran_crop=True)}
+        for camera, item in pair_looks(looks_by_shift[0.0], looks_by_shift[shift], LOOK_PAIR_S + 0.05).items():
+            pairs[camera] += item["pairs"]
+    every = [pair for found in pairs.values() for pair in found]
+    self_agreement = {
+        "normal": {"overall": _measure(every, runner.settings, "full"),
+                   "per_camera": {camera: _measure(found, runner.settings, "full") for camera, found in pairs.items()}},
+        "zoom": _measure(every, runner.settings, "crop", both_ran_crop=True)}
     return {"runs": rows, "spread": spread, "shift_s": LUCK_SHIFT_S, "self_agreement": self_agreement}
 
 
 def calibration_text(calibration: dict[str, Any]) -> str:
     """A short calibration summary, to judge the zoomed pass against the main close-up at once."""
     lines = [f"Calibration {calibration.get('day', '')}: " + ("calibrated" if calibration.get("calibrated")
-                                                              else f"NOT calibrated ({calibration.get('why')})")]
+                                                              else f"NOT calibrated ({calibration.get('why')})"),
+             f"  hours: {', '.join(calibration.get('hours') or [])}"]
     for label in ("stored_sweeps", "replayed_sweeps"):
         run = calibration.get(label) or {}
         looks = run.get("looks") or {}
@@ -1240,7 +1425,9 @@ def calibration_text(calibration: dict[str, Any]) -> str:
                      f"region jitter {item.get('jitter')}, missing frames {item.get('missing_frames')}")
     offset = (calibration.get("clock_offset") or {}).get("overall") or {}
     lines.append(f"  recorded minus live frame time: median {offset.get('median_s')} s over {offset.get('n')} looks")
-    lines.append(f"  luck spread: {(calibration.get('luck') or {}).get('spread')}")
+    luck_run = calibration.get("luck") or {}
+    lines.append(f"  the replay against itself 0.2 s apart: {(luck_run.get('self_agreement') or {}).get('normal')}")
+    lines.append(f"  luck spread: {luck_run.get('spread')}")
     return "\n".join(lines) + "\n"
 
 
@@ -1333,7 +1520,8 @@ def timing(runner: Runner, day: date, days: int) -> dict[str, Any]:
 
 
 def projection(measured: dict[str, Any], days: list[date], args: argparse.Namespace,
-               calibration_done: bool, closeups_done: bool, day_hours: float) -> dict[str, float]:
+               calibration_done: bool, closeups_done: bool, day_hours: float,
+               calibration_hours: float) -> dict[str, float]:
     """Estimated hours for each step left: calibration (its extra runs; the day's own current run reuses
     its detections), the close-ups, the days, and the brief-visit windows."""
     per_day = float(measured["hours_per_recorded_day"]) * day_hours / 24
@@ -1342,7 +1530,7 @@ def projection(measured: dict[str, Any], days: list[date], args: argparse.Namesp
     main = float(measured.get("main_decode_s") or 0)
     calibration = 0.0
     if not calibration_done and days and days[0] == args.calibration_day:
-        calibration = (3 * current_h * day_hours  # replayed sweeps and the two luck runs
+        calibration = (3 * current_h * calibration_hours  # replayed sweeps and the two luck runs
                        + (30 * 21 * detection  # clock offset
                           + args.stability_moments * (18 * detection + 3 * main)) / 3600)
     closeups = 0.0 if closeups_done or args.skip_closeups else 780 * (4 * detection + main) / 3600
@@ -1389,7 +1577,7 @@ def run(args: argparse.Namespace) -> int:
     state = json.loads(state_path.read_text()) if state_path.is_file() else {}
     # Results belong to a run: the window, rules, variants, detector and build. Any change is a new run,
     # so nothing finished under other rules is reused (the motion and detection caches are).
-    key = run_key(args.window, runner.settings, config, day_variants(args.full_variants)
+    key = run_key(args.window or f"calibration hours {args.calibration_hours}", runner.settings, config, day_variants(args.full_variants)
                   + ((Variant("brief_visit_windows"),) if not args.full_variants else ()))
     run_state = state.setdefault("runs", {}).setdefault(key, {"done": {}})
     results = out / "results" / key
@@ -1400,6 +1588,29 @@ def run(args: argparse.Namespace) -> int:
     def save_state() -> None:
         state_path.with_suffix(".tmp").write_text(json.dumps(state, indent=1))
         state_path.with_suffix(".tmp").replace(state_path)
+
+    episodes = [e for camera in runner.cameras for source in ("live", "main")
+                for e in runner.frames.corrected_episodes(camera, source)
+                if any(e.start - e.largest < b and e.end > a for a, b in (span(day, args.window) for day in days))]
+    for e in episodes:
+        log(f"recording labels corrected: {e.camera} {e.source}, {_when(e.start)} to {_when(e.end)}, up to "
+            f"{e.largest:.1f} s earlier (delivery fell {e.lag_jump:.1f} s behind; recorder {e.generation[:8]})")
+    if not episodes:
+        log("recording labels corrected: none in these days")
+    if "label_proof" not in run_state:
+        run_state["label_proof"] = prove_corrections(runner, episodes)
+        save_state()
+        (results / "label-corrections.json").write_text(json.dumps(run_state["label_proof"], indent=1))
+    for proof in run_state["label_proof"]:
+        log(f"check against live, {proof['camera']} {proof['stream']} from {_when(proof['from'])}: {proof['result']}; "
+            f"{proof['looks_matched']} of {proof['looks_tried']} live looks matched a recorded frame, recorded minus "
+            f"live {proof['before_median_s']} s before the correction, {proof['after_median_s']} s after (medians)")
+    if any(proof["result"] == "fails" for proof in run_state["label_proof"]) and not args.continue_uncalibrated:
+        runner.close()
+        pack(results, out / "replay-results.tgz")
+        log("stopping before calibration: the corrected recordings still do not match the live looks (see "
+            f"label-corrections.json in {out / 'replay-results.tgz'}). Nothing else was started.")
+        return 5
 
     # The timing belongs to this run, worker count and decoding: another build or setting measures again.
     timing_key = f"{key}-w{args.motion_workers}-hw{int(args.hw_decode)}-lpm{args.looks_per_minute}"
@@ -1414,9 +1625,12 @@ def run(args: argparse.Namespace) -> int:
     if not args.calibrate_only:
         per_day = _hours_per_day(measured)
         if per_day and measured is not None:
+            live = [r for r in read_store(runner.shadow_path, args.calibration_day) if r["type"] == "look"] \
+                if runner.shadow_path.is_file() else []
+            hours = sum(b - a for a, b in calibration_windows(args.calibration_day, args, live, runner.settings)) / 3600
             plan = projection(measured, days, args, run_state.get("calibration") is not None,
                               "closeups" in run_state, (span(days[0], args.window)[1] - span(days[0], args.window)[0])
-                              / 3600)
+                              / 3600, hours)
             run_state["projection"] = plan
             log(f"projection: {per_day:.1f} h per recorded day; calibration about {plan['calibration_h']} h, "
                 f"close-ups about {plan['closeups_h']} h, then {plan['per_day_h']} h per day for {len(days)} day(s), "
@@ -1592,6 +1806,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--cameras", default="all")
     parser.add_argument("--window", help="replay only this part of each day, e.g. 12:00-13:00")
     parser.add_argument("--calibration-day", type=date.fromisoformat, default=CALIBRATION_DAY)
+    parser.add_argument("--calibration-hours", default=CALIBRATION_HOURS,
+                        help="hours of the calibration day to compare with live; the busiest hour of every camera but "
+                             "the gate is added (--window, if given, is used instead)")
     parser.add_argument("--gate-camera", default="gate", help="the camera whose shadow-only people are counted")
     parser.add_argument("--device", help="detector device (default: the live detector's)")
     parser.add_argument("--no-hw-decode", dest="hw_decode", action="store_false")
@@ -1610,7 +1827,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--calibrate-only", action="store_true",
                         help="only the calibration day, current rules, no other variants or close-ups")
     parser.add_argument("--continue-uncalibrated", action="store_true",
-                        help="go on to the other days even if calibration fails")
+                        help="go on even if calibration, or the check of corrected labels, fails")
     parser.add_argument("--min-free-gb", type=float, default=2.0)
     parser.add_argument("--min-free-share", type=float, default=0.02)
     parser.add_argument("--min-calibration-pairs", type=int, default=NORMAL_MIN_PAIRS,

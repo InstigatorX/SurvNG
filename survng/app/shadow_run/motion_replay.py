@@ -39,6 +39,7 @@ import cv2
 import numpy as np
 
 from .model import clamp_box
+from . import segment_times
 
 MOTION_CACHE_VERSION = 2  # 2: frames on the segment grid (GRID_S)
 # A recording gap at least this long resets the analysis (live restarts the
@@ -239,6 +240,10 @@ def cache_key(camera: Any, motion_config: Any, day: str, rows: list[dict[str, An
         "camera_motion": camera.motion_qualification.model_dump(mode="json"),
         "zones": [zone.model_dump(mode="json") for zone in getattr(camera, "zones", [])],
     }
+    # Only segments whose labels were corrected change the key: other days keep their cache.
+    corrected = [[Path(row["path"]).name, row["label_correction_s"]] for row in rows if row.get("label_correction_s")]
+    if corrected:
+        payload["label_corrections"] = corrected
     return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()[:16]
 
 
@@ -376,38 +381,73 @@ def _chunk_main(job_path: str, result_path: str) -> int:
     return 0
 
 
+def _cached_track(path: Path) -> MotionTrack | None:
+    if not path.is_file():
+        return None
+    with gzip.open(path, "rt") as handle:
+        lines = handle.read().splitlines()
+    if lines and lines[-1].startswith("{") and json.loads(lines[-1]).get("done"):
+        return MotionTrack.from_lines(lines)
+    return None
+
+
+def _outside(spans: list[tuple[float, float]], a: float, b: float) -> list[tuple[float, float]]:
+    """The parts of the spans before a and from b on."""
+    return [part for x, y in spans for part in ((x, min(y, a)), (max(x, b), y)) if part[1] > part[0]]
+
+
 def motion_pass(camera: Any, motion_config: Any, rows: list[dict[str, Any]], start: float, end: float,
                 cache_dir: Path, day: str, ffmpeg: str = "ffmpeg", *, log: Callable[[str], None] = lambda s: None,
                 registry: Any | None = None, decode: Callable[..., Iterator[tuple[float, np.ndarray]]] = decode_scaled,
-                chunks: int = 1, warmup_s: float = 120.0) -> MotionTrack:
+                chunks: int = 1, warmup_s: float = 120.0,
+                uncorrected_rows: list[dict[str, Any]] | None = None) -> MotionTrack:
     """The camera's motion for [start, end) from these recording rows, cached once per camera-day.
 
     With chunks > 1 the span is split across that many processes; each chunk starts warmup_s
     early (on the same frame grid) and keeps only its own range.
+
+    When segment labels were corrected (segment_times) and the day was analysed before under its
+    uncorrected labels (``uncorrected_rows``), only the times the corrections touch are redone.
     """
     cache_dir.mkdir(parents=True, exist_ok=True)
     key = cache_key(camera, motion_config, day, rows)
     cached = cache_dir / f"{camera.id}-{day}-{key}.jsonl.gz"
-    if cached.is_file():
-        with gzip.open(cached, "rt") as handle:
-            lines = handle.read().splitlines()
-        if lines and lines[-1].startswith("{") and json.loads(lines[-1]).get("done"):
-            log(f"{camera.id} {day}: motion from cache")
-            return MotionTrack.from_lines(lines)
+    track = _cached_track(cached)
+    if track is not None:
+        log(f"{camera.id} {day}: motion from cache")
+        return track
     started = time.monotonic()
-    if chunks <= 1:
-        samples, gaps, covered, continuous = _analyse(camera, motion_config, rows, start, end, start, ffmpeg,
-                                                      registry, decode)
-    else:
-        bounds = [start + (end - start) * i / chunks for i in range(chunks + 1)]
+
+    def analyse(a: float, b: float) -> tuple[list[MotionSample], list, list, bool]:
+        if chunks <= 1:
+            return _analyse(camera, motion_config, rows, max(start, a - warmup_s), b, a, ffmpeg, registry, decode)
+        bounds = [a + (b - a) * i / chunks for i in range(chunks + 1)]
         jobs = [{"camera": camera.model_dump(mode="json"), "motion": motion_config.model_dump(mode="json"),
-                 "rows": rows, "start": max(start, bounds[i] - warmup_s) if i else start, "end": bounds[i + 1],
+                 "rows": rows, "start": max(start, bounds[i] - warmup_s), "end": bounds[i + 1],
                  "keep_from": bounds[i], "ffmpeg": ffmpeg} for i in range(chunks)]
         parts = run_chunks(jobs, cache_dir / f".chunks-{camera.id}-{day}-{key}")
-        samples = [s for part in parts for s in part[0]]
-        gaps = [g for part in parts for g in part[1]]
-        covered = [c for part in parts for c in part[2]]
-        continuous = parts[0][3] if parts else True
+        return ([s for part in parts for s in part[0]], [g for part in parts for g in part[1]],
+                [c for part in parts for c in part[2]], parts[0][3] if parts else True)
+
+    old = None
+    if uncorrected_rows is not None and any(row.get("label_correction_s") for row in rows):
+        old = _cached_track(cache_dir / f"{camera.id}-{day}-{cache_key(camera, motion_config, day, uncorrected_rows)}"
+                                        ".jsonl.gz")
+    if old is None:
+        samples, gaps, covered, continuous = analyse(start, end)
+    else:
+        samples, gaps, covered, continuous = old.samples, old.gaps, old.covered, old.continuous
+        redone = 0.0
+        for a, b in segment_times.corrected_spans(rows, warmup_s):  # the margin settles the background again
+            a, b = max(start, a), min(end, b)
+            if b <= a:
+                continue
+            new = analyse(a, b)
+            samples = sorted([s for s in samples if not a <= s.t < b] + new[0], key=lambda s: s.t)
+            gaps = sorted(_outside(gaps, a, b) + new[1])
+            covered = sorted(_outside(covered, a, b) + new[2])
+            redone += b - a
+        log(f"{camera.id} {day}: {redone / 3600:.1f} h of motion redone under corrected labels, the rest reused")
     track = MotionTrack(camera.id, continuous, samples, gaps, covered, round(time.monotonic() - started, 1))
     tmp = cached.with_suffix(".tmp")
     with gzip.open(tmp, "wt") as handle:
