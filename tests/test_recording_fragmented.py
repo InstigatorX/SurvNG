@@ -2188,47 +2188,48 @@ def test_a_delay_that_arrives_in_steps_is_held_to_the_end(hours, steps, late_sta
     assert max(abs(a - b) for a, b in zip(shifts, expected)) < 1.3
 
 
+@pytest.mark.parametrize("seed", range(6))
+@pytest.mark.parametrize("minutes", [10, 28, 40])
+def test_a_delay_soon_after_a_start_does_not_follow_jitter_as_drift(minutes, seed):
+    import random
+
+    # Half an hour of jittery deliveries can look like seconds of drift a day, or many more. A delay that
+    # begins then must neither move the labels by that nor outlast the late deliveries.
+    rng = random.Random(seed)
+    clock = SegmentClock()
+    errors = []
+    for cut in range(1, 8640):
+        true = cut * 10 * (1 + 12e-6)
+        late = 9.0 if minutes * 60 < true < 20 * 3600 else 0.0
+        errors.append(cut * 10 + clock.observe(cut * 10, true + late + abs(rng.gauss(0, 0.3))) - true)
+        if cut == 6000:
+            assert clock.held == pytest.approx(9.0, abs=1.2)
+    assert max(abs(error) for error in errors) < 1.3
+    assert clock.held == 0
+
+
+@pytest.mark.parametrize("minutes, seed", [(10, 132), (10, 179), (40, 121), (40, 125)])
+def test_the_end_of_a_delay_is_not_taken_for_a_new_one(minutes, seed):
+    import random
+
+    # The camera drifted a second during the delay, unmeasured, and half a second of jitter remains.
+    rng = random.Random(seed)
+    clock = SegmentClock()
+    changes = []
+    for cut in range(1, 7500):
+        true = cut * 10 * (1 + 12e-6)
+        late = 9.0 if minutes * 60 < true < 20 * 3600 else 0.0
+        clock.observe(cut * 10, true + late + abs(rng.gauss(0, 0.5)))
+        if bool(clock.held) != bool(len(changes) % 2):
+            changes.append(true)
+    assert len(changes) == 2
+    assert changes[1] == pytest.approx(20 * 3600, abs=120)
+
+
 def test_a_second_delay_adds_to_the_first():
     clock, errors = _late_labels(lambda t: 0.0 if t < 3600 else 4.0 if t < 7200 else 9.0)
     assert max(abs(error) for _, error in errors) < 0.2
     assert clock.held == pytest.approx(9.0, abs=0.2)
-
-
-
-@pytest.mark.parametrize(("unread", "took", "expected"), [
-    (0, 0.01, True),  # FFmpeg has read all there is: the stream is late
-    (200_000, 0.01, False),  # received but unread: our disk holds FFmpeg up
-    (0, 4.0, False),  # our own publisher is slow
-    (None, 0.01, False),  # cannot tell
-])
-def test_only_a_late_stream_is_reported_as_its_own_delay(tmp_path, monkeypatch, unread, took, expected):
-    from survng.app.recording_process import segments
-
-    publisher = segments.SegmentPublisher.start(tmp_path)
-    try:
-        now = [1000.0]
-        monkeypatch.setattr(segments, "socket_unread", lambda pid: unread)
-        monkeypatch.setattr(segments.time, "monotonic", lambda: now[0])
-        reports = []
-        publisher.delayed = lambda *report: reports.append((now[0], *report))
-        publisher._watch_delay(1, True, 0.01)
-        assert reports == []
-        publisher.clock.held = 9.0
-        for _ in range(40):
-            now[0] += 5
-            publisher._watch_delay(1, False, took)
-            now[0] += 5
-            publisher._watch_delay(1, True, took)
-        assert {report[1] for report in reports} == {9.0}
-        assert not any(own for at, _, own in reports if at < 1000 + segments.DELAY_PERSISTS_SECONDS)
-        assert reports[-1][2] is expected
-        publisher.clock.held = 0.0
-        publisher._watch_delay(1, True, 0.01)
-        publisher._watch_delay(1, True, 0.01)
-        assert reports[-1][1:] == (0.0, False) and reports[-2][1] == 9.0
-    finally:
-        publisher.close()
-
 
 
 def test_the_publisher_sees_a_delay_clear_however_late_it_expected_the_cut(tmp_path, monkeypatch):
@@ -2239,6 +2240,8 @@ def test_the_publisher_sees_a_delay_clear_however_late_it_expected_the_cut(tmp_p
     publisher = segments.SegmentPublisher.start(tmp_path)
     now = [1000.0]
     held = []
+    reports = []
+    publisher.delayed = reports.append
 
     def arrives(cut):
         return 1000.0 + cut * 10 + (9.0 if 60 <= cut < 120 else 0.0)
@@ -2259,36 +2262,14 @@ def test_the_publisher_sees_a_delay_clear_however_late_it_expected_the_cut(tmp_p
             return now[0] >= 1000 + 1800
 
     monkeypatch.setattr(segments, "time", SimpleNamespace(monotonic=lambda: now[0], time=lambda: now[0]))
-    monkeypatch.setattr(segments, "socket_unread", lambda pid: 0)
     process = Mock(pid=1)
     process.poll.return_value = None
     publisher.run(process, Stop(), 10, lambda paths: None, lambda: None)
     assert max(late for at, late in held if at < 600) == 0
     assert min(late for at, late in held if 700 < at < 1190) == pytest.approx(9.0, abs=0.6)
     assert max(late for at, late in held if at > 1300) == 0
-
-
-def test_socket_unread_counts_what_a_process_has_not_read():
-    import os
-    import socket
-    import time
-
-    from survng.app.recording_process.segments import socket_unread
-
-    with socket.create_server(("127.0.0.1", 0)) as server:
-        with socket.create_connection(server.getsockname()) as sender:
-            receiver, _ = server.accept()
-            with receiver:
-                sender.sendall(b"x" * 50_000)
-                deadline = time.monotonic() + 5
-                while (socket_unread(os.getpid()) or 0) < 50_000 and time.monotonic() < deadline:
-                    time.sleep(0.01)
-                assert (socket_unread(os.getpid()) or 0) >= 50_000
-                left = 50_000
-                while left:
-                    left -= len(receiver.recv(left))
-                assert socket_unread(os.getpid()) == 0
-    assert socket_unread(2**30) is None
+    # Reported once a cut while it lasts, and once that it is over.
+    assert min(reports[:-1]) > 0 and reports[-1] == 0 and 50 <= len(reports) <= 65
 
 
 def test_index_failure_preserves_the_csv_and_retries_on_recovery(tmp_path):
