@@ -1003,6 +1003,9 @@ async function viewerToolsChecks(width) {
   for (const withData of [false, true]) {
     const page = await browser.newPage({ viewport: { width, height: 900 }, hasTouch: true });
     page.setDefaultTimeout(10000);
+    // Visual search covers the last 30 days only for an incident within them. The browser's clock starts
+    // an hour after this one, whatever the real date, and runs on from there with its timers.
+    await page.clock.install({ time: (BASE + 3600) * 1000 });
     const errors = [], posts = [], relatedRequests = [], traceRequests = [], visualSearches = [], chats = [];
     page.on("pageerror", (error) => errors.push(error.message));
     const incident = storyIncident();
