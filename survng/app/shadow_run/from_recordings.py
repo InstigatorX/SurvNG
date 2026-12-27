@@ -550,7 +550,7 @@ class CameraReplay:
                  main_frames: Callable[[str, float], tuple[float, np.ndarray] | None] | None = None,
                  lookback_on_hit: tuple[float, ...] = (),
                  detections_cache: dict[tuple, Any] | None = None, look_shift_s: float = 0.0,
-                 checkpoint: Callable[[], None] | None = None) -> None:
+                 live_offset_s: float = 0.0, checkpoint: Callable[[], None] | None = None) -> None:
         self.camera = camera
         self.settings = settings
         self.replay = replay
@@ -588,6 +588,9 @@ class CameraReplay:
         self.detections_cache = detections_cache
         # Calibration's luck measure: every look a little later or earlier than planned.
         self.look_shift_s = look_shift_s
+        # Recorded minus live time of the same picture. Triggers, sweeps and looks stay on live's
+        # clock; frames and motion are read at the recorded time that shows what live saw then.
+        self.live_offset_s = live_offset_s
         self.checkpoint = checkpoint  # called after each look (a replay may save its progress)
         self.crop_left = 0
         self.passes = 0  # detector passes actually run (cache hits excluded)
@@ -619,7 +622,7 @@ class CameraReplay:
                 return True
             if since < s.sweep_interval_s:
                 return False
-            return self.motion.change_since(self.last_sweep, now)
+            return self.motion.change_since(self.last_sweep + self.live_offset_s, now + self.live_offset_s)
         return since >= (s.sweep_heartbeat_s if self.facts.continuous else s.sweep_interval_s)
 
     def _admit(self) -> None:
@@ -711,7 +714,8 @@ class CameraReplay:
             self.crop_left = s.crop_repeat_max
         elif force:
             self.crop_left = max(0, self.crop_left - 1)
-        return Look(camera=self.camera, t=round(frame_t, 3), seq=int(round(frame_t * 100)), stream="recording",
+        look_t = frame_t - self.live_offset_s
+        return Look(camera=self.camera, t=round(look_t, 3), seq=int(round(look_t * 100)), stream="recording",
                     status=LOOK_OK, source=plan.kind, width=width, height=height, light=light,
                     detections=tuple(detections), motion=motion, crop=crop)
 
@@ -744,7 +748,7 @@ class CameraReplay:
         return any(s.kind_of(d.label) and d.reporting and d.confidence >= s.floor_confidence for d in look.detections)
 
     def _look(self, plan: PlannedLook, now: float) -> None:
-        target = (plan.target_t if plan.kind == RING else now) + self.look_shift_s
+        target = (plan.target_t if plan.kind == RING else now) + self.look_shift_s + self.live_offset_s
         # The frame's facts (its time, size and light) are cached with the detections, so a
         # variant that finds everything cached decodes nothing.
         cache = self.detections_cache
@@ -854,7 +858,9 @@ class CameraReplay:
                     # The live rule on the replayed change signal: due from sweep_interval_s on
                     # as soon as a change has been analysed since the last sweep, else at the heartbeat.
                     s = self.settings
-                    change = self.motion.next_change_after(self.last_sweep)
+                    change = self.motion.next_change_after(self.last_sweep + self.live_offset_s)
+                    if change is not None:
+                        change -= self.live_offset_s
                     heartbeat = self.last_sweep + max(s.sweep_interval_s, s.sweep_heartbeat_s)
                     sweep_at = heartbeat if change is None else min(
                         heartbeat, max(self.last_sweep + s.sweep_interval_s, change))
