@@ -1,15 +1,19 @@
 """Replay-only correction of recording labels that crept while delivery was delayed.
 
 The recorder names each segment ``anchor + media offset + shift``. Its clock (SegmentClock in
-recording_process/segments.py) moves ``shift`` up by about 0.05 s a minute while segments keep arriving
-more than 1 s after their labels, because a slow camera clock and delayed delivery look alike. When
-video suddenly arrives several seconds late but keeps correct media times, the labels therefore creep
-later than the truth, by up to the delay, and walk back only as slowly after it clears.
+recording_process/segments.py) moves ``shift`` up while segments keep arriving late against their
+labels, because a slow camera clock and delayed delivery look alike: v3.1 by about 0.05 s a minute
+beyond 1 s of lateness, v3.0 by up to 0.12 s a minute beyond 0.04 s. When video suddenly arrives
+several seconds late but keeps correct media times, the labels therefore creep later than the truth,
+by up to the delay, and walk back only slowly after it clears.
 
 The clock's decisions depend only on how late each segment closes against its label, which the index
 holds (modified_at, start_epoch). So its steps are read back by running that same clock over the
-index. The labels' own differences are not used: a duration in the index can be a guess taken from
-the next label, which hides or invents steps.
+index. The recordings span builds, so both clocks are kept here as they were (a later recorder's may
+differ), and each recorder generation uses the one that explains its index best: with the right steps
+added back, the lateness is flat except where delivery really changed. If the labels were never moved,
+that explains it best and nothing is corrected. The labels' own differences are not used: a duration in
+the index can be a guess taken from the next label, which hides or invents steps.
 
 An episode starts where the lag behind the write time jumps by more than JUMP_S and stays there: a
 slow camera clock grows it gradually and is left alone. From there the clock's steps are undone until
@@ -26,12 +30,11 @@ from __future__ import annotations
 import bisect
 import re
 import statistics
+from collections import deque
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-
-from ..recording_process.segments import SegmentClock
 
 JUMP_S = 2.0  # a larger, lasting jump in lag starts an episode
 AROUND = 6  # segments before and after a jump that must agree on it
@@ -62,17 +65,89 @@ def identity(path: str) -> tuple[str, int] | None:
     return (match["generation"], int(match["seq"])) if match else None
 
 
-def _clock_steps(items: list[tuple[int, dict[str, Any]]]) -> list[float]:
+class _Clock:
+    """No steps: labels stay on the media clock."""
+
+    def __init__(self) -> None:
+        self.shift = 0.0
+        self.changed = 0.0
+        self.samples: deque[tuple[float, float]] = deque()
+
+    def observe(self, offset: float, elapsed: float) -> None:
+        if self.samples and elapsed - self.samples[-1][0] < 1:
+            return
+        if self.samples and elapsed - self.samples[-1][0] > 600:
+            self.samples.clear()
+        self.samples.append((elapsed, elapsed - offset))
+        while len(self.samples) > 6 and self.samples[0][0] < elapsed - 600:
+            self.samples.popleft()
+        if len(self.samples) >= 6:
+            self.step(elapsed, elapsed - self.samples[0][0])
+
+    def step(self, elapsed: float, span: float) -> None:
+        pass
+
+
+class _ClockV31(_Clock):
+    """The recorder's clock from 15 Dec, and on v3.1 since."""
+
+    def step(self, elapsed: float, span: float) -> None:
+        if elapsed - self.changed < 59:
+            return
+        errors = sorted(error - self.shift for _, error in self.samples)
+        step = min(0.25, max(0.05, span / (len(self.samples) - 1) / 1200))
+        if errors[2] < -0.05:
+            self.shift -= min(step, -errors[2])
+            self.changed = elapsed
+        elif span >= 480 and errors[0] > 1.0:
+            self.shift += step
+            self.changed = elapsed
+
+
+class _ClockV30(_Clock):
+    """The recorder's clock on v3.0 from 19 Dec."""
+
+    LATE_S = 0.04
+
+    def step(self, elapsed: float, span: float) -> None:
+        if elapsed - self.changed < 29:
+            return
+        errors = sorted(error - self.shift for _, error in list(self.samples)[-6:])
+        since = elapsed - self.samples[-2][0]
+        if errors[2] < -0.04:
+            self.shift -= min(max(0.25, since * 0.002), -errors[2])
+            self.changed = elapsed
+        elif span >= 240 and errors[0] > self.LATE_S:
+            self.shift += min(errors[0], 0.002 * max(29.0, since))
+            self.changed = elapsed
+
+
+class _ReadV30(_ClockV30):
+    """v3.0's clock read back from write times, which are too coarse for its 0.04 s: taking their noise for
+    lateness would add steps the recorder never made."""
+
+    LATE_S = 0.15
+
+
+def _clock_steps(items: list[tuple[int, dict[str, Any]]], lags: list[float]) -> list[float]:
     """The recorder clock's shift at each segment, relative to the first one here."""
-    clock = SegmentClock()
     origin = float(items[0][1]["start_epoch"])
-    shifts = [0.0]
-    for (seq, row), (next_seq, following) in zip(items, items[1:]):
-        if next_seq == seq + 1:
-            # The next file opens when this one closes: that is when the clock looks at its label.
-            clock.observe(float(following["start_epoch"]) - origin - clock.shift, float(row["modified_at"]) - origin)
-        shifts.append(clock.shift)
-    return shifts
+    smooth = [statistics.median(lags[i:i + AROUND]) for i in range(0, len(lags), AROUND)]
+    best: tuple[float, list[float]] | None = None
+    for clock in (_Clock(), _ClockV31(), _ReadV30()):
+        shifts = [0.0]
+        for (seq, row), (next_seq, following) in zip(items, items[1:]):
+            if next_seq == seq + 1:
+                # The next file opens when this one closes: that is when the clock looks at its label.
+                clock.observe(float(following["start_epoch"]) - origin - clock.shift,
+                              float(row["modified_at"]) - origin)
+            shifts.append(clock.shift)
+        late = [lag + shift for lag, shift in zip(smooth, shifts[::AROUND])]
+        unexplained = sum(abs(b - a) for a, b in zip(late, late[10:]))  # its change over about 10 min of 10 s cuts
+        if best is None or unexplained < best[0]:
+            best = (unexplained, shifts)
+    assert best is not None
+    return best[1]
 
 
 def corrections(rows: Iterable[dict[str, Any]], camera: str = "",
@@ -94,7 +169,7 @@ def corrections(rows: Iterable[dict[str, Any]], camera: str = "",
         lags = [float(row["modified_at"]) - float(row["end_epoch"]) for _seq, row in items]
         if max(lags) - min(lags) <= JUMP_S:
             continue
-        shifts = _clock_steps(items)
+        shifts = _clock_steps(items, lags)
         starts = [float(row["start_epoch"]) for _seq, row in items]
 
         def settled(i: int, starts: list[float] = starts, shifts: list[float] = shifts) -> bool:
