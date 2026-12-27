@@ -1400,14 +1400,21 @@ def test_events_reset_for_recapture_are_reached_before_the_next_full_scan(tmp_pa
     assert candidate is not None and candidate[0] == 2
 
 
-def test_names_queued_elsewhere_are_noticed_by_the_capture_pass(tmp_path):
+def test_names_queued_elsewhere_are_noticed_by_the_capture_pass(tmp_path, monkeypatch):
+    # Include a freshly booted host. Zero is a valid first reading.
+    clock = Mock()
+    clock.monotonic.side_effect = [0.0, 59.0, 60.0]
+    monkeypatch.setattr(service_module, "time", clock)
     noticed = []
     service = _service(tmp_path, [])
     service._on_sync_queued = lambda: noticed.append(True)
     service.store.queue_identity_sync([3])  # e.g. by the offline seed
     service._check_sync_queue()
+    assert noticed == [True]
     service._check_sync_queue()  # within the minute: not again
     assert noticed == [True]
+    service._check_sync_queue()
+    assert noticed == [True, True]
 
 
 def test_delayed_crop_unlink_still_hands_off_names_and_retries_when_idle(tmp_path, monkeypatch):

@@ -111,7 +111,7 @@ class FaceCaptureService:
         # Called now and then so names queued elsewhere (the offline seed, a
         # failed hand-off) are recorded without waiting for a restart.
         self._on_sync_queued = on_sync_queued
-        self._last_sync_check = 0.0
+        self._last_sync_check: float | None = None
         self._events_db_path = Path(events_db_path)
         self._create_lock = threading.Lock()
         self._store: FaceCaptureStore | None = None
@@ -256,7 +256,9 @@ class FaceCaptureService:
 
     def _check_sync_queue(self) -> None:
         now = time.monotonic()
-        if self._on_sync_queued is None or now - self._last_sync_check < SYNC_CHECK_SECONDS:
+        if self._on_sync_queued is None or (
+            self._last_sync_check is not None and now - self._last_sync_check < SYNC_CHECK_SECONDS
+        ):
             return
         self._last_sync_check = now
         try:
