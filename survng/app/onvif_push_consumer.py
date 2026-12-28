@@ -401,6 +401,15 @@ class PushConsumer:
             self._pending.clear()
             return pending
 
+    def has_pending(self) -> bool:
+        with self._ready:
+            return bool(self._pending)
+
+    @property
+    def closed(self) -> bool:
+        with self._ready:
+            return self._closed
+
     def receive(self, timeout: float) -> list[_RawOnvifNotification]:
         with self._ready:
             self._ready.wait_for(lambda: self._pending or self._closed, timeout)

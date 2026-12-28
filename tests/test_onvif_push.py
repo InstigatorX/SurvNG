@@ -1,8 +1,8 @@
 """Exercise the worker and bundled WS-Notification bindings without a camera."""
+import asyncio
 import socket
 import threading
 import time
-from concurrent.futures import Future
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from http.client import BadStatusLine, HTTPConnection
@@ -21,7 +21,6 @@ from zeep.exceptions import Fault
 from survng.app import onvif_events as events
 from survng.app.onvif_transport import discovery_camera_class
 from survng.app.config import CameraConfig
-from survng.app.onvif_push_consumer import PushConsumer
 from survng.app.onvif_push import WSA, subscribe_push
 
 BASE = "http://127.0.0.1:2020/onvif/events"
@@ -158,6 +157,20 @@ def listener(tmp_path, on_motion):
     return events.OnvifEventListener(camera, on_motion, cache_dir=tmp_path)
 
 
+def _exercise(worker, *, single=False):
+    async def run():
+        scheduler = events.PushScheduler()
+        try:
+            if single:
+                await worker._listen_push(None, None, None, worker._generation, worker._stop, scheduler, asyncio.Event())
+            else:
+                await worker._run_push(scheduler, asyncio.Event(), worker._generation, worker._stop)
+        finally:
+            scheduler.close()
+
+    asyncio.run(asyncio.wait_for(run(), timeout=4))
+
+
 def test_push_dispatch_stops_cleanly_without_polling_or_false_quiet_disconnect(monkeypatch, tmp_path):
     wire = LocalTransport(BASE + "/subscription/37", "")
     real = service(wire)
@@ -184,7 +197,16 @@ def test_push_dispatch_stops_cleanly_without_polling_or_false_quiet_disconnect(m
             active.append("closed")
 
         def set_deadline(self, deadline):
-            assert deadline > clock[0]
+            assert deadline == float("-inf") or deadline > clock[0]
+
+        closed = False
+
+        def has_pending(self):
+            return not worker._stop.is_set()
+
+        def set_wakeup(self, callback):
+            if callback:
+                callback()
 
         def seal(self):
             return []
@@ -205,7 +227,7 @@ def test_push_dispatch_stops_cleanly_without_polling_or_false_quiet_disconnect(m
             """)
 
     monkeypatch.setattr(events, "PushConsumer", Consumer)
-    worker._run()
+    _exercise(worker)
     assert active == ["closed"]
     assert callback.call_count == 1 and callback.call_args.kwargs["active"] is True
     assert worker.notifications_received == worker.motion_events_received == 1
@@ -361,7 +383,7 @@ def test_expired_push_grant_backs_off_instead_of_renewing(monkeypatch, tmp_path)
     monkeypatch.setattr(worker, "_open_events", lambda *args: (None, service(LocalTransport(BASE, ""))))
     monkeypatch.setattr(events, "subscribe_push", lambda *args: (grant, manager))
     with pytest.raises(RuntimeError, match="lifetime"):
-        worker._listen_push(None, None, None, worker._generation, worker._stop)
+        _exercise(worker, single=True)
     manager.Renew.assert_not_called()
     manager.Unsubscribe.assert_called_once_with()
     assert not worker.connected and worker._push_consumer is None
@@ -374,12 +396,12 @@ def test_push_unsupported_does_not_initiate_pullpoint(monkeypatch, tmp_path):
     monkeypatch.setattr(worker, "_listen_push", Mock(side_effect=RuntimeError("fault /secret-path")))
     waits = []
 
-    def wait(seconds):
+    async def wait(signal, seconds):
         waits.append(seconds)
         return len(waits) >= 2
 
-    monkeypatch.setattr(worker._stop, "wait", wait)
-    worker._run()
+    monkeypatch.setattr(events, "wait_until_signal", wait)
+    _exercise(worker)
     assert len(waits) == 2 and waits[1] > waits[0]
     assert not worker.connected
     assert "secret-path" not in worker.last_error
@@ -400,16 +422,18 @@ def test_ambiguous_renewal_receives_until_possible_expiry_before_release(tmp_pat
     monkeypatch.setattr(events, "subscribe_push", lambda *args: (grant, manager))
     monkeypatch.setattr(worker, "_subscription_renewal_due", lambda: True)
 
-    pending = Future()
-    start = Mock(return_value=pending)
-    monkeypatch.setattr(worker, "_start_push_renewal", start)
-    _advance_receiver(monkeypatch, clock, observed, pending)
+    def lose_reply(**kwargs):
+        clock[0] += 40
+        raise TimeoutError("lost answer")
+
+    manager.Renew.side_effect = lose_reply
+    _advance_receiver(monkeypatch, worker, clock, observed)
     if not release_ok:
         manager.Unsubscribe.side_effect = TimeoutError("lost release")
-    worker._listen_push(None, None, None, worker._generation, worker._stop)
+    _exercise(worker, single=True)
     assert observed == [140.0] and worker.motion_events_received == 1
     assert clock[0] == 245.0
-    start.assert_called_once_with(manager)
+    manager.Renew.assert_called_once_with(TerminationTime="PT105S")
     manager.Unsubscribe.assert_called_once_with()
     if release_ok:
         assert worker._push.retry_after == 0.0
@@ -422,7 +446,7 @@ def test_subscribe_holdoff_starts_when_an_ambiguous_request_finishes(tmp_path, m
     worker = listener(tmp_path, Mock())
     clock = [100.0]
     observed = []
-    _advance_receiver(monkeypatch, clock, observed)
+    _advance_receiver(monkeypatch, worker, clock, observed)
     monkeypatch.setattr(events, "time", SimpleNamespace(monotonic=lambda: clock[0]))
     monkeypatch.setattr(worker, "_open_events", lambda *args: (None, service(LocalTransport(BASE, ""))))
 
@@ -435,9 +459,9 @@ def test_subscribe_holdoff_starts_when_an_ambiguous_request_finishes(tmp_path, m
     monkeypatch.setattr(events, "subscribe_push", subscribe_late)
     if rejected:
         with pytest.raises(events.PushSubscribeError):
-            worker._listen_push(None, None, None, worker._generation, worker._stop)
+            _exercise(worker, single=True)
     else:
-        worker._listen_push(None, None, None, worker._generation, worker._stop)
+        _exercise(worker, single=True)
     assert worker._push.retry_after == (0.0 if rejected else 245.0)
     assert observed == ([] if rejected else [140.0])
     assert worker.motion_events_received == int(not rejected)
@@ -472,13 +496,13 @@ def test_retry_warning_includes_ambiguous_lease_delay(monkeypatch, tmp_path, cap
         worker._push.retry_after = events.time.monotonic() + events.PUSH_LEASE_SECONDS
         raise ConnectionError("private callback")
 
-    def wait(seconds):
+    async def wait(signal, seconds):
         deadlines.append(seconds)
         return True
 
     monkeypatch.setattr(worker, "_listen_push", fail)
-    monkeypatch.setattr(worker._stop, "wait", wait)
-    worker._run()
+    monkeypatch.setattr(events, "wait_until_signal", wait)
+    _exercise(worker)
     assert deadlines == [pytest.approx(105, abs=1)]
     assert "retrying in 105s" in caplog.text
     assert "private callback" not in caplog.text
@@ -602,62 +626,64 @@ def test_pullpoint_duration_is_unchanged(tmp_path):
     assert worker.subscription_lifetime_seconds == 600
 
 
-def _advance_receiver(monkeypatch, clock, observed, pending=None):
-    """Send one motion after SOAP failure, then run to the admission deadline."""
-    def receive(consumer, timeout):
-        if pending is not None and not pending.done():
-            clock[0] += 40
-            pending.set_exception(TimeoutError("lost answer"))
-            return []
-        if not observed:
-            observed.append(clock[0])
-            return events.OnvifEventListener._raw_pullmessages_notifications("""
-                <Notify><NotificationMessage><Topic>tns1:RuleEngine/CellMotionDetector/Motion</Topic>
-                <Message><Message><Data><SimpleItem Name="IsMotion" Value="true"/>
-                </Data></Message></Message></NotificationMessage></Notify>
-            """)
-        clock[0] += timeout
-        assert clock[0] <= 246
-        return []
+def _advance_receiver(monkeypatch, worker, clock, observed):
+    """Inject after the lost reply, then fast-forward to the admission deadline."""
+    from survng.app import onvif_push_consumer as push
+    monkeypatch.setattr(push, "time", SimpleNamespace(monotonic=lambda: clock[0]))
 
-    monkeypatch.setattr(PushConsumer, "receive", receive)
+    async def receive(signal, timeout):
+        observed.append(clock[0])
+        batch = worker._raw_pullmessages_notifications("""
+            <Notify><NotificationMessage><Topic>tns1:RuleEngine/CellMotionDetector/Motion</Topic>
+            <Message><Message><Data><SimpleItem Name="IsMotion" Value="true"/>
+            </Data></Message></Message></NotificationMessage></Notify>
+        """)
+        assert worker._push_consumer.enqueue(batch)
+        while not worker.motion_events_received:
+            await asyncio.sleep(0.001)
+        clock[0] += timeout
+        return False
+
+    monkeypatch.setattr(events, "wait_until_signal", receive)
 
 
 def test_renew_reply_after_old_expiry_keeps_accepting_callbacks(tmp_path, monkeypatch):
     from survng.app import onvif_push_consumer as push
 
-    worker = listener(tmp_path, Mock())
+    delivered = threading.Event()
+    worker = listener(tmp_path, lambda *a, **kw: delivered.set())
     clock = [100.0]
     fake = SimpleNamespace(monotonic=lambda: clock[0])
     monkeypatch.setattr(events, "time", fake)
     monkeypatch.setattr(push, "time", fake)
-    worker._subscription_expires_monotonic = worker._push.retry_after = 105
-    worker._subscription_granted_lifetime_seconds = 30
-    pending = Future()
-    monkeypatch.setattr(worker, "_start_push_renewal", lambda manager: pending)
+    manager = Mock()
+    manager._client = None
     now = datetime.now(timezone.utc)
-    grant = SimpleNamespace(CurrentTime=now, TerminationTime=now + timedelta(seconds=60))
-    with PushConsumer((socket.AF_INET, ("127.0.0.1", 2020))) as consumer:
-        worker._push_consumer = consumer
-        original = consumer.receive
+    grant = SimpleNamespace(CurrentTime=now, TerminationTime=now + timedelta(seconds=5))
+    monkeypatch.setattr(worker, "_open_events", lambda *args: (None, service(LocalTransport(BASE, ""))))
+    monkeypatch.setattr(events, "subscribe_push", lambda *args: (grant, manager))
+    monkeypatch.setattr(worker, "_subscription_renewal_due", lambda: worker.renewals == 0)
 
-        def receive(timeout):
-            if not pending.done():
-                clock[0] = 106
-                pending.set_result((grant, (now, clock[0])))
-                assert not worker.connected and worker.push_delivery_state == "uncertain"
-                assert consumer.enqueue(worker._raw_pullmessages_notifications("""
-                    <Notify><NotificationMessage><Topic>Motion</Topic><Message><Message>
-                    <Data><SimpleItem Name="IsMotion" Value="true"/></Data>
-                    </Message></Message></NotificationMessage></Notify>"""))
-                return original(0)
-            worker._stop.set()
-            return []
+    def renew(**kwargs):
+        clock[0] = 106
+        assert not worker.connected and worker.push_delivery_state == "uncertain"
+        assert worker._push_consumer.enqueue(worker._raw_pullmessages_notifications("""
+            <Notify><NotificationMessage><Topic>Motion</Topic><Message><Message>
+            <Data><SimpleItem Name="IsMotion" Value="true"/></Data>
+            </Message></Message></NotificationMessage></Notify>"""))
+        assert delivered.wait(2)
+        return SimpleNamespace(CurrentTime=now, TerminationTime=now + timedelta(seconds=60))
 
-        monkeypatch.setattr(consumer, "receive", receive)
-        worker._serve_push(consumer, Mock(), worker._generation, worker._stop)
+    async def stop(signal, seconds):
         assert worker.motion_events_received == worker.renewals == 1
         assert worker._subscription_expires_monotonic == 166
+        worker._stop.set()
+        return True
+
+    manager.Renew.side_effect = renew
+    monkeypatch.setattr(events, "wait_until_signal", stop)
+    _exercise(worker, single=True)
+    manager.Renew.assert_called_once()
 
 
 def test_renewals_do_not_refresh_push_delivery_evidence(tmp_path, monkeypatch):
@@ -705,3 +731,200 @@ def test_transport_neutral_event_preserves_raw_camera_fields(tmp_path):
         assert event.notice.data == (("IsMotion", "True"),)
         assert event.notice.simple_items == (("channel", "upper"), ("ismotion", "true"))
     assert events_by_transport[0].notice == events_by_transport[1].notice
+
+
+def test_saturated_discovery_does_not_strand_stops_or_block_release(tmp_path, monkeypatch):
+    healthy, first, second, waiting = [listener(tmp_path, Mock()) for _ in range(4)]
+    release = threading.Event()
+    subscribed = threading.Event()
+    blocked = [threading.Event(), threading.Event()]
+    manager = Mock()
+    manager._client = None
+    now = datetime.now(timezone.utc)
+
+    def subscribe(*args):
+        subscribed.set()
+        return SimpleNamespace(CurrentTime=now, TerminationTime=now + timedelta(seconds=105)), manager
+
+    def block(index):
+        def open_events(*args):
+            blocked[index].set()
+            release.wait(6)
+            raise TimeoutError()
+        return open_events
+
+    monkeypatch.setattr(healthy, "_open_events", lambda *args: (None, service(LocalTransport(BASE, ""))))
+    monkeypatch.setattr(events, "subscribe_push", subscribe)
+    never = Mock(side_effect=AssertionError("retired discovery started"))
+    monkeypatch.setattr(waiting, "_open_events", never)
+    try:
+        healthy.start()
+        assert subscribed.wait(2)
+        for index, worker in enumerate((first, second)):
+            monkeypatch.setattr(worker, "_open_events", block(index))
+            worker.start()
+            assert blocked[index].wait(2)
+        waiting.start()
+        for worker in (waiting, healthy):
+            assert worker.wait_stopped(1, worker.request_stop())
+            assert worker.abandoned_workers == 0
+        manager.Unsubscribe.assert_called_once_with()
+    finally:
+        release.set()
+        for worker in (healthy, first, second, waiting):
+            worker.stop()
+    never.assert_not_called()
+
+
+def test_renewal_queue_expires_without_sending_or_reserving_a_lease(tmp_path):
+    scheduler = events.PushScheduler()
+    release = threading.Event()
+    running = [threading.Event(), threading.Event()]
+    worker = listener(tmp_path, Mock())
+    manager = Mock()
+
+    def block(index):
+        running[index].set()
+        release.wait(3)
+
+    async def exercise():
+        busy = [asyncio.create_task(scheduler.renew.run(block, index)) for index in range(2)]
+        try:
+            while not all(e.is_set() for e in running):
+                await asyncio.sleep(0.001)
+            expires = time.monotonic() + 0.1
+            worker._subscription_expires_monotonic = worker._push.retry_after = expires
+            worker._subscription_granted_lifetime_seconds = 5
+            await worker._manage_push_lease(
+                Mock(), manager, worker._generation, worker._stop, scheduler, asyncio.Event()
+            )
+            assert expires <= time.monotonic() < expires + 0.8
+            assert worker._push.retry_after == expires and worker.renewal_attempts == 0
+            with pytest.raises(events.NotStarted):
+                worker._renew_push(manager, worker._generation, worker._stop, Mock(), expires)
+        finally:
+            release.set()
+            await asyncio.gather(*busy)
+            scheduler.close()
+
+    asyncio.run(asyncio.wait_for(exercise(), timeout=2))
+    manager.Renew.assert_not_called()
+
+
+def test_slow_camera_dispatch_preserves_peer_progress_and_lease_renewal(tmp_path, monkeypatch):
+    blocked, unblock, peer, renewed = (threading.Event() for _ in range(4))
+    order = []
+
+    def slow(*args, active):
+        order.append(active)
+        if active:
+            blocked.set()
+            unblock.wait(5)
+
+    first = listener(tmp_path, slow)
+    second = listener(tmp_path, lambda *args, **kwargs: peer.set())
+    now = datetime.now(timezone.utc)
+    grant = SimpleNamespace(CurrentTime=now, TerminationTime=now + timedelta(seconds=2))
+    manager = Mock()
+    manager._client = None
+
+    def renew(**kwargs):
+        renewed.set()
+        return SimpleNamespace(CurrentTime=now, TerminationTime=now + timedelta(seconds=105))
+
+    manager.Renew.side_effect = renew
+    for worker in (first, second):
+        monkeypatch.setattr(worker, "_open_events", lambda *args: (None, service(LocalTransport(BASE, ""))))
+    monkeypatch.setattr(events, "subscribe_push", lambda *args: (grant, manager if args[1] is first._push_consumer else None))
+
+    def enqueue(worker, value):
+        assert worker._push_consumer.enqueue(worker._raw_pullmessages_notifications(f"""
+            <Notify><NotificationMessage><Topic>Motion</Topic><Message><Message>
+            <Data><SimpleItem Name="IsMotion" Value="{value}"/></Data>
+            </Message></Message></NotificationMessage></Notify>"""))
+
+    try:
+        first.start()
+        second.start()
+        deadline = time.monotonic() + 2
+        while not all(w.last_connected_at for w in (first, second)) and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert first._push_consumer.server_address == second._push_consumer.server_address
+        enqueue(first, "true")
+        assert blocked.wait(1)
+        enqueue(first, "false")
+        enqueue(second, "true")
+        assert peer.wait(1) and renewed.wait(2)
+        assert order == [True]
+        unblock.set()
+        deadline = time.monotonic() + 1
+        while len(order) < 2 and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert order == [True, False]
+    finally:
+        unblock.set()
+        first.stop()
+        second.stop()
+
+
+def test_queued_doorbell_press_and_release_drain_once_on_expiry(tmp_path):
+    from survng.app.onvif_push_consumer import PushConsumer
+
+    worker = listener(tmp_path, Mock())
+    worker.camera.doorbell.enabled = True
+    worker.on_doorbell = Mock()
+
+    async def exercise():
+        scheduler = events.PushScheduler()
+        try:
+            with PushConsumer((socket.AF_INET, ("127.0.0.1", 2020))) as consumer:
+                for value in ("true", "true", "false", "true"):
+                    assert consumer.enqueue(worker._raw_pullmessages_notifications(f"""
+                        <Notify><NotificationMessage><Topic>tns1:RuleEngine/MyRuleDetector/Visitor</Topic>
+                        <Message><Message PropertyOperation="Changed">
+                        <Data><SimpleItem Name="State" Value="{value}"/></Data>
+                        </Message></Message></NotificationMessage></Notify>"""))
+                delivery = events.OrderedDelivery(
+                    consumer, scheduler.dispatch, worker._deliver_push_batch, worker._generation, worker._stop, asyncio.Event()
+                )
+                delivery.start()
+                await delivery.finish()
+                assert not consumer.has_pending()
+                assert worker.doorbell_notifications == 4
+                assert worker.on_doorbell.call_count == 2
+                worker.on_motion.assert_not_called()
+        finally:
+            scheduler.close()
+
+    asyncio.run(asyncio.wait_for(exercise(), timeout=2))
+
+
+def test_stop_retires_queued_delivery_even_when_receiver_already_failed():
+    from survng.app.onvif_push_consumer import PushConsumer
+
+    async def exercise():
+        scheduler = events.PushScheduler()
+        stop_signal = asyncio.Event()
+        stop = threading.Event()
+        consumer = PushConsumer((socket.AF_INET, ("127.0.0.1", 2020)))
+        callback = Mock()
+        delivery = events.OrderedDelivery(
+            consumer, scheduler.dispatch, callback, 1, stop, stop_signal
+        )
+        # Hold ready cameras in the queue, as when both workers are busy.
+        scheduler.dispatch.start = lambda: None
+        try:
+            delivery.start()
+            consumer._failed()
+            assert delivery in scheduler.dispatch.ready
+            stop.set()
+            stop_signal.set()
+            consumer.request_close()
+            await asyncio.wait_for(delivery.finished.wait(), timeout=1)
+            assert not scheduler.dispatch.ready
+            await delivery.finish()
+            callback.assert_not_called()
+        finally:
+            scheduler.close()
+
+    asyncio.run(exercise())
