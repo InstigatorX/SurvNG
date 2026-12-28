@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import math
 from dataclasses import dataclass, field
+from enum import StrEnum
 from functools import cached_property
 from statistics import median
 from typing import Any
@@ -26,6 +27,18 @@ REPRESENTATIVE_MIN_QUALITY_SCORE = 0.25
 SEMANTIC_RESCUE_THRESHOLD_FRACTION = 0.5
 
 
+class SamplingFailure(StrEnum):
+    """Why a recording pass could not establish negative evidence."""
+
+    FILE_MISSING = "recording_file_missing"
+    NOT_READY = "recording_not_ready"
+    DECODE = "recording_decode_failed"
+    TIMEOUT = "recording_decode_timeout"
+    BUDGET = "decode_budget_timeout"
+    INCOMPLETE = "recording_incomplete"
+    INFERENCE = "inference_error"
+
+
 @dataclass
 class _RecordedDetectionSample:
     offset: float
@@ -34,6 +47,7 @@ class _RecordedDetectionSample:
     recording_path: str
     requested_offset: float | None = None
     exact_timestamp: bool = False
+    decoder_damage: bool = False
 
 
 @dataclass
@@ -830,6 +844,7 @@ def _select_temporal_cover(
             "offset_seconds": observation_sample.offset,
             "recording_path": observation_sample.recording_path,
             "frame_timestamp_exact": observation_sample.exact_timestamp,
+            **({"decoder_damage": True} if observation_sample.decoder_damage else {}),
             "temporal_requested_sample_offset_seconds": (
                 observation_sample.requested_offset
                 if observation_sample.requested_offset is not None
@@ -862,6 +877,15 @@ def _select_temporal_cover(
             "snapshot_subject_area_ratio": round(subject_area, 5),
         }
         enriched.update(analysis.trigger(track))
+        if confirmed:
+            # Nominal seek offsets can describe the track, but cannot date
+            # an earlier alert. Keep this once on its representative.
+            enriched["temporal_first_confirmed_offset_seconds"] = min((
+                samples[index].offset for index, item in track.observations.items()
+                if samples[index].exact_timestamp and not samples[index].decoder_damage
+                and _eligible_detection(item)
+                and _is_confirming_detection(item) and item.get("label") == track.winning_label
+            ), default=None)
         motion = analysis.motion(track)
         # Preserve original aggregate diagnostics for historical comparisons.
         # Admission consumers read the versioned estimate instead.

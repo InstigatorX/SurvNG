@@ -19,6 +19,7 @@ from typing import Any, Literal
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from ..manager_access import ManagerAccessCoordinator, manager_generation_lease
 from .model import MIN_VISITS, OTHER, spec_from_rows, visit_count
 from .service import EDIT_REFRESH_DELAY_SECONDS, REFRESH_DELAY_SECONDS
 
@@ -26,9 +27,8 @@ LOGGER = logging.getLogger(__name__)
 _KEY = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 # Tag samples per object, preferring recorded main crops, then larger area.
 MAX_SAMPLES_PER_TAG = 8
-# Classifier page: objects per bulk tag, hits per visit lookup, visits per page.
+# Classifier page: objects per bulk tag, visits per page.
 MAX_BULK_OBJECTS = 100
-MAX_VISIT_HITS = 500
 MAX_PAGE = 100
 # Pictures kept per object by a bulk tag: each is a full snapshot decode.
 BULK_CROP_PICTURES = 2
@@ -74,6 +74,8 @@ _RESERVED_KEYS = frozenset({"crops"})
 @dataclass(frozen=True, slots=True)
 class ObjectClassRouteDependencies:
     get_manager: Callable[[], Any]
+    manager_lock: threading.RLock
+    manager_access: ManagerAccessCoordinator
 
 
 def _key(value: str) -> str:
@@ -138,8 +140,10 @@ class ClassifierRequest(_Stripped):
         return labels
 
 
-class VisitsRequest(BaseModel):
-    observation_ids: list[str] = Field(..., max_length=MAX_VISIT_HITS)
+class SearchRequest(_Stripped):
+    query: str = Field(..., min_length=1, max_length=500)
+    start_at: str = Field(default="", max_length=64)
+    limit: int = Field(default=MAX_PAGE, ge=1, le=500)
 
 
 class BulkTagRequest(BaseModel):
@@ -239,11 +243,11 @@ def create_object_class_router(deps: ObjectClassRouteDependencies) -> APIRouter:
     @router.get("/api/object-classifiers/crops/{observation_id}")
     def crop_image(observation_id: str) -> Response:
         active = manager()
-        source = active.events.object_crop_image_source(observation_id)
+        job = service(active)
+        source = active.events.object_crop_image_source(observation_id, generation=job.generation if job else None)
         jpeg = None
         if source is not None:
             jpeg = source.get("crop_jpeg")
-            job = service(active)
             if jpeg is None and job is not None:
                 jpeg = job.crop_jpeg(str(source["image_path"]), str(source["bbox_json"]))
         if not jpeg:
@@ -252,7 +256,9 @@ def create_object_class_router(deps: ObjectClassRouteDependencies) -> APIRouter:
 
     @router.get("/api/object-classifiers/{key}/review")
     def review(key: str, limit: int = Query(24, ge=1, le=MAX_PAGE), offset: int = Query(0, ge=0)) -> dict[str, Any]:
-        result = manager().events.object_class_review(key, limit, offset)
+        active = manager()
+        job = service(active)
+        result = active.events.object_class_review(key, limit, offset, generation=job.generation if job else None)
         if result is None:
             raise HTTPException(status_code=404, detail="classifier was not found")
         return result
@@ -342,7 +348,7 @@ def create_object_class_router(deps: ObjectClassRouteDependencies) -> APIRouter:
                     if request.ignored and active.events.object_class_tag(key, object_id) is not None:
                         published[place[0]] = tag_object_class(active, place[0], object_id, key, None, None, clear=True)
                     if not active.events.set_object_class_ignored(key, object_id, request.ignored):
-                        raise HTTPException(status_code=404, detail="classifier was not found")
+                        raise HTTPException(status_code=409, detail="object or classifier changed; refresh and try again")
                     done.append(object_id)
                 except HTTPException as exc:
                     failed.append({"object_id": object_id, "detail": str(exc.detail)})
@@ -355,12 +361,44 @@ def create_object_class_router(deps: ObjectClassRouteDependencies) -> APIRouter:
                     "incident_id": incident_id, "revision": revision, "updated": True, "reason": "operator_correction"})
         return {"tagged": done, "failed": failed, "classifier": _one(describe(active), key)}
 
-    @router.post("/api/object-classifiers/{key}/visits")
-    def visits(key: str, request: VisitsRequest) -> dict[str, Any]:
-        result = manager().events.object_class_visits(key, request.observation_ids)
-        if result is None:
-            raise HTTPException(status_code=404, detail="classifier was not found")
-        return {"visits": result}
+    @router.post("/api/object-classifiers/{key}/search")
+    def search(key: str, request: SearchRequest) -> dict[str, Any]:
+        """Visits Smart Search finds for a description that still need an answer."""
+        with manager_generation_lease(deps.manager_access, deps.manager_lock, deps.get_manager) as active:
+            def search_labels(connection=None):
+                labels = active.events.object_classifier_labels(key, connection=connection)
+                if labels is None:
+                    raise HTTPException(status_code=404, detail="classifier was not found")
+                return labels
+
+            # Reject unknown keys before encoding. A classifier can be edited
+            # during encoding, so take the actual filter from the index read.
+            search_labels()
+            limit = min(request.limit, active.config.semantic_search.max_results)
+            result = None
+
+            def read_ranked(connection, generation, observation_ids):
+                nonlocal result
+                result = active.events.object_class_search(
+                    key, observation_ids, limit, generation=generation, connection=connection)
+                if result is None:
+                    raise HTTPException(status_code=404, detail="classifier was not found")
+
+            try:
+                hits = active.semantic_search.search_text(
+                    request.query, object_labels=search_labels, start_at=request.start_at,
+                    limit=limit, classifier_crops=True, ranked_observations=read_ranked)
+            except (RuntimeError, ValueError) as exc:
+                raise HTTPException(status_code=503, detail=str(exc)) from exc
+            if result is None:
+                # Providers returning an ordinary hit list have no index
+                # snapshot to lend. Hydrate their hits in a store snapshot.
+                job = service(active)
+                result = active.events.object_class_search(
+                    key, [hit.observation_id for hit in hits], limit, generation=job.generation if job else None)
+            if result is None:
+                raise HTTPException(status_code=404, detail="classifier was not found")
+            return result
 
     @router.post("/api/object-classifiers/{key}/tags")
     def bulk_tag(key: str, request: BulkTagRequest) -> dict[str, Any]:

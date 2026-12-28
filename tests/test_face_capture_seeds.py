@@ -142,7 +142,9 @@ def test_routes_validate_the_range_and_cameras_and_need_capture_on(tmp_path):
     body = status()
     assert body["cameras"] == [{"id": "gate", "name": "Gate"}, {"id": "foyer", "name": "foyer"}]
     assert body["seeds"][0]["id"] == seed["id"]
+    assert body["backlog"] == {"events": 0, "oldest_epoch": None}
     config.detector = DetectorConfig(face_capture_enabled=False)
+    assert status()["backlog"] is None
     with pytest.raises(HTTPException) as error:
         create(request(_at(100), _at(1)))
     assert error.value.status_code == 409

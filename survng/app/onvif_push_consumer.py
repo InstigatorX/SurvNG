@@ -1,0 +1,449 @@
+"""One asynchronous WS-BaseNotification receiver per LAN binding, isolated lease queues."""
+from __future__ import annotations
+
+import asyncio
+import ipaddress
+import logging
+import os
+import re
+import secrets
+import socket
+import threading
+import time
+from collections import Counter, deque
+from collections.abc import Callable
+from http import HTTPStatus
+from xml.etree import ElementTree as ET
+
+from .onvif_normalization import NotificationDecoder, _RawOnvifNotification
+
+_SOAP = "{http://www.w3.org/2003/05/soap-envelope}"
+_WSN = "{http://docs.oasis-open.org/wsn/b-2}"
+_TT = "{http://www.onvif.org/ver10/schema}"
+_REQUEST_SECONDS = 3.0
+_MAX_BYTES = 128 * 1024
+_MAX_MESSAGES = 64
+_MAX_BATCHES = 32
+_MAX_HEADERS = 16 * 1024
+_MAX_CLIENTS = 256
+_CLIENTS_PER_CAMERA = 4
+_LOG = logging.getLogger(__name__)
+
+
+class _NotifyTree(ET.TreeBuilder):
+    depth = 0
+
+    def doctype(self, name, pubid, system):
+        raise ValueError("DTD in notification")
+
+    def start(self, tag, attrs):
+        self.depth += 1
+        if self.depth > 48:
+            raise ValueError("deep notification")
+        return super().start(tag, attrs)
+
+    def end(self, tag):
+        self.depth -= 1
+        return super().end(tag)
+
+
+def _parse_notify(payload: bytes) -> list[_RawOnvifNotification]:
+    # Keep the Push and PullPoint paths identical after the SOAP wrappers.
+    root = ET.fromstring(payload, parser=ET.XMLParser(target=_NotifyTree()))
+    wrappers = tuple(child.tag for child in root)
+    if root.tag != _SOAP + "Envelope" or wrappers not in (
+        (_SOAP + "Body",),
+        (_SOAP + "Header", _SOAP + "Body"),
+    ):
+        raise ValueError("expected SOAP envelope")
+    body = root[-1]
+    if len(body) != 1 or body[0].tag != _WSN + "Notify":
+        raise ValueError("expected Notify")
+    notify = body[0]
+    if not 1 <= len(notify) <= _MAX_MESSAGES:
+        raise ValueError("expected Notify batch")
+    notices = []
+    for node in notify:
+        if node.tag != _WSN + "NotificationMessage":
+            raise ValueError("expected WS-Notification message")
+        # The shared parser tolerates vendor-specific namespace prefixes and
+        # matches local names. Require unambiguous wrappers before calling it.
+        children = {child.tag: child for child in node}
+        if len(children) != len(node) or children.keys() - {
+            _WSN + "Topic", _WSN + "Message",
+            _WSN + "SubscriptionReference", _WSN + "ProducerReference",
+        }:
+            raise ValueError("unexpected notification wrapper")
+        topic = children.get(_WSN + "Topic")
+        if topic is None or len(topic) or not (topic.text or "").strip():
+            raise ValueError("expected topic")
+        message = children.get(_WSN + "Message")
+        if message is None or len(message) != 1 or message[0].tag != _TT + "Message":
+            raise ValueError("expected ONVIF message")
+        for item in message[0].iter():
+            local = item.tag.rsplit("}", 1)[-1]
+            if local in {"Message", "Data", "Source", "Key", "SimpleItem"} and item.tag != _TT + local:
+                raise ValueError("unexpected ONVIF namespace")
+        notices.append(NotificationDecoder._raw_notification(node))
+    return notices
+
+
+def _route(family: int, peer: tuple) -> tuple:
+    # Select a local address for the actual SOAP peer without sending a packet.
+    camera = ipaddress.ip_address(peer[0])
+    if camera.is_unspecified or camera.is_multicast or not camera.is_private:
+        raise OSError("ONVIF Push requires a LAN peer")
+    with socket.socket(family, socket.SOCK_DGRAM) as probe:
+        probe.connect(peer)
+        address = probe.getsockname()
+    local = ipaddress.ip_address(address[0])
+    if local.is_unspecified or not local.is_private or local.is_loopback != camera.is_loopback:
+        raise OSError("no camera-facing LAN address available for ONVIF Push")
+    port = int(os.environ.get("SURVNG_ONVIF_PUSH_PORT", "0"))
+    if not 0 <= port <= 65535:
+        raise ValueError("invalid ONVIF Push port")
+    return (address[0], port, *address[2:])
+
+
+async def _payload(reader: asyncio.StreamReader, headers: list[bytes]) -> bytes:
+    # Exactly one request per connection. Validate framing before reading a body.
+    lengths = []
+    encodings = []
+    for line in headers:
+        name, separator, value = line.partition(b":")
+        if not separator or not name or name.strip() != name or line.startswith((b" ", b"\t")):
+            raise ValueError("invalid header")
+        if name.lower() == b"content-length":
+            lengths.append(value.strip())
+        if name.lower() == b"transfer-encoding":
+            encodings.append(value.strip().lower())
+    if encodings:
+        if lengths or encodings != [b"chunked"]:
+            raise ValueError("ambiguous request body")
+        data = bytearray()
+        for _ in range(256):
+            line = await reader.readuntil(b"\r\n")
+            size_text = line[:-2].split(b";", 1)[0]
+            if len(line) > 128 or not re.fullmatch(rb"[A-Fa-f0-9]{1,16}", size_text):
+                break
+            size = int(size_text, 16)
+            if size > _MAX_BYTES - len(data):
+                break
+            if size == 0:
+                if await reader.readexactly(2) == b"\r\n":
+                    return bytes(data)
+                break
+            data.extend(await reader.readexactly(size))
+            if await reader.readexactly(2) != b"\r\n":
+                break
+        raise ValueError("invalid chunk framing")
+    if len(lengths) != 1 or not lengths[0].isdigit():
+        raise ValueError("expected one content length")
+    length = int(lengths[0])
+    if not 0 < length <= _MAX_BYTES:
+        raise ValueError("notification size")
+    return await reader.readexactly(length)
+
+
+# Only publication and retirement of leases use this lock. Never join the
+# receiver, invoke a wakeup, or wait on a socket while holding it.
+_registry_lock = threading.Lock()
+_receivers: dict[tuple, _Receiver] = {}
+
+
+class _Receiver:
+    def __init__(self, family: int, binding: tuple) -> None:
+        self.binding = binding
+        self.routes: dict[str, PushConsumer] = {}
+        self.sources: Counter[str] = Counter()
+        self.thread = threading.Thread(target=self._run, name="onvif-push-rx", daemon=True)
+        self.loop: asyncio.AbstractEventLoop | None = None
+        self.owner: asyncio.Task | None = None
+        # Only the event loop touches client tasks and stream state.
+        self.clients: dict[asyncio.Task, tuple[str, asyncio.StreamWriter]] = {}
+        self.counts: Counter[str] = Counter()
+        self.sock = socket.create_server(binding, family=family, backlog=_MAX_CLIENTS)
+        self.sock.setblocking(False)
+        self.address = self.sock.getsockname()
+
+    def _run(self) -> None:
+        try:
+            asyncio.run(self._listen())
+        except asyncio.CancelledError:
+            pass  # The last lease detached.
+        except Exception:
+            _LOG.exception("ONVIF Push receiver stopped")
+        finally:
+            self.sock.close()
+            with _registry_lock:
+                if _receivers.get(self.binding) is self:
+                    del _receivers[self.binding]
+                leases = list(self.routes.values())
+                self.routes.clear()
+            for lease in leases:
+                lease._failed()
+
+    async def _listen(self) -> None:
+        with _registry_lock:
+            if not self.routes:
+                return
+            self.loop = asyncio.get_running_loop()
+            self.owner = asyncio.current_task()
+        server = await asyncio.start_server(
+            self._accept, sock=self.sock, limit=_MAX_HEADERS, backlog=_MAX_CLIENTS,
+        )
+        try:
+            await asyncio.Future()  # Cancelled by the last lease.
+        finally:
+            server.close()
+            for task, (_, writer) in self.clients.items():
+                writer.close()
+                task.cancel()
+            await server.wait_closed()
+
+    def _accept(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        peer = writer.get_extra_info("peername")
+        host = peer[0] if peer else ""
+        with _registry_lock:
+            routes = self.sources[host]
+            # Allow a short burst while identifying requests from cameras on
+            # the same NVR. Each identified route has its own stricter quota.
+            limit = _CLIENTS_PER_CAMERA * routes + (4 if routes > 1 else 0)
+        if len(self.clients) >= _MAX_CLIENTS or self.counts[host] >= limit:
+            writer.close()
+            return
+        task = asyncio.create_task(self._request(reader, writer, peer))
+        self.clients[task] = (host, writer)
+        self.counts[host] += 1
+        task.add_done_callback(self._done)
+
+    def _done(self, task: asyncio.Task) -> None:
+        host, writer = self.clients.pop(task)
+        writer.close()
+        self.counts[host] -= 1
+        if self.counts[host] == 0:
+            del self.counts[host]
+
+    async def _post(self, reader: asyncio.StreamReader, peer: tuple) -> HTTPStatus:
+        request = await reader.readuntil(b"\r\n")
+        method, path, version = request[:-2].split(b" ")
+        if method != b"POST" or version not in (b"HTTP/1.0", b"HTTP/1.1"):
+            return HTTPStatus.BAD_REQUEST
+        with _registry_lock:
+            lease = self.routes.get(path.decode("ascii"))
+            limit = max(1, min(_CLIENTS_PER_CAMERA, _MAX_CLIENTS // max(1, len(self.routes))))
+        if lease is None or not lease.matches(peer):
+            return HTTPStatus.NOT_FOUND
+        # Include incomplete headers and requests queued on the serial lock.
+        if len(lease.inflight) >= limit:
+            return HTTPStatus.SERVICE_UNAVAILABLE
+        # Serialize same-lease POSTs in request line order. A stalled body
+        # only occupies its own camera's budget and cannot stall other leases.
+        task = asyncio.current_task()
+        assert task is not None
+        lease.inflight.add(task)
+        try:
+            async with lease.serial:
+                fields = []
+                remaining = _MAX_HEADERS - len(request)
+                while True:
+                    line = await reader.readuntil(b"\r\n")
+                    remaining -= len(line)
+                    if remaining < 0 or len(fields) > 100:
+                        raise ValueError("headers too large")
+                    if line == b"\r\n":
+                        break
+                    fields.append(line[:-2])
+                messages = _parse_notify(await _payload(reader, fields))
+                return HTTPStatus.ACCEPTED if lease.enqueue(messages) else HTTPStatus.SERVICE_UNAVAILABLE
+        finally:
+            lease.inflight.discard(task)
+
+    async def _request(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, peer: tuple) -> None:
+        try:
+            async with asyncio.timeout(_REQUEST_SECONDS):
+                try:
+                    status = await self._post(reader, peer)
+                except (asyncio.IncompleteReadError, asyncio.LimitOverrunError, ValueError, LookupError, ET.ParseError):
+                    status = HTTPStatus.BAD_REQUEST
+                writer.write(
+                    f"HTTP/1.0 {status.value} {status.phrase}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".encode()
+                )
+                await writer.drain()
+        except OSError:
+            pass  # Request timed out or camera disconnected.
+        except Exception as exc:
+            # Never log a notification body or callback URL.
+            _LOG.warning("ONVIF Push request failed (%s)", type(exc).__name__)
+        finally:
+            writer.close()
+
+    def detach(self, lease: PushConsumer) -> None:
+        with _registry_lock:
+            if self.routes.pop(lease.path, None) is None:
+                return
+            self.sources[lease.camera_ip] -= 1
+            if not self.sources[lease.camera_ip]:
+                del self.sources[lease.camera_ip]
+            if self.loop and self.owner and not self.loop.is_closed():
+                try:
+                    self.loop.call_soon_threadsafe(lease.cancel_posts if self.routes else self.owner.cancel)
+                except RuntimeError:
+                    # The loop finished between checking and signalling.
+                    if not self.loop.is_closed():
+                        raise
+
+
+def _attach(lease: PushConsumer) -> _Receiver:
+    while True:
+        with _registry_lock:
+            receiver = _receivers.get(lease.binding)
+            if receiver is None:
+                receiver = _Receiver(lease.family, lease.binding)
+                try:
+                    receiver.thread.start()
+                except BaseException:
+                    receiver.sock.close()
+                    raise
+                _receivers[lease.binding] = receiver
+            elif not receiver.routes:
+                # The last owner already asked this loop to exit.
+                retiring = receiver.thread
+                receiver = None
+            if receiver is not None:
+                receiver.routes[lease.path] = lease
+                receiver.sources[lease.camera_ip] += 1
+                return receiver
+        retiring.join(timeout=0.4)
+        if retiring.is_alive():
+            raise OSError("previous ONVIF Push receiver is still closing")
+
+
+class PushConsumer:
+    """One camera's route, deadline and bounded handoff on a shared listener."""
+
+    def __init__(self, peer: tuple[int, tuple]) -> None:
+        self.family, address = peer
+        self.camera_ip = address[0]
+        self._camera_scope = address[3] if self.family == socket.AF_INET6 else 0
+        self.binding = _route(self.family, address)
+        self.path = "/" + secrets.token_urlsafe(32)
+        self.serial = asyncio.Lock()
+        self.inflight: set[asyncio.Task] = set()
+        self._ready = threading.Condition()
+        self._closed = False
+        self._accept_until = float("inf")
+        self._pending: deque[list[_RawOnvifNotification]] = deque()
+        self._wakeup: Callable[[], None] | None = None
+        self._receiver: _Receiver | None = None
+        self.server_address: tuple
+        self.url: str
+
+    def __enter__(self) -> PushConsumer:
+        with self._ready:
+            if self._closed or self._receiver is not None:
+                raise OSError("ONVIF Push consumer is single-use")
+            self._receiver = _attach(self)
+            self.server_address = self._receiver.address
+            host = self.server_address[0]
+            authority = f"[{host}]" if self.family == socket.AF_INET6 else host
+            self.url = f"http://{authority}:{self.server_address[1]}{self.path}"
+        return self
+
+    def __exit__(self, *args) -> None:
+        self.close()
+
+    def matches(self, address: tuple) -> bool:
+        return address[0] == self.camera_ip and (not self._camera_scope or address[3] == self._camera_scope)
+
+    def cancel_posts(self) -> None:
+        # Only the receiver loop may touch tasks or their lock.
+        for task in self.inflight:
+            task.cancel()
+
+    @staticmethod
+    def _signal(callback: Callable[[], None] | None) -> None:
+        if callback is not None:
+            try:
+                callback()
+            except Exception as exc:
+                # An owner can retire its loop concurrently with a callback.
+                # Its wakeup must never abort cleanup of the remaining routes.
+                _LOG.warning("ONVIF Push wakeup failed (%s)", type(exc).__name__)
+
+    def set_wakeup(self, callback: Callable[[], None] | None) -> None:
+        """Register a nonblocking scheduler signal without losing an earlier arrival."""
+        with self._ready:
+            self._wakeup = callback
+            ready = bool(self._pending) or self._closed
+        if ready:
+            self._signal(callback)
+
+    def enqueue(self, batch: list[_RawOnvifNotification]) -> bool:
+        with self._ready:
+            if self._closed or time.monotonic() >= self._accept_until or len(self._pending) >= _MAX_BATCHES:
+                return False
+            self._pending.append(batch)
+            self._ready.notify()
+            callback = self._wakeup
+        self._signal(callback)
+        return True
+
+    def set_deadline(self, deadline: float) -> None:
+        with self._ready:
+            self._accept_until = deadline
+
+    def seal(self) -> list[list[_RawOnvifNotification]]:
+        """Stop accepting callbacks and hand already accepted batches to the owner."""
+        with self._ready:
+            self._accept_until = float("-inf")
+            pending = list(self._pending)
+            self._pending.clear()
+            return pending
+
+    def has_pending(self) -> bool:
+        with self._ready:
+            return bool(self._pending)
+
+    @property
+    def closed(self) -> bool:
+        with self._ready:
+            return self._closed
+
+    def receive(self, timeout: float) -> list[_RawOnvifNotification]:
+        with self._ready:
+            self._ready.wait_for(lambda: self._pending or self._closed, timeout)
+            if self._pending:
+                return self._pending.popleft()
+            if self._closed:
+                raise OSError("ONVIF Push consumer stopped")
+            return []
+
+    def _failed(self) -> None:
+        # Preserve acknowledged batches for the owner on listener failure.
+        with self._ready:
+            self._closed = True
+            self._ready.notify_all()
+            callback = self._wakeup
+        self._signal(callback)
+
+    def request_close(self) -> None:
+        """Cancel delivery without joining the listener or affecting peer leases."""
+        with self._ready:
+            if self._closed:
+                return
+            self._closed = True
+            self._pending.clear()
+            self._ready.notify_all()
+            callback = self._wakeup
+        if self._receiver is not None:
+            self._receiver.detach(self)
+        self._signal(callback)
+
+    def close(self) -> None:
+        self.request_close()
+        receiver = self._receiver
+        with _registry_lock:
+            join = receiver is not None and not receiver.routes
+        if join and receiver is not None and receiver.thread is not threading.current_thread():
+            receiver.thread.join(timeout=0.4)

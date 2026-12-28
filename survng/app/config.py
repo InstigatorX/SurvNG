@@ -126,6 +126,7 @@ class TlsConfig(BaseModel):
 
 class OnvifConfig(BaseModel):
     enabled: bool = False
+    transport: Literal["pullpoint", "push"] = "pullpoint"
     host: str = Field(default="", max_length=255)
     port: int = Field(default=8000, ge=1, le=65535)
     username: str = Field(default="", max_length=256)

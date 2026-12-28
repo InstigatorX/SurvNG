@@ -666,8 +666,8 @@ def test_connected_stays_true_while_drops_are_retried():
         patch("survng.app.onvif_events._monotonic", side_effect=lambda: stop.now),
     ):
         listener._run_until_stopped(listener._generation, stop)
+        assert listener.connected is True
     assert states == [True] * 5
-    assert listener.connected is True
     assert "retrying on the same subscription" in listener.last_error
 
 
@@ -675,15 +675,16 @@ def test_a_drop_streak_past_thirty_seconds_reports_disconnected():
     states: list[bool] = []
     listener = OnvifEventListener(_camera(), Mock())
     pullpoint = Mock()
-    recovered = {"done": False}
+    recovered_at = None
     stop = _ClockedStop(30)
 
     def pull(*_args, **_kwargs):
+        nonlocal recovered_at
         states.append(listener.connected)
-        if recovered["done"]:
+        if recovered_at is not None:
             raise _faulted_pull()
         if stop.now - 1000.0 > 40.0:
-            recovered["done"] = True
+            recovered_at = len(states)
             stop.now += 5.0  # a held empty pull: the camera answers again
             return SimpleNamespace(NotificationMessage=[])
         raise _dropped_pull()
@@ -698,10 +699,93 @@ def test_a_drop_streak_past_thirty_seconds_reports_disconnected():
         listener._run_until_stopped(listener._generation, stop)
     first_false = states.index(False)
     assert first_false > 5 and all(states[:first_false])
-    recovered_at = len(states) - states[::-1].index(False)  # first pull after the streak
     # The successful pull reports connected again before the next pull.
+    assert recovered_at is not None
     assert states[recovered_at] is True
+    # Later subscription faults cannot restore health by themselves.
+    assert states[recovered_at + 1] is False
     assert listener.poll_drops_recovered == 1
+
+
+def _observe_pull_health(outcomes, *, replace_after=None):
+    """Sample health during each in-flight pull, before its outcome is known."""
+    listener = OnvifEventListener(_camera(), Mock())
+    stop = _ClockedStop(50)
+    pending = iter(outcomes)
+    states = []
+    subscriptions = []
+
+    def subscribe(*_args, **_kwargs):
+        subscriptions.append(len(states))
+        return pullpoint
+
+    def pull(_request):
+        delay, result = next(pending, (0, None))
+        stop.now += delay
+        states.append((
+            listener.connected,
+            listener.effectiveness_snapshot()["signal_effectiveness_status"],
+        ))
+        if result is None:
+            stop._set = True
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    pullpoint = Mock()
+    pullpoint.PullMessages.side_effect = pull
+    with (
+        patch.object(listener, "_subscribe", side_effect=subscribe),
+        patch.object(listener, "_subscription_renewal_due",
+                     side_effect=lambda: len(states) == replace_after and len(subscriptions) == 1),
+        patch.object(listener, "_renew_subscription_with_retries", return_value=False),
+        patch.object(listener, "_unsubscribe"),
+        patch.object(listener, "_close_transport"),
+        patch("survng.app.onvif_events._monotonic", side_effect=lambda: stop.now),
+    ):
+        listener._run_until_stopped(listener._generation, stop)
+    return states, subscriptions
+
+
+def test_pull_health_expires_while_blocked_and_recovers_on_empty_response():
+    empty = SimpleNamespace(NotificationMessage=[])
+    states, subscriptions = _observe_pull_health([
+        *[(6, empty)] * 6,
+        (30, requests.ReadTimeout("read timed out")),
+        (5, empty),
+    ])
+    healthy = (True, "insufficient_data")
+    stale = (False, "transport_unavailable")
+    assert states == [healthy] * 6 + [stale, stale, healthy]
+    assert subscriptions == [0]
+
+
+def test_timeout_after_drops_cannot_restore_pull_health():
+    states, subscriptions = _observe_pull_health([
+        (31, _dropped_pull()),
+        (45, requests.ReadTimeout("read timed out")),
+        (5, SimpleNamespace(NotificationMessage=[])),
+    ])
+    assert [connected for connected, _ in states] == [False, False, False, True]
+    assert subscriptions == [0]
+
+
+def test_repeated_timeouts_preserve_retry_limit_without_refreshing_health():
+    states, subscriptions = _observe_pull_health([
+        *[(45, requests.ReadTimeout("read timed out")) for _ in range(6)],
+        (5, SimpleNamespace(NotificationMessage=[])),
+    ])
+    assert [connected for connected, _ in states] == [False] * 7 + [True]
+    assert subscriptions == [0, 6]
+
+
+def test_overlap_replacement_cannot_restore_stale_pull_health():
+    states, subscriptions = _observe_pull_health([
+        (45, requests.ReadTimeout("read timed out")),
+        (5, SimpleNamespace(NotificationMessage=[])),
+    ], replace_after=1)
+    assert subscriptions == [0, 1]
+    assert [connected for connected, _ in states] == [False, False, True]
 
 
 def test_a_stop_during_a_drop_wait_ends_the_worker_without_another_pull():

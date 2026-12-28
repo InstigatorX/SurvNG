@@ -18,6 +18,7 @@ from survng.app import main
 from survng.app.media_sessions import MediaResourceClass
 from survng.app.incident_presenter import _event_row, _incident_row, _recording_grid_incident_payload
 from survng.app.recording_mp4 import offset_fmp4_timestamps
+from survng.app.recording_process.recorder import Recorder
 from survng.app.recording_routes import (
     MediaExportBatchRequest,
     MediaExportMetadataRequest,
@@ -102,6 +103,31 @@ class RecordingApiTest(unittest.TestCase):
             self.assertEqual(seeks, ["0.800333", "0.800733"])
             self.assertAlmostEqual(json.loads(b.with_suffix(".json").read_text())["actual_epoch"],
                                    100.809733, places=8)
+
+    def test_hevc_preview_decodes_history_without_shifting_source_pts(self):
+        from tests.test_recording_media import recording_file, video_entry
+
+        runtime = main._recording_media_runtime
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / self._first_cut
+            source.write_bytes(recording_file(video_entry(b"hev1", b"config")))
+            manager = SimpleNamespace(database_dir=root, recorder=SimpleNamespace(recordings_dir=root))
+            row = dict(path=str(source), start_epoch=100.800333, end_epoch=103.800333)
+
+            def create_preview(command, **kwargs):
+                self.assertEqual(command[command.index("-ss") + 1], "0.800333")
+                self.assertIn("trim=start=1.000000,showinfo@preview", command[command.index("-vf") + 1])
+                Path(command[-1]).write_bytes(b"jpeg")
+                return SimpleNamespace(returncode=0, stderr=b"[showinfo@preview] pts_time:1.009\n")
+
+            with (
+                patch("survng.app.recording_media_runtime.subprocess.run", side_effect=create_preview),
+                patch.object(runtime, "_maintain_recording_preview_cache"),
+            ):
+                preview = runtime._recording_preview_path(row, 101.800333, exact=True, active_manager=manager)
+            self.assertAlmostEqual(json.loads(preview.with_suffix(".json").read_text())["actual_epoch"],
+                                   101.809333, places=8)
 
     def test_first_cut_clip_revision_includes_measurement_without_start_change(self):
         runtime = main._recording_media_runtime
@@ -262,7 +288,7 @@ class RecordingApiTest(unittest.TestCase):
         self.assertEqual(result.path, expected)
         self.assertEqual(result.lease_token, "lease-1")
         recorder.recording_rows_between.assert_called_once_with(
-            "gate", 104.999, 105.001, "live", discover_missing=False
+            "gate", 104.999, 105.001, "live", discover_missing=False, approximate_clips=None
         )
         recorder.acquire_recording_for_playback.assert_called_once_with(
             recorder.recording_rows_between.return_value[0]
@@ -270,6 +296,58 @@ class RecordingApiTest(unittest.TestCase):
         storage_path.assert_called_once_with(
             "/recordings/gate/segment.mp4", active_manager=manager
         )
+
+    def test_approximate_start_clip_is_playable_only_by_explicit_identity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            recorder = Recorder("ffmpeg", root, segment_seconds=10)
+            camera_dir = recorder._camera_dir("gate", "live")
+            folder = camera_dir / "1970-01-01" / "00"
+            folder.mkdir(parents=True)
+            clip = folder / self._first_cut.replace("+0000-", "+0000-approximate-")
+            old = folder / self._first_cut.replace("+0000-", "+0000-unanchored-").replace("a" * 32, "b" * 32)
+            for path in (clip, old):
+                path.write_bytes(b"v" * 2048)
+            rows = recorder._recording_rows_for_files("gate", "live", [clip, old], writer_closed=True)
+            for row in rows:
+                row.update(duration_seconds=10, end_epoch=110)
+            recorder._store_recording_rows("gate", "live", rows)
+            manager = SimpleNamespace(camera=lambda _: object(), recorder=recorder,
+                                      events=SimpleNamespace(for_camera_range=lambda *a, **kw: []))
+            routes = main._recording_route_bundle.handlers
+            with patch.object(main, "manager", manager), patch.object(recorder, "request_recording_edge_refresh"):
+                day = routes["recording_day"]("gate", 90, 120, "live")
+                updates = routes["recording_updates"]("gate", 90, 120, 100, "live")
+                for payload in (day, updates):
+                    self.assertEqual(payload["availability"], [])
+                    self.assertEqual(payload["approximate_clips"], [
+                        {"source": "live", "name": clip.name, "start_epoch": 100, "end_epoch": 110},
+                    ])
+                self.assertEqual(day["available_sources"], [])
+                segment = routes["recording_segment"]
+                for options in ({}, {"approximate": old.name}, {"approximate": clip.name, "mobile": True}):
+                    with self.assertRaises(HTTPException):
+                        segment("gate", 100, "live", **options)
+                with self.assertRaises(HTTPException):
+                    segment("gate", 101, "live", approximate=clip.name)
+                response = segment("gate", 100, "live", approximate=clip.name)
+                self.assertEqual(response.path, clip.resolve())
+                response.background.func(*response.background.args)
+                # A closing probe finds video starting after the initial audio.
+                # The link issued before the probe must still open the same file.
+                corrected = next(row for row in rows if row["name"] == clip.name)
+                corrected.update(start_epoch=100.8, duration_seconds=9.2)
+                recorder._store_recording_rows("gate", "live", [corrected], closed_timing=True)
+                for epoch in (100, 100.8):
+                    response = segment("gate", epoch, "live", approximate=clip.name)
+                    self.assertEqual(response.path, clip.resolve())
+                    response.background.func(*response.background.args)
+                marker = camera_dir / (".survng-untimed-" + "a" * 32)
+                marker.write_text("0\n")
+                with self.assertRaises(HTTPException):
+                    segment("gate", 100, "live", approximate=clip.name)
+                recorder._remember_clock_fault("a" * 32, 0)
+                self.assertFalse(routes["recording_day"]("gate", 90, 120, "live")["approximate_clips"])
 
     def test_native_segment_lookup_rejects_missing_index_row(self) -> None:
         recorder = Mock()
@@ -298,10 +376,13 @@ class RecordingApiTest(unittest.TestCase):
 
     def test_recording_day_reads_both_sources_from_index_only(self) -> None:
         recorder = Mock()
+        clip = {"name": self._first_cut.replace("+0000-", "+0000-approximate-"),
+                "source": "live", "start_epoch": 100, "end_epoch": 110}
         recorder.recording_availability_between.side_effect = (
             lambda _camera_id, _start, _end, source, **_kwargs: {
                 "ranges": [{"start_epoch": 100.0, "end_epoch": 110.0}] if source == "main" else [],
                 "segment_count": 1 if source == "main" else 0,
+                "approximate_clips": [clip] if source == "live" else [],
             }
         )
         manager = SimpleNamespace(
@@ -314,6 +395,7 @@ class RecordingApiTest(unittest.TestCase):
             payload = main._recording_route_bundle.handlers["recording_day"]("gate", 100.0, 200.0, "main")
 
         self.assertEqual(payload["available_sources"], ["main"])
+        self.assertEqual(payload["approximate_clips"], [clip])
         self.assertEqual(recorder.recording_availability_between.call_count, 2)
         for call in recorder.recording_availability_between.call_args_list:
             self.assertIs(call.kwargs["discover_missing"], False)

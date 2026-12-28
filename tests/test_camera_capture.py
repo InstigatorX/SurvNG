@@ -23,7 +23,7 @@ from survng.app.camera_capture import (
     FfmpegCaptureHandle,
     _bmp_frame_size,
     _decode_capture_bmp,
-    _parse_showinfo_geometry,
+    _parse_showinfo_frame,
 )
 from survng.app.ffmpeg_hw import CaptureDecodePlan
 
@@ -173,6 +173,41 @@ def test_latest_frame_is_copied_and_rejected_when_stale() -> None:
     now[0] = 111.0
     assert service.latest("live") is None
     assert service.frame_ready("live") is False
+
+
+def test_a_frame_carries_when_its_video_arrived_and_when_it_was_received() -> None:
+    service = _service(wall_clock=lambda: 1000.0, monotonic_clock=lambda: 50.0)
+    service._stop.clear()
+    image = np.zeros((2, 2, 3), dtype=np.uint8)
+    assert service._publish_frame("live", image, None, 49.25)
+    frame = service.latest("live")
+    assert (frame.captured_at_epoch, frame.received_at_monotonic) == (999.25, 50.0)
+    assert frame.captured_at_iso == "1970-01-01T00:16:39.250000+00:00"
+    stats = service.status()["capture_stats"]["live"]
+    assert (stats["capture_delay_last_ms"], stats["frames_timed_by_packet"]) == (750.0, 1)
+    # Without packet times, receipt has to do.
+    assert service._publish_frame("live", image.copy())
+    assert service.latest("live").captured_at_epoch == 1000.0
+    # Never later than its own receipt.
+    assert service._publish_frame("main", image.copy(), None, 50.5)
+    assert service.latest("main").captured_at_epoch == 1000.0
+
+
+def test_a_frame_older_than_the_last_one_is_dropped_unless_the_clock_was_set() -> None:
+    wall = [1000.0]
+    service = _service(wall_clock=lambda: wall[0], monotonic_clock=lambda: 50.0)
+    service._stop.clear()
+
+    def publish(captured_at):
+        return service._publish_frame("live", np.zeros((2, 2, 3), dtype=np.uint8), None, captured_at)
+
+    assert publish(49.5)
+    assert not publish(49.5) and not publish(48.6)
+    assert publish(49.6)
+    assert service.status()["capture_stats"]["live"]["frames_out_of_order"] == 2
+    wall[0] = 900.0
+    assert publish(49.7)
+    assert service.latest("live").captured_at_epoch == pytest.approx(899.7)
 
 
 def test_latest_copy_does_not_hold_capture_lock_during_image_copy() -> None:
@@ -688,6 +723,7 @@ def test_ffmpeg_backend_uses_configured_transport_and_policy_rate() -> None:
 
     assert command[:5] == ["custom-ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "info"]
     assert "-nostats" in command
+    assert command[command.index("-copytb") + 1] == "1"
     assert ["-filter_threads", "1"] == command[
         command.index("-filter_threads") : command.index("-filter_threads") + 2
     ]
@@ -907,21 +943,35 @@ def test_capture_bmp_limit_accepts_8k_frames_but_remains_bounded() -> None:
         _bmp_frame_size(header)
 
 
-def _showinfo_line(index: int, width: int, height: int) -> bytes:
+def _showinfo_line(index: int, width: int, height: int, pts: int | str = 0) -> bytes:
     return (
-        f"[showinfo@capture @ 0x1] n: {index:3d} pts: 0 pts_time:0 "
+        f"[showinfo@capture @ 0x1] n: {index:3d} pts: {pts:>6} pts_time:0 "
         f"fmt:bgr24 s:{width}x{height} i:P iskey:1 type:I \n"
     ).encode()
 
 
 def test_showinfo_geometry_ignores_unrelated_stderr() -> None:
-    assert _parse_showinfo_geometry(_showinfo_line(1, 32, 24)) == (1, 32, 24)
-    assert _parse_showinfo_geometry(
+    assert _parse_showinfo_frame(_showinfo_line(1, 32, 24, 9000)) == (1, 9000, 32, 24)
+    assert _parse_showinfo_frame(_showinfo_line(1, 32, 24, "NOPTS")) == (1, None, 32, 24)
+    assert _parse_showinfo_frame(
         b"[showinfo@capture @ 0x1] color_range:pc color_space:gbr\n"
     ) is None
-    assert _parse_showinfo_geometry(
+    assert _parse_showinfo_frame(
         b"frame=    1 fps=0.0 q=-0.0 size=      18kB time=00:00:00.20\n"
     ) is None
+
+
+def test_showinfo_without_its_prefix_still_describes_the_frame() -> None:
+    """Another thread's unfinished message makes FFmpeg leave the prefix out."""
+    handle = FfmpegCaptureHandle(read_timeout_ms=1000, frame_transport="rawvideo")
+    handle._note_showinfo_line(b"config in time_base: 1/90000, frame_rate: 20/1")
+    handle._note_showinfo_line(b"config out time_base: 0/0, frame_rate: 0/0")
+    bare = _showinfo_line(0, 4, 2, 9000).split(b"] ", 1)[1]
+    handle._note_showinfo_line(b"[hevc @ 0x2] skipping " + bare)
+    handle._note_showinfo_line(bare.replace(b"n:   0", b"n:   1").replace(b"9000", b"-900"))
+    handle._note_showinfo_line(bare.replace(b"n:   0", b"n:   2").replace(b" 9000", b"NOPTS"))
+    assert not handle._transport_failed.is_set()
+    assert [handle._geometries.get_nowait() for _ in range(3)] == [(4, 2, 100_000), (4, 2, -10_000), (4, 2, None)]
 
 
 def test_open_failure_names_the_phase_and_skips_showinfo() -> None:
@@ -983,7 +1033,7 @@ def test_prefetch_reads_the_frame_body_after_the_connect_budget() -> None:
 
     writer = threading.Thread(target=write_late)
     handle._process = type("Process", (), {"stdout": stdout, "poll": lambda self: None})()
-    handle._geometries.put((2, 2))
+    handle._geometries.put((2, 2, None))
     writer.start()
     try:
         assert handle.prefetch(1, lambda: False, frame_timeout_ms=1000)
@@ -1191,6 +1241,42 @@ def test_ffmpeg_raw_capture_returns_bgr_frames(tmp_path) -> None:
             handle.close()
 
 
+def test_ffmpeg_frames_are_timed_by_their_packets(tmp_path) -> None:
+    """Handing frames over late must not make their times late."""
+    video = tmp_path / "sample.mp4"
+    if shutil.which("ffmpeg") is None:
+        pytest.skip("ffmpeg is not installed")
+    subprocess.run([
+        "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=64x48:rate=10:duration=4",
+        "-c:v", "libx264", "-preset", "ultrafast", "-bf", "0", "-pix_fmt", "yuv420p", str(video),
+    ], check=True, timeout=30)
+    backend = FfmpegCaptureBackend(
+        CaptureOpenLimiter(1), FfmpegCaptureOptions(frame_rate=lambda: 5.0, read_timeout_ms=3000),
+    )
+    handle = backend.create_handle()
+    times = []
+    try:
+        with patch("survng.app.camera_capture.ffmpeg_url_input_args", return_value=["-re", "-i", str(video)]):
+            assert backend.open(handle, str(video), lambda: False, open_timeout_ms=5000)
+        for index in range(12):
+            ok, _frame = handle.read()
+            assert ok
+            captured_at = handle.captured_at()
+            assert captured_at <= time.monotonic()
+            times.append((handle._frame_micros, captured_at))
+            if index % 3 == 2:
+                time.sleep(0.5)
+    finally:
+        handle.close()
+    steps = [later[0] - earlier[0] for earlier, later in zip(times, times[1:])]
+    assert times[0][0] == 0 and set(steps) <= {200_000, 300_000}  # rounding skips one now and then
+    # The first half second is handed over at once, and the clock settles on it.
+    zeros = [captured_at - micros / 1e6 for micros, captured_at in times[4:]]
+    assert max(zeros) - min(zeros) < 0.05
+    handle._report.join(2)
+    assert not handle._report._thread.is_alive()
+
+
 def _encode_capture_fixture(path) -> bool:
     if shutil.which("ffmpeg") is None:
         return False
@@ -1318,7 +1404,7 @@ def test_replaced_decoder_drops_stderr_from_the_previous_process() -> None:
     reader.start()
     try:
         os.write(write_fd, _showinfo_line(0, 2, 2))
-        assert handle._geometries.get(timeout=1) == (2, 2)
+        assert handle._geometries.get(timeout=1) == (2, 2, None)
         handle._reset_stream_state()
         os.write(write_fd, _showinfo_line(0, 8, 8))
         deadline = time.monotonic() + 1

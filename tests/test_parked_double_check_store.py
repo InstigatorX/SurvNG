@@ -119,6 +119,27 @@ def test_the_same_shaky_look_again_does_not_bring_a_withdrawn_incident_back(tmp_
     assert store.scene_pending_notifications() == []
 
 
+def test_withdrawal_releases_route_admission_as_well_as_incident(tmp_path, scripted):
+    released = []
+    store = EventStore(tmp_path, route_released=lambda *origin: released.append(origin))
+    qualification = {
+        "trigger_source": "camera", "camera_notice_admission": dict(GENERIC_NOTICE),
+        "detection_intent_id": "route:gate:foyer:77",
+        "features": {"route_detection_watch": {"source_camera_id": "foyer", "source_event_id": 77}},
+    }
+    event = processor(store, _notice_detection(True), tmp_path).handle(TOPIC, "", AT, dict(qualification))
+    assert store.route_target_admitted("foyer", 77, "gate")
+    store.mark_route_watch_consumed("gate", 77)
+    scripted["outcome"] = "withdraw"
+    result = later_pass(store, tmp_path, event.event_id, qualification)
+    assert result.event_id is None
+    assert not store.route_target_admitted("foyer", 77, "gate")
+    assert store.get(event.event_id)["detection_intent_id"] is None
+    assert not store.route_watch_consumed("gate", 77)
+    assert released == [("gate", "foyer", 77, event.event_id)]
+    assert EventStore(tmp_path).finish_released_route_watches() == 0
+
+
 def test_an_assessment_that_already_withdraws_never_creates_an_incident(tmp_path, scripted):
     store = EventStore(tmp_path)
     scripted["withdraw_in_assessment"] = True

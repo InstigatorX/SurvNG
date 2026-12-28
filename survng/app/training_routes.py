@@ -19,6 +19,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from .config import AppConfig
+from .incident_presenter import snapshot_captured_epoch
 from .incident_utils import event_snapshot_path, snapshot_media_type
 from .manager import AppManager
 from .manager_access import ManagerAccessCoordinator, manager_generation_lease
@@ -187,13 +188,12 @@ def _sample_annotations(
     labels: frozenset[str],
     minimum_confidence: float,
     eligibility: Literal["eligible", "ineligible", "all"],
-) -> tuple[list[dict[str, Any]], int | None, int | None, float]:
+) -> tuple[list[dict[str, Any]], int | None, int | None]:
     if not isinstance(objects, list):
-        return [], None, None, 0.0
+        return [], None, None
     annotations: list[dict[str, Any]] = []
     frame_width: int | None = None
     frame_height: int | None = None
-    sample_offset = 0.0
     for index, item in enumerate(objects):
         if not isinstance(item, dict):
             continue
@@ -233,9 +233,6 @@ def _sample_annotations(
             # Objects from another coordinate plane cannot safely annotate the
             # representative snapshot and are intentionally omitted.
             continue
-        offset = _finite_number(item.get("temporal_sample_offset_seconds"))
-        if offset is not None:
-            sample_offset = offset
         bbox_xyxy = [round(value, 4) for value in (x1, y1, x2, y2)]
         bbox_xywh = [
             round(x1, 4),
@@ -272,7 +269,7 @@ def _sample_annotations(
             "source": "survng_object_detection",
             "annotation_state": "model_generated",
         })
-    return annotations, frame_width, frame_height, sample_offset
+    return annotations, frame_width, frame_height
 
 
 def _parse_objects(event: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -396,12 +393,23 @@ def create_training_router(deps: TrainingRouteDependencies) -> APIRouter:
                     before_created_at = str(event.get("created_at") or "")
                     before_id = int(event.get("id") or 0)
                     is_negative_candidate = use_motion_audits
+                    event_at = _utc_datetime(before_created_at, "event created_at")
+                    captured_at = event_at
                     if is_negative_candidate:
-                        annotations, width, height, sample_offset = [], None, None, 0.0
+                        annotations, width, height = [], None, None
                     else:
-                        annotations, width, height, sample_offset = _sample_annotations(
+                        # Resolve the entire visible cover before filters can
+                        # omit the object that carries its absolute timestamp.
+                        objects = _parse_objects(event)
+                        anchor = event.get("evidence_at") or before_created_at
+                        epoch = snapshot_captured_epoch(anchor, objects, event.get("snapshot_path"))
+                        captured_at = (
+                            datetime.fromtimestamp(epoch, timezone.utc) if epoch is not None
+                            else _utc_datetime(anchor, "event evidence_at")
+                        )
+                        annotations, width, height = _sample_annotations(
                             before_id,
-                            _parse_objects(event),
+                            objects,
                             labels=selected_labels,
                             minimum_confidence=minimum_confidence,
                             eligibility=eligibility,
@@ -418,12 +426,11 @@ def create_training_router(deps: TrainingRouteDependencies) -> APIRouter:
                             )
                         except (FileNotFoundError, PermissionError):
                             continue
-                    event_at = _utc_datetime(str(event.get("created_at") or ""), "event created_at")
-                    captured_at = event_at + timedelta(seconds=sample_offset)
                     source_name = "motion_audit" if is_negative_candidate else "event"
                     revision_material = (
                         f"{source_name}\0{before_id}\0{event.get('snapshot_path') or ''}\0"
                         f"{event.get('objects_json') or ''}\0{event.get('features_json') or ''}"
+                        f"\0{captured_at.isoformat()}"
                     )
                     if image_source == "main_recording":
                         revision_material += "\0main_recording:v1"
@@ -519,7 +526,7 @@ def create_training_router(deps: TrainingRouteDependencies) -> APIRouter:
             audit = active_manager.events.get_motion_audit(audit_id)
             if audit is None:
                 raise HTTPException(status_code=404, detail="motion audit entry not found")
-            if audit.get("object_detected"):
+            if audit.get("object_detected") != 0 or audit.get("reason") == "route_target_already_admitted":
                 raise HTTPException(status_code=422, detail="audit is not a negative candidate")
             epoch = _utc_datetime(audit["created_at"], "audit created_at").timestamp()
             rows = active_manager.recorder.recording_rows_between(

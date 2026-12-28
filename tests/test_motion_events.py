@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import json
 import queue
 import tempfile
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -12,6 +13,7 @@ import pytest
 from survng.app.ema_v2 import CameraNotice
 from survng.app.events import EventStore
 from survng.app.motion import MotionQualificationResult
+from survng.app.motion_decisions import MotionDecisionOrchestrator
 from survng.app.motion_events import (
     MotionEventCoordinator,
     MotionTrigger,
@@ -416,6 +418,7 @@ def test_coalesce_closes_at_first_route_and_preserves_remaining_fifo(
     store = EventStore(tmp_path) if durable else None
     events = MotionEventCoordinator(
         queue_size=8, retry_limit=2, camera_id="gate", durable_store=store,
+        recorded_window=lambda at, _: (at.timestamp() - 1.0, at.timestamp() + 5.0),
     )
     route_a, route_b = _trigger(2), _trigger(4)
     for trigger in (route_a, route_b):
@@ -450,6 +453,73 @@ def test_coalesce_closes_at_first_route_and_preserves_remaining_fifo(
     assert events.next_trigger(0.1) is None
     if store is not None:
         assert store.motion_trigger_status("gate") == {}
+
+
+@pytest.mark.parametrize("durable", [False, True])
+@pytest.mark.parametrize("seconds, expected", [
+    (-1, [["old", "route"], ["next"]]),
+    (5, [["old", "route"], ["next"]]),
+    (6, [["old"], ["route"], ["next"]]),
+    # A watch that opened late asks about motion from before the burst.
+    (-12, [["old"], ["route"], ["next"]]),
+])
+def test_a_route_trigger_only_shares_a_decision_with_recent_triggers(
+    tmp_path: Path, durable: bool, seconds: int, expected: list[list[str]],
+) -> None:
+    store = EventStore(tmp_path) if durable else None
+    events = MotionEventCoordinator(
+        queue_size=8, retry_limit=2, camera_id="gate", durable_store=store,
+        recorded_window=lambda at, _: (at.timestamp() - 1.0, at.timestamp() + 5.0),
+    )
+    old, route, following = _trigger(1), _trigger(2), _trigger(3)
+    old.message, route.message, following.message = "old", "route", "next"
+    route.event_at = old.event_at + timedelta(seconds=seconds)
+    following.event_at = route.event_at + timedelta(seconds=1)
+    route.prequalified = MotionQualificationResult(
+        True, 0.9, 0.5, "route_watch", 1, {"route_detection_watch": {"source_event_id": 2}},
+    )
+    for trigger in (old, route, following):
+        assert events.enqueue(trigger)
+
+    batches = []
+    for _ in expected:
+        first = events.next_trigger(1.0)
+        assert first is not None
+        batch = events.coalesce(first, quiet_seconds=0.1, stop_event=threading.Event())
+        assert batch is not None
+        batches.append([trigger.message for trigger in batch])
+        assert all(trigger.retry_count == 0 for trigger in batch)
+        events.complete_deliveries(batch)
+    assert batches == expected
+    if store is not None:
+        assert store.motion_trigger_status("gate") == {}
+
+
+def test_a_postponed_route_trigger_goes_back_to_the_store_on_stop(tmp_path: Path) -> None:
+    store = EventStore(tmp_path)
+    events = MotionEventCoordinator(
+        queue_size=8, retry_limit=2, camera_id="gate", durable_store=store,
+        recorded_window=lambda at, _: (at.timestamp() - 1.0, at.timestamp() + 5.0),
+    )
+    old, route = _trigger(1), _trigger(2)
+    route.event_at = old.event_at + timedelta(seconds=30)
+    route.prequalified = MotionQualificationResult(
+        True, 0.9, 0.5, "route_watch", 1, {"route_detection_watch": {"source_event_id": 2}},
+    )
+    for trigger in (old, route):
+        assert events.enqueue(trigger)
+    stop = threading.Event()
+    batch = events.coalesce(events.next_trigger(1.0), quiet_seconds=0.1, stop_event=stop)
+    assert [trigger.message for trigger in batch] == ["1"]
+    events.complete_deliveries(batch)
+    assert store.motion_trigger_status("gate")["running"] == 1
+
+    stop.set()
+    decisions = object.__new__(MotionDecisionOrchestrator)
+    decisions._events = events
+    decisions.run(stop)
+    assert store.motion_trigger_status("gate")["queued"] == 1
+    assert store.claim_motion_trigger("gate", lease_owner="after-restart") is not None
 
 
 def test_retry_batch_is_prioritized_and_bounded() -> None:
@@ -600,3 +670,82 @@ def test_failed_batch_is_coordinator_owned_until_retry_finishes() -> None:
     batch = MotionTriggerBatch((_trigger(topic="adaptive/visual_backup"),))
     coordinator.set_active(batch)
     assert coordinator.take_failed_active() is batch
+
+
+def test_recorded_route_yields_after_one_claim_and_keeps_its_place(tmp_path: Path) -> None:
+    store = EventStore(tmp_path)
+
+    def handoff(job: str, watch: str = "") -> None:
+        payload = {"qualification": {"detection_intent_id": watch}}
+        store.enqueue_detection_job(job_id=job, camera_id="gate", dedupe_key=job, payload=payload)
+
+    def review(expected: str) -> None:
+        row = store.claim_detection_job("gate", lease_owner="worker")
+        assert row is not None and row["id"] == expected
+        assert store.complete_detection_job(row["id"], None, lease_owner="worker")
+
+    # Live delivery gave the unrelated miss a turn after the first route
+    # trigger. The recorded worker has been busy throughout that burst.
+    handoff("a1", "route:a")
+    handoff("unrelated")
+    handoff("a2", "route:a")
+    handoff("a3", "route:a")
+    review("a1")
+    review("unrelated")
+    # A continuing stream of new misses must give the watch a turn too.
+    handoff("fresh")
+    review("a2")
+    handoff("b1", "route:b")
+    handoff("a4", "route:a")
+    review("fresh")
+    review("b1")
+    review("a3")
+    review("a4")
+
+
+@pytest.mark.parametrize("after_route", ["", "route:a"])
+@pytest.mark.parametrize("broken", ["{", "[]"])
+def test_malformed_trigger_does_not_block_valid_claims(
+    tmp_path: Path, after_route: str, broken: str,
+) -> None:
+    store = EventStore(tmp_path)
+    # A broken second row affects backlog lookahead. A broken third row
+    # is only seen by the search for other notices after a route turn.
+    jobs = ("a1", "a2", "broken", "notice") if after_route else ("a1", "broken", "a2", "notice")
+    for job in jobs:
+        store.enqueue_motion_trigger(
+            job_id=job, camera_id="gate",
+            payload={"detection_intent_id": "route:a" if job.startswith("a") else ""},
+        )
+    with store._connect_jobs() as conn:
+        conn.execute("update motion_trigger_jobs set payload_json=? where id='broken'", (broken,))
+    expected = ["notice", "a1", "a2"] if after_route else ["a1", "a2", "notice"]
+    for i, job in enumerate(expected):
+        claim = store.claim_motion_trigger("gate", after_route=after_route if not i else "")
+        assert claim is not None and claim["id"] == job
+        store.complete_motion_trigger(job)
+    assert store.motion_trigger_status("gate") == {"failed": 1}
+
+
+@pytest.mark.parametrize("bad_position", [0, 1])
+@pytest.mark.parametrize("field", ["event_at", "prequalified", "retry_qualification_result"])
+def test_invalid_trigger_does_not_strand_a_coalesced_batch(tmp_path: Path, bad_position: int, field: str) -> None:
+    store = EventStore(tmp_path)
+    events = MotionEventCoordinator(queue_size=4, retry_limit=2, camera_id="gate", durable_store=store)
+    for i in range(3):
+        assert events.enqueue(_trigger(i, topic="Motion"))
+    broken = _trigger(bad_position, topic="Motion").durable_payload()
+    broken[field] = "invalid" if field == "event_at" else {
+        "accepted": True, "score": 1, "threshold": .5, "reason": "motion", "frame_count": 1, "features": None,
+    }
+    with store._connect_jobs() as conn:
+        conn.execute(
+            "update motion_trigger_jobs set payload_json=? where json_extract(payload_json, '$.message')=?",
+            (json.dumps(broken), str(bad_position)),
+        )
+    first = events.next_trigger(timeout=0.5)
+    assert first is not None
+    batch = events.coalesce(first, quiet_seconds=0.1, stop_event=threading.Event())
+    assert [t.message for t in batch] == [str(i) for i in range(3) if i != bad_position]
+    events.complete_deliveries(batch)
+    assert store.motion_trigger_status("gate") == {"failed": 1}

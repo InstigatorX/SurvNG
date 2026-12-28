@@ -224,3 +224,42 @@ def test_open_episode_lookup_matches_the_full_scan_without_reading_history(tmp_p
         conn.set_progress_handler(lambda: steps.__setitem__(0, steps[0] + 1) or 0, 100)
         assert lookup(conn, 10_000_000.0) is None
         assert steps[0] < 5
+
+
+@pytest.mark.parametrize("upgrade", [False, True])
+def test_identity_linking_reads_only_its_own_events_activity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, upgrade: bool,
+) -> None:
+    """Production held the write lock for over a second reading every admission."""
+    store = EventStore(tmp_path)
+    if upgrade:
+        with store._connect() as connection:
+            connection.execute("drop index scene_activity_admission_event")
+        store = EventStore(tmp_path)
+    person = {
+        "label": "person", "confidence": .9, "captured_at_epoch": 1_780_000_000,
+        "detection_frame_width": 1000, "detection_frame_height": 500,
+        "box": {"x1": 100, "y1": 100, "x2": 200, "y2": 300},
+    }
+    event = store.add_event(
+        "gate", "motion", created_at="2026-05-28T20:26:40+00:00",
+        objects_json=json.dumps([{"status": "scene_observations", "observations": [person]}]),
+    )
+    statements: list[str] = []
+    connect = store._connect
+
+    def traced(*args, **kwargs):
+        connection = connect(*args, **kwargs)
+        connection.set_trace_callback(statements.append)
+        return connection
+
+    monkeypatch.setattr(store, "_connect", traced)
+    store.update_scene_identities(event["id"], [{"identity_id": 7, "status": "confirmed"}])
+    monkeypatch.undo()
+
+    lookups = [sql for sql in statements if "scene_activity_admissions" in sql]
+    assert lookups
+    with store._connect() as connection:
+        for sql in lookups:
+            plan = [row[3] for row in connection.execute("explain query plan " + sql)]
+            assert not any(step.startswith("SCAN") for step in plan), plan

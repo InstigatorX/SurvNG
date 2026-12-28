@@ -1068,6 +1068,7 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
   const [source, setSource] = useState(initialView.source || (initialView.cameraId === ALL_RECORDING_CAMERAS_ID ? "live" : preferredStreamSource()));
   const [date, setDate] = useState(initialDate);
   const [recordings, setRecordings] = useState([]);
+  const [approximateClips, setApproximateClips] = useState([]);
   const [playbackDetail, setPlaybackDetail] = useState(null);
   const [events, setEvents] = useState([]);
   const [eventFilter, setEventFilter] = useState(initialView.eventFilter);
@@ -2175,6 +2176,7 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
     setHeroPlaying(false);
     setHeroSeeking(false);
     setRecordings([]);
+    setApproximateClips([]);
     playbackRequestRef.current += 1;
     setPlaybackDetail(null);
     setEvents([]);
@@ -2213,6 +2215,7 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
         return response.json();
       })
       .then((payload) => {
+        if (controller.signal.aborted) return;
         const nextAvailableSources = payload.available_sources || [];
         const nextAvailability = payload.availability || payload.recordings || [];
         setAvailableSources(nextAvailableSources);
@@ -2224,6 +2227,7 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
           return;
         }
         setRecordings(nextAvailability);
+        setApproximateClips(payload.approximate_clips || []);
         setEvents(payload.incidents || payload.events || []);
         if (isAllCameras) gridRefreshCursorRef.current = Date.now() / 1000;
       })
@@ -2254,6 +2258,13 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
       if (!response.ok) throw new Error(`Recording update failed (${response.status})`);
       const payload = await response.json();
       const additions = payload.availability || [];
+      if (payload.approximate_clips && !signal.aborted) {
+        // Day results include both streams. Polls refresh just the selected stream.
+        setApproximateClips((current) => [
+          ...current.filter((clip) => clip.source !== source || clip.end_epoch <= payload.start_epoch),
+          ...payload.approximate_clips,
+        ].sort((a, b) => a.start_epoch - b.start_epoch));
+      }
       if (additions.length) setRecordings((current) => mergeRecordingAvailability(current, additions));
       const eventUpdates = payload.incidents || payload.events || [];
       if (eventUpdates.length) setEvents((current) => mergeRecordingEvents(current, eventUpdates));
@@ -3432,6 +3443,7 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
       topEpoch={railTopEpoch}
       playhead={railPlayhead}
       recordings={railRecordings}
+      approximateClips={approximateClips}
       events={filteredEvents}
       densityEvents={timelineEvents}
       spanMinutes={railMinutes}
@@ -3652,7 +3664,10 @@ export function RecordingsPage({ timeZone, onAssistantContextChange }) {
           </div> : null}
           {!isAllCameras && Number.isFinite(playhead) ? <RecordingCompanionStrip cameras={cameras} routes={cameraTransitionRoutes} activeCameraId={activeCameraId} source={source} epoch={playhead} onSelect={(camera) => { selectPlaybackCamera(camera); }} /> : null}
           {loading ? <div className="recordings-v2-message"><Film size={28} />Loading recordings</div> : null}
-          {!loading && !timeline.length ? <div className="recordings-v2-message"><Film size={28} />No recordings on this day</div> : null}
+          {!loading && !timeline.length ? <div className="recordings-v2-message">
+            <Film size={28} />
+            {approximateClips.length ? "Open clips with approximate times in Timeline" : "No recordings on this day"}
+          </div> : null}
           {playbackError ? <div className="recordings-v2-error"><span>{playbackError}</span><button type="button" onClick={retryRecordingPlayback}><RefreshCcw size={14} />Retry</button></div> : null}
           {playbackNotice && !playbackError ? <div className="recordings-v2-notice">{playbackNotice}</div> : null}
           {!isAllCameras && playbackBlocked && !playbackError ? (

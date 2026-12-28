@@ -215,7 +215,7 @@ def seed_capture_frame(
             source=source,
             image=frame.copy(),
             captured_at_epoch=captured_at,
-            captured_at_monotonic=frame_clock,
+            received_at_monotonic=frame_clock,
             captured_at_iso=datetime.fromtimestamp(
                 captured_at, timezone.utc
             ).isoformat(),
@@ -241,7 +241,7 @@ class CameraWorkerTest(unittest.TestCase):
             def observe(at):
                 worker._capture_frame(CapturedFrame(
                     source="live", image=image, captured_at_epoch=at,
-                    captured_at_monotonic=at, captured_at_iso="2026-01-01T00:00:00+00:00",
+                    received_at_monotonic=at, captured_at_iso="2026-01-01T00:00:00+00:00",
                     width=8, height=8, sequence=int(at),
                 ))
 
@@ -278,7 +278,7 @@ class CameraWorkerTest(unittest.TestCase):
             def observe(at):
                 worker._capture_frame(CapturedFrame(
                     source="live", image=image, captured_at_epoch=at,
-                    captured_at_monotonic=at, captured_at_iso="2026-01-01T00:00:00+00:00",
+                    received_at_monotonic=at, captured_at_iso="2026-01-01T00:00:00+00:00",
                     width=8, height=8, sequence=int(at),
                 ))
 
@@ -536,7 +536,7 @@ class CameraWorkerTest(unittest.TestCase):
                 source=source,
                 image=image,
                 captured_at_epoch=100.0,
-                captured_at_monotonic=100.0,
+                received_at_monotonic=100.0,
                 captured_at_iso="2026-01-01T00:00:00+00:00",
                 width=width,
                 height=height,
@@ -563,7 +563,7 @@ class CameraWorkerTest(unittest.TestCase):
             source="live",
             image=blank,
             captured_at_epoch=100.0,
-            captured_at_monotonic=100.0,
+            received_at_monotonic=100.0,
             captured_at_iso="2026-01-01T00:00:00+00:00",
             width=8,
             height=8,
@@ -649,7 +649,7 @@ class CameraWorkerTest(unittest.TestCase):
                 source="live",
                 image=blank,
                 captured_at_epoch=100.0,
-                captured_at_monotonic=100.0,
+                received_at_monotonic=100.0,
                 captured_at_iso="2026-01-01T00:00:00+00:00",
                 width=8,
                 height=8,
@@ -723,7 +723,7 @@ class CameraWorkerTest(unittest.TestCase):
                 source="live",
                 image=night,
                 captured_at_epoch=now,
-                captured_at_monotonic=100.0,
+                received_at_monotonic=100.0,
                 captured_at_iso="2026-01-01T00:00:00+00:00",
                 width=8,
                 height=8,
@@ -767,7 +767,7 @@ class CameraWorkerTest(unittest.TestCase):
             source="live",
             image=np.zeros((8, 8, 3), dtype=np.uint8),
             captured_at_epoch=1_000_000.0,
-            captured_at_monotonic=100.0,
+            received_at_monotonic=100.0,
             captured_at_iso="2026-01-01T00:00:00+00:00",
             width=8,
             height=8,
@@ -1020,7 +1020,7 @@ class CameraWorkerTest(unittest.TestCase):
                     source=source,
                     image=blank,
                     captured_at_epoch=captured_at,
-                    captured_at_monotonic=captured_at,
+                    received_at_monotonic=captured_at,
                     captured_at_iso="2026-01-01T00:00:00+00:00",
                     width=8,
                     height=8,
@@ -1076,7 +1076,7 @@ class CameraWorkerTest(unittest.TestCase):
             entered, release, toggling, disabled = (threading.Event() for _ in range(4))
             frame = CapturedFrame(
                 source="live", image=np.zeros((90, 160, 3), dtype=np.uint8),
-                captured_at_epoch=100.0, captured_at_monotonic=50.0,
+                captured_at_epoch=100.0, received_at_monotonic=50.0,
                 captured_at_iso="1970-01-01T00:01:40+00:00",
                 width=160, height=90, sequence=1,
             )
@@ -1131,7 +1131,7 @@ class CameraWorkerTest(unittest.TestCase):
             worker = make_worker(camera, Path(tmpdir))
             frame = CapturedFrame(
                 source="live", image=np.zeros((90, 160, 3), dtype=np.uint8),
-                captured_at_epoch=100.0, captured_at_monotonic=50.0,
+                captured_at_epoch=100.0, received_at_monotonic=50.0,
                 captured_at_iso="1970-01-01T00:01:40+00:00",
                 width=160, height=90, sequence=1,
             )
@@ -1184,7 +1184,7 @@ class CameraWorkerTest(unittest.TestCase):
                 source="live",
                 image=np.zeros((90, 160, 3), dtype=np.uint8),
                 captured_at_epoch=100.25,
-                captured_at_monotonic=50.25,
+                received_at_monotonic=50.25,
                 captured_at_iso="1970-01-01T00:01:40.250000+00:00",
                 width=160,
                 height=90,
@@ -1194,7 +1194,7 @@ class CameraWorkerTest(unittest.TestCase):
                 source="main",
                 image=np.zeros((90, 160, 3), dtype=np.uint8),
                 captured_at_epoch=100.5,
-                captured_at_monotonic=50.5,
+                received_at_monotonic=50.5,
                 captured_at_iso="1970-01-01T00:01:40.500000+00:00",
                 width=160,
                 height=90,
@@ -1238,7 +1238,7 @@ class CameraWorkerTest(unittest.TestCase):
                         source=cached.source,
                         image=cached.image,
                         captured_at_epoch=cached.captured_at_epoch,
-                        captured_at_monotonic=(
+                        received_at_monotonic=(
                             time.monotonic() - FRAME_STALE_SECONDS - 1.0
                         ),
                         captured_at_iso=cached.captured_at_iso,
@@ -1251,7 +1251,7 @@ class CameraWorkerTest(unittest.TestCase):
         self.assertIsNotNone(sample)
         self.assertIsNot(sample.frame, frame)
         self.assertEqual(sample.captured_at_epoch, captured_at)
-        self.assertEqual(sample.captured_at_monotonic, frame_clock)
+        self.assertEqual(sample.received_at_monotonic, frame_clock)
         self.assertIsNone(stale)
 
     def test_snapshot_filename_uses_event_time_not_processing_time(self) -> None:
@@ -1966,7 +1966,7 @@ class CameraWorkerTest(unittest.TestCase):
             worker.motion_analysis._preprocess_frame(
                 live,
                 100.0,
-                captured_at_monotonic=10.0,
+                received_at_monotonic=10.0,
                 capture_sequence=9,
                 capture_generation=4,
                 lifecycle_generation=generation,

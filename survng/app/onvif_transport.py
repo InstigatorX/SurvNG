@@ -23,12 +23,14 @@ handshake itself is bounded by the read timeout.
 
 from __future__ import annotations
 
+import ipaddress
 import socket
 import threading
 import weakref
 from collections.abc import Iterator
 from contextlib import contextmanager
-from typing import Any
+from typing import Any, cast
+from urllib.parse import urlsplit
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -39,6 +41,20 @@ from urllib3.poolmanager import ProxyManager
 from urllib3.util import connection as urllib3_connection
 
 
+SocketAddress = tuple[str, int] | tuple[str, int, int, int]
+PinnedPeer = tuple[socket.AddressFamily, SocketAddress]
+
+
+def canonical_onvif_host(host: str) -> str:
+    if "://" in host:
+        host = urlsplit(host).hostname or ""
+    host = host.strip("[]").rstrip(".")
+    try:
+        return ipaddress.ip_address(host).compressed
+    except ValueError:
+        return host.lower()
+
+
 class OnvifTransportCancelled(OSError):
     """A connection attempt that a stop interrupted or refused."""
 
@@ -46,13 +62,36 @@ class OnvifTransportCancelled(OSError):
 class SocketRegistry:
     """Sockets of one session, and whether that session was cancelled."""
 
-    def __init__(self) -> None:
+    def __init__(self, pin_host: str | None = None) -> None:
         self._lock = threading.Lock()
         self._connecting: weakref.WeakSet[socket.socket] = weakref.WeakSet()
         self._open: weakref.WeakSet[socket.socket] = weakref.WeakSet()
         self._cancelled = False
         self._connect_aborts = 0
         self._protected = 0
+        self.pin_host = pin_host
+        self._pinned_peer: PinnedPeer | None = None
+
+    @property
+    def pinned_peer(self) -> PinnedPeer | None:
+        with self._lock:
+            return self._pinned_peer
+
+    def addresses(self, host: str, port: int):
+        if self.pin_host is not None:
+            peer = self.pinned_peer
+            allowed_hosts = {self.pin_host}
+            if peer is not None:
+                allowed_hosts.add(canonical_onvif_host(peer[1][0]))
+            if canonical_onvif_host(host) not in allowed_hosts:
+                raise OSError("ONVIF Push endpoint does not match the camera")
+            if peer is not None:
+                family, address = peer
+                # Preserve the IPv6 interface scope and use the SOAP endpoint's port.
+                return [(family, socket.SOCK_STREAM, socket.IPPROTO_TCP, "",
+                         (address[0], port, *address[2:]))]
+        family = urllib3_connection.allowed_gai_family()
+        return socket.getaddrinfo(host, port, family, socket.SOCK_STREAM)
 
     @property
     def cancelled(self) -> bool:
@@ -72,8 +111,18 @@ class SocketRegistry:
             self._open.add(sock)
             return self._connect_aborts
 
-    def connected(self, sock: socket.socket) -> None:
+    def connected(self, sock: socket.socket, aborts: int) -> None:
         with self._lock:
+            if self._cancelled or self._connect_aborts != aborts:
+                raise OnvifTransportCancelled("ONVIF connect was aborted by a stop")
+            if self.pin_host is not None:
+                address = sock.getpeername()
+                if self._pinned_peer is None:
+                    self._pinned_peer = (sock.family, address)
+                else:
+                    family, pinned = self._pinned_peer
+                    if sock.family != family or address[0] != pinned[0] or address[2:] != pinned[2:]:
+                        raise OSError("ONVIF Push connection did not match the camera peer")
             self._connecting.discard(sock)
 
     def discard(self, sock: socket.socket) -> None:
@@ -132,9 +181,8 @@ def _connect(registry: SocketRegistry, connection: HTTPConnection) -> socket.soc
     host, port = connection._dns_host, connection.port
     if host.startswith("["):
         host = host.strip("[]")
-    family = urllib3_connection.allowed_gai_family()
     try:
-        addresses = socket.getaddrinfo(host, port, family, socket.SOCK_STREAM)
+        addresses = registry.addresses(host, port)
     except socket.gaierror as error:
         raise NameResolutionError(connection.host, connection, error) from error
     last_error: BaseException | None = None
@@ -152,9 +200,7 @@ def _connect(registry: SocketRegistry, connection: HTTPConnection) -> socket.soc
             if connection.source_address:
                 sock.bind(connection.source_address)
             sock.connect(address)
-            if registry.connect_aborts() != aborts:
-                raise OnvifTransportCancelled("ONVIF connect was aborted by a stop")
-            registry.connected(sock)
+            registry.connected(sock, aborts)
             return sock
         except BaseException as error:
             registry.discard(sock)
@@ -182,20 +228,21 @@ class _CancellableConnectionMixin:
         if sock is not None:
             self._survng_registry.add_open(sock)
 
-    def _new_conn(self) -> socket.socket:  # type: ignore[override]
+    def _new_conn(self) -> socket.socket:
+        connection = cast(HTTPConnection, self)
         try:
-            return _connect(self._survng_registry, self)  # type: ignore[arg-type]
+            return _connect(self._survng_registry, connection)
         except NameResolutionError:
             raise
         except OnvifTransportCancelled as error:
-            raise NewConnectionError(self, f"Failed to establish a new connection: {error}") from None
+            raise NewConnectionError(connection, f"Failed to establish a new connection: {error}") from None
         except socket.timeout as error:
             raise ConnectTimeoutError(
-                self,
-                f"Connection to {self.host} timed out. (connect timeout={self.timeout})",  # type: ignore[attr-defined]
+                connection,
+                f"Connection to {connection.host} timed out. (connect timeout={connection.timeout})",
             ) from error
         except OSError as error:
-            raise NewConnectionError(self, f"Failed to establish a new connection: {error}") from error
+            raise NewConnectionError(connection, f"Failed to establish a new connection: {error}") from error
 
 
 def _pool_classes(registry: SocketRegistry) -> dict[str, type]:
@@ -226,6 +273,8 @@ class _CancellableAdapter(HTTPAdapter):
         self.poolmanager.key_fn_by_scheme = dict(self.poolmanager.key_fn_by_scheme)
 
     def proxy_manager_for(self, proxy: str, **proxy_kwargs: Any) -> Any:
+        if self._survng_registry.pin_host is not None:
+            raise requests.exceptions.ProxyError("ONVIF Push requires a direct camera connection")
         # An environment HTTP proxy (HTTP_PROXY) gets its own pool manager;
         # it must register its sockets too. A SOCKS manager keeps its own
         # connection classes (those connects are bounded by the timeout).
@@ -238,12 +287,21 @@ class _CancellableAdapter(HTTPAdapter):
 class CancellableSession(requests.Session):
     """A requests session whose in-flight sockets a stop can interrupt."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, pin_host: str | None = None) -> None:
         super().__init__()
-        self.registry = SocketRegistry()
+        if pin_host is not None:
+            pin_host = canonical_onvif_host(pin_host)
+            # A proxy connection cannot establish the camera's callback source.
+            self.trust_env = False
+        self.registry = SocketRegistry(pin_host)
         adapter = _CancellableAdapter(self.registry)
         self.mount("http://", adapter)
         self.mount("https://", adapter)
+
+    @property
+    def pinned_peer(self) -> PinnedPeer | None:
+        """Numeric TCP peer selected for this session's ONVIF Push lease."""
+        return self.registry.pinned_peer
 
     def abort_connecting(self) -> None:
         self.registry.abort_connecting()
@@ -256,3 +314,25 @@ class CancellableSession(requests.Session):
         """Interrupt every blocking call on this session and refuse new ones."""
         self.registry.cancel()
         self.close()
+
+
+def discovery_camera_class(ONVIFCamera: Any) -> Any:
+    """Suppress python-onvif's automatic PullPoint during endpoint discovery.
+
+    Discovery also runs for probes and before Push. Only an explicit listener
+    request may allocate a subscription, including on single-slot cameras.
+    """
+    class SingleSubscriptionCamera(ONVIFCamera):
+        def update_xaddrs(self) -> None:
+            self._defer_pullpoint_subscription = True
+            try:
+                super().update_xaddrs()
+            finally:
+                self._defer_pullpoint_subscription = False
+
+        def create_events_service(self, from_template: bool = True) -> Any:
+            if getattr(self, "_defer_pullpoint_subscription", False):
+                raise RuntimeError("PullPoint subscription is managed by SurvNG")
+            return super().create_events_service(from_template)
+
+    return SingleSubscriptionCamera

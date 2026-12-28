@@ -132,13 +132,13 @@ def _route_provenance_from_event(
             continue
         path = watch.get("route_path")
         if not isinstance(path, (list, tuple)):
-            continue
+            path = ()
         normalized = tuple(
             value
             for value in (str(camera_id).strip() for camera_id in path)
             if value
         )
-        if normalized:
+        if normalized or watch.get("origin_event_id") or watch.get("source_event_id"):
             origin_camera_id = str(
                 watch.get("origin_camera_id")
                 or watch.get("source_camera_id")
@@ -296,6 +296,7 @@ class AppManager:
             media_storage=self.media_storage,
             database_write_lock=self.database_write_lock,
             zone_alert_rules=self._zone_alert_rules,
+            route_released=self._route_target_released,
         )
         self.database_checkpointer = MainDatabaseCheckpointer(self.events.db_path)
         self.ema_route_candidates = EmaRouteCandidateCache(
@@ -401,6 +402,7 @@ class AppManager:
             events_db_path=self.events.db_path,
             inference=lambda: self.detector,
             recording_rows=lambda *args, **kwargs: self.recorder.recording_rows_between(*args, **kwargs),
+            recording_time_uncertain=lambda path: self.recorder.recording_time_uncertain(path),
             on_identities=self._face_capture_identities,
             on_sync_queued=self._start_identity_sync,
         )
@@ -559,7 +561,7 @@ class AppManager:
             now.timestamp() - maximum_window,
             timezone.utc,
         ).isoformat()
-        for event in self.events.between(start, now.isoformat(), limit=200000):
+        for event in self.events.between(start, now.isoformat(), limit=200000, by_evidence_time=True):
             try:
                 objects = json.loads(str(event.get("objects_json") or "[]"))
             except (TypeError, ValueError):
@@ -575,11 +577,17 @@ class AppManager:
                 continue
             try:
                 event_at = datetime.fromisoformat(
-                    str(event.get("created_at") or "")
+                    str(event.get("evidence_at") or event.get("created_at") or "")
                 ).timestamp()
                 route_path, origin_camera_id, origin_event_id = (
                     _route_provenance_from_event(event)
                 )
+                admitted = getattr(self.events, "route_event_admitted", None)
+                routed = route_path or (origin_camera_id and origin_event_id > 0)
+                if routed and callable(admitted) and admitted(int(event["id"])) is False:
+                    # A retained but rejected sighting cannot start the next
+                    # hop when watches are reconstructed after a restart.
+                    continue
                 observe_kwargs = {
                     "camera_id": str(event.get("camera_id") or ""),
                     "event_id": int(event.get("id") or 0),
@@ -634,17 +642,38 @@ class AppManager:
         origin_camera_id: str,
         origin_event_id: int,
     ) -> bool:
+        origin = origin_camera_id, origin_event_id
+        if self.events.route_target_admitted(*origin, target_camera_id) is False:
+            # The callback may have been paused while the original
+            # admission was withdrawn and its watches reopened.
+            return False
         consumed = self.detection_watch.consume_origin(
             target_camera_id,
             origin_camera_id,
             origin_event_id,
         )
         for watch in consumed:
-            self.events.mark_route_watch_consumed(
+            if self.events.mark_route_watch_consumed(
                 watch.target_camera_id,
                 watch.source_event_id,
-            )
+                origin=origin,
+            ) is False:
+                self._route_target_released(target_camera_id, *origin)
+                return False
         return bool(consumed)
+
+    def _route_target_released(
+        self, target: str, origin: str, event_id: int, withdrawn_event_id: int | None = None,
+    ) -> None:
+        if withdrawn_event_id is not None:
+            self.detection_watch.withdraw_source(target, withdrawn_event_id)
+        if getattr(self, "events", None) is not None and self.events.route_target_admitted(origin, event_id, target) is True:
+            return
+        restored = self.detection_watch.reopen_origin(target, origin, event_id, now=time.time())
+        if restored:
+            with self._restored_watch_retry_lock:
+                self._restored_detection_watches.extend(restored)
+            self._replay_restored_detection_watches()
 
     def _replay_restored_detection_watches(self) -> None:
         """Join restored route windows with durable EMA after workers exist."""
@@ -1821,7 +1850,9 @@ class AppManager:
             result["incidents_url"] = f"{base_url}/incidents"
             if not incident_id:
                 result["event_url"] = f"{base_url}/incidents?event_ids={int(event_id)}" if event_id else result["incidents_url"]
-            if payload.get("snapshot_observation_id"):
+            if payload.get("image_available") is False:
+                result["snapshot_url"] = None
+            elif payload.get("snapshot_observation_id"):
                 observation_id = quote(str(payload["snapshot_observation_id"]), safe="")
                 result["snapshot_url"] = f"{base_url}/api/incidents/observations/{observation_id}/snapshot"
             elif event_id:

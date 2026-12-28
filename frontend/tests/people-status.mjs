@@ -15,6 +15,15 @@ assert.deepEqual(capturePill(running), { state: "active", label: "Capturing" });
 assert.equal(activeSeed(running), null);
 assert.equal(captureStatusLine({ ...running, faces: 1 }).text, "Capturing new person events · 1 face so far");
 
+// Events waiting for the search: named once the oldest has waited an hour.
+const now = Date.parse("2026-12-24T18:00:00Z");
+const waiting = (events, hours) => captureStatusLine({ ...running, backlog: { events, oldest_epoch: now / 1000 - hours * 3600 } }, { now });
+assert.deepEqual(waiting(3, 0.2), { kind: "done", fraction: 1, text: "Capturing new person events · 10,866 faces so far · 3 waiting" });
+assert.deepEqual(waiting(1340, 5), { kind: "wait", fraction: 1,
+  text: "Catching up · 1,340 person events waiting, the oldest from 5h ago · 10,866 faces so far" });
+assert.match(waiting(1, 2).text, /^Catching up · 1 person event waiting, /);
+assert.deepEqual(captureStatusLine({ ...running, backlog: { events: 0, oldest_epoch: null } }, { now }), captureStatusLine(running));
+
 // Off, and on but stopped.
 assert.deepEqual(captureStatusLine({ enabled: false, running: false }), { kind: "idle", fraction: 0, text: "Face capture is off · Settings › Detection › Faces" });
 assert.deepEqual(capturePill({ enabled: false, running: true }), { state: "off", label: "Off" });

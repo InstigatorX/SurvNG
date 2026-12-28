@@ -107,7 +107,8 @@ def create_face_capture_router(deps: FaceCaptureRouteDependencies) -> APIRouter:
         status = capture.status()
         if not status.get("seeds"):
             status["seeds"] = capture.store.seeds(10) if status.get("enabled") else []
-        return {**status, "cameras": cameras()}
+        backlog = capture.backlog() if status.get("enabled") else None
+        return {**status, "backlog": backlog, "cameras": cameras()}
 
     @router.post("/api/face-capture/seeds", status_code=201)
     def create_seed(request: SeedRequest) -> dict[str, Any]:

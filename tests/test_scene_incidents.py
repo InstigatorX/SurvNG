@@ -369,6 +369,26 @@ class SceneIncidentTest(unittest.TestCase):
         self.assertTrue(refined["cover_kept"])
         self.assertEqual(self._cover_files(first["id"]), ["snapshots/larger.webp"] * 2)
 
+    def test_selected_main_cover_keeps_its_event_revision_across_all_views(self):
+        first = self.add(snapshot_path="snapshots/live.webp", objects=[person(
+            box={"x1": 90, "y1": 51, "x2": 179, "y2": 205},
+            frame_source="live_fast_path", confidence=.98, detection_frame_width=896, detection_frame_height=512)])
+        second = self.add(2, snapshot_path="snapshots/main.webp", objects=[person(
+            box={"x1": 256, "y1": 144, "x2": 512, "y2": 576},
+            frame_source="recorded_main", confidence=.85, detection_frame_width=2560, detection_frame_height=1440)])
+        with self.store._connect() as db:
+            db.execute("update events set evidence_revision=case when id=? then 3 else 7 end", (first["id"],))
+        detail = self.store.scene_incident(event_id=first["id"])
+        card = self.store.list_scene_incident_cards()[0]
+        notice = self.store.list_scene_incident_notifications()[0]
+        for item in (detail, card, notice):
+            self.assertEqual(item["representative_event_id"], second["id"])
+            self.assertEqual(item["snapshot_observation_id"], detail["snapshot_observation_id"])
+            self.assertEqual(item["evidence_revision"], 7)
+            self.assertEqual(item["objects"][0]["detection_frame_width"], 2560)
+        self.assertEqual(len(notice["scene_objects"]), 1)
+        self.assertEqual(notice["scene_objects"][0]["observations"][0]["frame_source"], "recorded_main")
+
     def test_retained_image_is_the_cover_when_the_representative_has_no_picture(self):
         snapshots = self.root / "snapshots"
         snapshots.mkdir()

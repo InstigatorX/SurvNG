@@ -10,6 +10,11 @@ For each object, SurvNG prefers a name from the recorded main stream. If those
 pictures yield no name, it can use a live picture. If main-stream pictures
 give conflicting names, the object stays unnamed. Your tags always take priority.
 
+**Delivery vehicle** identifies carriers. A pickup without a recognizable
+carrier can still appear as **Car**. The Incidents gallery marks automatic
+names with **auto**. A name belongs to the incident, which can contain
+several vehicles even when its cover shows just one.
+
 ## What you see
 
 ![The Classifier with the Delivery vehicle classifier open](images/classifier.png)
@@ -18,7 +23,13 @@ give conflicting names, the object stays unnamed. Your tags always take priority
 - A row of classes along the top shows, for each class, an example picture, how many visits you have tagged and how many objects it has named. A tick means the class has enough tags to learn from. The search icon on a class finds more examples of it.
 - The status line says whether SurvNG is waiting to train, updating past visits, or **Up to date**. **Train now** starts training straight away instead of waiting.
 
-A visit is one incident's worth of the same vehicle. Each class learns once it has tags from at least 2 visits, at least 20 minutes apart.
+A visit groups matching objects in one incident. Each class learns once it has tags from at least 2 visits, at least 20 minutes apart.
+
+**Main** and **Live** below a picture identify the source. The numbers are
+the width and height of the object crop in pixels. An amber size means the
+short side is below the classifier's minimum for automatic naming. You can
+still tag it. Review and training prefer usable main-stream crops when
+available, with larger pictures first within each source.
 
 ## Tag examples
 
@@ -28,6 +39,10 @@ A visit is one incident's worth of the same vehicle. Each class learns once it h
 4. **Tagged** lists what you have tagged for each class. Remove a wrong tag there.
 
 Select a card's picture to preview the incident.
+
+Search shows the best match in each incident that you have not answered yet.
+If you already answered another object in the same incident, the card starts
+unticked. A refreshed visit clears its tick if the pictured objects change.
 
 You can also tag a single vehicle from its incident page: select the sighting, choose **Correct this object**, and pick the class.
 
