@@ -412,9 +412,9 @@ def test_ambiguous_renewal_receives_until_possible_expiry_before_release(tmp_pat
     start.assert_called_once_with(manager)
     manager.Unsubscribe.assert_called_once_with()
     if release_ok:
-        assert worker._push_retry_after == 0.0
+        assert worker._push.retry_after == 0.0
     else:
-        assert worker._push_retry_after == 245.0
+        assert worker._push.retry_after == 245.0
 
 
 @pytest.mark.parametrize("rejected", [True, False])
@@ -438,7 +438,7 @@ def test_subscribe_holdoff_starts_when_an_ambiguous_request_finishes(tmp_path, m
             worker._listen_push(None, None, None, worker._generation, worker._stop)
     else:
         worker._listen_push(None, None, None, worker._generation, worker._stop)
-    assert worker._push_retry_after == (0.0 if rejected else 245.0)
+    assert worker._push.retry_after == (0.0 if rejected else 245.0)
     assert observed == ([] if rejected else [140.0])
     assert worker.motion_events_received == int(not rejected)
     assert clock[0] == (140.0 if rejected else 245.0)
@@ -469,7 +469,7 @@ def test_retry_warning_includes_ambiguous_lease_delay(monkeypatch, tmp_path, cap
     deadlines = []
 
     def fail(*_args):
-        worker._push_retry_after = events.time.monotonic() + events.PUSH_LEASE_SECONDS
+        worker._push.retry_after = events.time.monotonic() + events.PUSH_LEASE_SECONDS
         raise ConnectionError("private callback")
 
     def wait(seconds):
@@ -545,7 +545,7 @@ def test_push_delivers_motion_while_renewal_is_blocked_and_honors_grant(tmp_path
                 time.sleep(0.01)
             assert worker.renewals == 1
             assert 82 <= worker.subscription_lifetime_seconds <= 83
-            assert worker._push_retry_after == worker._subscription_expires_monotonic
+            assert worker._push.retry_after == worker._subscription_expires_monotonic
     finally:
         release_renewal.set()
         worker.stop()
@@ -631,7 +631,7 @@ def test_renew_reply_after_old_expiry_keeps_accepting_callbacks(tmp_path, monkey
     fake = SimpleNamespace(monotonic=lambda: clock[0])
     monkeypatch.setattr(events, "time", fake)
     monkeypatch.setattr(push, "time", fake)
-    worker._subscription_expires_monotonic = worker._push_retry_after = 105
+    worker._subscription_expires_monotonic = worker._push.retry_after = 105
     worker._subscription_granted_lifetime_seconds = 30
     pending = Future()
     monkeypatch.setattr(worker, "_start_push_renewal", lambda manager: pending)
@@ -683,3 +683,25 @@ def test_renewals_do_not_refresh_push_delivery_evidence(tmp_path, monkeypatch):
     assert worker.push_delivery_state == "verified"
     clock[0] += 106
     assert not worker.connected and worker.push_delivery_state == "down"
+
+
+def test_transport_neutral_event_preserves_raw_camera_fields(tmp_path):
+    worker = listener(tmp_path, Mock())
+    raw, = worker._raw_pullmessages_notifications("""
+        <Notify><NotificationMessage><Topic Dialect="vendor">tns1:VideoSource/MotionAlarm</Topic>
+        <Message><Message UtcTime="2026-01-01T01:02:03Z" PropertyOperation="Changed">
+        <Source><SimpleItem Name="Channel" Value="Upper"/></Source>
+        <Data><SimpleItem Name="IsMotion" Value="True"/></Data>
+        </Message></Message></NotificationMessage></Notify>""")
+    events_by_transport = [
+        worker.normalize_event("gate", transport, 7, None, raw)
+        for transport in ("pullpoint", "push")
+    ]
+    for event in events_by_transport:
+        assert event.camera_id == "gate" and event.generation == 7
+        assert event.camera_timestamp == datetime(2026, 1, 1, 1, 2, 3, tzinfo=timezone.utc)
+        assert event.notice.dialect == "vendor" and event.notice.operation == "Changed"
+        assert event.notice.source == (("Channel", "Upper"),)
+        assert event.notice.data == (("IsMotion", "True"),)
+        assert event.notice.simple_items == (("channel", "upper"), ("ismotion", "true"))
+    assert events_by_transport[0].notice == events_by_transport[1].notice
