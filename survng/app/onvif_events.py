@@ -280,7 +280,8 @@ class OnvifEventListener:
         # (overlap re-subscribe), so a stop can still interrupt that call.
         self._releasing_transports: dict[int, Any] = {}
         self._push_consumer: PushConsumer | None = None
-        self._push_confirmed = False
+        self._push_last_delivery: float | None = None
+        self._push_uncertain = False
         self._push_retry_after = 0.0
         self._pull_health_at: float | None = None
         # The camera's ONVIF endpoint refused or did not answer a connection.
@@ -356,7 +357,7 @@ class OnvifEventListener:
             # A SOAP success alone cannot prove the reverse HTTP route. Once
             # a Notify arrives, quiet periods are normal throughout the lease.
             expires = self._subscription_expires_monotonic
-            return self._push_confirmed and expires is not None and time.monotonic() < expires
+            return self._push_last_delivery is not None and expires is not None and time.monotonic() < expires
         since = self._pull_health_at
         return since is not None and _monotonic() - since < POLL_STALE_SECONDS
 
@@ -364,7 +365,22 @@ class OnvifEventListener:
     def connected(self, value: bool) -> None:
         self._pull_health_at = _monotonic() if value else None
         if not value:
-            self._push_confirmed = False
+            self._push_last_delivery = None
+            self._push_uncertain = False
+
+    @property
+    def push_delivery_state(self) -> str:
+        """Separate recent callback evidence from SOAP lease liveness."""
+        if self._push_consumer is None:
+            return "down"
+        expires = self._subscription_expires_monotonic
+        now = time.monotonic()
+        if self._push_uncertain or expires is None or now >= expires:
+            return "uncertain" if now < self._push_retry_after else "down"
+        last = self._push_last_delivery
+        if last is None:
+            return "subscribed"
+        return "quiet" if now - last >= PUSH_LEASE_SECONDS else "verified"
 
     @property
     def running(self) -> bool:
@@ -613,7 +629,7 @@ class OnvifEventListener:
                         SingleSubscriptionCamera, Transport, SqliteCache, generation, stop_event
                     )
                     if not stop_event.is_set() and self._generation_matches(generation):
-                        # No isolated manager: the finite lease expired.
+                        # Normal expiry or a completed callback holdoff.
                         retry_delay = RETRY_INITIAL_SECONDS
                     continue
                 pullpoint = self._subscribe(
@@ -885,6 +901,13 @@ class OnvifEventListener:
                 with self._lifecycle_lock:
                     if generation != self._generation or stop_event.is_set():
                         return
+                    self.connected = False
+                    self._subscription_expires_monotonic = None
+                    self._subscription_granted_lifetime_seconds = None
+                    self.subscription_lifetime_seconds = None
+                    self.subscription_termination_time = ""
+                    self._doorbell_states.clear()
+                    self._last_delivered = {}
                     self._push_consumer = consumer
                     previous = self._reserve_push_lease()
                 try:
@@ -893,18 +916,24 @@ class OnvifEventListener:
                     )
                 except Exception as exc:
                     self._finish_push_request(generation, previous, exc)
-                    raise
+                    if push_request_rejected(exc):
+                        raise
+                    # A camera can already be sending to this URL. The lease
+                    # holdoff also covers retry backoff. Do not sleep twice.
+                    with self._lifecycle_lock:
+                        if generation != self._generation or stop_event.is_set():
+                            return
+                        self.last_error = f"Unconfirmed Push subscription: {self._error_text(exc)}"
+                        self.retry_attempts += 1
+                    LOGGER.warning("%s for %s, retaining callback until retry", self.last_error, self.camera.id)
+                    self._hold_push(consumer, generation, stop_event)
+                    return
                 self._finish_push_request(generation, previous)
                 if manager is not None and not self._adopt_manager(generation, manager):
                     return
                 with self._lifecycle_lock:
                     if generation != self._generation or stop_event.is_set():
                         return
-                    self.connected = False
-                    self._subscription_expires_monotonic = None
-                    self._subscription_granted_lifetime_seconds = None
-                    self.subscription_lifetime_seconds = None
-                    self.subscription_termination_time = ""
                     self._record_subscription_times(response)
                     if self._subscription_expires_monotonic is None:
                         # WS-BaseNotification permits omission of lease times.
@@ -916,8 +945,6 @@ class OnvifEventListener:
                     if self.last_connected_at:
                         self.resubscriptions += 1
                     self.last_connected_at = datetime.now(timezone.utc).isoformat()
-                    self._doorbell_states.clear()
-                    self._last_delivered = {}
                     self.retry_attempts = 0
                     self.unreachable = False
                     self.last_error = ""
@@ -966,6 +993,27 @@ class OnvifEventListener:
         threading.Thread(target=request, name="onvif-push-renew", daemon=True).start()
         return future
 
+    def _hold_push(
+        self, consumer: PushConsumer, generation: int, stop_event: threading.Event,
+    ) -> None:
+        """Keep the existing route open through a possible camera-side lease."""
+        with self._lifecycle_lock:
+            if generation != self._generation or stop_event.is_set():
+                return
+            self._push_uncertain = True
+            deadline = self._push_retry_after
+        consumer.set_deadline(deadline)
+        while not stop_event.is_set() and self._generation_matches(generation):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            self.subscription_lifetime_seconds = max(
+                0.0, (self._subscription_expires_monotonic or 0.0) - time.monotonic()
+            )
+            notices = consumer.receive(timeout=min(0.5, remaining))
+            if notices:
+                self._deliver_push_batch(notices, generation, stop_event)
+
     def _serve_push(
         self, consumer: PushConsumer, manager: Any, generation: int, stop_event: threading.Event,
     ) -> None:
@@ -990,6 +1038,10 @@ class OnvifEventListener:
                             response, received_at = finished.result()
                             self._record_renewal(response, push=True, received_at=received_at)
                     except Exception as exc:
+                        if error is None:
+                            # A malformed reply cannot revoke the last grant.
+                            self._subscription_expires_monotonic = expires
+                        consumer.set_deadline(self._push_retry_after)
                         self._report_renewal_failure(exc)
                         retry_at = time.monotonic() + SUBSCRIPTION_RENEW_RETRY_SECONDS
                         failed = attempts >= SUBSCRIPTION_RENEW_RETRY_ATTEMPTS
@@ -1014,14 +1066,17 @@ class OnvifEventListener:
                         if stop_event.is_set() or generation != self._generation:
                             return
                         previous = self._reserve_push_lease()
+                        # Renew may succeed on the camera before its reply
+                        # reaches us. Extend admission only, never lease health.
+                        consumer.set_deadline(self._push_retry_after)
                         renewal = self._start_push_renewal(manager)
                         attempts += 1
                         self.renewal_attempts += 1
                 notices = consumer.receive(timeout=0.1 if renewal is not None else 0.5)
                 if notices:
                     self._deliver_push_batch(notices, generation, stop_event)
-            if failed:
-                raise RuntimeError("Push renewal failed")
+            if failed or self._push_retry_after > expires:
+                self._hold_push(consumer, generation, stop_event)
         finally:
             if renewal is not None:
                 # The same transport is interruptible by wait_stopped. Keep this
@@ -1044,7 +1099,7 @@ class OnvifEventListener:
         with self._lifecycle_lock:
             if stop_event.is_set() or generation != self._generation:
                 return
-            self._push_confirmed = True
+            self._push_last_delivery = time.monotonic()
         self._dispatch_notifications(self._notification_inputs([], notices), generation, stop_event)
 
     def _dispatch_notifications(
@@ -1415,9 +1470,9 @@ class OnvifEventListener:
         if self.subscription_lifetime_seconds is None or self._subscription_expires_monotonic is None:
             raise RuntimeError("ONVIF renewal did not return subscription times")
         if push:
-            self._push_retry_after = self._subscription_expires_monotonic
             if self.subscription_lifetime_seconds < 2:
                 raise RuntimeError("Unusable Push renewal lifetime")
+            self._push_retry_after = self._subscription_expires_monotonic
         self.renewals += 1
         self.last_renewed_at = datetime.now(timezone.utc).isoformat()
         self.last_error = ""

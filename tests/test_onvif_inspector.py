@@ -14,11 +14,14 @@ def test_snapshot_reports_each_listener_transport_without_credentials():
         id="gate", name="Gate", stream_url="rtsp://camera/main",
         onvif={"enabled": True, "transport": "push", "password": "camera-secret"},
     )
+    gate.push_delivery_state = "quiet"
     legacy = Listener()
     inspector.register_listener("gate", gate)
     inspector.register_listener("legacy", legacy)
     cameras = inspector.state_snapshot()["cameras"]
     assert cameras["gate"]["transport"] == "push"
+    assert cameras["gate"]["push_delivery_state"] == "quiet"
+    assert "push_delivery_state" not in cameras["legacy"]
     assert cameras["legacy"]["transport"] == "pullpoint"
     assert "camera-secret" not in str(cameras)
 

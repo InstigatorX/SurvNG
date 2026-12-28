@@ -2,6 +2,7 @@
 import socket
 import threading
 import time
+from concurrent.futures import Future
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from http.client import BadStatusLine, HTTPConnection
@@ -20,6 +21,7 @@ from zeep.exceptions import Fault
 from survng.app import onvif_events as events
 from survng.app.onvif_transport import discovery_camera_class
 from survng.app.config import CameraConfig
+from survng.app.onvif_push_consumer import PushConsumer
 from survng.app.onvif_push import WSA, subscribe_push
 
 BASE = "http://127.0.0.1:2020/onvif/events"
@@ -385,11 +387,12 @@ def test_push_unsupported_does_not_initiate_pullpoint(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("release_ok", [True, False])
-def test_ambiguous_renewal_waits_out_possible_lease_unless_released(tmp_path, monkeypatch, release_ok):
+def test_ambiguous_renewal_receives_until_possible_expiry_before_release(tmp_path, monkeypatch, release_ok):
     worker = listener(tmp_path, Mock())
     manager = Mock()
     manager._client = None
     clock = [100.0]
+    observed = []
     monkeypatch.setattr(events, "time", SimpleNamespace(monotonic=lambda: clock[0]))
     now = datetime.now(timezone.utc)
     grant = SimpleNamespace(CurrentTime=now, TerminationTime=now + timedelta(seconds=10))
@@ -397,28 +400,29 @@ def test_ambiguous_renewal_waits_out_possible_lease_unless_released(tmp_path, mo
     monkeypatch.setattr(events, "subscribe_push", lambda *args: (grant, manager))
     monkeypatch.setattr(worker, "_subscription_renewal_due", lambda: True)
 
-    def renew(**kwargs):
-        assert kwargs["TerminationTime"] == "PT105S"
-        clock[0] += 40
-        raise TimeoutError("lost answer")
-
-    manager.Renew.side_effect = renew
+    pending = Future()
+    start = Mock(return_value=pending)
+    monkeypatch.setattr(worker, "_start_push_renewal", start)
+    _advance_receiver(monkeypatch, clock, observed, pending)
     if not release_ok:
         manager.Unsubscribe.side_effect = TimeoutError("lost release")
     worker._listen_push(None, None, None, worker._generation, worker._stop)
-    assert clock[0] == 140.0
-    manager.Renew.assert_called_once_with(TerminationTime="PT105S")
+    assert observed == [140.0] and worker.motion_events_received == 1
+    assert clock[0] == 245.0
+    start.assert_called_once_with(manager)
     manager.Unsubscribe.assert_called_once_with()
     if release_ok:
         assert worker._push_retry_after == 0.0
     else:
-        assert worker._push_retry_after == clock[0] + events.PUSH_LEASE_SECONDS
+        assert worker._push_retry_after == 245.0
 
 
 @pytest.mark.parametrize("rejected", [True, False])
 def test_subscribe_holdoff_starts_when_an_ambiguous_request_finishes(tmp_path, monkeypatch, rejected):
     worker = listener(tmp_path, Mock())
     clock = [100.0]
+    observed = []
+    _advance_receiver(monkeypatch, clock, observed)
     monkeypatch.setattr(events, "time", SimpleNamespace(monotonic=lambda: clock[0]))
     monkeypatch.setattr(worker, "_open_events", lambda *args: (None, service(LocalTransport(BASE, ""))))
 
@@ -429,9 +433,15 @@ def test_subscribe_holdoff_starts_when_an_ambiguous_request_finishes(tmp_path, m
         raise TimeoutError("lost answer")
 
     monkeypatch.setattr(events, "subscribe_push", subscribe_late)
-    with pytest.raises((TimeoutError, events.PushSubscribeError)):
+    if rejected:
+        with pytest.raises(events.PushSubscribeError):
+            worker._listen_push(None, None, None, worker._generation, worker._stop)
+    else:
         worker._listen_push(None, None, None, worker._generation, worker._stop)
     assert worker._push_retry_after == (0.0 if rejected else 245.0)
+    assert observed == ([] if rejected else [140.0])
+    assert worker.motion_events_received == int(not rejected)
+    assert clock[0] == (140.0 if rejected else 245.0)
 
 
 def test_push_invalid_status_has_operation_and_no_private_data(tmp_path):
@@ -519,7 +529,15 @@ def test_push_delivers_motion_while_renewal_is_blocked_and_honors_grant(tmp_path
         manager.Unsubscribe.assert_not_called()
         release_renewal.set()
         if fail:
-            assert released.wait(4)
+            deadline = time.monotonic() + 4
+            while worker.renewal_errors < events.SUBSCRIPTION_RENEW_RETRY_ATTEMPTS and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert not released.wait(0.1)
+            delivered.clear()
+            with closing(HTTPConnection(endpoint.hostname, endpoint.port, timeout=2)) as client:
+                client.request("POST", endpoint.path, payload.replace("true", "false"))
+                assert client.getresponse().status == 202
+            assert delivered.wait(2) and motion.call_args.kwargs["active"] is False
             assert worker.renewal_errors == events.SUBSCRIPTION_RENEW_RETRY_ATTEMPTS
         else:
             deadline = time.monotonic() + 2
@@ -582,3 +600,86 @@ def test_pullpoint_duration_is_unchanged(tmp_path):
     assert worker._renew_subscription()
     manager.Renew.assert_called_once_with(TerminationTime="PT10M")
     assert worker.subscription_lifetime_seconds == 600
+
+
+def _advance_receiver(monkeypatch, clock, observed, pending=None):
+    """Send one motion after SOAP failure, then run to the admission deadline."""
+    def receive(consumer, timeout):
+        if pending is not None and not pending.done():
+            clock[0] += 40
+            pending.set_exception(TimeoutError("lost answer"))
+            return []
+        if not observed:
+            observed.append(clock[0])
+            return events.OnvifEventListener._raw_pullmessages_notifications("""
+                <Notify><NotificationMessage><Topic>tns1:RuleEngine/CellMotionDetector/Motion</Topic>
+                <Message><Message><Data><SimpleItem Name="IsMotion" Value="true"/>
+                </Data></Message></Message></NotificationMessage></Notify>
+            """)
+        clock[0] += timeout
+        assert clock[0] <= 246
+        return []
+
+    monkeypatch.setattr(PushConsumer, "receive", receive)
+
+
+def test_renew_reply_after_old_expiry_keeps_accepting_callbacks(tmp_path, monkeypatch):
+    from survng.app import onvif_push_consumer as push
+
+    worker = listener(tmp_path, Mock())
+    clock = [100.0]
+    fake = SimpleNamespace(monotonic=lambda: clock[0])
+    monkeypatch.setattr(events, "time", fake)
+    monkeypatch.setattr(push, "time", fake)
+    worker._subscription_expires_monotonic = worker._push_retry_after = 105
+    worker._subscription_granted_lifetime_seconds = 30
+    pending = Future()
+    monkeypatch.setattr(worker, "_start_push_renewal", lambda manager: pending)
+    now = datetime.now(timezone.utc)
+    grant = SimpleNamespace(CurrentTime=now, TerminationTime=now + timedelta(seconds=60))
+    with PushConsumer((socket.AF_INET, ("127.0.0.1", 2020))) as consumer:
+        worker._push_consumer = consumer
+        original = consumer.receive
+
+        def receive(timeout):
+            if not pending.done():
+                clock[0] = 106
+                pending.set_result((grant, (now, clock[0])))
+                assert not worker.connected and worker.push_delivery_state == "uncertain"
+                assert consumer.enqueue(worker._raw_pullmessages_notifications("""
+                    <Notify><NotificationMessage><Topic>Motion</Topic><Message><Message>
+                    <Data><SimpleItem Name="IsMotion" Value="true"/></Data>
+                    </Message></Message></NotificationMessage></Notify>"""))
+                return original(0)
+            worker._stop.set()
+            return []
+
+        monkeypatch.setattr(consumer, "receive", receive)
+        worker._serve_push(consumer, Mock(), worker._generation, worker._stop)
+        assert worker.motion_events_received == worker.renewals == 1
+        assert worker._subscription_expires_monotonic == 166
+
+
+def test_renewals_do_not_refresh_push_delivery_evidence(tmp_path, monkeypatch):
+    worker = listener(tmp_path, Mock())
+    clock = [100.0]
+    monkeypatch.setattr(events, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    now = datetime.now(timezone.utc)
+    grant = SimpleNamespace(CurrentTime=now, TerminationTime=now + timedelta(seconds=105))
+    batch = worker._raw_pullmessages_notifications("""
+        <Notify><NotificationMessage><Topic>Motion</Topic><Message><Message>
+        <Data><SimpleItem Name="IsMotion" Value="true"/></Data>
+        </Message></Message></NotificationMessage></Notify>""")
+    worker._push_consumer = Mock()
+    worker._record_subscription_times(grant)
+    assert worker.push_delivery_state == "subscribed"
+    worker._deliver_push_batch(batch, worker._generation, worker._stop)
+    assert worker.push_delivery_state == "verified"
+    for _ in range(3):
+        clock[0] += 84
+        worker._record_renewal(grant, push=True)
+    assert worker.connected and worker.push_delivery_state == "quiet"
+    worker._deliver_push_batch(batch, worker._generation, worker._stop)
+    assert worker.push_delivery_state == "verified"
+    clock[0] += 106
+    assert not worker.connected and worker.push_delivery_state == "down"

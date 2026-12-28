@@ -55,7 +55,9 @@ To try **Push** on one camera, enable ONVIF in its camera settings, select **Pus
 
 Push uses WS-BaseNotification. The camera must be able to POST directly to the SurvNG host's LAN address on a dynamically assigned TCP port. A successful subscription can stay disconnected in status until the first valid notification arrives. Check the ONVIF Inspector for delivery. SurvNG keeps the selected transport on retries. Select **PullPoint** and save to switch back.
 
-Push requests a 105-second lease (`PT105S`) and follows the lifetime the camera grants. If a subscription or renewal request loses its reply, the camera may still hold a slot. With no confirmed release, the worker waits until the possible lease expires and reports the wait in the log.
+Push requests a 105-second lease (`PT105S`) and follows the lifetime the camera grants. If a subscription or renewal request loses its reply, the camera may still hold a slot. While waiting for a possible lease to expire, the worker continues accepting callbacks at the existing URL. A pending renewal extends the callback window without extending the confirmed lease.
+
+The Inspector shows **subscribed** before the first callback, **verified** after delivery and **quiet** after 105 seconds without another callback. A successful renewal alone cannot refresh that evidence. Quiet periods do not trigger reconnection. **Uncertain** means the listener is retaining a callback route during lease recovery. **Down** means there is no active confirmed lease or recovery window.
 
 The Push listener accepts callbacks at a random URL and checks the source against the IP used for the camera's ONVIF connection. A quiet camera stays connected after its first callback while the lease is valid. When the camera returns a subscription-specific manager, the worker keeps processing callbacks during renewal and requests release on shutdown. If the manager address is ambiguous, the worker lets the lease expire before subscribing again. A settings reload can leave that camera slot occupied until expiry.
 

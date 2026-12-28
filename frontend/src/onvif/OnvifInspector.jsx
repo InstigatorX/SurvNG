@@ -265,14 +265,21 @@ export default function OnvifInspector() {
               {cameraNames.map((name) => {
                 const item = snapshot.cameras[name];
                 const cls = item.classes || {};
+                const delivery = item.push_delivery_state;
                 return (
                   <tr key={name}>
                     <td className="camera">{name}</td>
                     <td>{item.registered ? (item.transport === "push" ? "Push" : "PullPoint") : "—"}</td>
                     <td>
-                      <span className={item.connected ? "ok" : "bad"}>
-                        {item.connected ? "● connected" : "○ down"}
-                      </span>
+                      {delivery ? (
+                        <span className={delivery === "verified" ? "ok" : delivery === "down" ? "bad" : ""}>
+                          {delivery}
+                        </span>
+                      ) : (
+                        <span className={item.connected ? "ok" : "bad"}>
+                          {item.connected ? "● connected" : "○ down"}
+                        </span>
+                      )}
                     </td>
                     <td>{fmtRemaining(item.subscription_lifetime_seconds)}</td>
                     {["motion", "person", "vehicle", "animal", "face"].map((kind) => (
