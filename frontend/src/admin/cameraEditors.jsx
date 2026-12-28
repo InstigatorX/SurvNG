@@ -143,7 +143,7 @@ export function CameraOnvifEditor({ camera, onChange }) {
       </select>
     </label>
     {camera.onvif?.transport === "push" && <p className="settings-help">
-      Push needs an HTTP callback from the camera to this server on a dynamically assigned port.
+      Push needs an HTTP callback from the camera to this server on the shared Push port (dynamic by default).
       The link stays unverified until the first valid notification arrives.
     </p>}
     <label className="check-field">

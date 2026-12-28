@@ -1,11 +1,12 @@
 """Loopback-only ONVIF Push consumer checks."""
 from __future__ import annotations
 
+import select
 import socket
 import threading
 import time
+from contextlib import ExitStack
 from http.client import HTTPConnection
-from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 import pytest
@@ -65,7 +66,7 @@ def test_push_preserves_motion_order_and_camera_times(chunked):
 def test_callback_rejects_other_camera_and_retired_path_without_logging(capfd):
     with PushConsumer(_PEER) as old:
         previous = urlsplit(old.url)
-        assert not old.verify_request(None, ("127.0.0.2", 443))
+        assert not old.matches(("127.0.0.2", 443))
     with PushConsumer(_PEER) as current:
         assert urlsplit(current.url).path != previous.path
         assert _post(current, _notify("true"), target=previous.path) == 404
@@ -156,7 +157,7 @@ def test_malformed_last_chunk_does_not_acknowledge_valid_xml(ending):
 def test_request_close_before_enter_releases_port_and_prevents_late_start():
     consumer = PushConsumer(_PEER)
     consumer.request_close()
-    assert consumer.fileno() == -1
+    assert consumer._receiver is None
     with pytest.raises(OSError, match="single-use"):
         consumer.__enter__()
     consumer.close()
@@ -166,32 +167,19 @@ def test_request_close_discards_queue_without_joining_owner(monkeypatch):
     with PushConsumer(_PEER) as consumer:
         assert _post(consumer, _notify("true")) == 202
         with monkeypatch.context() as patch:
-            patch.setattr(consumer._thread, "join", lambda *a, **kw: pytest.fail("stop joined"))
+            patch.setattr(consumer._receiver.thread, "join", lambda *a, **kw: pytest.fail("stop joined"))
             consumer.request_close()
             with pytest.raises(OSError, match="consumer stopped"):
                 consumer.receive(0)
-    assert consumer.fileno() == -1
+    assert consumer._receiver.sock.fileno() == -1
 
 
 def test_request_budget_includes_header_and_body_time(monkeypatch):
-    # Advance a local clock after reading headers. Even a client keeping its
-    # socket alive with partial data must yield to the next valid notification.
-    clock = SimpleNamespace(monotonic=lambda: 0.0)
-    monkeypatch.setattr(push, "time", clock)
-    deadline = threading.Event()
-    original = push._Handler._payload
-
-    def read(handler):
-        clock.monotonic = lambda: push._REQUEST_SECONDS + 1
-        deadline.set()
-        return original(handler)
-
+    monkeypatch.setattr(push, "_REQUEST_SECONDS", 0.2)
     with PushConsumer(_PEER) as consumer:
-        with monkeypatch.context() as patch:
-            patch.setattr(push._Handler, "_payload", read)
+        for suffix in ("", "\r\nContent-Length: 100\r\n\r\n<"):
             with socket.create_connection(consumer.server_address, timeout=1) as client:
-                client.sendall(f"POST {consumer.path} HTTP/1.0\r\nContent-Length: 100\r\n\r\n".encode())
-                assert deadline.wait(1)
+                client.sendall(f"POST {consumer.path} HTTP/1.0{suffix}".encode())
                 assert client.recv(1) == b""
         assert consumer.receive(0) == []
         assert _post(consumer, _notify("true")) == 202
@@ -199,13 +187,13 @@ def test_request_budget_includes_header_and_body_time(monkeypatch):
 
 def test_close_interrupts_both_pending_receive_and_partial_body(monkeypatch):
     reading = threading.Event()
-    original = push._Handler._payload
+    original = push._payload
 
-    def read(handler):
+    async def read(reader, headers):
         reading.set()
-        return original(handler)
+        return await original(reader, headers)
 
-    monkeypatch.setattr(push._Handler, "_payload", read)
+    monkeypatch.setattr(push, "_payload", read)
     stopped = threading.Event()
     with PushConsumer(_PEER) as consumer:
         def wait():
@@ -222,17 +210,157 @@ def test_close_interrupts_both_pending_receive_and_partial_body(monkeypatch):
             consumer.close()
             assert stopped.wait(1)
             receiver.join(1)
-            assert not consumer._thread.is_alive()
-    assert consumer.fileno() == -1
+            assert not consumer._receiver.thread.is_alive()
+    assert consumer._receiver.sock.fileno() == -1
 
 
-def test_listener_failure_wakes_owner(monkeypatch):
-    def fail(consumer):
-        raise OSError("bind lost")
+def test_listener_failure_wakes_all_owners_and_preserves_accepted_data():
+    with PushConsumer(_PEER) as a, PushConsumer(_PEER) as b:
+        assert a._receiver is b._receiver
+        assert _post(a, _notify("true")) == 202
+        wake = threading.Event()
+        b.set_wakeup(wake.set)
+        shared = a._receiver
+        shared.loop.call_soon_threadsafe(shared.owner.cancel)
+        assert wake.wait(1)
+        assert a.receive(0)[0].topic == _TOPIC
+        for consumer in (a, b):
+            with pytest.raises(OSError, match="consumer stopped"):
+                consumer.receive(1)
+        with PushConsumer(_PEER) as replacement:
+            assert replacement._receiver is not shared
+            assert _post(replacement, _notify("true")) == 202
 
-    monkeypatch.setattr(PushConsumer, "handle_request", fail)
-    with PushConsumer(_PEER) as consumer, pytest.raises(OSError, match="consumer stopped"):
-        consumer.receive(1)
+
+def test_shared_binding_isolates_sources_queues_and_late_routes(monkeypatch):
+    monkeypatch.setattr(push, "_MAX_BATCHES", 1)
+    with PushConsumer(_PEER) as first, PushConsumer(_PEER) as other:
+        assert first.server_address == other.server_address
+        assert first.path != other.path and first._receiver.thread is other._receiver.thread
+        assert _post(first, _notify("true")) == 202
+        assert _post(first, _notify("false")) == 503
+        assert _post(other, _notify("false")) == 202
+        assert first.receive(0)[0].simple_items == (("ismotion", "true"),)
+        assert other.receive(0)[0].simple_items == (("ismotion", "false"),)
+        first.close()
+        assert _post(other, _notify("true"), target=first.path) == 404
+        assert _post(other, _notify("false")) == 202
+        assert other._receiver.thread.is_alive()
+    assert not other._receiver.thread.is_alive()
+
+
+def test_consumer_wakeup_covers_early_data_late_arrivals_and_close():
+    with PushConsumer(_PEER) as consumer:
+        assert _post(consumer, _notify("true")) == 202
+        wake = threading.Event()
+        consumer.set_wakeup(wake.set)
+        assert wake.is_set()
+        assert consumer.receive(0)[0].topic == _TOPIC
+        wake.clear()
+        assert _post(consumer, _notify("false")) == 202
+        assert wake.wait(1)
+        wake.clear()
+        consumer.request_close()
+        assert wake.wait(1)
+        wake.clear()
+        consumer.set_wakeup(wake.set)
+        assert wake.is_set()
+
+
+def test_slow_post_serializes_only_its_own_route(monkeypatch):
+    reading = threading.Event()
+    original = push._payload
+
+    async def read(reader, headers):
+        reading.set()
+        return await original(reader, headers)
+
+    monkeypatch.setattr(push, "_payload", read)
+    with PushConsumer(_PEER) as a, PushConsumer(_PEER) as b:
+        with socket.create_connection(a.server_address, timeout=1) as client:
+            data = _notify("true")
+            client.sendall(f"POST {a.path} HTTP/1.0\r\nContent-Length: {len(data)}\r\n\r\n".encode())
+            assert reading.wait(1)
+            with socket.create_connection(a.server_address, timeout=1) as second:
+                end = _notify("false")
+                second.sendall(f"POST {a.path} HTTP/1.0\r\nContent-Length: {len(end)}\r\n\r\n".encode() + end)
+                assert _post(b, _notify("true")) == 202
+                assert b.receive(0)[0].topic == _TOPIC
+                assert a.receive(0) == []
+                client.sendall(data)
+                assert b"202 Accepted" in client.recv(128)
+                assert b"202 Accepted" in second.recv(128)
+                assert a.receive(0)[0].simple_items == (("ismotion", "true"),)
+                assert a.receive(0)[0].simple_items == (("ismotion", "false"),)
+
+
+@pytest.mark.parametrize("partial", [b"", b"Content-Length: 100\r\n\r\n<"])
+def test_same_ip_flood_cannot_consume_another_routes_slots(partial):
+    with PushConsumer(_PEER) as busy, PushConsumer(_PEER) as peer, ExitStack() as sockets:
+        clients = []
+        for _ in range(8):
+            client = sockets.enter_context(socket.create_connection(busy.server_address, timeout=1))
+            client.sendall(f"POST {busy.path} HTTP/1.1\r\n".encode() + partial)
+            clients.append(client)
+
+        # Reject excess requests even if their headers or body never finish.
+        for _ in range(4):
+            ready, _, _ = select.select(clients, [], [], 1)
+            assert ready
+            client = ready[0]
+            clients.remove(client)
+            assert b"503 Service Unavailable" in client.recv(128)
+        assert len(busy.inflight) == 4
+        assert _post(peer, _notify("true")) == 202
+        assert peer.receive(0)[0].topic == _TOPIC
+        assert not busy.receive(0)
+
+
+def test_retiring_one_route_cancels_its_stalled_body_only(monkeypatch):
+    reading = threading.Event()
+    original = push._payload
+
+    async def read(reader, headers):
+        reading.set()
+        return await original(reader, headers)
+
+    monkeypatch.setattr(push, "_payload", read)
+    with PushConsumer(_PEER) as a, PushConsumer(_PEER) as b:
+        with socket.create_connection(a.server_address, timeout=1) as client:
+            client.sendall(f"POST {a.path} HTTP/1.0\r\nContent-Length: 100\r\n\r\n<".encode())
+            assert reading.wait(1)
+            a.request_close()
+            assert client.recv(1) == b""
+            assert _post(b, _notify("false")) == 202
+
+
+def test_failed_scheduler_wakeup_does_not_strand_peer_on_receiver_failure(caplog):
+    def stopped():
+        raise RuntimeError("private details")
+
+    with PushConsumer(_PEER) as first, PushConsumer(_PEER) as other:
+        first.set_wakeup(stopped)
+        assert _post(first, _notify("true")) == 202
+        assert first.receive(0)[0].topic == _TOPIC
+        ready = threading.Event()
+        other.set_wakeup(ready.set)
+        shared = first._receiver
+        shared.loop.call_soon_threadsafe(shared.owner.cancel)
+        assert ready.wait(1)
+        assert "private details" not in caplog.text
+
+
+def test_configured_port_rebinds_after_last_close(monkeypatch):
+    with PushConsumer(_PEER) as first:
+        port = first.server_address[1]
+        assert _post(first, _notify("true")) == 202
+    monkeypatch.setenv("SURVNG_ONVIF_PUSH_PORT", str(port))
+    with PushConsumer(_PEER) as second:
+        assert second.server_address[1] == port
+        assert _post(second, _notify("true")) == 202
+    monkeypatch.setenv("SURVNG_ONVIF_PUSH_PORT", "65536")
+    with pytest.raises(ValueError, match="port"):
+        PushConsumer(_PEER)
 
 
 @pytest.mark.parametrize("host", ["0.0.0.0", "8.8.8.8", "224.0.0.1", "::"])
