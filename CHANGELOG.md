@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **A parked vehicle no longer turns its Home Assistant zone sensor off and on
+  again.** One look that missed the vehicle, read it below the confidence
+  threshold or named it a truck instead of a car cleared the zone, and the next
+  look occupied it again as if something had arrived. A vehicle still in its
+  place now keeps the zone occupied, and one that has parked clears it only
+  after looks at least 60 seconds apart show it gone. The sensor therefore
+  turns off later when a parked vehicle leaves, usually within about two
+  minutes. People, and vehicles that only pass, clear it as quickly as before.
+  A look from a live stream that is not aligned with the zones no longer
+  clears them.
 - **Incident cards show classifier names.** A card carries the names a
   classifier gave in that incident, such as the carrier of a delivery vehicle,
   with a small mark until someone confirms them. The name belongs to the
