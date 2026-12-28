@@ -174,7 +174,7 @@ export default function OnvifInspector() {
       <header className="topbar">
         <div>
           <h1>ONVIF Inspector</h1>
-          <div className="subtitle">Live PullPoint events and parser state</div>
+          <div className="subtitle">Live ONVIF events and parser state</div>
         </div>
         <div className="top-actions">
           <span className={`live-indicator ${paused ? "paused" : ""}`}>
@@ -247,6 +247,7 @@ export default function OnvifInspector() {
             <thead>
               <tr>
                 <th>Camera</th>
+                <th>Transport</th>
                 <th>Link</th>
                 <th>Subscription</th>
                 <th>Motion</th>
@@ -267,6 +268,7 @@ export default function OnvifInspector() {
                 return (
                   <tr key={name}>
                     <td className="camera">{name}</td>
+                    <td>{item.registered ? (item.transport === "push" ? "Push" : "PullPoint") : "—"}</td>
                     <td>
                       <span className={item.connected ? "ok" : "bad"}>
                         {item.connected ? "● connected" : "○ down"}

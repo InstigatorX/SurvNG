@@ -187,6 +187,8 @@ jobs:
             tests/test_onvif_stop_bounds.py \
             tests/test_onvif_inspector.py \
             tests/test_onvif_addressing.py \
+            tests/test_onvif_push.py \
+            tests/test_onvif_push_consumer.py \
             tests/test_recorded_object_detection.py \
             tests/test_recorded_decode_budget.py \
             tests/test_object_motion.py \

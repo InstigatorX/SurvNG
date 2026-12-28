@@ -248,8 +248,10 @@ class OnvifInspector:
                 "connected": False,
             }
             if instance is not None:
+                onvif = getattr(getattr(instance, "camera", None), "onvif", None)
                 listener_state.update(
                     {
+                        "transport": getattr(onvif, "transport", "pullpoint"),
                         "running": bool(getattr(instance, "running", False)),
                         "connected": bool(getattr(instance, "connected", False)),
                         "last_event_at": str(getattr(instance, "last_event_at", "") or ""),
