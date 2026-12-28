@@ -320,6 +320,26 @@ class MediaExportTest(unittest.TestCase):
         self.assertEqual([len(group) for group in groups], [1, 1])
         self.assertEqual(gaps, [])
 
+    def test_untimed_clips_are_never_concatenated_or_silently_omitted(self) -> None:
+        from survng.app.recording_names import write_clock_fault
+
+        with tempfile.TemporaryDirectory() as root:
+            generation = "b" * 32
+            path = Path(root, "2026-12-25", "08", f"20261225-085501.000000+0000-{generation}-000000001.mp4")
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b"media")
+            rows = [
+                {"path": "before.mp4", "start_epoch": 100, "end_epoch": 110},
+                {"path": str(path), "start_epoch": 110, "end_epoch": 110.4},
+                {"path": "after.mp4", "start_epoch": 110.4, "end_epoch": 120},
+            ]
+            write_clock_fault(Path(root), generation, 1)
+            for low, high in ((102, 119), (110, 119), (100, 110.4), (110, 110.4)):
+                groups, gaps = MediaExportManager._continuous_groups(rows, low, high)
+                self.assertEqual([len(g) for g in groups], [1] * (int(low < 110) + int(high > 110.4)))
+                self.assertTrue(all(row["path"] != str(path) for group in groups for row in group))
+                self.assertEqual([(g["start_epoch"], g["end_epoch"]) for g in gaps], [(110, 110.4)])
+
     def test_vaapi_command_has_one_combined_filter_and_cpu_fallback(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -888,6 +908,28 @@ class MediaExportTest(unittest.TestCase):
 
             self.assertTrue(final.exists())
             self.assertGreaterEqual(fsync.call_count, 2)
+
+    def test_clock_withdrawn_during_copy_prevents_export_rename(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            recorder = FakeRecorder([])
+            manager = MediaExportManager(
+                root / "storage", root / "database", recorder=lambda: recorder,
+                ffmpeg_path=lambda: "ffmpeg", hardware_backend=lambda: "cpu",
+            )
+            source = root / "rendered.mp4"
+            source.write_bytes(b"rendered")
+            job = {"id": "job-clock", "camera_id": "gate", "kind": "recording", "start_epoch": 100.0}
+            withdrawn = threading.Event()
+            recorder.recording_time_uncertain = lambda _path: withdrawn.is_set()
+            with (
+                patch.object(manager.store, "update", side_effect=lambda *a, **kw: withdrawn.set()),
+                patch("survng.app.media_exports.os.replace") as rename,
+                self.assertRaisesRegex(RuntimeError, "timing changed"),
+            ):
+                manager._publish(job, source, threading.Event(), rows=[{"path": "original.mp4"}])
+            self.assertTrue(withdrawn.is_set())
+            rename.assert_not_called()
 
     def test_cleanup_claim_prevents_late_protection_from_reporting_success(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

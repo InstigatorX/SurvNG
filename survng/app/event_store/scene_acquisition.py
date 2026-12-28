@@ -279,6 +279,13 @@ class EventStoreSceneAcquisitionMixin:
                 "create index if not exists scene_candidate_job_decision "
                 "on scene_candidate_jobs(decision_id) where decision_id is not null",
             )
+            # Linking a recognized face reads its event's activity while other
+            # writers wait. Without this it reads every admission ever made.
+            create_index_logged(
+                conn, "scene_activity_admission_event",
+                "create index if not exists scene_activity_admission_event "
+                "on scene_activity_admissions(event_id,decision_id)",
+            )
 
     @staticmethod
     def _sample_payload(conn, sample_id, *, measured=None):

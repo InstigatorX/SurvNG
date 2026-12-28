@@ -51,6 +51,7 @@ export function defaultCamera(cameras, seed = {}) {
     zones: structuredClone(seed.zones || []),
     onvif: {
       enabled: seed.onvif?.enabled || false,
+      transport: seed.onvif?.transport ?? "pullpoint",
       host,
       port: seed.onvif?.port || 8000,
       username: seed.onvif?.username || "",
@@ -135,6 +136,16 @@ export function CameraOnvifEditor({ camera, onChange }) {
       <label>Username<input value={camera.onvif?.username || ""} onChange={(event) => update("username", event.target.value)} /></label>
       <label>Password<input type="password" value={secretInputValue(camera.onvif?.password)} placeholder={secretInputHint(camera.onvif?.password)} onChange={(event) => update("password", event.target.value)} /></label>
     </div>
+    <label>Event transport
+      <select value={camera.onvif?.transport ?? "pullpoint"} onChange={(event) => update("transport", event.target.value)}>
+        <option value="pullpoint">PullPoint (default)</option>
+        <option value="push">Push</option>
+      </select>
+    </label>
+    {camera.onvif?.transport === "push" && <p className="settings-help">
+      Push needs an HTTP callback from the camera to this server on a dynamically assigned port.
+      The link stays unverified until the first valid notification arrives.
+    </p>}
     <label className="check-field">
       <input type="checkbox" checked={camera.doorbell?.enabled || false} disabled={!camera.onvif?.enabled} onChange={(event) => onChange(["doorbell", "enabled"], event.target.checked)} />
       This camera is a doorbell

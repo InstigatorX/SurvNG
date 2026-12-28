@@ -23,7 +23,7 @@ _Source = tuple[str, Callable[[sqlite3.Row], Any]]
 EVENTS = "events"
 AUDITS = "motion_audits"
 # Never reinterpret rows written by another version of the counter rules.
-_VERSION = 1
+_VERSION = 2
 _LOG = logging.getLogger(__name__)
 _BATCH = 256
 _READ_SECONDS = 0.1

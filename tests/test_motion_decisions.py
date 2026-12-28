@@ -182,7 +182,7 @@ def test_camera_primary_batch_preserves_route_provenance_for_admission() -> None
         delivery_job_id=route_id,
         prequalified=MotionQualificationResult(
             True, 0.8, 0.5, "route_watch", 1,
-            {"route_detection_watch": {
+            {"security_verification_reason": "route_watch", "route_detection_watch": {
                 "origin_camera_id": "back-left", "origin_event_id": 58395,
             }},
         ),
@@ -201,6 +201,8 @@ def test_camera_primary_batch_preserves_route_provenance_for_admission() -> None
     assert persisted_qualification["features"]["route_detection_watch"] == {
         "origin_camera_id": "back-left", "origin_event_id": 58395,
     }
+    assert persisted_qualification["features"]["security_verification_reason"] == "route_watch"
+    assert persisted_qualification["route_trigger_at_epoch"] == now.timestamp()
 
 
 def test_retained_episode_camera_notice_supplies_semantic_provenance() -> None:

@@ -16,6 +16,7 @@ Each camera is an entry in `cameras[]` in `config.json`.
 | **Fragmented recording segments** | `recording_fragmented` | `false` | Write fragmented MP4 segments, readable while open and after an unclean stop. Applies to new segments; saving reloads all cameras. |
 | **Main stream history** / **Substream history** | `retention.main_days` / `retention.live_days` | global | Per-camera override of recording retention |
 | ONVIF **Enabled** | `onvif.enabled` | `false` | Subscribe to camera events |
+| **Event transport** | `onvif.transport` | `pullpoint` | Choose `pullpoint` or `push` for this camera |
 | **Host**, **Port**, **Username**, **Password** | `onvif.host`, `onvif.port`, `onvif.username`, `onvif.password` | port `8000` | Empty host, user name and password are filled from the main stream URL |
 | **This camera is a doorbell** | `doorbell.enabled` | `false` | Treat configured topics as button presses (requires ONVIF) |
 | **Doorbell notifications** | `doorbell.notify` | `always` | `always`, `motion` (follow motion-only rules) or `never` (only when an object qualifies) |
@@ -48,7 +49,17 @@ Framing per stream is in `live_view.main` and `live_view.live`: `fit` (`cover` o
 
 ## ONVIF events
 
-SurvNG uses an ONVIF PullPoint subscription with a 10-minute lifetime (`PT10M`), renewed ahead of expiry. A short lifetime bounds how long an orphaned subscription can hold one of a camera's limited slots. Each pull waits up to 5 seconds. Failed subscriptions are retried with a backoff from 2 to 60 seconds.
+SurvNG defaults to **PullPoint** for new and existing cameras. It renews the 10-minute subscription (`PT10M`) ahead of expiry. Each pull waits up to 5 seconds. Failed subscriptions are retried with a backoff from 2 to 60 seconds.
+
+To try **Push** on one camera, enable ONVIF in its camera settings, select **Push** under **Event transport** and save. In JSON, set `"transport": "push"` inside that camera's `onvif` object. Saving a transport change reloads all camera workers.
+
+Push uses WS-BaseNotification. The camera must be able to POST directly to the SurvNG host's LAN address on a dynamically assigned TCP port. A successful subscription can stay disconnected in status until the first valid notification arrives. Check the ONVIF Inspector for delivery. SurvNG keeps the selected transport on retries. Select **PullPoint** and save to switch back.
+
+Push requests a 105-second lease (`PT105S`) and follows the lifetime the camera grants. If a subscription or renewal request loses its reply, the camera may still hold a slot. While waiting for a possible lease to expire, the worker continues accepting callbacks at the existing URL. A pending renewal extends the callback window without extending the confirmed lease.
+
+The Inspector shows **subscribed** before the first callback, **verified** after delivery and **quiet** after 105 seconds without another callback. A successful renewal alone cannot refresh that evidence. Quiet periods do not trigger reconnection. **Uncertain** means the listener is retaining a callback route during lease recovery. **Down** means there is no active confirmed lease or recovery window.
+
+The Push listener accepts callbacks at a random URL and checks the source against the IP used for the camera's ONVIF connection. A quiet camera stays connected after its first callback while the lease is valid. When the camera returns a subscription-specific manager, the worker keeps processing callbacks during renewal and requests release on shutdown. If the manager address is ambiguous, the worker lets the lease expire before subscribing again. A settings reload can leave that camera slot occupied until expiry.
 
 A notice is treated as motion when its topic or payload names a semantic subject (below), its topic is a known unclassified detector topic, or the topic or payload contains `motion`, `cellmotion`, `person`, `vehicle`, `animal` or `alarm`. Explicit state fields (`State`, `IsMotion`, `IsPeople`, `IsVehicle`, `IsPet`, `IsTPSmartEvent`, `IsIntrusion`, `IsLineCross` and similar) decide start and stop; a false value ends the notice. Topic namespace prefixes are ignored when matching.
 

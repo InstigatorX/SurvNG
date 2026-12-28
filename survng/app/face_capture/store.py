@@ -7,7 +7,7 @@ import os
 import sqlite3
 import threading
 import time
-from collections.abc import Iterable
+from collections.abc import Callable, Collection, Iterable
 from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
@@ -21,7 +21,7 @@ from ..schema_bootstrap import schema_bootstrap
 from ..schema_migrations import migrate_schema, preflight_owner_schema
 from . import crop_files, crop_schema
 from .groups import drop_empty_groups, ensure_group_schema, recompute_group
-from .pipeline import CapturedFace, CaptureResult
+from .pipeline import CaptureCancelled, CapturedFace, CaptureResult
 
 LOGGER = logging.getLogger(__name__)
 
@@ -132,7 +132,10 @@ class ClosingConnection(sqlite3.Connection):
 class FaceCaptureStore:
     DATABASE_NAME = "face-captures.sqlite3"
 
-    def __init__(self, database_dir: Path) -> None:
+    def __init__(
+        self, database_dir: Path, *, check_recording_index: Callable[[Collection[Path]], None] | None = None,
+    ) -> None:
+        self._check_recording_index = check_recording_index
         self.path = Path(database_dir).resolve() / self.DATABASE_NAME
         self.crop_dir = self.path.parent / "face-captures"
         self._lock = threading.Lock()
@@ -224,6 +227,8 @@ class FaceCaptureStore:
         embedding_model: str,
         seconds: float,
         covered_by: Iterable[int] = (),
+        seed_id: int | None = None,
+        cancelled: Callable[[], bool] = lambda: False,
     ) -> int:
         """Replace the event's captured faces with ``result``'s; returns the number kept.
 
@@ -240,6 +245,8 @@ class FaceCaptureStore:
                 with directory as folder:
                     if folder is not None:
                         for face in result.faces:
+                            if cancelled():
+                                raise CaptureCancelled()
                             ok, jpeg = cv2.imencode(".jpg", face.crop, [cv2.IMWRITE_JPEG_QUALITY, CROP_JPEG_QUALITY])
                             if not ok:
                                 raise OSError("could not encode face crop")
@@ -251,6 +258,7 @@ class FaceCaptureStore:
                         event_epoch=event_epoch, result=result, embedding_model=embedding_model,
                         seconds=seconds, written=written, now=now,
                         covered_by=sorted({int(i) for i in covered_by if int(i) != int(event_id)}),
+                        seed_id=seed_id, cancelled=cancelled,
                     )
                 if retired:
                     self.retry_crop_deletions(fresh_only=True)
@@ -261,11 +269,18 @@ class FaceCaptureStore:
 
     def _replace_faces(
         self, *, connection, folder, event_id, camera_id, event_epoch, result, embedding_model, seconds,
-        written, now, covered_by=(),
+        written, now, covered_by, seed_id, cancelled,
     ) -> int:
         """Swap the event's faces and transfer crop ownership in one transaction."""
+        # The directory fsync can take time. Revalidate the source files
+        # afterwards, outside the write lock and SQLite transaction.
+        verify_sources = result.publication_guard()
         with self._lock:
             connection.execute("begin immediate")
+            if cancelled() or (seed_id is not None and not connection.execute(
+                "select 1 from face_capture_seeds where id=? and state='running'", (seed_id,),
+            ).fetchone()):
+                raise CaptureCancelled()
             old_groups = _groups_of(connection, "event_id = ?", (event_id,))
             retired = crop_files.retire(connection, [event_id])
             for group_id in old_groups:
@@ -326,6 +341,11 @@ class FaceCaptureStore:
                 faces=len(written), result=result, seconds=seconds, error="; ".join(result.errors)[:500], now=now,
             )
             crop_files.verify_claims(connection, retired)
+            if cancelled():
+                raise CaptureCancelled()
+            verify_sources()
+            if self._check_recording_index is not None:
+                self._check_recording_index(result.recording_generations)
             connection.commit()
             return len(retired)
 

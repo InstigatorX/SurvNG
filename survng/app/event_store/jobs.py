@@ -18,6 +18,8 @@ from ..main_database import (
     startup_recovery_guard,
     startup_recovery_pending,
 )
+from ..motion_audits import RECORDED_MISSES, refinement_audit
+from ..motion_topics import motion_trigger_kind
 from ..schema_migrations import migrate_schema, preflight_owner_schema, preflight_schema
 from . import motion_history
 
@@ -31,6 +33,14 @@ DETECTION_EVENT_JOB_MAXIMUM_AGE_SECONDS = 60.0
 # Bound unfinished bookkeeping independently, including recovery after restart.
 DETECTION_COMPLETION_JOB_MAXIMUM_AGE_SECONDS = 24 * 60 * 60.0
 
+# A release supersedes an admission-based skip, never a measured result.
+# Clearing the lease also fences completion by the old owner after a crash.
+_REOPEN_ROUTE_CHECK_SQL = (
+    "update detection_jobs set state='queued', available_at=?, updated_at=?, "
+    "lease_owner='', lease_expires_at=null, sampled_from=null, sampled_to=null, route_policy=null, "
+    "payload_json=json_set(json_remove(payload_json,'$.route_skip_invalidated'),'$.refined_outcome',null) "
+)
+
 # A failed speech job remains an admission obligation until the main event
 # transaction has settled its pending look. Keep that obligation through pruning.
 _UNFINISHED_SPEECH_LOOK_SQL = (
@@ -41,12 +51,24 @@ _UNFINISHED_SPEECH_LOOK_SQL = (
     "and coalesce(json_extract(payload_json, '$.speech_look_finished'),0)=0"
 )
 
+# The state transition itself creates the obligation, including on upgrade.
+# Acknowledge only the observed attempt, after its main-database audit commits.
+_UNFINISHED_MOTION_AUDIT_SQL = (
+    "((state='failed' and audit_ack_attempt is not attempts) "
+    "or (state in ('queued','running') and audit_ack_attempt=-1)) "
+    "and json_valid(payload_json) "
+    "and json_type(payload_json,'$.completion_context.decision_id') is 'text' "
+    "and json_type(payload_json,'$.completion_context.event_at') is 'text' "
+    "and json_type(payload_json,'$.completion_context.result') is 'object'"
+)
+
 
 # Terminal jobs past the general retention window, oldest first.
 PRUNE_EXPIRED_JOBS_SQL = (
     "select id from detection_jobs "
     "where state in ('completed','failed') and updated_at < ? "
     f"and not ({_UNFINISHED_SPEECH_LOOK_SQL}) "
+    f"and not ({_UNFINISHED_MOTION_AUDIT_SQL}) "
     "order by updated_at asc limit ?"
 )
 # Scene-discovery jobs keep a shorter history. The partial index carries the
@@ -74,6 +96,7 @@ PRUNE_EXPIRED_DISCOVERY_JOBS_SQL = (
     "select id from detection_jobs INDEXED BY idx_detection_jobs_discovery_terminal "
     f"where {_DISCOVERY_TERMINAL_WHERE} "
     f"and updated_at < ? and not ({_UNFINISHED_SPEECH_LOOK_SQL}) "
+    f"and not ({_UNFINISHED_MOTION_AUDIT_SQL}) "
     "order by updated_at asc limit ?"
 )
 
@@ -130,9 +153,14 @@ def detection_job_occurrence_equivalent(
     """Whether two refinement payloads represent one durable occurrence.
 
     Route-watch delivery is keyed by its stable ``route:...`` intent.  The
-    same watch can qualify more than once while runtime cleanup catches up,
-    so its later capture timestamp is enrichment rather than a new physical
-    occurrence.  All non-route occurrence fields must still agree.
+    same watch can qualify more than once while runtime cleanup catches up.
+    A decision batch takes its topic and time from its earliest trigger
+    (for example an active follow-up that coalesced with the route trigger),
+    while route provenance supplies the durable identity.  A later
+    qualification of the same watch therefore can carry a different
+    adaptive (EMA) topic and capture time without being a new physical
+    occurrence.  Camera, manual, speech and doorbell topics, and the
+    admission requirements, must still agree.
     """
     existing = _detection_job_occurrence(existing_payload)
     candidate = _detection_job_occurrence(payload)
@@ -145,11 +173,48 @@ def detection_job_occurrence_equivalent(
         or existing_intent != candidate_intent
     ):
         return False
+    if existing["topic"] != candidate["topic"] and not (
+        motion_trigger_kind(existing["topic"]).is_ema
+        and motion_trigger_kind(candidate["topic"]).is_ema
+    ):
+        return False
+    presentation = {"event_at", "topic"}
     return {
-        key: value for key, value in existing.items() if key != "event_at"
+        key: value for key, value in existing.items() if key not in presentation
     } == {
-        key: value for key, value in candidate.items() if key != "event_at"
+        key: value for key, value in candidate.items() if key not in presentation
     }
+
+
+def route_check_key(occurrence: str) -> str:
+    """The same key links a live delivery and its recorded follow-up."""
+    return f"check:{occurrence}"
+
+
+def route_watch_of_check(payload: dict[str, Any]) -> str | None:
+    """An admitted event owns its own refinement, even if it came from a watch."""
+    qualification = payload.get("qualification")
+    if payload.get("existing_event_id") is not None or not isinstance(qualification, dict):
+        return None
+    intent = str(qualification.get("detection_intent_id") or "")
+    return intent if intent.startswith("route:") else None
+
+
+def route_policy(payload: dict[str, Any]) -> str | None:
+    """Version the proof of emptiness separately from the watch identity."""
+    topic = str(payload.get("topic") or "")
+    qualification = payload.get("qualification") or {}
+    if any(qualification.get(key) for key in (
+        "scene_evidence_present", "raw_observations_present", "borderline_candidate", "suppression_verification_candidate",
+        "evidence_sampling", "scene_confirmation", "scene_discovery",
+    )):
+        return None
+    return durable_json_dumps([
+        "verified_empty_v3",
+        None if motion_trigger_kind(topic).is_ema else topic,
+        bool(payload.get("require_eligible_object")), bool(payload.get("require_motion_correlation")),
+        qualification.get("mode"), qualification.get("sensitivity"), qualification.get("establishment_zone_policy"),
+    ], sort_keys=True)
 
 
 def _motion_trigger_occurrence(payload: dict[str, Any]) -> dict[str, Any]:
@@ -221,6 +286,8 @@ class EventStoreJobsMixin:
 
     def _init_jobs_db(self) -> None:
         """Initialize the small local security-work ledger independently."""
+        # Scheduling hints only, under _jobs_lock. The durable queue owns leases.
+        self._last_probe_turn: dict[str, tuple[bool, str | None]] = {}
         with self._connect_jobs() as conn:
             preflight_schema(conn, "jobs")
             conn.execute("pragma journal_mode = wal")
@@ -291,6 +358,13 @@ class EventStoreJobsMixin:
                 """
             )
             migrate_schema(conn, "jobs")
+            self._records_motion_audits = conn.execute("pragma user_version").fetchone()[0] >= 3
+            if self._records_motion_audits:
+                create_index_logged(
+                    conn, "idx_detection_jobs_unfinished_audit",
+                    "create index if not exists idx_detection_jobs_unfinished_audit "
+                    f"on detection_jobs(updated_at,id) where {_UNFINISHED_MOTION_AUDIT_SQL}",
+                )
 
 
     def _init_db(self) -> None:
@@ -658,16 +732,20 @@ class EventStoreJobsMixin:
         payload: dict[str, Any],
         available_at: float | None = None,
     ) -> str:
-        """Durably admit mandatory delayed object discovery."""
+        """Each occurrence remains durable until a measured result answers it."""
         now = time.time()
         now_iso = datetime.fromtimestamp(now, timezone.utc).isoformat()
         available_at = now if available_at is None else max(now, float(available_at))
         payload_json = durable_json_dumps(payload, sort_keys=True)
+        watch = route_watch_of_check(payload)
+        policy = route_policy(payload) if watch else None
+        requested_window = payload["qualification"].get("route_requested_window") if watch else None
         with self._jobs_lock, self._connect_jobs() as conn:
             cursor = conn.execute(
                 "insert or ignore into detection_jobs "
-                "(id, camera_id, dedupe_key, payload_json, state, available_at, "
-                "created_at, updated_at) values (?, ?, ?, ?, 'queued', ?, ?, ?)",
+                "(id, camera_id, dedupe_key, payload_json, state, available_at, created_at, updated_at, "
+                "route_watch_id, route_policy, requested_from, requested_to) "
+                "values (?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?)",
                 (
                     job_id,
                     camera_id,
@@ -676,6 +754,7 @@ class EventStoreJobsMixin:
                     available_at,
                     now_iso,
                     now_iso,
+                    watch, policy, *(requested_window or (None, None)),
                 ),
             )
             if cursor.rowcount:
@@ -784,7 +863,7 @@ class EventStoreJobsMixin:
             # Admission must expire stale work in this transaction.  The
             # periodic maintenance pass is intentionally rate-limited, so it
             # cannot protect a fresh job arriving between maintenance ticks.
-            self._expire_stale_detection_jobs_locked(
+            expired = self._expire_stale_detection_jobs_locked(
                 conn,
                 camera_id,
                 maximum_age_seconds=maximum_age_seconds,
@@ -792,6 +871,7 @@ class EventStoreJobsMixin:
                 now=now,
                 now_iso=now_iso,
             )
+            last_route, last_watch = self._last_probe_turn.get(camera_id, (None, None))
             # Reclaim expired/owned running leases before LIFO queued work.
             # Otherwise continuous fresh enqueue can starve zombie running rows
             # forever (expire_stale only fails queued jobs).
@@ -814,28 +894,76 @@ class EventStoreJobsMixin:
                     "when json_extract(payload_json, '$.qualification.scene_discovery') = 1 then 2 "
                     "when json_extract(payload_json, '$.existing_event_id') is not null then 1 "
                     "else 0 end, "
+                    # Alternate live misses with route checks when both are due.
+                    # Otherwise the newest handoff of one busy watch keeps
+                    # promoting its oldest sibling until unrelated misses expire.
+                    # Remember the previous watch across an ordinary turn.
+                    "(route_watch_id is not null) = ?, route_watch_id = ?, "
                     # Refinement is time-sensitive evidence, not a FIFO batch.
                     # After restart, processing an old backlog before a current
                     # incident makes the current event unrecoverably stale.
                     "created_at desc, id desc limit 1",
-                    (camera_id, now),
+                    (camera_id, now, last_route, last_watch),
                 ).fetchone()
-            if row is None:
-                return None
-            conn.execute(
-                "update detection_jobs set state = 'running', attempts = attempts + 1, "
-                "lease_expires_at = ?, lease_owner = ?, updated_at = ? where id = ?",
-                (
-                    now + max(1.0, lease_seconds),
-                    lease_owner,
-                    now_iso,
-                    str(row["id"]),
-                ),
-            )
-            result = dict(row)
-            result["attempts"] = int(row["attempts"]) + 1
-            result["payload"] = json.loads(str(row["payload_json"]))
-            return result
+                if row is not None:
+                    row = self._first_due_check_of_route_watch(conn, row, now)
+            result = None
+            if row is not None:
+                conn.execute(
+                    "update detection_jobs set state = 'running', attempts = attempts + 1, "
+                    "lease_expires_at = ?, lease_owner = ?, updated_at = ? where id = ?",
+                    (
+                        now + max(1.0, lease_seconds),
+                        lease_owner,
+                        now_iso,
+                        str(row["id"]),
+                    ),
+                )
+                result = dict(row)
+                result["attempts"] = int(row["attempts"]) + 1
+                result["payload"] = json.loads(str(row["payload_json"]))
+                watch = row["route_watch_id"]
+                self._last_probe_turn[camera_id] = (watch is not None, watch or last_watch)
+                if (
+                    row["requested_from"] is not None and not result["payload"].get("refined_outcome")
+                    and row["route_policy"] and row["route_policy"] == route_policy(result["payload"])
+                ):
+                    # A queued row can carry the same obsolete policy as a
+                    # completed row. Only a current proof can answer a new check.
+                    previous = conn.execute(
+                        "select id, case when json_valid(payload_json) then "
+                        "case when json_type(payload_json, '$.refined_outcome.sampled_look')='object' then "
+                        "json_extract(payload_json, '$.refined_outcome.sampled_look') end end as sampled_look "
+                        "from detection_jobs where camera_id=? and route_watch_id=? and route_policy=? "
+                        "and state='completed' and sampled_from<=? and sampled_to>=? limit 1",
+                        (camera_id, row["route_watch_id"], row["route_policy"], row["requested_from"], row["requested_to"]),
+                    ).fetchone()
+                    if previous and previous["sampled_look"]:
+                        result["sampled_by"] = previous["id"]
+                        result["sampled_look"] = json.loads(previous["sampled_look"])
+        if expired:
+            self.reconcile_motion_audits()
+        return result
+
+    @staticmethod
+    def _first_due_check_of_route_watch(
+        conn: sqlite3.Connection, row: sqlite3.Row, now: float,
+    ) -> sqlite3.Row:
+        """Take the checks of one route watch in the order they were asked for.
+
+        They share one incident, which starts at the check that finds it. Newest
+        first, as between unrelated jobs, would start it at the later motion.
+        """
+        watch = row["route_watch_id"]
+        if watch is None:
+            return row
+        return conn.execute(
+            "select * from detection_jobs where camera_id = ? and state = 'queued' "
+            "and available_at <= ? and route_watch_id = ? "
+            "and json_type(payload_json, '$.refined_outcome') is not 'object' "
+            "order by created_at asc, id asc limit 1",
+            (row["camera_id"], now, watch),
+        ).fetchone() or row
 
     def expire_stale_detection_jobs(
         self,
@@ -848,7 +976,7 @@ class EventStoreJobsMixin:
         now = time.time()
         now_iso = datetime.now(timezone.utc).isoformat()
         with self._jobs_lock, self._connect_jobs() as conn:
-            return self._expire_stale_detection_jobs_locked(
+            expired = self._expire_stale_detection_jobs_locked(
                 conn,
                 camera_id,
                 maximum_age_seconds=maximum_age_seconds,
@@ -856,6 +984,9 @@ class EventStoreJobsMixin:
                 now=now,
                 now_iso=now_iso,
             )
+        if expired:
+            self.reconcile_motion_audits()
+        return expired
 
     @staticmethod
     def _expire_stale_detection_jobs_locked(
@@ -888,7 +1019,15 @@ class EventStoreJobsMixin:
         # refinement can outlast the shorter freshness window for probes.
         # Inference freshness counts from predicted evidence readiness, so
         # waiting for a segment to close does not consume the window.
-        ready = "coalesce(json_extract(payload_json, '$.evidence_ready_epoch'), 0)"
+        # A crash can leave an active lease longer than the freshness
+        # window. Its expiry replaces the missing release for the entire
+        # watch. One indexed seek, with no edits to sibling evidence.
+        ready = (
+            "max(coalesce(json_extract(payload_json, '$.evidence_ready_epoch'), 0), "
+            "case when route_watch_id is null then 0 else coalesce(("
+            "select max(coalesce(w.lease_expires_at,w.released_at)) from detection_jobs w "
+            "where w.camera_id=detection_jobs.camera_id and w.route_watch_id=detection_jobs.route_watch_id),0) end)"
+        )
         cursor = conn.execute(
             "update detection_jobs set state = 'failed', lease_expires_at = null, "
             "lease_owner = '', last_error = case when "
@@ -896,13 +1035,16 @@ class EventStoreJobsMixin:
             "then 'expired_refinement_completion' else 'stale_refinement' end, updated_at = ? "
             "where camera_id = ? and state in ('queued', 'running') and (case when "
             "json_type(payload_json, '$.refined_outcome') = 'object' then created_at <= ? "
+            # A fresh redelivery may spend its remaining window only once.
+            # Neither a deferral nor another check's lease can extend it.
+            "when redelivery_deadline <= ? then 1 "
             "when json_extract(payload_json, '$.existing_event_id') is not null "
             "or json_extract(payload_json, '$.qualification.scene_discovery') = 1 "
             f"then created_at <= ? and {ready} <= ? "
             f"else created_at <= ? and {ready} <= ? end) and (state = 'queued' "
             "or (state = 'running' and lease_expires_at <= ?))",
             (
-                now_iso, camera_id, completion_cutoff,
+                now_iso, camera_id, completion_cutoff, now,
                 event_cutoff, now - event_maximum_age,
                 probe_cutoff, now - max(0.0, float(maximum_age_seconds)),
                 now,
@@ -925,7 +1067,10 @@ class EventStoreJobsMixin:
                 "and json_type(payload_json, '$.refined_outcome') is not 'object'",
                 (str(reason)[:200], datetime.now(timezone.utc).isoformat(), camera_id),
             )
-            return max(0, int(cursor.rowcount))
+            cancelled = max(0, int(cursor.rowcount))
+        if cancelled:
+            self.reconcile_motion_audits()
+        return cancelled
 
     def pending_detection_job_ids(self, camera_id: str) -> set[str]:
         """Identify live jobs when their owner reconciles expired local state."""
@@ -945,10 +1090,10 @@ class EventStoreJobsMixin:
         now_iso = datetime.now(timezone.utc).isoformat()
         with self._jobs_lock, self._connect_jobs() as conn:
             cursor = conn.execute(
-                "update detection_jobs set state = 'completed', event_id = ?, "
+                "update detection_jobs set state = 'completed', event_id = ?, released_at = ?, "
                 "lease_expires_at = null, lease_owner = '', last_error = '', updated_at = ? "
                 "where id = ? and state = 'running' and (lease_owner = ? or ? = '')",
-                (event_id, now_iso, job_id, lease_owner, lease_owner),
+                (event_id, time.time(), now_iso, job_id, lease_owner, lease_owner),
             )
             return cursor.rowcount > 0
 
@@ -959,27 +1104,48 @@ class EventStoreJobsMixin:
         *,
         lease_owner: str = "",
     ) -> bool:
-        """Persist successful inference while retaining the active job lease."""
+        """Checkpoint measured coverage with its evidence while retaining the lease."""
+        outcome = payload.get("refined_outcome") or {}
+        sampled = outcome.get("sampled_window")
+        if sampled and (
+            outcome.get("object_detected") is not False or outcome.get("event_id") is not None
+            or outcome.get("detected_objects") or outcome.get("rejection_reason") != "no_eligible_object"
+            or not route_watch_of_check(payload) or not route_policy(payload)
+            or not isinstance(outcome.get("sampled_look"), dict)
+        ):
+            sampled = None
         payload_json = durable_json_dumps(payload, sort_keys=True)
         now_iso = datetime.now(timezone.utc).isoformat()
         with self._jobs_lock, self._connect_jobs() as conn:
+            if outcome.get("rejection_reason") == "route_target_already_admitted":
+                # Withdrawal can drain after the worker reads the winner
+                # but before it checkpoints. Fence only that attempt's skip.
+                invalidated = conn.execute(
+                    _REOPEN_ROUTE_CHECK_SQL +
+                    "where id=? and state='running' and (lease_owner=? or ?='') "
+                    "and json_extract(payload_json,'$.route_skip_invalidated')=attempts",
+                    (time.time(), now_iso, job_id, lease_owner, lease_owner),
+                )
+                if invalidated.rowcount:
+                    return False
             cursor = conn.execute(
-                "update detection_jobs set payload_json = ?, updated_at = ? "
+                "update detection_jobs set payload_json = ?, updated_at = ?, sampled_from = ?, sampled_to = ? "
                 "where id = ? and state = 'running' "
                 "and (lease_owner = ? or ? = '')",
-                (payload_json, now_iso, job_id, lease_owner, lease_owner),
+                (payload_json, now_iso, *(sampled or (None, None)), job_id, lease_owner, lease_owner),
             )
             return cursor.rowcount == 1
 
     def defer_detection_job(self, job_id: str, *, lease_owner: str) -> bool:
         """Release cancelled work without spending a failure attempt."""
+        now = time.time()
         with self._jobs_lock, self._connect_jobs() as conn:
             cursor = conn.execute(
                 "update detection_jobs set state='queued', attempts=max(0, attempts-1), "
-                "available_at=?, lease_expires_at=null, lease_owner='', "
+                "available_at=?, released_at=?, lease_expires_at=null, lease_owner='', "
                 "last_error='detection_stopped', updated_at=? "
                 "where id=? and state='running' and lease_owner=?",
-                (time.time(), datetime.now(timezone.utc).isoformat(), job_id, lease_owner),
+                (now, now, datetime.fromtimestamp(now, timezone.utc).isoformat(), job_id, lease_owner),
             )
             return cursor.rowcount == 1
 
@@ -996,11 +1162,11 @@ class EventStoreJobsMixin:
         with self._jobs_lock, self._connect_jobs() as conn:
             cursor = conn.execute(
                 "update detection_jobs set state='queued', attempts=max(0, attempts-1), "
-                "payload_json=?, available_at=?, lease_expires_at=null, lease_owner='', "
+                "payload_json=?, available_at=?, released_at=?, lease_expires_at=null, lease_owner='', "
                 "last_error='', updated_at=? "
                 "where id=? and state='running' and lease_owner=?",
                 (
-                    payload_json, max(time.time(), float(available_at)),
+                    payload_json, max(time.time(), float(available_at)), time.time(),
                     datetime.now(timezone.utc).isoformat(), job_id, lease_owner,
                 ),
             )
@@ -1027,14 +1193,20 @@ class EventStoreJobsMixin:
             if row is None:
                 return None
             retry = int(row["attempts"]) < maximum_attempts
+            now = time.time()
+            # Persist the first miss with the lease release. A stop before
+            # the next lookup can replace both last_error and released_at.
             cursor = conn.execute(
-                "update detection_jobs set state = ?, available_at = ?, "
+                "update detection_jobs set state = ?, available_at = ?, released_at = ?, "
+                "payload_json = case when route_watch_id is not null and ? then "
+                "json_insert(payload_json, '$.qualification.route_gap_since', ?) else payload_json end, "
                 "lease_expires_at = null, lease_owner = '', last_error = ?, updated_at = ? "
                 "where id = ? and state = 'running' "
                 "and (lease_owner = ? or ? = '')",
                 (
                     "queued" if retry else "failed",
-                    time.time() + max(0.0, retry_delay_seconds),
+                    now + max(0.0, retry_delay_seconds), now,
+                    retry and error == "recording_not_ready", now,
                     str(error)[:1000],
                     now_iso,
                     job_id,
@@ -1042,7 +1214,80 @@ class EventStoreJobsMixin:
                     lease_owner,
                 ),
             )
-            return retry if cursor.rowcount == 1 else None
+        if cursor.rowcount == 1 and not retry:
+            self.reconcile_motion_audits()
+        return retry if cursor.rowcount == 1 else None
+
+    def reconcile_motion_audits(self, *, limit: int = 100) -> int:
+        """Recover pending or terminal audits without holding both stores or requiring a camera worker."""
+        if not self._records_motion_audits:
+            return 0
+        # Keep failed writes pending, but rotate through the partial index.
+        # A batch of permanently invalid contexts must not block later jobs.
+        batch = max(1, min(int(limit), 1000))
+        select = (
+            "select id,camera_id,payload_json,state,attempts,last_error,updated_at from detection_jobs "
+            "indexed by idx_detection_jobs_unfinished_audit "
+            f"where {_UNFINISHED_MOTION_AUDIT_SQL} "
+        )
+        order = "order by updated_at,id limit ?"
+        with self._jobs_maintenance_lock, self._connect_jobs() as conn:
+            cursor = getattr(self, "_audit_recovery_cursor", None)
+            rows = conn.execute(
+                select + "and (updated_at,id)>(?,?) " + order, (*cursor, batch),
+            ).fetchall() if cursor else []
+            if not rows:
+                rows = conn.execute(select + order, (batch,)).fetchall()
+            self._audit_recovery_cursor = (rows[-1]["updated_at"], rows[-1]["id"]) if len(rows) == batch else None
+        settled = 0
+        for row in rows:
+            try:
+                self._recover_motion_audit(row)
+                with self._jobs_lock, self._connect_jobs() as conn:
+                    settled += conn.execute(
+                        "update detection_jobs set audit_ack_attempt=case when state='failed' then attempts end "
+                        "where id=? and state=? and attempts=? and audit_ack_attempt is not attempts",
+                        (row["id"], row["state"], row["attempts"]),
+                    ).rowcount
+            except Exception as error:
+                # Keep the obligation for startup or periodic maintenance.
+                now = time.monotonic()
+                if now >= getattr(self, "_next_audit_recovery_log", 0):
+                    self._next_audit_recovery_log = now + 30
+                    LOGGER.warning("Failed motion audit remains pending for job %s (%s)",
+                                   row["id"], type(error).__name__)
+        return settled
+
+    def _recover_motion_audit(self, row: sqlite3.Row) -> None:
+        payload = json.loads(row["payload_json"])
+        context = payload["completion_context"]
+        if row["state"] != "failed":
+            self._mark_motion_audit_pending(row["camera_id"], context["decision_id"])
+            return
+        outcome = payload.get("refined_outcome")
+        if not isinstance(outcome, dict) and (watch_id := route_watch_of_check(payload)):
+            occurrence = payload["qualification"].get("route_occurrence_id")
+            if occurrence:
+                outcome = self.route_occurrence_result(
+                    row["camera_id"], occurrence, recorded=True, watch_id=watch_id,
+                )
+        if isinstance(outcome, dict):
+            # Terminal recovery runs without a recorder or current detector.
+            # It cannot verify a delayed clear against the original clock.
+            if outcome.get("object_detected") is False and outcome.get("rejection_reason") in RECORDED_MISSES:
+                outcome = {"event_id": outcome.get("event_id"), "rejection_reason": "recording_incomplete"}
+            context.setdefault("refinement_attempt", outcome.get("refinement_attempt") or row["attempts"])
+        else:
+            reason = row["last_error"]
+            if reason not in {"stale_refinement", "camera_disabled", "detection_disabled"}:
+                reason = "refinement_failed"
+            outcome = {"event_id": payload.get("existing_event_id"), "rejection_reason": reason}
+            context["refinement_attempt"] = row["attempts"]
+        audit = refinement_audit(context, outcome)
+        if audit is not None:
+            if audit["event_id"] and self.get(audit["event_id"]) is None:
+                audit["event_id"] = None
+            self.add_motion_audit(camera_id=row["camera_id"], **audit)
 
     def failed_speech_looks(self, camera_id: str, *, limit: int = 100) -> list[dict[str, Any]]:
         """Read terminal admission obligations, including ones left by a crash.
@@ -1157,8 +1402,16 @@ class EventStoreJobsMixin:
                         "where id = ? and state in ('completed','failed')",
                         [(str(row["id"]),) for row in rows],
                     )
+                # Retain compact replay receipts for the same horizon as
+                # the recorded results. No active payloads are examined.
+                receipts = conn.execute(
+                    "delete from motion_trigger_jobs where rowid in ("
+                    "select rowid from motion_trigger_jobs where state='completed' "
+                    "and updated_at < ? order by updated_at limit ?)",
+                    (cutoff, batch),
+                ).rowcount
             self._next_detection_job_prune_monotonic = now_monotonic + max(1.0, float(
-                backlog_interval_seconds if len(rows) >= batch else minimum_interval_seconds
+                backlog_interval_seconds if max(len(rows), receipts) >= batch else minimum_interval_seconds
             ))
             return len(rows)
 
@@ -1181,7 +1434,7 @@ class EventStoreJobsMixin:
             if cursor.rowcount:
                 return True
             existing = conn.execute(
-                "select camera_id, payload_json from motion_trigger_jobs where id = ?",
+                "select camera_id, payload_json, state, created_at from motion_trigger_jobs where id = ?",
                 (job_id,),
             ).fetchone()
             if existing is None:
@@ -1205,13 +1458,76 @@ class EventStoreJobsMixin:
                 raise RuntimeError(
                     "motion trigger identity collision with different occurrence"
                 )
+            if (
+                existing["state"] == "completed"
+                and _route_motion_trigger_identity(job_id, payload)
+                and existing_payload.get("event_at") == payload.get("event_at")
+            ):
+                epoch = time.time()
+                cutoff = epoch - DETECTION_JOB_MAXIMUM_AGE_SECONDS
+                cutoff_iso = datetime.fromtimestamp(cutoff, timezone.utc).isoformat()
+                skipped = existing_payload.get("retry_skipped_until")
+                if isinstance(skipped, (int, float)) and skipped >= epoch and existing["created_at"] > cutoff_iso:
+                    # A withdrawn admission skipped the live occurrence
+                    # before any handoff. Only its exact source can refill it.
+                    conn.execute(
+                        "update motion_trigger_jobs set payload_json=?, state='queued', available_at=?, updated_at=? "
+                        "where id=? and state='completed'", (payload_json, epoch, now, job_id),
+                    )
+                    return True
+                # Keep the live receipt. An exact redelivery can give the
+                # original failed check one more try within its own deadline.
+                failed = conn.execute(
+                    "select id,created_at,coalesce(json_extract(payload_json,'$.evidence_ready_epoch'),0) ready, "
+                    "json_extract(payload_json,'$.qualification.features.route_detection_watch.expires_at') expiry "
+                    "from detection_jobs "
+                    "where camera_id=? and dedupe_key=? and route_watch_id=? "
+                    "and json_extract(payload_json,'$.qualification.route_occurrence_id')=? "
+                    "and state='failed' and attempts>0 and redelivery_deadline is null and event_id is null "
+                    "and lease_expires_at is null and lease_owner='' "
+                    "and json_type(payload_json,'$.refined_outcome') is not 'object' "
+                    "and last_error not in ('stale_refinement','camera_disabled','detection_disabled') "
+                    "and last_error not like 'invalid_refinement_payload:%' "
+                    f"and not ({_UNFINISHED_MOTION_AUDIT_SQL})",
+                    (camera_id, route_check_key(job_id), payload.get("detection_intent_id"), job_id),
+                ).fetchone()
+                if failed and isinstance(failed["expiry"], (int, float)):
+                    ready = max(datetime.fromisoformat(failed["created_at"]).timestamp(), failed["ready"])
+                    deadline = min(failed["expiry"], ready + DETECTION_JOB_MAXIMUM_AGE_SECONDS)
+                    if epoch < deadline:
+                        conn.execute(
+                            "update detection_jobs set state='queued', redelivery_deadline=?, available_at=?, "
+                            "updated_at=?, last_error='', route_policy=null, sampled_from=null, sampled_to=null "
+                            "where id=? and state='failed' and redelivery_deadline is null",
+                            (deadline, max(epoch, ready), now, failed["id"]),
+                        )
             return False
+
+    @staticmethod
+    def _due_trigger_payload(
+        conn: sqlite3.Connection, row: sqlite3.Row, now_iso: str,
+    ) -> dict[str, Any] | None:
+        try:
+            payload = json.loads(row["payload_json"])
+        except (ValueError, TypeError):
+            payload = None
+        if isinstance(payload, dict):
+            return payload
+        # Quarantine only the malformed due job in this claim transaction.
+        # Keep its payload for diagnosis and never touch an unexpired lease.
+        conn.execute(
+            "update motion_trigger_jobs set state='failed', last_error='invalid_motion_trigger_payload', "
+            "lease_owner='', lease_expires_at=null, updated_at=? where id=?",
+            (now_iso, row["id"]),
+        )
+        return None
 
     def claim_motion_trigger(
         self,
         camera_id: str,
         job_id: str | None = None,
         *,
+        after_route: str = "",
         lease_seconds: float = 60.0,
         lease_owner: str = "",
     ) -> dict[str, Any] | None:
@@ -1229,7 +1545,7 @@ class EventStoreJobsMixin:
                 ).fetchone()
             else:
                 due = conn.execute(
-                    "select 1 from motion_trigger_jobs where camera_id = ? and "
+                    "select 1 from motion_trigger_jobs where camera_id = ? and state in ('queued','running') and "
                     "((state = 'queued' and available_at <= ?) or "
                     "(state = 'running' and lease_expires_at <= ?)) limit 1",
                     (camera_id, now_epoch, now_epoch),
@@ -1241,6 +1557,8 @@ class EventStoreJobsMixin:
         now_iso = datetime.now(timezone.utc).isoformat()
         with self._jobs_lock, self._connect_jobs() as conn:
             conn.execute("begin immediate")
+            overtook_route = False
+            route_backlog = False
             if job_id:
                 row = conn.execute(
                     "select * from motion_trigger_jobs where id = ? and camera_id = ? "
@@ -1248,15 +1566,51 @@ class EventStoreJobsMixin:
                     "(state = 'running' and lease_expires_at <= ?))",
                     (job_id, camera_id, now_epoch, now_epoch),
                 ).fetchone()
+                if row is None or (payload := self._due_trigger_payload(conn, row, now_iso)) is None:
+                    return None
             else:
-                row = conn.execute(
-                    "select * from motion_trigger_jobs where camera_id = ? and "
+                due_sql = (
+                    "select * from motion_trigger_jobs where camera_id = ? and state in ('queued','running') and "
                     "((state = 'queued' and available_at <= ?) or "
                     "(state = 'running' and lease_expires_at <= ?)) "
-                    "order by created_at, id limit 1",
-                    (camera_id, now_epoch, now_epoch),
+                )
+                args = (camera_id, now_epoch, now_epoch)
+                head = [
+                    (item, decoded)
+                    for item in conn.execute(due_sql + "order by created_at, id limit 2", args).fetchall()
+                    if (decoded := self._due_trigger_payload(conn, item, now_iso)) is not None
+                ]
+                if not head:
+                    return None
+                row, payload = head[0]
+                if len(head) == 2 or after_route:
+                    watch = _route_motion_trigger_identity(row["id"], payload)
+                    if watch and after_route:
+                        # One busy watch must yield to unrelated motion, even
+                        # after the in-memory wake queue has overflowed.
+                        other = conn.execute(
+                            due_sql + "and case when json_valid(payload_json) then "
+                            "json_type(payload_json)='object' and "
+                            "json_extract(payload_json,'$.detection_intent_id') is not ? end "
+                            "order by coalesce(json_extract(payload_json,'$.detection_intent_id'),'') "
+                            "glob 'route:*', created_at, id limit 1", (*args, after_route),
+                        ).fetchone()
+                        if other is not None and other["id"] != row["id"]:
+                            row = other
+                            payload = json.loads(row["payload_json"])
+                            overtook_route = True
+                    if watch and not overtook_route and not row["attempts"] and len(head) == 2:
+                        route_backlog = head[1][1].get("detection_intent_id") == watch
+            if (
+                row["attempts"] and _route_motion_trigger_identity(row["id"], payload)
+                and conn.execute(
+                    "select 1 from detection_jobs where camera_id=? and dedupe_key=?",
+                    (camera_id, route_check_key(row["id"])),
                 ).fetchone()
-            if row is None:
+            ):
+                # A crash after handoff but before acknowledgment cannot
+                # restart live inference. The recorded job owns completion.
+                self._retain_route_receipt(conn, row["id"], row["lease_owner"], now_iso)
                 return None
             conn.execute(
                 "update motion_trigger_jobs set state = 'running', attempts = attempts + 1, "
@@ -1266,11 +1620,57 @@ class EventStoreJobsMixin:
             return {
                 **dict(row),
                 "attempts": int(row["attempts"]) + 1,
-                "payload": json.loads(str(row["payload_json"])),
+                "payload": payload,
+                "overtook_route": overtook_route,
+                "route_backlog": route_backlog,
             }
 
-    def complete_motion_trigger(self, job_id: str, *, lease_owner: str = "") -> None:
+    @staticmethod
+    def _retain_route_receipt(
+        conn: sqlite3.Connection, job_id: str, lease_owner: str, now: str,
+    ) -> None:
+        # Drop diagnostics and qualification on acknowledgment. Keep the
+        # occurrence fields used to distinguish a replay from an ID collision.
+        conn.execute(
+            "update motion_trigger_jobs set state='completed', updated_at=?, "
+            "lease_owner='', lease_expires_at=null, last_error='', payload_json=json_object("
+            "'topic', json_extract(payload_json,'$.topic'), 'event_at', json_extract(payload_json,'$.event_at'), "
+            "'episode_id', json_extract(payload_json,'$.episode_id'), "
+            "'detection_intent_id', json_extract(payload_json,'$.detection_intent_id'), "
+            "'lifecycle_generation', json_extract(payload_json,'$.lifecycle_generation')) "
+            "where id=? and state in ('queued','running') and (lease_owner=? or ?='')",
+            (now, job_id, lease_owner, lease_owner),
+        )
+
+    def complete_motion_trigger(
+        self, job_id: str, *, lease_owner: str = "", retain_receipt: bool = False,
+    ) -> None:
         with self._jobs_lock, self._connect_jobs() as conn:
+            if retain_receipt:
+                # A withdrawal may have released the watch while the live
+                # decision was still running. Its payload is still here, so
+                # retry a confirmed skip without waiting for an EMA replay.
+                conn.execute("begin immediate")
+                now = time.time()
+                cutoff = datetime.fromtimestamp(now - DETECTION_JOB_MAXIMUM_AGE_SECONDS, timezone.utc).isoformat()
+                released = conn.execute(
+                    "select camera_id from motion_trigger_jobs where id=? and state='running' "
+                    "and (lease_owner=? or ?='') and created_at>? "
+                    "and json_extract(payload_json,'$.route_skip_invalidated')=attempts "
+                    "and not exists (select 1 from detection_jobs where camera_id=motion_trigger_jobs.camera_id "
+                    "and dedupe_key=?)",
+                    (job_id, lease_owner, lease_owner, cutoff, route_check_key(job_id)),
+                ).fetchone()
+                if released and self._skipped_live_route_checks(released["camera_id"], cutoff, now, job_id):
+                    conn.execute(
+                        "update motion_trigger_jobs set state='queued', available_at=?, updated_at=?, "
+                        "lease_owner='', lease_expires_at=null, payload_json=json_remove(payload_json, "
+                        "'$.route_skip_invalidated') where id=?",
+                        (now, datetime.fromtimestamp(now, timezone.utc).isoformat(), job_id),
+                    )
+                    return
+                self._retain_route_receipt(conn, job_id, lease_owner, datetime.now(timezone.utc).isoformat())
+                return
             conn.execute(
                 "delete from motion_trigger_jobs where id = ? "
                 "and (lease_owner = ? or ? = '')",
@@ -1338,7 +1738,7 @@ class EventStoreJobsMixin:
         with self._connect_jobs() as conn:
             rows = conn.execute(
                 "select state, count(*) as count from motion_trigger_jobs "
-                "where camera_id = ? group by state",
+                "where camera_id = ? and state in ('queued','running','failed') group by state",
                 (camera_id,),
             ).fetchall()
         return {str(row["state"]): int(row["count"]) for row in rows}
@@ -1347,9 +1747,17 @@ class EventStoreJobsMixin:
         self,
         target_camera_id: str,
         source_event_id: int,
-    ) -> None:
+        *,
+        origin: tuple[str, int] | None = None,
+    ) -> bool:
         """Persist route admission so restart recovery cannot replay it."""
         with self._jobs_lock, self._connect_jobs() as conn:
+            if origin is not None:
+                # Serialize with release on the jobs ledger. The main query
+                # is read-only. A subsequent withdrawal clears this receipt.
+                conn.execute("begin immediate")
+                if not self.route_target_admitted(*origin, target_camera_id):
+                    return False
             conn.execute(
                 "insert or ignore into route_watch_consumptions "
                 "(target_camera_id, source_event_id, consumed_at) values (?, ?, ?)",
@@ -1365,6 +1773,77 @@ class EventStoreJobsMixin:
             conn.execute(
                 "delete from route_watch_consumptions where consumed_at < ?",
                 (cutoff,),
+            )
+            return True
+
+    def _skipped_live_route_checks(
+        self, target: str, cutoff_iso: str, now: float, decision_id: str | None = None,
+    ) -> list[sqlite3.Row]:
+        with self._connect() as conn:
+            return conn.execute(
+                "select decision_id,json_extract(features_json,'$.route_detection_watch.expires_at') "
+                "from motion_audits where camera_id=? and created_at>? and decision_id!='' "
+                "and event_id is null and related_event_id is null and reason='route_target_already_admitted' "
+                "and json_valid(features_json) and json_extract(features_json,'$.route_detection_watch.expires_at')>=? "
+                + ("and decision_id=?" if decision_id else ""),
+                (target, cutoff_iso, now, decision_id) if decision_id else (target, cutoff_iso, now),
+            ).fetchall()
+
+    def restore_route_checks(self, target: str, sources: list, watch_id: str | None) -> None:
+        """Retry only fresh occurrences suppressed by a withdrawn admission."""
+        now = time.time()
+        now_iso = datetime.fromtimestamp(now, timezone.utc).isoformat()
+        cutoff = now - DETECTION_JOB_MAXIMUM_AGE_SECONDS
+        cutoff_iso = datetime.fromtimestamp(cutoff, timezone.utc).isoformat()
+        watches = {f"route:{target}:{camera}:{event}" for camera, event in sources}
+        source_ids = {int(event) for _, event in sources}
+        if watch_id:
+            watches.add(watch_id)
+            suffix = watch_id.rsplit(":", 1)[-1]
+            if watch_id.startswith(f"route:{target}:") and suffix.isdecimal():
+                source_ids.add(int(suffix))
+        watch_ids = json.dumps(sorted(watches))
+        with self._jobs_lock, self._connect_jobs() as conn:
+            conn.execute("begin immediate")
+            conn.executemany(
+                "delete from route_watch_consumptions where target_camera_id=? and source_event_id=?",
+                [(target, event) for event in source_ids],
+            )
+            fresh = (
+                "where camera_id=? and route_watch_id in (select value from json_each(?)) "
+                "and event_id is null and json_valid(payload_json) "
+                "and (created_at>? or json_extract(payload_json,'$.evidence_ready_epoch')>?) "
+                "and coalesce(json_extract(payload_json,'$.qualification.features.route_detection_watch.expires_at'),?)>=? "
+            )
+            check_params = (target, watch_ids, cutoff_iso, cutoff, now, now)
+            conn.execute(
+                _REOPEN_ROUTE_CHECK_SQL + fresh +
+                "and state in ('completed','queued','running') "
+                "and json_extract(payload_json,'$.refined_outcome.rejection_reason')='route_target_already_admitted'",
+                (now, now_iso, *check_params),
+            )
+            # A running worker may already have read the old admission.
+            # Keep its lease and any real evidence. Only a skip is fenced.
+            conn.execute(
+                "update detection_jobs set payload_json=json_set(payload_json,'$.route_skip_invalidated',attempts) "
+                + fresh + "and state='running' and json_type(payload_json,'$.refined_outcome') is not 'object'",
+                check_params,
+            )
+            conn.execute(
+                "update motion_trigger_jobs set payload_json=json_set(payload_json,'$.route_skip_invalidated',attempts) "
+                "where camera_id=? and state='running' and created_at>? and json_valid(payload_json) "
+                "and json_extract(payload_json,'$.detection_intent_id') in (select value from json_each(?))",
+                (target, cutoff_iso, watch_ids),
+            )
+            # A compact live receipt has no image or qualification left to
+            # replay on its own. Preserve it until the original EMA returns.
+            conn.executemany(
+                "update motion_trigger_jobs set payload_json=json_set(payload_json,'$.retry_skipped_until',?) "
+                "where id=? and camera_id=? and state='completed' and created_at>? "
+                "and json_extract(payload_json,'$.detection_intent_id') in (select value from json_each(?)) "
+                "and not exists (select 1 from detection_jobs where camera_id=? and dedupe_key=?)",
+                [(expiry, decision, target, cutoff_iso, watch_ids, target, route_check_key(decision))
+                 for decision, expiry in self._skipped_live_route_checks(target, cutoff_iso, now)],
             )
 
     def route_watch_consumed(

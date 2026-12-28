@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import Iterator
 from datetime import datetime, timezone
+from itertools import islice
 from typing import Any
 
 from .moments import Box
@@ -51,17 +53,32 @@ def person_events(
     limit: int = 200,
     before_id: int | None = None,
     after_id: int | None = None,
+    event_id: int | None = None,
 ) -> list[tuple[int, str, float, dict[str, Any]]]:
     """Recorded person events created in ``[since, until]``, newest first.
 
     ``before_id`` continues a listing below the last id it returned;
     ``after_id`` leaves out events at or below an id already finished.
     """
+    rows = iter_person_events(connection, since=since, until=until, cameras=cameras,
+                              before_id=before_id, after_id=after_id, event_id=event_id, newest_first=True)
+    return list(islice(rows, limit))
+
+
+def iter_person_events(
+    connection: sqlite3.Connection, *, since: str, until: str, cameras: list[str] | None = None,
+    before_id: int | None = None, after_id: int | None = None, event_id: int | None = None,
+    newest_first: bool = False,
+) -> Iterator[tuple[int, str, float, dict[str, Any]]]:
+    """Stream confirmed people. Counts need no sort or pagination by id."""
     query = (
         "select id, camera_id, objects_json, created_at from events"
         " where created_at >= ? and created_at <= ? and objects_json like '%\"person\"%'"
     )
     args: list[Any] = [since, until]
+    if event_id is not None:
+        query += " and id = ?"
+        args.append(int(event_id))
     if before_id is not None:
         query += " and id < ?"
         args.append(int(before_id))
@@ -71,8 +88,8 @@ def person_events(
     if cameras:
         query += f" and camera_id in ({','.join('?' * len(cameras))})"
         args += cameras
-    query += " order by id desc"
-    found = []
+    if newest_first:
+        query += " order by id desc"
     for event_id, camera_id, objects_json, created_at in connection.execute(query, args):
         try:
             objects = json.loads(objects_json or "[]")
@@ -81,10 +98,7 @@ def person_events(
         if not has_confirmed_person(objects):
             continue
         qualification = motion_qualification(objects)
-        found.append((int(event_id), str(camera_id), event_epoch(str(created_at), qualification), qualification))
-        if len(found) >= limit:
-            break
-    return found
+        yield int(event_id), str(camera_id), event_epoch(str(created_at), qualification), qualification
 
 
 def plan_offsets(config: Any, qualification: dict[str, Any], epoch: float, camera_id: str) -> list[float]:

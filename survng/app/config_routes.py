@@ -653,7 +653,9 @@ def create_config_router(deps: ConfigRouteDependencies) -> APIRouter:
                 try:
                     from onvif import ONVIFCamera
                     from zeep import Transport
-                    camera = ONVIFCamera(
+                    from .onvif_transport import discovery_camera_class
+
+                    camera = discovery_camera_class(ONVIFCamera)(
                         host,
                         payload.onvif_port,
                         username,

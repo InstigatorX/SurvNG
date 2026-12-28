@@ -336,11 +336,12 @@ Tagging one incident at a time took too many clicks. The user chose
   hint. Cards sort by their best object's selected score.
   Each card offers the hinted class, the other classes, and "Not any of
   these"; any tag removes the visit from the queue.
-- **Find with Smart Search.** A text query runs the existing
-  `/api/semantic-search` on the classifier's labels. The hits' observations
-  are grouped into visits by `POST /api/object-classifiers/{key}/visits`,
-  which reports each object's current tag or class. Cards start selected; the
-  user unticks wrong ones and tags them all in one request.
+- **Find with Smart Search.** `POST /api/object-classifiers/{key}/search`
+  runs a text query on the classifier's labels and groups the hits into
+  visits. A visit shows the object of its best hit without an answer; fully
+  answered visits are only counted. Cards start selected unless another
+  object of the visit is answered; the user unticks wrong ones and tags them
+  all in one request.
 - **Classes.** Each class lists its tagged visits, with "Remove tag", and its
   progress toward the probe (visits / 2). "Not any of these" has its own list.
 - **Stored hints.** `object_crop_classes` gains `hint_class` and `hint_score`,
@@ -350,7 +351,7 @@ Tagging one incident at a time took too many clicks. The user chose
 | Route | Purpose |
 | --- | --- |
 | `GET /api/object-classifiers/{key}/review?limit=&offset=` | Almost-named visits, most likely first, and their total |
-| `POST /api/object-classifiers/{key}/visits` | `{observation_ids}`: hits grouped into visits with each object's tag and class |
+| `POST /api/object-classifiers/{key}/search` | `{query, start_at, limit}`: visits found that are still to be tagged, and how many were already answered |
 | `GET /api/object-classifiers/{key}/tagged?class=&limit=&offset=` | Tagged visits of one class (`class=` empty: "Not any of these") |
 | `POST /api/object-classifiers/{key}/tags` | `{class \| null, clear, objects: [object_id]}` (at most 100): tag or clear each object. A visit that fails is reported, not raised |
 | `GET /api/object-classifiers/crops/{observation_id}` | The crop as JPEG: the stored sample crop when there is one, otherwise cut from the snapshot |

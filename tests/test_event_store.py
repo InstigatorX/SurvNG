@@ -803,6 +803,59 @@ class EventStoreTest(unittest.TestCase):
                     },
                 )
 
+    def test_route_detection_job_coalesces_a_later_batch_with_another_topic(self) -> None:
+        # Gate 2026-12-21: an active follow-up coalesced with the route trigger
+        # and enqueued under the route intent; a second qualification of the
+        # same watch, alone in its batch, arrived as a visual backup.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = EventStore(Path(tmpdir))
+            route_id = "route:gate:lower-garage:213868"
+            first = {
+                "topic": "adaptive/active_followup",
+                "event_at": "2026-12-22T00:19:02.301675+00:00",
+                "qualification": {"detection_intent_id": route_id},
+                "existing_event_id": None,
+                "require_eligible_object": True,
+                "require_motion_correlation": True,
+            }
+            def enqueue(*, payload):
+                return store.enqueue_detection_job(
+                    job_id="job-1",
+                    camera_id="gate",
+                    dedupe_key=f"intent:{route_id}",
+                    payload=payload,
+                )
+
+            self.assertEqual(enqueue(payload=first), "queued")
+            later = {
+                **first,
+                "topic": "adaptive/visual_backup",
+                "event_at": "2026-12-22T00:19:03.094795+00:00",
+            }
+            self.assertEqual(enqueue(payload=later), "coalesced")
+            with self.assertRaisesRegex(RuntimeError, "different occurrence"):
+                enqueue(payload={**later, "require_eligible_object": False})
+            with self.assertRaisesRegex(RuntimeError, "different occurrence"):
+                enqueue(payload={**later, "existing_event_id": 213874})
+            # Only adaptive (EMA) topics are presentation; a camera notice is not.
+            with self.assertRaisesRegex(RuntimeError, "different occurrence"):
+                enqueue(payload={
+                    **later, "topic": "tns1:RuleEngine/MyRuleDetector/VehicleDetect",
+                })
+            # Outside route provenance a topic change remains a collision.
+            intent = "gate:episode:g1:e1:request:1"
+            other = {**first, "qualification": {"detection_intent_id": intent}}
+            self.assertEqual(store.enqueue_detection_job(
+                job_id="job-2", camera_id="gate",
+                dedupe_key=f"intent:{intent}", payload=other,
+            ), "queued")
+            with self.assertRaisesRegex(RuntimeError, "different occurrence"):
+                store.enqueue_detection_job(
+                    job_id="job-2", camera_id="gate",
+                    dedupe_key=f"intent:{intent}",
+                    payload={**other, "topic": "adaptive/visual_backup"},
+                )
+
     def test_event_refinement_is_prioritized_and_outlives_stale_route_probe(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             store = EventStore(Path(tmpdir))
@@ -3526,6 +3579,28 @@ class EventStoreTest(unittest.TestCase):
             self.assertEqual(summary["visual_backup_not_ready"], 1)
             self.assertEqual(summary["visual_backup_attempts"], 0)
             self.assertEqual(summary["visual_backup_incomplete"], 0)
+
+    def test_motion_already_covered_by_an_incident_is_no_detector_attempt(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = EventStore(Path(tmpdir))
+            for reason in ("no_eligible_object", "route_target_already_admitted"):
+                for category in ("visual_backup", "active_followup", "qualification"):
+                    store.add_motion_audit(
+                        camera_id="gate", snapshot_path="",
+                        created_at=datetime.now(timezone.utc).isoformat(),
+                        mode="camera_rescue", sensitivity="balanced", score=0.8, threshold=0.48,
+                        reason=reason, object_detected=False if reason == "no_eligible_object" else None,
+                        trigger_count=1, features={"entry": f"{reason}:{category}"}, category=category,
+                    )
+
+            summary = store.motion_effectiveness(days=1)["by_camera"]["gate"]["camera_rescue"]
+
+            self.assertEqual(summary["visual_backup_attempts"], 1)
+            self.assertEqual(summary["active_followup_attempts"], 1)
+            self.assertEqual(summary["visual_filtered"], 1)
+            self.assertEqual(summary["visual_backup_incomplete"], 0)
+            self.assertEqual(summary["active_followup_incomplete"], 0)
+            self.assertEqual(summary["unreviewed_visual_filters"], 0)
 
     def test_visual_backup_below_threshold_is_not_counted_as_detector_attempt(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:

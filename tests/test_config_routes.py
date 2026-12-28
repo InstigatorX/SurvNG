@@ -171,6 +171,27 @@ class ConfigRoutesTest(unittest.TestCase):
             "lens": {"projection": "standard", "fov_degrees": 180.0, "center_x": 50.0, "center_y": 50.0, "radius": 50.0, "vertical_fov_degrees": None},
         })
 
+    def test_onvif_transport_is_opt_in_and_survives_camera_save(self) -> None:
+        from pydantic import ValidationError
+        from survng.app.config_application import manager_owned_config
+
+        self.config.cameras[0].onvif = OnvifConfig(enabled=True, password="saved-password")
+        camera = self.endpoint("/api/config", "GET")()["cameras"][0]
+        self.assertEqual(camera["onvif"]["transport"], "pullpoint")
+        camera["onvif"]["transport"] = "push"
+        result = self.endpoint("/api/config/cameras/{camera_id}", "PUT")(
+            "gate", CameraConfig.model_validate(camera),
+        )
+        applied = self.apply.call_args.args[0]
+        self.assertEqual(applied.cameras[0].onvif.transport, "push")
+        self.assertEqual(applied.cameras[0].onvif.password, "saved-password")
+        self.assertNotEqual(manager_owned_config(self.config), manager_owned_config(applied))
+        self.assertEqual(result["camera"]["onvif"]["transport"], "push")
+        self.assertEqual(result["camera"]["onvif"]["password"], SECRET_PLACEHOLDER)
+        camera["onvif"]["transport"] = "auto"
+        with self.assertRaises(ValidationError):
+            CameraConfig.model_validate(camera)
+
     def test_multiple_masked_api_tokens_round_trip_through_config_put(self) -> None:
         self.config.api_auth.tokens = [
             ApiTokenConfig(id="one", name="One", token_hash="a" * 64),
