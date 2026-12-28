@@ -61,6 +61,10 @@ The Inspector shows **subscribed** before the first callback, **verified** after
 
 The Push listener accepts callbacks at a random URL and checks the source against the IP used for the camera's ONVIF connection. A quiet camera stays connected after its first callback while the lease is valid. When the camera returns a subscription-specific manager, the worker keeps processing callbacks during renewal and requests release on shutdown. If the manager address is ambiguous, the worker lets the lease expire before subscribing again. A settings reload can leave that camera slot occupied until expiry.
 
+Push subscriptions share a deadline scheduler. Separate pairs of workers handle discovery and subscription, renewal, cleanup and event dispatch. The receiver places each ready camera at the back of the queue after one batch. Only one batch per camera can be in delivery at a time. Two stalled callbacks can occupy both delivery workers, but lease processing continues independently. A renewal that has not started by lease expiry is skipped. A renewal in flight still finishes before release.
+
+PullPoint keeps its existing worker per camera. Both transports use the same notification decoder. Selecting Push does not enable automatic fallback.
+
 A notice is treated as motion when its topic or payload names a semantic subject (below), its topic is a known unclassified detector topic, or the topic or payload contains `motion`, `cellmotion`, `person`, `vehicle`, `animal` or `alarm`. Explicit state fields (`State`, `IsMotion`, `IsPeople`, `IsVehicle`, `IsPet`, `IsTPSmartEvent`, `IsIntrusion`, `IsLineCross` and similar) decide start and stop; a false value ends the notice. Topic namespace prefixes are ignored when matching.
 
 The **ONVIF Inspector** at `/onvif` shows each camera's subscription state and live events with their raw topic and `SimpleItem` values. Its data comes from `GET /api/onvif-inspector/events` and `GET /api/onvif-inspector/state`.
