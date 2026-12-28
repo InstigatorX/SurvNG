@@ -800,7 +800,7 @@ def test_a_jump_within_a_cut_does_not_move_earlier_cuts(tmp_path):
         publisher.close()
 
 
-def test_uncertain_cut_withholds_only_its_timed_reads(tmp_path):
+def test_uncertain_cut_withholds_only_its_timed_reads(tmp_path, caplog):
     recorder = Recorder("ffmpeg", tmp_path, segment_seconds=6)
     root = recorder._camera_dir("gate", "main")
     root.mkdir(parents=True, exist_ok=True)
@@ -817,6 +817,9 @@ def test_uncertain_cut_withholds_only_its_timed_reads(tmp_path):
         (publisher.directory / "000000000.mp4").write_bytes(b"m" * 2048)
         with patch("time.monotonic", return_value=8.5):
             publisher.publish()
+            assert "gate/main" in next(
+                message for message in caplog.messages if "unresolved clock gap" in message
+            )
             first = _published(publisher)[0]
             assert recorder.open_recording("gate", first + 1) is None
             publisher.journal.write_text("000000000.mp4,0,4\n")

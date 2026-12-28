@@ -38,9 +38,11 @@ from .media_sessions import (
     MediaSessionRequest,
 )
 from .recording_media import (
+    MAX_VIDEO_LEAD_SECONDS,
     RECORDING_FMP4_VERSION,
     concatenated_clip_timing,
     event_clip_window,
+    first_cut_epoch,
     mp4_video_dimensions,
     playback_segment_duration,
     recording_concat_input_args,
@@ -1714,35 +1716,47 @@ class RecordingMediaRuntime:
             active_manager=selected_manager,
         )
 
-    def _recording_segment_path(self, camera_id: str, epoch: float, source: str='main', *, active_manager: AppManager | None=None) -> LeasedRecordingSegment:
+    def _recording_segment_path(
+        self, camera_id: str, epoch: float, source: str = 'main', *,
+        active_manager: AppManager | None = None, approximate: str | None = None,
+    ) -> LeasedRecordingSegment:
         """Resolve the indexed source MP4 containing an epoch for native playback."""
         selected_manager = active_manager or self.manager
         if selected_manager.camera(camera_id) is None:
             raise HTTPException(status_code=404, detail='camera not found')
         if not math.isfinite(epoch) or epoch <= 0:
             raise HTTPException(status_code=400, detail='invalid recording segment time')
+        clips: list[dict] = []
+        # A link issued before the closing probe uses the file origin. The
+        # first video keyframe can subsequently move the index start forward.
+        at_origin = approximate is not None and first_cut_epoch(Path(approximate)) == epoch
         rows = selected_manager.recorder.recording_rows_between(
             camera_id,
             epoch - 0.001,
-            epoch + 0.001,
+            epoch + 0.001 + (MAX_VIDEO_LEAD_SECONDS if at_origin else 0),
             recording_source(source),
             discover_missing=False,
+            approximate_clips=clips if approximate is not None else None,
         )
-        row = next(
-            (
-                candidate for candidate in rows
-                if float(candidate.get('start_epoch') or 0) <= epoch
-                < float(candidate.get('end_epoch') or candidate.get('start_epoch') or 0)
-            ),
-            None,
-        )
+        if approximate is not None:
+            # The estimated time is only a lookup hint. Never substitute a nearby timed segment.
+            row = next((r for r in clips if r["name"] == approximate and (at_origin or r["start_epoch"] == epoch)), None)
+        else:
+            row = next((r for r in rows if float(r["start_epoch"]) <= epoch < float(r["end_epoch"])), None)
         if row is None:
             raise HTTPException(status_code=404, detail='no recording exists at this time')
         token = selected_manager.recorder.acquire_recording_for_playback(row)
         if token is None:
             raise HTTPException(status_code=404, detail='recording is being removed')
         try:
-            path = self._timed_recording_path(row, selected_manager)
+            if approximate is None:
+                path = self._timed_recording_path(row, selected_manager)
+            else:
+                path = self._recording_storage_path(row["path"], active_manager=selected_manager)
+                if (path.name != approximate
+                        or selected_manager.recorder.recording_time_uncertain(path, allow_approximate=True)
+                        or untrusted_recording_path(path, allow_approximate=True)):
+                    raise HTTPException(status_code=409, detail="recording clock is invalid")
             return LeasedRecordingSegment(path, token)
         except Exception:
             selected_manager.recorder.release_recording_playback(token)

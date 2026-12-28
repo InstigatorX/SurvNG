@@ -36,6 +36,36 @@ async function waitPlayhead(page, predicate, message) {
 }
 
 export async function checks({ open, shot, query, at, assert }) {
+  {
+    const page = await open({ width: 1440, height: 900 }, query);
+    let mainAvailable = true;
+    const name = "20260909-120000.000000+0000-approximate-" + "a".repeat(32) + "-000000000.mp4";
+    await page.route("**/recordings/day?*", async (route) => {
+      const response = await route.fetch();
+      const json = await response.json();
+      if (!mainAvailable || new URL(route.request().url()).searchParams.get("source") === "live") json.availability = [];
+      json.available_sources = mainAvailable ? ["main"] : [];
+      json.approximate_clips = [{ name, source: "live", start_epoch: at(12), end_epoch: at(12) + 10 }];
+      await route.fulfill({ response, json });
+    });
+    // A timed incident link must still seek Main when Sub has only an estimated clip.
+    await page.goto(new URL(`timeline?${query.replace("source=main", "source=live")}`, page.url()).href);
+    await waitPlayhead(page, (value) => Math.abs(value - 14.53 * 3600) < 20, "timed fallback to Main");
+    const clips = page.locator(".event-rail-clips");
+    await clips.locator("summary").waitFor();
+    await clips.locator("summary").click();
+    const link = clips.getByRole("link");
+    const url = new URL(await link.getAttribute("href"), page.url());
+    assert.equal(url.searchParams.get("approximate"), name);
+    assert.equal(url.searchParams.get("source"), "live");
+    assert.equal(url.searchParams.get("epoch"), String(at(12)));
+    assert.equal(await link.getAttribute("target"), "_blank");
+    mainAvailable = false;
+    await page.reload();
+    await clips.locator("summary").waitFor();
+    assert.match(await page.locator(".recordings-v2-message").innerText(), /approximate/i);
+    await page.close();
+  }
   // Screenshots of every view in both form factors and both themes.
   for (const [name, viewport, mobile] of [["desktop", { width: 1440, height: 900 }, false], ["mobile", { width: 390, height: 844 }, true]]) {
     for (const view of ["rail", "cameras", "catchup"]) {

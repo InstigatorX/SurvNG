@@ -684,7 +684,11 @@ class SegmentPublisher:
                 self.start_measured = True
                 self.uncertain_start = self.report.uncertain_start is True
                 if self.uncertain_start:
-                    LOGGER.warning("Recording started across an unresolved clock gap; first cut time is approximate")
+                    source_dir = self.directory.parent
+                    LOGGER.warning(
+                        "Recorder %s/%s started across an unresolved clock gap; first cut time is approximate",
+                        source_dir.parent.name, source_dir.name,
+                    )
                 return self.started + time.time() - time.monotonic(), origin
         LOGGER.warning("No packet clock for this recording generation. Using the local clock estimate")
         self.clock_health["clock_warning"] = "local_estimate"

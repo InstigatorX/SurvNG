@@ -31,7 +31,9 @@ def segment_name(
     return f"{stamp:%Y%m%d-%H%M%S.%f%z}{provenance}-{generation}-{sequence:09d}.mp4"
 
 
-def uncertain_recording_time(value: str | Path, faults: dict[str, int] | None = None) -> bool:
+def uncertain_recording_time(
+    value: str | Path, faults: dict[str, int] | None = None, *, allow_approximate: bool = False,
+) -> bool:
     """Check explicit publisher provenance, never guess from legacy names."""
     name = value.name if isinstance(value, Path) else value
     if faults and (match := GENERATED_SUFFIX.search(name)):
@@ -42,7 +44,7 @@ def uncertain_recording_time(value: str | Path, faults: dict[str, int] | None = 
         return False
     name = name.rsplit("/", 1)[-1]
     return (
-        (_APPROXIMATE in name or _UNANCHORED in name)
+        ((_APPROXIMATE in name and not allow_approximate) or _UNANCHORED in name)
         and name.endswith(".mp4") and GENERATED_STEM.fullmatch(name[:-4]) is not None
     )
 
@@ -61,9 +63,9 @@ def read_clock_fault(directory: Path, generation: str) -> int | None:
     return int(data) if re.fullmatch(rb"[0-9]{1,10}\n", data) else 0
 
 
-def untrusted_recording_path(value: str | Path) -> bool:
+def untrusted_recording_path(value: str | Path, *, allow_approximate: bool = False) -> bool:
     """Recheck a frozen row at a media boundary, outside any DB/recorder lock."""
-    if uncertain_recording_time(value):
+    if uncertain_recording_time(value, allow_approximate=allow_approximate):
         return True
     match = GENERATED_SUFFIX.search(str(value))
     if not match:

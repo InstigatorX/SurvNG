@@ -315,6 +315,16 @@
   font-weight: 600;
 }
 
+.event-rail-clips {
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--line);
+  font-size: var(--text-sm);
+}
+
+.event-rail-clips summary { cursor: pointer; }
+.event-rail-clips div { max-height: 16vh; overflow-y: auto; }
+.event-rail-clips a { display: block; padding-top: 8px; color: var(--rail-playhead); }
+
 .event-rail-body {
   position: relative;
   flex: 1 1 auto;

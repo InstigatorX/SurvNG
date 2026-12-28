@@ -14,6 +14,7 @@ from .recording_names import GENERATED_STEM
 
 # Bump when fragment bytes change so disk and browser caches expire together.
 RECORDING_FMP4_VERSION = 8
+MAX_VIDEO_LEAD_SECONDS = 900  # Three times the largest configurable segment.
 
 
 def first_cut_epoch(path: Path) -> float | None:
@@ -42,7 +43,7 @@ def recording_video_lead(row: dict[str, Any]) -> float:
     if origin is None or row.get("start_epoch") is None:
         return 0.0
     lead = round(float(row["start_epoch"]) - origin, 6)
-    return lead if 0 < lead <= 900 else 0.0
+    return lead if 0 < lead <= MAX_VIDEO_LEAD_SECONDS else 0.0
 
 
 def recording_concat_window(row: dict[str, Any]) -> tuple[float, float] | None:

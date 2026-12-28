@@ -196,12 +196,12 @@ class RecordingIndexMixin:
     def _index_connection(self) -> sqlite3.Connection:
         return connect_database(self.index_path, "recording_index")
 
-    def recording_time_uncertain(self, path: Path | str) -> bool:
+    def recording_time_uncertain(self, path: Path | str, *, allow_approximate: bool = False) -> bool:
         """Index-only reads, including the availability grid, never poll media."""
         if self._unverified_clocks and (match := GENERATED_SUFFIX.search(str(path))):
             if match[1] in self._unverified_clocks:
                 return True
-        return uncertain_recording_time(path, self._clock_faults)
+        return uncertain_recording_time(path, self._clock_faults, allow_approximate=allow_approximate)
 
     def recording_clocks_current(
         self, camera_id: str, clocks: dict[str, float], *, fresh: bool,
@@ -589,7 +589,9 @@ class RecordingIndexMixin:
         source: str = "main",
         *,
         discover_missing: bool = True,
+        approximate_clips: list[dict] | None = None,
     ) -> list[dict]:
+        """Return timed rows. Index-only timeline reads can collect standalone clips separately."""
         source = "main" if source == "main" else "live"
 
         def range_hint(connection: sqlite3.Connection) -> str:
@@ -628,14 +630,19 @@ class RecordingIndexMixin:
                 ).fetchall()
             if discover_missing:
                 self._retry_clock_markers(row["path"] for row in indexed)
-            rows = [self._bound_recording_availability(dict(row)) for row in indexed]
-            return [
-                row
-                for row in rows
-                if not self.recording_time_uncertain(row["path"])
-                and float(row["end_epoch"]) > start_epoch
-                and float(row["start_epoch"]) < end_epoch
-            ]
+            rows = []
+            for raw in indexed:
+                row = self._bound_recording_availability(dict(raw))
+                if float(row["end_epoch"]) <= start_epoch or float(row["start_epoch"]) >= end_epoch:
+                    continue
+                if self.recording_time_uncertain(row["path"]):
+                    if (approximate_clips is not None and not discover_missing
+                            and int(row["size_bytes"] or 0) > 1024
+                            and not self.recording_time_uncertain(row["path"], allow_approximate=True)):
+                        approximate_clips.append(row)
+                    continue
+                rows.append(row)
+            return rows
 
         rows = indexed_rows()
         if not discover_missing:
@@ -947,6 +954,7 @@ class RecordingIndexMixin:
         discover_missing: bool = True,
     ) -> dict:
         source = "main" if source == "main" else "live"
+        clips: list[dict] = []
         rows = [
             {"start_epoch": row["start_epoch"], "end_epoch": row["end_epoch"]}
             for row in self.recording_rows_between(
@@ -955,10 +963,15 @@ class RecordingIndexMixin:
                 end_epoch,
                 source,
                 discover_missing=discover_missing,
+                approximate_clips=clips,
             )
             if int(row.get("size_bytes") or 0) > 1024
         ]
         return {
+            "approximate_clips": [
+                {"source": source, "name": clip["name"], "start_epoch": clip["start_epoch"], "end_epoch": clip["end_epoch"]}
+                for clip in clips
+            ],
             "ranges": self._merge_availability_rows(
                 rows,
                 start_epoch,
