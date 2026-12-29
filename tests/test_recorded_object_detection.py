@@ -771,6 +771,59 @@ class RecordedBatchPolicyTest(unittest.TestCase):
         self.assertEqual([frames[t].actual_offset for t in [4.5, 5, 5.5]], [5.25, 5.25, 5.75])
         self.assertIs(frames[4.5].frame, frames[5].frame)
 
+    def test_decoder_refreshes_budget_after_each_process_lease(self):
+        from survng.app.motion_pipeline import object_detection as od, recorded_decode_budget as budgets
+        from survng.app.recorded_decoder import DecodePlan, DecodeResult, FAILURE_OTHER
+
+        for batch in (False, True):
+            for waits, expected in (
+                ([0.25, 0.5], [0.75, 0.25]), ([1.0], []), ([0.25, 0.75], [0.75]),
+            ):
+                with self.subTest(batch=batch, waits=waits):
+                    backend = self.backend()
+                    backend.recorder.hardware_acceleration = "off"
+                    backend.recorder.ffmpeg_path = "ffmpeg"
+                    budget = backend.decode_budget = budgets.RecordedDecodeBudget(max_processes=1)
+                    acquire = budget.acquire_process
+                    delay = iter(waits)
+                    now = [100.0]
+                    clock = SimpleNamespace(monotonic=lambda: now[0])
+                    failures = []
+                    timing = {}
+
+                    def delayed_grant(**kwargs):
+                        lease = acquire(**kwargs)
+                        now[0] += next(delay)
+                        return lease
+
+                    def decode(command, *, backend, **kwargs):
+                        if backend == "cpu":
+                            now[0] = 101.0
+                        return DecodeResult(command, backend, 1, None, b"", failure=FAILURE_OTHER)
+
+                    plans = (DecodePlan("hardware"), DecodePlan("cpu"))
+                    with patch.object(od, "time", clock), patch.object(budgets, "time", clock), \
+                         patch.object(od, "recorded_decode_plans", return_value=plans), \
+                         patch.object(budget, "acquire_process", side_effect=delayed_grant), \
+                         patch.object(od, "run_decoder", side_effect=decode) as run:
+                        options = dict(deadline=101.0, incident_epoch=1, failed=failures.append, budget_wait_sink=timing)
+                        if batch:
+                            result = RecordedMotionObjectDetector._read_recorded_frames(
+                                backend, Path(__file__), [1.0, 2.0], **options,
+                            )
+                            self.assertEqual(result, ({}, len(expected)))
+                        else:
+                            self.assertIsNone(RecordedMotionObjectDetector._read_recorded_frame(
+                                backend, Path(__file__), 1.0, **options,
+                            ))
+                    self.assertEqual([call.kwargs["timeout"] for call in run.call_args_list], expected)
+                    self.assertEqual(timing["decode_budget_wait_ms"], sum(waits) * 1000)
+                    status = budget.status()
+                    self.assertEqual(status["active_processes"], 0)
+                    self.assertEqual(sum(status["ffmpeg_attempts"].values()), len(expected))
+                    if len(expected) < len(waits):
+                        self.assertEqual(failures[-1], od.SamplingFailure.BUDGET)
+
     def test_expired_caller_budget_remains_a_hard_stop(self):
         backend = self.backend(event_refinement_retry_seconds=0)
         backend.detect(self.event, {"evidence_sampling": {"timeout_seconds": 0}})

@@ -497,6 +497,14 @@ def _detector_snapshot(config: AppConfig, raw: dict[str, Any]) -> dict[str, Any]
             ),
             "reserved_bytes": int(_number(recorded_decode.get("reserved_bytes"))),
             "waiting": int(_number(recorded_decode.get("waiting"))),
+            **_numeric_fields(recorded_decode, (
+                "waiting_workflow", "waiting_memory", "waiting_process",
+                "workflow_wait_count", "workflow_wait_ms", "workflow_timeouts", "workflow_timeout_wait_ms",
+                "admitted_processes", "admitted_workflows", "process_wait_ms", "memory_wait_ms",
+                "decode_workflow_wait_ms_p95", "decode_workflow_wait_ms_p99",
+                "decode_process_wait_ms_p95", "decode_process_wait_ms_p99",
+                "decode_memory_wait_ms_p95", "decode_memory_wait_ms_p99",
+            )),
             "process_timeouts": int(
                 _number(recorded_decode.get("process_timeouts"))
             ),

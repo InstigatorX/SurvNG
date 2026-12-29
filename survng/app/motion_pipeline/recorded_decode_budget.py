@@ -97,6 +97,13 @@ class RecordedDecodeBudget:
         self._camera_allocations: dict[str, dict[str, int]] = {}
         self._admitted_processes = 0
         self._admitted_workflows = 0
+        # A slot grant can still time out waiting for memory. Keep this
+        # stage separate from fully admitted, memory-backed workflows.
+        self._workflow_wait_count = 0
+        self._workflow_wait_ms = 0.0
+        self._workflow_wait_samples = RollingLatencySamples()
+        self._workflow_timeouts = 0
+        self._workflow_timeout_wait_ms = 0.0
         self._process_wait_ms = 0.0
         self._memory_wait_ms = 0.0
         self._process_wait_samples = RollingLatencySamples()
@@ -211,6 +218,7 @@ class RecordedDecodeBudget:
 
     def status(self) -> dict[str, Any]:
         with self._condition:
+            workflow = self._workflow_wait_samples.snapshot()
             return {
                 "max_processes": self._max_processes,
                 "active_processes": self._active_processes,
@@ -225,6 +233,15 @@ class RecordedDecodeBudget:
                     for camera_id, allocation in self._camera_allocations.items()
                 },
                 "waiting": sum(len(waiters) for waiters in self._waiters.values()),
+                "waiting_workflow": len(self._waiters["workflow"]),
+                "waiting_memory": len(self._waiters["memory"]),
+                "waiting_process": len(self._waiters["process"]),
+                "workflow_wait_count": self._workflow_wait_count,
+                "workflow_wait_ms": round(self._workflow_wait_ms, 3),
+                "decode_workflow_wait_ms_p95": workflow["p95_ms"],
+                "decode_workflow_wait_ms_p99": workflow["p99_ms"],
+                "workflow_timeouts": self._workflow_timeouts,
+                "workflow_timeout_wait_ms": round(self._workflow_timeout_wait_ms, 3),
                 "admitted_processes": self._admitted_processes,
                 "admitted_workflows": self._admitted_workflows,
                 "process_wait_ms": round(self._process_wait_ms, 3),
@@ -316,19 +333,24 @@ class RecordedDecodeBudget:
         )
         if workflow is None:
             return None
-        requested = frames * (
-            sample_bytes or max(self._fallback_frame_bytes, self._estimated_frame_bytes)
-        )
-        memory = self._acquire(
-            kind="memory",
-            amount=requested,
-            frames=frames,
-            frame_bytes=sample_bytes,
-            camera_id=str(camera_id or ""),
-            incident_epoch=incident_epoch,
-            deadline=deadline,
-            cancelled=cancelled,
-        )
+        # Until both stages succeed the caller has no lease to release.
+        try:
+            requested = frames * (
+                sample_bytes or max(self._fallback_frame_bytes, self._estimated_frame_bytes)
+            )
+            memory = self._acquire(
+                kind="memory",
+                amount=requested,
+                frames=frames,
+                frame_bytes=sample_bytes,
+                camera_id=str(camera_id or ""),
+                incident_epoch=incident_epoch,
+                deadline=deadline,
+                cancelled=cancelled,
+            )
+        except BaseException:
+            workflow.release()
+            raise
         if memory is None:
             workflow.release()
             return None
@@ -386,7 +408,21 @@ class RecordedDecodeBudget:
                     if cancelled is not None and cancelled():
                         self._cancellations += 1
                         return None
-                    if waiters[0] is waiter and self._fits(waiter):
+                    available = waiters[0] is waiter and self._fits(waiter)
+                    # A release can wake this waiter after its deadline. Check
+                    # even an uncontested grant, including the memory stage.
+                    now = time.monotonic()
+                    remaining = None if deadline is None else deadline - now
+                    if remaining is not None and remaining <= 0:
+                        if kind == "process":
+                            self._process_timeouts += 1
+                        elif kind == "memory":
+                            self._memory_timeouts += 1
+                        else:
+                            self._workflow_timeouts += 1
+                            self._workflow_timeout_wait_ms += max(0.0, (now - started) * 1000.0)
+                        return None
+                    if available:
                         self._account(waiter)
                         waiters.remove(waiter)
                         wait_ms = max(0.0, (time.monotonic() - started) * 1000.0)
@@ -398,17 +434,14 @@ class RecordedDecodeBudget:
                             self._memory_wait_ms += wait_ms
                             self._memory_wait_samples.add(wait_ms)
                             self._admitted_workflows += 1
+                        else:
+                            self._workflow_wait_count += 1
+                            self._workflow_wait_ms += wait_ms
+                            self._workflow_wait_samples.add(wait_ms)
                         self._condition.notify_all()
                         return RecordedDecodeLease(
                             lambda current=waiter: self._release(current)
                         )
-                    remaining = None if deadline is None else deadline - time.monotonic()
-                    if remaining is not None and remaining <= 0:
-                        if kind == "process":
-                            self._process_timeouts += 1
-                        elif kind == "memory":
-                            self._memory_timeouts += 1
-                        return None
                     self._condition.wait(
                         timeout=0.1 if remaining is None else min(0.1, remaining)
                     )
