@@ -1397,9 +1397,12 @@ class EventStoreJobsMixin:
             ).fetchall()
             # A pause returns its attempt. Only an untouched row also
             # lacks a release. Counts follow terminal-job retention.
+            # Without statistics SQLite can prefer the claim index and parse
+            # every failed payload. Only audit-capable ledgers build this index.
+            index = "indexed by idx_detection_jobs_stale_event" if self._records_motion_audits else ""
             stale = conn.execute(
                 "select count(*) as total, count(released_at) as released from detection_jobs "
-                f"where camera_id = ? and {_STALE_EVENT_SQL}",
+                f"{index} where camera_id = ? and {_STALE_EVENT_SQL}",
                 (camera_id,),
             ).fetchone()
             oldest = conn.execute(

@@ -1041,6 +1041,26 @@ class EventStoreTest(unittest.TestCase):
                     store.complete_detection_job(claim["id"], None, lease_owner="worker")
             self.assertEqual(store.detection_job_status("gate")["completed"], 8)
 
+    def test_stale_status_seeks_only_linked_failures(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = EventStore(Path(tmpdir))
+            statements: list[str] = []
+            connect = store._connect_jobs
+
+            def traced():
+                connection = connect()
+                connection.set_trace_callback(statements.append)
+                return connection
+
+            with patch.object(store, "_connect_jobs", traced):
+                status = store.detection_job_status("gate")
+            self.assertEqual(status["stale_event_unclaimed"], 0)
+            sql = next(stmt for stmt in statements if "count(released_at)" in stmt)
+            with connect() as connection:
+                plan = [row[3] for row in connection.execute("explain query plan " + sql)]
+            self.assertTrue(any("SEARCH" in row and "idx_detection_jobs_stale_event" in row
+                                for row in plan), plan)
+
     def test_newer_checkpoint_must_not_take_a_live_probe_turn(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir, patch("survng.app.event_store.jobs.time") as clock:
             store = EventStore(Path(tmpdir))
