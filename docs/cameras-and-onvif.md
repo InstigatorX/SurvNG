@@ -63,6 +63,10 @@ The Inspector shows **subscribed** before the first callback, **verified** after
 
 The Push listener accepts callbacks at a random URL and checks the source against the IP used for the camera's ONVIF connection. A quiet camera stays connected after its first callback while the lease is valid. When the camera returns a subscription-specific manager, the worker keeps processing callbacks during renewal and requests release on shutdown. If the manager address is ambiguous, the worker lets the lease expire before subscribing again. A settings reload can leave that camera slot occupied until expiry.
 
+On a settings reload, a new Push listener waits for its predecessor to finish and for any unreleased lease to expire. A successful subscription-specific Unsubscribe removes the delay. This protection applies within one process for the same camera ID, normalized ONVIF host and port. It does not survive a service restart or a change to that key. Other camera IDs on the same NVR can proceed independently.
+
+Push callbacks are unavailable between closing the old route and opening the new one. With 590 seconds left on an unreleased lease, that can mean 590 seconds without Push events. Inspector diagnostics show `push_waiting_for_owner` while the previous worker finishes, `push_holdoff_seconds` for remaining lease time once ownership passes, and `push_callback_wait_seconds` for elapsed startup waiting time. A worker that never returns can block its replacement indefinitely.
+
 For a live Push lease, the Inspector state field `push_manager_decision` explains how SurvNG interpreted the parsed subscription reference. It is null outside a live lease. HTTP port 80 and HTTPS port 443 may be explicit or omitted. SurvNG preserves the returned address when sending Renew or Unsubscribe.
 
 * `scoped_header`, `scoped_query` or `scoped_path` identifies how SurvNG selected a subscription-specific manager. Check `renewal_attempts`, `renewals`, `renewal_errors` and `renewal_not_started` separately to confirm what actually happened.

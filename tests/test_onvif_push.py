@@ -154,9 +154,14 @@ def test_push_endpoint_accepts_expanded_spelling_of_pinned_ipv6_peer():
     assert wire.sent[0][0] == producer
 
 
-def listener(tmp_path, on_motion):
+@pytest.fixture(autouse=True)
+def isolated_push_admissions(monkeypatch):
+    monkeypatch.setattr(events, "_PUSH_ADMISSIONS", events.PushAdmissions())
+
+
+def listener(tmp_path, on_motion, camera_id="test"):
     camera = CameraConfig.model_validate({
-        "id": "test", "name": "Camera", "stream_url": "rtsp://fixture.invalid/main",
+        "id": camera_id, "name": "Camera", "stream_url": "rtsp://fixture.invalid/main",
         "onvif": {"host": "127.0.0.1", "port": 2020, "enabled": True, "transport": "push"},
     })
     return events.OnvifEventListener(camera, on_motion, cache_dir=tmp_path)
@@ -856,7 +861,7 @@ def test_transport_neutral_event_preserves_raw_camera_fields(tmp_path):
 
 
 def test_saturated_discovery_does_not_strand_stops_or_block_release(tmp_path, monkeypatch):
-    healthy, first, second, waiting = [listener(tmp_path, Mock()) for _ in range(4)]
+    healthy, first, second, waiting = [listener(tmp_path, Mock(), f"camera{i}") for i in range(4)]
     release = threading.Event()
     subscribed = threading.Event()
     blocked = [threading.Event(), threading.Event()]
@@ -947,7 +952,7 @@ def test_slow_camera_dispatch_preserves_peer_progress_and_lease_renewal(tmp_path
             unblock.wait(5)
 
     first = listener(tmp_path, slow)
-    second = listener(tmp_path, lambda *args, **kwargs: peer.set())
+    second = listener(tmp_path, lambda *args, **kwargs: peer.set(), "peer")
     now = datetime.now(timezone.utc)
     grant = SimpleNamespace(CurrentTime=now, TerminationTime=now + timedelta(seconds=2))
     manager = Mock()
@@ -1329,3 +1334,149 @@ def test_auto_recognizes_observed_shapes_without_granting_ownership(path, route,
     )
     assert manager is None and decision == classification
     assert len(wire.sent) == 1
+
+
+@pytest.mark.parametrize("duration", [105, 300, 600])
+def test_reload_preserves_previous_holdoff_even_if_replacement_stops(monkeypatch, tmp_path, duration):
+    clock = [100.0]
+    monkeypatch.setattr(events, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    delays = []
+    starts = []
+
+    async def wait(signal, delay):
+        delays.append(delay)
+        if len(delays) == 1:
+            clock[0] += 5
+            return True
+        clock[0] += delay
+        return False
+
+    monkeypatch.setattr(events, "wait_until_signal", wait)
+    for index in range(3):
+        worker = listener(tmp_path, Mock())
+        worker.camera.onvif.host = ("Camera.Test.", "camera.test", "CAMERA.TEST")[index]
+
+        async def listen(*args):
+            starts.append(clock[0])
+            worker._push.retry_after = clock[0] + duration
+            clock[0] += 10
+            worker._stop.set()
+
+        monkeypatch.setattr(worker, "_listen_push", listen)
+        _exercise(worker)
+    assert starts == [100, 100 + duration]
+    assert delays == [duration - 10, duration - 15]
+
+
+@pytest.mark.parametrize("released", [True, False])
+def test_retired_push_owner_blocks_reload_until_cleanup(monkeypatch, tmp_path, released):
+    clock = [0.0]
+    monkeypatch.setattr(events, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    first, other = listener(tmp_path, Mock()), listener(tmp_path, Mock())
+    starts = []
+
+    async def listen(*args):
+        starts.append(clock[0])
+        other._stop.set()
+
+    async def wait(signal, delay):
+        clock[0] += 1
+        state = other.lease_diagnostics()
+        assert state["push_callback_wait_seconds"] == 1
+        if delay == 0.25:
+            assert state["push_waiting_for_owner"]
+            assert state["push_holdoff_seconds"] is None
+            return True
+        assert not state["push_waiting_for_owner"]
+        assert state["push_holdoff_seconds"] == delay - 1
+        clock[0] += delay - 1
+        return False
+
+    async def retire(*args):
+        first._stop.set()
+        first._generation += 1
+        previous = first._reserve_push_lease()
+        clock[0] += 60
+        first._finish_push_request(0, previous, TimeoutError())
+        assert first._push.retry_after == 165
+        await other._run_push(args[-2], asyncio.Event(), other._generation, other._stop)
+        assert not starts
+        assert not other.lease_diagnostics()["push_waiting_for_owner"]
+        manager = Mock()
+        if not released:
+            manager.Unsubscribe.side_effect = TimeoutError()
+        first._release_detached_resources(manager, None, 0)
+
+    monkeypatch.setattr(first, "_listen_push", retire)
+    monkeypatch.setattr(other, "_listen_push", listen)
+    monkeypatch.setattr(events, "wait_until_signal", wait)
+    _exercise(first)
+    _exercise(other)
+    assert starts == [61 if released else 165]
+
+
+@pytest.mark.parametrize("requested,granted,renew", [
+    (105, 600, False), (600, 105, False), (600, None, False),
+    (105, 600, True), (600, 105, True), (600, None, True), (600, "stale", True),
+    (600, "end_only", True),
+])
+def test_late_push_reply_hands_off_grant_without_reviving_status(
+    monkeypatch, tmp_path, renew, requested, granted,
+):
+    first = listener(tmp_path, Mock())
+    first.camera.onvif.push_lease_seconds = requested
+    other = listener(tmp_path, Mock())
+    clock = [0.0]
+    monkeypatch.setattr(events, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(events, "PushConsumer", MagicMock())
+    svc = service(LocalTransport(BASE, ""))
+    monkeypatch.setattr(first, "_open_events", lambda *args: (None, svc))
+    now = datetime.now(timezone.utc)
+    manager = Mock()
+    manager.Unsubscribe.side_effect = TimeoutError()
+
+    def late(**kwargs):
+        first._stop.set()
+        first._generation += 1
+        clock[0] += 5
+        current = now + timedelta(seconds=clock[0])
+        if granted == "end_only":
+            return SimpleNamespace(TerminationTime=current + timedelta(seconds=105))
+        if granted == "stale":
+            return SimpleNamespace(CurrentTime=now, TerminationTime=now + timedelta(seconds=105))
+        if granted is None:
+            return SimpleNamespace()
+        return SimpleNamespace(CurrentTime=current, TerminationTime=current + timedelta(seconds=granted))
+
+    def subscribe(*args):
+        if not renew:
+            return late(), None, "unscoped"
+        return SimpleNamespace(CurrentTime=now, TerminationTime=now + timedelta(seconds=105)), manager, "scoped_path"
+
+    manager.Renew.side_effect = late
+    monkeypatch.setattr(events, "subscribe_push", subscribe)
+
+    async def listen(*args):
+        with ExitStack() as stack:
+            result = first._connect_push(None, None, None, 0, first._stop, stack)
+            if renew:
+                clock[0] = 100
+                await first._manage_push_lease(*result, 0, first._stop, args[-2], asyncio.Event())
+                first._release_detached_resources(manager, None, 0)
+            else:
+                assert result is None
+
+    delays = []
+
+    async def wait(signal, delay):
+        delays.append(delay)
+        return True
+
+    monkeypatch.setattr(first, "_listen_push", listen)
+    monkeypatch.setattr(events, "wait_until_signal", wait)
+    _exercise(first)
+    assert first.renewals == 0 and not first.connected
+    assert first._subscription_expires_monotonic == (105 if renew else None)
+    _exercise(other)
+    expected = 105 if granted == "end_only" else granted if isinstance(granted, int) else requested
+    assert delays == [expected]
