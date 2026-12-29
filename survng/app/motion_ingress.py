@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-import time
+import hashlib
 import threading
+import time
+import uuid
 from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -59,6 +61,39 @@ class PushHistory:
     sibling_timings: tuple[MotionEventTiming, ...] = ()
 
 
+_TIMING_REASONS = frozenset({
+    "camera_time_missing", "clock_model_warming", "camera_clock_discontinuity",
+    "camera_time_conflict", "camera_time_reversed", "camera_time_repeated",
+    "plausible_camera_time", "future_camera_time_clamped", "camera_clock_corrected",
+    "camera_clock_corrected_clamped", "manual_time", "speech_time",
+})
+
+
+def _tag(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8", "surrogatepass")).hexdigest()[:16]
+
+
+@dataclass(slots=True)
+class _IngressObservation:
+    """One direct call. Only the projected row goes into the local ring."""
+
+    kind: str
+    generation: int | None
+    received_epoch: float | None = None
+    timing: MotionEventTiming | None = None
+    clock_samples: int | None = None
+    clock_vote: bool | None = None
+    sibling_reused: bool | None = None
+    intent_id: str | None = None
+    episode_reason: str | None = None
+    outcome: str = "failed"
+
+    def clock(self, samples: int, *, vote: bool = False, sibling: bool = False) -> None:
+        self.clock_samples = samples
+        self.clock_vote = vote
+        self.sibling_reused = sibling
+
+
 class MotionEventClock:
     """Estimate camera clock offset separately from notification delivery delay."""
 
@@ -95,9 +130,14 @@ class MotionEventClock:
         self,
         camera_event_at: datetime | None,
         received_epoch: float,
+        *,
+        _observation: _IngressObservation | None = None,
     ) -> MotionEventTiming:
         received_at = datetime.fromtimestamp(received_epoch, timezone.utc)
         if camera_event_at is None:
+            if _observation is not None:
+                with self._lock:
+                    _observation.clock(len(self._deltas))
             return MotionEventTiming(
                 sampling_at=received_at,
                 received_at=received_at,
@@ -113,6 +153,8 @@ class MotionEventClock:
             elif camera_at in self._siblings:
                 # Other clock domains may have reset the model in between.
                 # Reuse the published decision without undoing that reset.
+                if _observation is not None:
+                    _observation.clock(len(self._deltas), sibling=True)
                 return self._siblings[camera_at]
 
             prior = sorted(self._deltas)
@@ -136,6 +178,8 @@ class MotionEventClock:
                 baseline = None
             else:
                 self._deltas.append(delta)
+            if _observation is not None:
+                _observation.clock(len(self._deltas), vote=reason == "clock_model_warming")
 
             if last is None and abs(delta) <= 5.0:
                 sampling_at = min(camera_at, received_at)
@@ -215,6 +259,86 @@ class MotionEventIngressService:
         self.event_clock = MotionEventClock()
         self._doorbell_lock = threading.Lock()
         self._doorbell_accepted: deque[float] = deque()
+        self._activity_lock = threading.Lock()
+        self._activity_instance = uuid.uuid4().hex
+        self._sequence = 0
+        self._projection_failures = 0
+        self._activity: deque[dict[str, Any]] = deque(maxlen=32)
+
+    def ingress_activity(self, limit: int = 32) -> dict[str, Any]:
+        """Owner socket only. Sequence is completion order, independent of Push history."""
+        with self._activity_lock:
+            sequence = self._sequence
+            failures = self._projection_failures
+            rows = list(self._activity)
+        count = min(len(rows), max(0, limit))
+        return {
+            "instance": self._activity_instance,
+            "sequence": sequence,
+            "evicted": sequence - len(rows),
+            "projection_failures": failures,
+            "truncated": count < len(rows),
+            "rows": [row.copy() for row in rows[len(rows) - count:]],
+        }
+
+    def _finish_ingress(
+        self, observation: _IngressObservation, topic: str,
+        active: bool = True, event_at: datetime | None = None,
+    ) -> None:
+        try:
+            self._record(observation, topic, active, event_at)
+        except Exception:
+            # Diagnostics must never alter admission or mask a pipeline error.
+            # Keep a count only, since the exception could contain raw input.
+            with self._activity_lock:
+                self._projection_failures = min(2**63 - 1, self._projection_failures + 1)
+        finally:
+            if observation.generation is not None:
+                self.state.end_ingress(observation.generation)
+
+    def _record(
+        self, observation: _IngressObservation, topic: str, active: bool, event_at: datetime | None,
+    ) -> None:
+        timing = observation.timing
+        if timing is not None:
+            receipt, camera = timing.received_at, timing.camera_event_at
+        else:
+            # A doorbell can be suppressed before resolution. Preserve its clocks
+            # without resolving it or adding a vote. Never mask an invalid receipt.
+            received = observation.received_epoch
+            try:
+                receipt = datetime.fromtimestamp(received, timezone.utc) if received is not None else None
+                camera = (
+                    self._utc(event_at) if observation.kind in ("camera", "doorbell")
+                    and isinstance(event_at, datetime) else None
+                )
+            except (ValueError, OverflowError, OSError, TypeError):
+                receipt = camera = None
+        reason = timing.selection_reason if timing else None
+        row = {
+            "kind": observation.kind,
+            "generation": observation.generation,
+            "active": bool(active),
+            "topic_tag": _tag(str(topic or "")),
+            "intent_tag": _tag(observation.intent_id) if observation.intent_id is not None else None,
+            "outcome": observation.outcome if observation.generation is not None else "not_accepting",
+            "episode_reason": observation.episode_reason,
+            "clock_samples": observation.clock_samples,
+            "clock_vote": observation.clock_vote,
+            "sibling_reused": observation.sibling_reused,
+            "received_at": receipt.isoformat() if receipt else None,
+            "camera_event_at": camera.isoformat() if camera else None,
+            "sampling_at": timing.sampling_at.isoformat() if timing else None,
+            "selection_reason": reason if reason in _TIMING_REASONS else None,
+            "camera_to_receive_delta_seconds": timing.camera_to_receive_delta_seconds if timing else None,
+            "estimated_clock_offset_seconds": timing.estimated_clock_offset_seconds if timing else None,
+            "estimated_delivery_delay_seconds": timing.estimated_delivery_delay_seconds if timing else None,
+        }
+        with self._activity_lock:
+            sequence = self._sequence + 1
+            row["sequence"] = sequence
+            self._activity.append(row)
+            self._sequence = sequence
 
     def push_history(self) -> PushHistory:
         """Capture after the listener has fenced and drained the old target."""
@@ -245,13 +369,17 @@ class MotionEventIngressService:
         received_epoch: float | None = None,
     ) -> None:
         generation = self.state.begin_ingress()
-        if generation is None:
-            return
+        observation = _IngressObservation("camera", generation, received_epoch)
         try:
+            manual = is_manual_topic(topic)
+            if manual:
+                observation.kind = "manual"
+            if generation is None:
+                return
             received_at = self.epoch_now() if received_epoch is None else received_epoch
+            observation.received_epoch = received_at
             receipt_time = datetime.fromtimestamp(received_at, timezone.utc)
             self.state.set_last_motion_at(receipt_time.isoformat())
-            manual = is_manual_topic(topic)
             if manual:
                 normalized_event_at = self._utc(event_at or receipt_time)
                 event_timing = MotionEventTiming(
@@ -260,14 +388,16 @@ class MotionEventIngressService:
                     selection_reason="manual_time",
                 )
             else:
-                event_timing = self.event_clock.resolve(event_at, received_at)
+                event_timing = self.event_clock.resolve(event_at, received_at, _observation=observation)
                 normalized_event_at = event_timing.sampling_at
+            observation.timing = event_timing
 
             if not active:
                 self.events.episode_controller.note_motion_inactive(
                     observed_monotonic=time.monotonic(),
                     generation=generation,
                 )
+                observation.outcome = "inactive"
                 return
 
             self.qualification.observe_event(
@@ -276,6 +406,7 @@ class MotionEventIngressService:
             if self.qualification.settings()[0] == "adaptive" and not manual:
                 # Camera notices remain diagnostic evidence in visual-trigger mode,
                 # but cannot create object-detection jobs.
+                observation.outcome = "policy_only"
                 return
             self.state.publish_event(
                 "motion",
@@ -299,9 +430,9 @@ class MotionEventIngressService:
                 ),
                 generation=generation,
             )
-            self._submit_reservation(episode)
+            self._submit_reservation(episode, observation)
         finally:
-            self.state.end_ingress(generation)
+            self._finish_ingress(observation, topic, active, event_at)
 
     def handle_speech(self, started_at: datetime, *, message: str = "") -> bool:
         """Ask for an incident check because the camera heard confirmed speech.
@@ -313,10 +444,12 @@ class MotionEventIngressService:
         qualification mode. Returns True when a detection check was queued.
         """
         generation = self.state.begin_ingress()
-        if generation is None:
-            return False
+        observation = _IngressObservation("speech", generation)
         try:
+            if generation is None:
+                return False
             received_at = self.epoch_now()
+            observation.received_epoch = received_at
             receipt_time = datetime.fromtimestamp(received_at, timezone.utc)
             event_at = self._utc(started_at)
             event_timing = MotionEventTiming(
@@ -324,6 +457,7 @@ class MotionEventIngressService:
                 received_at=receipt_time,
                 selection_reason="speech_time",
             )
+            observation.timing = event_timing
             episode = self.events.episode_controller.observe_speech(
                 CameraNotice(
                     camera_id=self.camera_id,
@@ -336,9 +470,9 @@ class MotionEventIngressService:
                 ),
                 generation=generation,
             )
-            return self._submit_reservation(episode)
+            return self._submit_reservation(episode, observation)
         finally:
-            self.state.end_ingress(generation)
+            self._finish_ingress(observation, SPEECH_TOPIC)
 
     def handle_doorbell(
         self,
@@ -362,13 +496,15 @@ class MotionEventIngressService:
         the check was queued.
         """
         generation = self.state.begin_ingress()
-        if generation is None:
-            return False
+        observation = _IngressObservation("doorbell", generation, received_epoch)
         reserved_at: float | None = None
         queued = False
         try:
+            if generation is None:
+                return False
             now = self.epoch_now()
             received_at = now if received_epoch is None else received_epoch
+            observation.received_epoch = received_at
             # Replay can drain several presses together. Preserve their receipt
             # spacing without changing the monotonic clock used by live presses.
             monotonic_now = received_monotonic
@@ -379,15 +515,18 @@ class MotionEventIngressService:
                 # The configured cooldown can exceed the five-minute budget.
                 if accepted and monotonic_now - accepted[-1] < max(0.0, cooldown_seconds):
                     self.state.increment_stat("doorbell_cooldown_dropped", 1)
+                    observation.outcome = "cooldown"
                     return False
                 while accepted and monotonic_now - accepted[0] > 300.0:
                     accepted.popleft()
                 if len(accepted) >= max(1, int(max_per_5m)):
                     self.state.increment_stat("doorbell_rate_limited", 1)
+                    observation.outcome = "rate_limited"
                     return False
                 accepted.append(monotonic_now)
                 reserved_at = monotonic_now
-            event_timing = self.event_clock.resolve(event_at, received_at)
+            event_timing = self.event_clock.resolve(event_at, received_at, _observation=observation)
+            observation.timing = event_timing
             queued = self.enqueue(MotionTrigger(
                 topic=DOORBELL_TOPIC,
                 message=message,
@@ -396,6 +535,7 @@ class MotionEventIngressService:
                 event_timing=event_timing,
                 source_topic=str(source_topic or "")[:1024],
             ), evict_oldest=False)
+            observation.outcome = "queued" if queued else "rejected"
             return queued
         finally:
             if reserved_at is not None and not queued:
@@ -404,7 +544,7 @@ class MotionEventIngressService:
                 with self._doorbell_lock:
                     if reserved_at in self._doorbell_accepted:
                         self._doorbell_accepted.remove(reserved_at)
-            self.state.end_ingress(generation)
+            self._finish_ingress(observation, source_topic, event_at=event_at)
 
     def wait_idle(self, timeout: float) -> bool:
         """Wait until every callback admitted for this generation has returned."""
@@ -429,12 +569,31 @@ class MotionEventIngressService:
             on_drop=lambda name: self.state.increment_stat(name, 1),
         )
 
-    def _submit_reservation(self, decision: EpisodeDecision) -> bool:
-        return submit_episode_reservation(
-            decision, self.events.episode_controller,
-            lambda trigger: self.enqueue(trigger, evict_oldest=False),
-            self.qualification.settings,
+    def _submit_reservation(
+        self, decision: EpisodeDecision, observation: _IngressObservation,
+    ) -> bool:
+        observation.episode_reason = decision.reason.value
+        if decision.intent is not None:
+            observation.intent_id = decision.intent.intent_id
+
+        def enqueue(trigger: MotionTrigger) -> bool:
+            queued = self.enqueue(trigger, evict_oldest=False)
+            # A successful replacement is a different reservation. Do not
+            # attribute its queue result to this caller's failed attempt.
+            if decision.intent and trigger.detection_intent_id == decision.intent.intent_id:
+                observation.outcome = "queued" if queued else "rejected"
+            return queued
+
+        queued = submit_episode_reservation(
+            decision, self.events.episode_controller, enqueue, self.qualification.settings,
         )
+        if decision.reason is EpisodeDecisionReason.MERGED_WITH_REQUEST:
+            observation.outcome = "merged"
+        elif decision.reason is EpisodeDecisionReason.STALE_GENERATION:
+            observation.outcome = "stale_generation"
+        elif observation.outcome == "failed":
+            observation.outcome = "suppressed"
+        return queued
 
     @staticmethod
     def _utc(value: datetime) -> datetime:
