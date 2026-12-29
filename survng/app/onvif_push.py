@@ -94,17 +94,30 @@ def _endpoint(address: str, hosts: set[str]):
     return url
 
 
-def _manager(client, reference, producer, hosts, binding):
+def _effective_port(endpoint) -> int:
+    if endpoint.port is not None:
+        return endpoint.port
+    return 443 if endpoint.scheme == "https" else 80
+
+
+def _manager(client, reference, producer, hosts, binding) -> tuple[Any, str]:
     """A general event service or a shared manager cannot identify our lease."""
     from lxml import etree
 
-    address = reference.Address
+    address = getattr(reference, "Address", None)
     if not isinstance(address, str):
-        address = address._value_1
+        address = getattr(address, "_value_1", None)
+    if not isinstance(address, str) or not address.strip():
+        return None, "missing_address"
     address = address.strip()
-    target = _endpoint(address, hosts)
-    if target.scheme != producer.scheme or target.port != producer.port:
-        return None
+    try:
+        target = _endpoint(address, hosts)
+    except ValueError:
+        return None, "untrusted_endpoint"
+    if target.scheme != producer.scheme:
+        return None, "scheme_mismatch"
+    if _effective_port(target) != _effective_port(producer):
+        return None, "port_mismatch"
     parameters = getattr(reference.ReferenceParameters, "_value_1", None) or []
     if any(
         not isinstance(p, etree._Element)
@@ -114,13 +127,13 @@ def _manager(client, reference, producer, hosts, binding):
         )
         for p in parameters
     ):
-        return None
+        return None, "unsupported_parameters"
     # A path distinct from the producer can still name a shared service.
     # Do not treat channel, port, a generic query or vendor routing metadata
     # as permission to renew or cancel potentially unrelated subscriptions.
     path = target.path.rstrip("/").lower()
     if "pullpoint" in path or "pullsubscription" in path:
-        return None
+        return None, "pullpoint_path"
     identifiers = {"subscriptionid", "subscriptionkey", "subscriptionreference", "subscriptiontoken"}
     scoped_header = any(
         etree.QName(p).localname.lower() in identifiers and (p.text or "").strip()
@@ -133,17 +146,27 @@ def _manager(client, reference, producer, hosts, binding):
     scoped_path = re.search(
         r"/(?:subscriptions?|subscriptionmanager)[/_-](?:[0-9]+|[a-f0-9-]{8,})$", path
     )
-    if not (scoped_header or scoped_query or (scoped_path and path != producer.path.lower())):
-        return None
+    if scoped_header:
+        decision = "scoped_header"
+    elif scoped_query:
+        decision = "scoped_query"
+    elif scoped_path and path != producer.path.rstrip("/").lower():
+        decision = "scoped_path"
+    elif target.query:
+        return None, "unscoped_query"
+    elif parameters:
+        return None, "unscoped_parameters"
+    else:
+        return None, "unscoped_path"
     if parameters:
         client.plugins.append(_ReferenceHeaders(parameters))
-    return client.create_service(binding, address)
+    return client.create_service(binding, address), decision
 
 
 def subscribe_push(
     events: Any, consumer: PushConsumer, host: str, duration: str,
     manager_binding: str,
-) -> tuple[Any, Any]:
+) -> tuple[Any, Any, str]:
     client = events.zeep_client
     hosts = {canonical_onvif_host(host), canonical_onvif_host(consumer.camera_ip)}
     endpoint = _endpoint(events.xaddr, hosts)
@@ -167,11 +190,11 @@ def subscribe_push(
     if not getattr(subscription, "SubscriptionReference", None):
         raise RuntimeError("ONVIF Push response lacks a subscription reference")
     try:
-        manager = _manager(
+        manager, decision = _manager(
             client, subscription.SubscriptionReference, endpoint, hosts, manager_binding
         )
-    except (AttributeError, ValueError):
+    except (AttributeError, ValueError, TypeError):
         # Keep listening for the granted interval, including cameras that
         # accept Push but return an unusable endpoint reference.
-        manager = None
-    return subscription, manager
+        manager, decision = None, "invalid_reference"
+    return subscription, manager, decision

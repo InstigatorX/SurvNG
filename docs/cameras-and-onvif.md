@@ -61,6 +61,12 @@ The Inspector shows **subscribed** before the first callback, **verified** after
 
 The Push listener accepts callbacks at a random URL and checks the source against the IP used for the camera's ONVIF connection. A quiet camera stays connected after its first callback while the lease is valid. When the camera returns a subscription-specific manager, the worker keeps processing callbacks during renewal and requests release on shutdown. If the manager address is ambiguous, the worker lets the lease expire before subscribing again. A settings reload can leave that camera slot occupied until expiry.
 
+For a live Push lease, the Inspector state field `push_manager_decision` explains how SurvNG interpreted the parsed subscription reference. It is null outside a live lease. HTTP port 80 and HTTPS port 443 may be explicit or omitted. SurvNG preserves the returned address when sending Renew or Unsubscribe.
+
+* `scoped_header`, `scoped_query` or `scoped_path` identifies how SurvNG selected a subscription-specific manager. Check `renewal_attempts`, `renewals`, `renewal_errors` and `renewal_not_started` separately to confirm what actually happened.
+* `missing_address`, `untrusted_endpoint`, `scheme_mismatch`, `port_mismatch`, `unsupported_parameters`, `pullpoint_path` or `invalid_reference` means the listener could not safely use the manager.
+* `unscoped_query`, `unscoped_parameters` or `unscoped_path` means no recognized identifier distinguished this lease. SurvNG keeps accepting callbacks until expiry and skips both management operations. These decisions alone cannot establish whether the camera supports renewal.
+
 Push subscriptions share a deadline scheduler. Separate pairs of workers handle discovery and subscription, renewal, cleanup and event dispatch. The receiver places each ready camera at the back of the queue after one batch. Only one batch per camera can be in delivery at a time. Two stalled callbacks can occupy both delivery workers, but lease processing continues independently. A renewal that has not started by lease expiry is skipped. A renewal in flight still finishes before release.
 
 PullPoint keeps its existing worker per camera. Both transports use the same notification decoder. Selecting Push does not enable automatic fallback.

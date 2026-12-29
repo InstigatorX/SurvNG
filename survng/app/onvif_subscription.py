@@ -10,7 +10,8 @@ class PushLease:
     retry_after: float = 0.0
     last_delivery: float | None = None
     uncertain: bool = False
-    # Diagnostic facts only. Neither field controls admission or lease timing.
+    # Diagnostic facts only. No field here controls admission or lease timing.
+    manager_decision: str | None = None
     granted_seconds: float | None = None
     replacement_reason: str = "unknown"
 
