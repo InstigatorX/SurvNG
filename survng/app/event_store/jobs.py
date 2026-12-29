@@ -955,20 +955,22 @@ class EventStoreJobsMixin:
                     "when json_extract(payload_json, '$.qualification.scene_discovery') = 1 then 2 "
                     "when json_extract(payload_json, '$.existing_event_id') is not null then 1 "
                     "else 0 end, "
-                    # Alternate live misses with route checks when both are due.
-                    # Otherwise the newest handoff of one busy watch keeps
-                    # promoting its oldest sibling until unrelated misses expire.
-                    # Remember the previous watch across an ordinary turn.
-                    "(route_watch_id is not null) = ?, route_watch_id = ?, "
-                    # Recover a displaced probe within its class before LIFO.
+                    # An aging security check can expire before the next
+                    # turn. Use its effective deadline across probe classes
+                    # and watches, keeping fresh work in the normal rotation.
                     f"case when {_WAITING_PROBE_SQL} then "
                     "min(coalesce(redelivery_deadline, 1e30), "
                     f"max((julianday(created_at)-2440587.5)*86400, {_EVIDENCE_READY_SQL}) + ?) "
                     "end asc nulls last, "
+                    # Alternate live misses and route checks at equal urgency.
+                    # Otherwise the newest handoff of one busy watch keeps
+                    # promoting its oldest sibling until unrelated misses expire.
+                    # Remember the previous watch across an ordinary turn.
+                    "(route_watch_id is not null) = ?, route_watch_id = ?, "
                     # After restart, processing an old backlog before a current
                     # incident makes the current event unrecoverably stale.
                     "created_at desc, id desc limit 1",
-                    (camera_id, now, last_route, last_watch, *protection, probe_age),
+                    (camera_id, now, *protection, probe_age, last_route, last_watch),
                 ).fetchone()
                 if row is not None:
                     row = self._first_due_check_of_route_watch(conn, row, now)

@@ -1041,6 +1041,51 @@ class EventStoreTest(unittest.TestCase):
                     store.complete_detection_job(claim["id"], None, lease_owner="worker")
             self.assertEqual(store.detection_job_status("gate")["completed"], 8)
 
+    def test_aging_security_probe_survives_turn_rotation_with_time_for_both(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir, patch("survng.app.event_store.jobs.time") as clock:
+            store = EventStore(Path(tmpdir))
+            start = 1_800_000_000
+
+            def enqueue(name, tick, payload):
+                clock.time.return_value = start + tick
+                key = f"{camera}-{name}"
+                store.enqueue_detection_job(
+                    job_id=key, camera_id=camera, dedupe_key=name, payload=payload,
+                )
+
+            def claim(tick):
+                clock.time.return_value = start + tick
+                row = store.claim_detection_job(
+                    camera, lease_owner="worker", maximum_age_seconds=20, event_maximum_age_seconds=60,
+                )
+                if row is None:
+                    return None
+                self.assertTrue(store.complete_detection_job(row["id"], None, lease_owner="worker"))
+                return row["dedupe_key"]
+
+            route = {"qualification": {"detection_intent_id": "route:a"}}
+            other = {"qualification": {"detection_intent_id": "route:b"}}
+            for name, first, rival, intervening in (
+                ("route-after-event", route, {}, {"existing_event_id": 1}),
+                ("route-after-checkpoint", route, {}, {"refined_outcome": {}}),
+                ("same-watch", route, other, None),
+                ("ordinary", {}, route, None),
+            ):
+                for arrival in (9, 19):
+                    camera = f"{name}-{arrival}"
+                    with self.subTest(camera=camera):
+                        enqueue("initial", 0, first)
+                        self.assertEqual(claim(0), "initial")
+                        if intervening is not None:
+                            enqueue("middle", 0.5, intervening)
+                            self.assertEqual(claim(0.5), "middle")
+                        enqueue("first", 1, first)
+                        enqueue("rival", arrival, rival)
+                        # At t=20 the rival is aging or fresh. It can wait
+                        # until 22 in either case, but the first expires at 21.
+                        self.assertEqual([claim(20), claim(22)], ["first", "rival"])
+                        self.assertNotIn("failed", store.detection_job_status(camera))
+
     def test_rolled_back_claim_preserves_the_protected_probe_turn(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir, patch("survng.app.event_store.jobs.time") as clock:
             store = EventStore(Path(tmpdir))
