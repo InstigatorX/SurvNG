@@ -385,6 +385,7 @@ class OnvifEventListener(NotificationDecoder):
             return {
                 **lease,
                 "safe_renewal": safe,
+                "push_manager_decision": self._push.manager_decision if live else None,
                 "expire_and_resubscribe": None if safe is None else not safe,
                 "granted_seconds": self._push.granted_seconds if live else None,
                 "renewal_not_started": self.renewal_not_started if push else None,
@@ -996,9 +997,10 @@ class OnvifEventListener(NotificationDecoder):
             self._doorbell_states.clear()
             self._last_delivered = {}
             self._push_consumer = consumer
+            self._push.manager_decision = None
             previous = self._reserve_push_lease()
         try:
-            response, manager = subscribe_push(
+            response, manager, decision = subscribe_push(
                 events, consumer, self.camera.onvif.host, PUSH_LEASE, SUBSCRIPTION_MANAGER_BINDING
             )
         except Exception as exc:
@@ -1028,6 +1030,7 @@ class OnvifEventListener(NotificationDecoder):
                 raise RuntimeError("Unusable Push lifetime")
             if self.last_connected_at:
                 self.resubscriptions += 1
+            self._push.manager_decision = decision
             self._record_connection(generation, self._push.replacement_reason)
             self._push.replacement_reason = "unknown"
             self.retry_attempts = 0

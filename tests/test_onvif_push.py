@@ -52,10 +52,10 @@ class LocalTransport(zeep.Transport):
                 </n:SubscriptionReference>
             """
         if name in ("Renew", "Subscribe"):
-            payload += """
-                <n:CurrentTime>2026-04-12T12:00:00Z</n:CurrentTime>
-                <n:TerminationTime>2026-04-12T12:01:30Z</n:TerminationTime>
-            """
+            # The bundled WS-Notification schema reverses these for Renew.
+            current = "<n:CurrentTime>2026-04-12T12:00:00Z</n:CurrentTime>"
+            end = "<n:TerminationTime>2026-04-12T12:01:30Z</n:TerminationTime>"
+            payload += current + end if name == "Subscribe" else end + current
         response = Response()
         response.status_code = 200
         response._content = f"""
@@ -86,9 +86,11 @@ def test_soap_consumer_address_lease_and_manager_epr():
     transport = LocalTransport(
         BASE, '<a:ReferenceParameters><t:SubscriptionId xmlns:t="urn:test">42</t:SubscriptionId></a:ReferenceParameters>'
     )
-    response, manager = subscribe(transport)
+    response, manager, decision = subscribe(transport)
+    assert decision == "scoped_header"
     assert response.TerminationTime > response.CurrentTime
-    manager.Renew(TerminationTime=events.PUSH_LEASE)
+    renewed = manager.Renew(TerminationTime=events.PUSH_LEASE)
+    assert renewed.TerminationTime - renewed.CurrentTime == timedelta(seconds=90)
     manager.Unsubscribe()
     assert len(transport.sent) == 3
     for (target, soap), action in zip(transport.sent, ("Subscribe", "Renew", "Unsubscribe")):
@@ -115,7 +117,7 @@ def test_soap_consumer_address_lease_and_manager_epr():
 @pytest.mark.parametrize("target", [BASE, "http://others.invalid:2020/subscription/77", "http://127.0.0.1:8000/service"])
 def test_ambiguous_or_foreign_epr_never_gets_a_manager(target):
     wire = LocalTransport(target, "")
-    response, manager = subscribe(wire)
+    response, manager, _ = subscribe(wire)
     assert response.TerminationTime and manager is None
     assert len(wire.sent) == 1
 
@@ -128,7 +130,7 @@ def test_push_endpoint_uses_the_same_host_normalization_as_peer_pinning(host):
     event_service = service(wire)
     event_service.xaddr = producer
     consumer = SimpleNamespace(url="http://127.0.0.1:9876/fixture", camera_ip="127.0.0.1")
-    _, manager = subscribe_push(
+    _, manager, _ = subscribe_push(
         event_service, consumer, host, events.PUSH_LEASE, events.SUBSCRIPTION_MANAGER_BINDING,
     )
     assert manager is not None
@@ -142,7 +144,7 @@ def test_push_endpoint_accepts_expanded_spelling_of_pinned_ipv6_peer():
     event_service = service(wire)
     event_service.xaddr = producer
     consumer = SimpleNamespace(url="http://[::1]:9876/fixture", camera_ip="::1")
-    _, manager = subscribe_push(
+    _, manager, _ = subscribe_push(
         event_service, consumer, "camera.test", events.PUSH_LEASE, events.SUBSCRIPTION_MANAGER_BINDING,
     )
     assert manager is not None
@@ -244,7 +246,7 @@ def test_push_dispatch_stops_cleanly_without_polling_or_false_quiet_disconnect(m
     (BASE + "/arbitrary", ""),
 ])
 def test_shared_manager_is_never_contacted(target, params):
-    response, manager = subscribe(LocalTransport(target, params))
+    response, manager, _ = subscribe(LocalTransport(target, params))
     assert response.TerminationTime and manager is None
 
 
@@ -322,6 +324,7 @@ def test_worker_accepts_gate_notify_during_subscribe_and_retires_callback(monkey
         assert state["listener_generation"] != initial
         assert state["safe_renewal"] is (None if reply_lost else False)
         assert state["expire_and_resubscribe"] is (None if reply_lost else True)
+        assert state["push_manager_decision"] == (None if reply_lost else "unscoped_path")
         assert state["last_resubscription_at"] is None
         assert worker.connected is not reply_lost
         assert wire.status == 202
@@ -332,6 +335,7 @@ def test_worker_accepts_gate_notify_during_subscribe_and_retires_callback(monkey
     assert not worker.connected and not worker.running
     assert worker._push_consumer is None
     assert snapshot()["safe_renewal"] is None
+    assert snapshot()["push_manager_decision"] is None
     assert snapshot()["expire_and_resubscribe"] is None
     assert listener(tmp_path, Mock()).listener_generation != state["listener_generation"]
     if reply_lost:
@@ -351,7 +355,7 @@ def test_stop_during_subscribe_closes_consumer_before_camera_returns(monkeypatch
     def blocked(service, consumer, *args):
         started.set()
         release.wait(4)
-        return SimpleNamespace(), manager
+        return SimpleNamespace(), manager, "scoped_path"
 
     monkeypatch.setattr(events, "subscribe_push", blocked)
     worker.start()
@@ -394,7 +398,7 @@ def test_expired_push_grant_backs_off_instead_of_renewing(monkeypatch, tmp_path)
     now = datetime.now(timezone.utc)
     grant = SimpleNamespace(CurrentTime=now, TerminationTime=now)
     monkeypatch.setattr(worker, "_open_events", lambda *args: (None, service(LocalTransport(BASE, ""))))
-    monkeypatch.setattr(events, "subscribe_push", lambda *args: (grant, manager))
+    monkeypatch.setattr(events, "subscribe_push", lambda *args: (grant, manager, "scoped_path"))
     with pytest.raises(RuntimeError, match="lifetime"):
         _exercise(worker, single=True)
     manager.Renew.assert_not_called()
@@ -432,7 +436,7 @@ def test_ambiguous_renewal_receives_until_possible_expiry_before_release(tmp_pat
     now = datetime.now(timezone.utc)
     grant = SimpleNamespace(CurrentTime=now, TerminationTime=now + timedelta(seconds=10))
     monkeypatch.setattr(worker, "_open_events", lambda *args: (None, service(LocalTransport(BASE, ""))))
-    monkeypatch.setattr(events, "subscribe_push", lambda *args: (grant, manager))
+    monkeypatch.setattr(events, "subscribe_push", lambda *args: (grant, manager, "scoped_path"))
     monkeypatch.setattr(worker, "_subscription_renewal_due", lambda: True)
 
     def lose_reply(**kwargs):
@@ -534,7 +538,7 @@ def test_push_delivers_motion_while_renewal_is_blocked_and_honors_grant(tmp_path
     now = datetime.now(timezone.utc)
     grant = SimpleNamespace(CurrentTime=now, TerminationTime=now + timedelta(seconds=60))
     monkeypatch.setattr(worker, "_open_events", lambda *args: (None, service(LocalTransport(BASE, ""))))
-    monkeypatch.setattr(events, "subscribe_push", lambda *args: (grant, manager))
+    monkeypatch.setattr(events, "subscribe_push", lambda *args: (grant, manager, "scoped_path"))
     monkeypatch.setattr(worker, "_subscription_renewal_due", lambda: worker.renewals == 0)
 
     def renew(**kwargs):
@@ -606,7 +610,7 @@ def test_stop_waits_for_renewal_before_release(tmp_path, monkeypatch):
     now = datetime.now(timezone.utc)
     grant = SimpleNamespace(CurrentTime=now, TerminationTime=now + timedelta(seconds=60))
     monkeypatch.setattr(worker, "_open_events", lambda *args: (None, service(LocalTransport(BASE, ""))))
-    monkeypatch.setattr(events, "subscribe_push", lambda *args: (grant, manager))
+    monkeypatch.setattr(events, "subscribe_push", lambda *args: (grant, manager, "scoped_path"))
     monkeypatch.setattr(worker, "_subscription_renewal_due", lambda: True)
 
     def renew(**kwargs):
@@ -687,7 +691,7 @@ def test_renew_reply_after_old_expiry_keeps_accepting_callbacks(tmp_path, monkey
     now = datetime.now(timezone.utc)
     grant = SimpleNamespace(CurrentTime=now, TerminationTime=now + timedelta(seconds=5))
     monkeypatch.setattr(worker, "_open_events", lambda *args: (None, service(LocalTransport(BASE, ""))))
-    monkeypatch.setattr(events, "subscribe_push", lambda *args: (grant, manager))
+    monkeypatch.setattr(events, "subscribe_push", lambda *args: (grant, manager, "scoped_path"))
     monkeypatch.setattr(worker, "_subscription_renewal_due", lambda: worker.renewals == 0)
 
     def renew(**kwargs):
@@ -778,7 +782,7 @@ def test_inspector_tracks_expiry_replacement_separately_from_listener_restart(tm
     monkeypatch.setattr(events, "PushConsumer", MagicMock())
     now = datetime.now(timezone.utc)
     grant = SimpleNamespace(CurrentTime=now, TerminationTime=now + timedelta(seconds=105))
-    monkeypatch.setattr(events, "subscribe_push", lambda *args: (grant, None))
+    monkeypatch.setattr(events, "subscribe_push", lambda *args: (grant, None, "unscoped_path"))
 
     async def expired(signal, delay):
         assert 100 < delay <= 105
@@ -857,7 +861,7 @@ def test_saturated_discovery_does_not_strand_stops_or_block_release(tmp_path, mo
 
     def subscribe(*args):
         subscribed.set()
-        return SimpleNamespace(CurrentTime=now, TerminationTime=now + timedelta(seconds=105)), manager
+        return SimpleNamespace(CurrentTime=now, TerminationTime=now + timedelta(seconds=105)), manager, "scoped_path"
 
     def block(index):
         def open_events(*args):
@@ -951,7 +955,12 @@ def test_slow_camera_dispatch_preserves_peer_progress_and_lease_renewal(tmp_path
     manager.Renew.side_effect = renew
     for worker in (first, second):
         monkeypatch.setattr(worker, "_open_events", lambda *args: (None, service(LocalTransport(BASE, ""))))
-    monkeypatch.setattr(events, "subscribe_push", lambda *args: (grant, manager if args[1] is first._push_consumer else None))
+    def subscribe(*args):
+        if args[1] is first._push_consumer:
+            return grant, manager, "scoped_path"
+        return grant, None, "unscoped_path"
+
+    monkeypatch.setattr(events, "subscribe_push", subscribe)
 
     def enqueue(worker, value):
         assert worker._push_consumer.enqueue(worker._raw_pullmessages_notifications(f"""
@@ -1044,3 +1053,62 @@ def test_stop_retires_queued_delivery_even_when_receiver_already_failed():
             scheduler.close()
 
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("scheme,port", [("http", 80), ("https", 443)])
+@pytest.mark.parametrize("explicit_manager", [True, False])
+def test_default_port_spelling_keeps_scoped_manager(scheme, port, explicit_manager):
+    origin = f"{scheme}://127.0.0.1"
+    explicit = f"{origin}:{port}"
+    producer = (origin if explicit_manager else explicit) + "/events"
+    target = (explicit if explicit_manager else origin) + "/subscriptions/42"
+    wire = LocalTransport(target, "")
+    event_service = service(wire)
+    event_service.xaddr = producer
+    consumer = SimpleNamespace(url="http://127.0.0.1:9876/fixture", camera_ip="127.0.0.1")
+    _, manager, decision = subscribe_push(
+        event_service, consumer, "127.0.0.1", events.PUSH_LEASE, events.SUBSCRIPTION_MANAGER_BINDING,
+    )
+    assert manager is not None
+    renewed = manager.Renew(TerminationTime=events.PUSH_LEASE)
+    assert renewed.TerminationTime - renewed.CurrentTime == timedelta(seconds=90)
+    manager.Unsubscribe()
+    assert [address for address, _ in wire.sent] == [producer, target, target]
+    assert decision == "scoped_path"
+
+
+@pytest.mark.parametrize("target,reason", [
+    ("http://others.invalid:2020/subscriptions/42", "untrusted_endpoint"),
+    ("https://127.0.0.1:2020/subscriptions/42", "scheme_mismatch"),
+    ("http://127.0.0.1:80/subscriptions/42", "port_mismatch"),
+    ("http://127.0.0.1:bad/subscriptions/42", "invalid_reference"),
+    (BASE + "/PullPoint/subscriptions/42", "pullpoint_path"),
+    (BASE + "?channel=private", "unscoped_query"),
+    (BASE + "?SubscriptionId=private", "scoped_query"),
+    (BASE, "unscoped_path"),
+])
+def test_inspector_explains_manager_selection_without_echoing_reference(tmp_path, monkeypatch, target, reason):
+    wire = LocalTransport(target, "")
+    worker = listener(tmp_path, Mock())
+    monkeypatch.setattr(worker, "_open_events", lambda *args: (None, service(wire)))
+    with ExitStack() as resources:
+        _, manager = worker._connect_push(None, None, None, worker._generation, worker._stop, resources)
+        state = events.ONVIF_INSPECTOR.state_snapshot()["cameras"]["test"]
+        assert state["push_manager_decision"] == reason
+        assert state["safe_renewal"] is (reason == "scoped_query")
+        assert (manager is not None) == state["safe_renewal"]
+        assert "private" not in str(state)
+        worker._unsubscribe(worker._generation)
+    assert len(wire.sent) == (2 if manager is not None else 1)
+
+
+def test_equivalent_port_does_not_make_a_shared_path_unique():
+    wire = LocalTransport("http://127.0.0.1:80/subscriptions/27", "")
+    event_service = service(wire)
+    event_service.xaddr = "http://127.0.0.1/subscriptions/27/"
+    consumer = SimpleNamespace(url="http://127.0.0.1:9876/fixture", camera_ip="127.0.0.1")
+    _, manager, decision = subscribe_push(
+        event_service, consumer, "127.0.0.1", events.PUSH_LEASE, events.SUBSCRIPTION_MANAGER_BINDING,
+    )
+    assert manager is None and decision == "unscoped_path"
+    assert len(wire.sent) == 1
