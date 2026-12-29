@@ -8,6 +8,7 @@ import time
 from contextlib import ExitStack
 from http.client import HTTPConnection
 from urllib.parse import urlsplit
+from unittest.mock import Mock
 
 import pytest
 
@@ -454,3 +455,68 @@ def test_shared_snapshot_does_not_wait_for_busy_workers():
         assert retired["dispatch_wait_max_ms"] is retired["renew_wait_max_ms"] is None
         assert retired["dispatch_errors"] - baseline["dispatch_errors"] == 1
         assert "private details" not in str(retired)
+
+
+def test_single_source_initialization_burst_is_bounded_and_ordered():
+    with PushConsumer(_PEER) as lease, ExitStack() as stack:
+        clients = []
+        with_body = _notify("true")
+        # Hold the first body back so the other complete requests overlap.
+        for i in range(12):
+            client = stack.enter_context(socket.create_connection(lease.server_address, timeout=2))
+            body = _notify("false" if i else "true")
+            header = f"POST {lease.path} HTTP/1.0\r\nContent-Length: {len(body)}\r\n\r\n".encode()
+            client.sendall(header + (body if i else b""))
+            clients.append(client)
+            if i == 0:
+                deadline = time.monotonic() + 1
+                while not lease.serial.locked() and time.monotonic() < deadline:
+                    time.sleep(0.001)
+                assert lease.serial.locked()
+        deadline = time.monotonic() + 1
+        while len(lease.inflight) < 12 and time.monotonic() < deadline:
+            time.sleep(0.001)
+        assert len(lease.inflight) == 12
+        before = push.receiver_snapshot()
+        with socket.create_connection(lease.server_address, timeout=1) as overflow:
+            assert overflow.recv(1) == b""
+        after = push.receiver_snapshot()
+        assert after["rejected_connections"] == before["rejected_connections"] + 1
+        assert after["rejected_source_limit"] == before["rejected_source_limit"] + 1
+        clients[0].sendall(with_body)
+        assert all(b"202 Accepted" in client.recv(128) for client in clients)
+        assert [lease.receive(0)[0].simple_items[0][1] for _ in clients] == ["true"] + ["false"] * 11
+        assert lease.receive(0) == []
+
+
+def test_connection_reasons_distinguish_global_capacity_and_unknown_source(monkeypatch):
+    with PushConsumer(_PEER) as lease:
+        receiver = lease._receiver
+        writer = Mock()
+        before = push.receiver_snapshot()
+        writer.get_extra_info.return_value = ("192.0.2.1", 8080)
+        receiver._accept(None, writer)
+        monkeypatch.setattr(push, "_MAX_CLIENTS", 0)
+        writer.get_extra_info.return_value = _PEER[1]
+        receiver._accept(None, writer)
+        assert writer.close.call_count == 2
+        after = push.receiver_snapshot()
+        assert after["rejected_connections"] - before["rejected_connections"] == 2
+        for key in ("rejected_no_route", "rejected_global_limit"):
+            assert after[key] - before[key] == 1
+
+
+def test_pre_routing_reserves_shared_source_slack_at_64_routes():
+    # Eight outstanding requests have not identified their route yet.
+    # Four sibling requests must still reach the per-route check.
+    receiver = Mock()
+    receiver.routes = range(64)
+    receiver.clients = range(8)
+    receiver.sources = {_HOST: 2}
+    writer = Mock()
+    writer.get_extra_info.return_value = _PEER[1]
+    for pending in range(8, 12):
+        receiver.counts = {_HOST: pending}
+        push._Receiver._accept(receiver, None, writer)
+    assert receiver._start_request.call_count == 4
+    writer.close.assert_not_called()
