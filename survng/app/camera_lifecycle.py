@@ -310,11 +310,16 @@ class CameraLifecycleService:
             final_phase is CameraLifecyclePhase.FAILED
             and self._pending_push() and self.onvif.running
         )
+        # Revoke the Push route first. PullPoint keeps its existing
+        # capture-first cancellation order.
+        push = self._uses_push()
         if preserve_push:
             self.onvif.handoff.retry_pending = True
-        else:
+        elif push:
             attempt("ONVIF", self.onvif.request_stop)
         attempt("capture", self.capture.request_stop)
+        if not push and not preserve_push:
+            attempt("ONVIF", self.onvif.request_stop)
         attempt("motion runtime", self.motion_runtime.request_stop)
         self._pending_shutdown = _PendingCameraShutdown(
             ticket=ticket,
