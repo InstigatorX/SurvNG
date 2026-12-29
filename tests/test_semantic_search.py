@@ -890,6 +890,33 @@ class SemanticIndexTest(unittest.TestCase):
         self.assertTrue(service._queue.empty())
         self.assertEqual(self.index.coverage(self.identity), {"evidence_count": 0, "event_count": 0})
 
+    def test_backdated_event_keeps_cover_time_for_live_and_historical_search(self) -> None:
+        from survng.app.config import SemanticSearchConfig
+
+        root = Path(self.temporary.name)
+        cv2.imwrite(str(root / "snapshot.jpg"), np.full((100, 200, 3), 127, dtype=np.uint8))
+        service = SemanticSearchService(SemanticSearchConfig(enabled=True), self.index, root, {})
+        service.encoder = Mock(identity=self.identity)
+        service.encoder.encode_images.return_value = np.eye(3, dtype=np.float32)[:2]
+        service._storage_dir = root
+        captured = "2026-12-01T08:00:12+00:00"
+        # Late route confirmation extended the event before indexing its original cover.
+        event = {
+            "id": 1, "camera_id": "gate", "snapshot_path": "snapshot.jpg",
+            "created_at": "2026-12-01T08:00:01+00:00", "evidence_at": captured,
+            "objects_json": '[{"label":"car","box":{"x1":10,"y1":20,"x2":110,"y2":80}}]',
+        }
+        service.index_event(event)
+        historical = service._revision_event({**event, "id": 2})
+        historical["_semantic_revision"].historical = True
+        service.index_event(historical)
+
+        hits = self.index.search(np.array([1, 0, 0]), self.identity, start_at="2026-12-01T08:00:10+00:00")
+        self.assertCountEqual(
+            [(hit.event_id, hit.source_kind, hit.captured_at) for hit in hits],
+            [(i, kind, captured) for i in (1, 2) for kind in ("full_frame", "object_crop")],
+        )
+
     def test_service_indexes_full_frame_and_object_crop(self) -> None:
         from survng.app.config import SemanticSearchConfig
 

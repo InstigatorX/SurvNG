@@ -45,6 +45,18 @@ def test_event_pages_are_stable_and_complete(tmp_path: Path) -> None:
     pages = list(BUILDER._event_pages(database, 2))
 
     assert [[row["id"] for row in page] for page in pages] == [[5, 4], [3, 2], [1]]
+    assert all(row["evidence_at"] is None and row["evidence_revision"] == 0 for page in pages for row in page)
+
+    with sqlite3.connect(database) as connection:
+        connection.execute("alter table events add column evidence_revision integer default 7")
+    first = next(BUILDER._event_pages(database, 2))[0]
+    assert first["evidence_at"] is None and first["evidence_revision"] == 7
+
+    with sqlite3.connect(database) as connection:
+        connection.execute("alter table events add column evidence_at text")
+        connection.execute("update events set evidence_at = '2026-08-11T14:00:05+00:00' where id = 5")
+    first = next(BUILDER._event_pages(database, 2))[0]
+    assert first["evidence_at"] == "2026-08-11T14:00:05+00:00" and first["evidence_revision"] == 7
 
 
 def test_evaluator_reports_metrics_and_source() -> None:

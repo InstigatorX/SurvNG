@@ -51,13 +51,6 @@ BEST_COVER_SEARCH_WIDTH = 640
 # Ranked candidates verified on the main recording per attempt.
 BEST_COVER_MAIN_READS = 2
 BEST_COVER_LOG_INTERVAL_SECONDS = 60.0
-# Yield for longer when the detector itself declines optional work, so a
-# loaded detector is not offered the same decode-and-detect every few seconds.
-BEST_COVER_LOAD_DEFER_SECONDS = 60.0
-
-
-class _InferenceDeferred(EvidenceWorkPreempted):
-    """The detector declined optional inference under load."""
 
 
 class BestCoverDetector(Protocol):
@@ -309,10 +302,6 @@ class BestCoverPass:
         event_id = int(job["event_id"])
         try:
             state, reason, result = self._evaluate(job, preempted)
-        except _InferenceDeferred:
-            self.store.defer_best_cover(event_id, lease_owner=self.lease_owner, reason="inference_deferred",
-                                        delay_seconds=BEST_COVER_LOAD_DEFER_SECONDS)
-            return True
         except EvidenceWorkPreempted:
             self.store.defer_best_cover(event_id, lease_owner=self.lease_owner, reason="security_work_preempted")
             return True
@@ -465,9 +454,6 @@ class BestCoverPass:
 
     def _detect(self, frame: np.ndarray, threshold: float) -> list[dict[str, Any]]:
         detections = list(self.detector().detect(frame, confidence_threshold=threshold))
-        if any(isinstance(item, dict) and item.get("status") == "inference_deferred" for item in detections):
-            # Optional inference was declined under load: yield, do not fail.
-            raise _InferenceDeferred()
         failure = detection_failure(detections)
         if failure:
             raise RuntimeError(f"object detector unavailable: {failure[:160]}")

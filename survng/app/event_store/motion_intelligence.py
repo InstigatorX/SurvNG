@@ -153,7 +153,8 @@ def _audit_contribution(row: sqlite3.Row) -> _Contribution | None:
     detected = row["object_detected"]
     depth = _depth_counts(attribution, detected) if isinstance(attribution, dict) else {}
     counts: dict[str, int] = {}
-    if linked:
+    if linked or str(row["reason"] or "") == "route_target_already_admitted":
+        # Either way an incident accounts for this motion.
         if not depth:
             return None
     elif category == "visual_backup" and str(row["reason"] or "") == "startup_not_ready":
@@ -191,6 +192,17 @@ class EventStoreMotionIntelligenceMixin:
             result = {}
         payload["result"] = result if isinstance(result, dict) else {}
         return payload
+
+    def _mark_motion_audit_pending(self, camera_id: str, decision_id: str) -> None:
+        """Correct pre-upgrade live negatives if their recorded job is still active."""
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "update motion_audits set object_detected=null, features_json=json_set(features_json,"
+                "'$.refinement_pending',json('true'),'$.live_object_detected',json('false')) "
+                "where camera_id=? and decision_id=? and decision_id!='' and object_detected=0 "
+                "and json_valid(features_json) and json_extract(features_json,'$.late_object_refinement') is not 1",
+                (camera_id, decision_id),
+            )
 
     def add_motion_audit(
         self,
@@ -259,10 +271,11 @@ class EventStoreMotionIntelligenceMixin:
                     # decision as related evidence, including on completion retry.
                     normalized_related_event_id = int(event_id)
                     event_id = None
-            if snapshot_path:
-                if self._snapshot_deletion_claimed(conn, snapshot_path):
-                    snapshot_path = ""
-                    persisted_snapshot = ""
+            if snapshot_path and not self._scene_snapshot_available(conn, snapshot_path):
+                # Delayed completion can still carry a path after retention
+                # has cleared its live references and released the claim.
+                snapshot_path = ""
+                persisted_snapshot = ""
             for fingerprint, configuration_json in pipeline_configurations.items():
                 conn.execute(
                     """
@@ -275,14 +288,31 @@ class EventStoreMotionIntelligenceMixin:
             audit_id: int | None = None
             if audit_id is None and normalized_decision_id:
                 existing = conn.execute(
-                    "select id, snapshot_path from motion_audits where decision_id = ? and decision_id != ''",
+                    "select id, snapshot_path, object_detected, "
+                    "case when json_valid(features_json) then json_extract(features_json, '$.late_object_refinement') "
+                    "end as refined, case when json_valid(features_json) then "
+                    "json_extract(features_json,'$.live_object_detected') end as live_detected "
+                    "from motion_audits where decision_id = ? and decision_id != ''",
                     (normalized_decision_id,),
                 ).fetchone()
                 if existing is not None:
                     audit_id = int(existing["id"])
                     replaced_snapshot = str(existing["snapshot_path"] or "")
                     persisted_snapshot = snapshot_path or replaced_snapshot
-                    conn.execute(
+                    refined = bool(compact_features.get("late_object_refinement"))
+                    if (refined and existing["object_detected"] == 1
+                            and (not existing["refined"] or existing["live_detected"] == 1)):
+                        # Upgraded jobs may predate durable live provenance,
+                        # even on a retry following an inconclusive recording.
+                        compact_features["live_object_detected"] = True
+                        compact_features.setdefault("recorded_object_detected", object_detected)
+                        normalized_object_detected = 1
+                        if compact_features["recorded_object_detected"] is not True and replaced_snapshot:
+                            persisted_snapshot, replaced_snapshot = replaced_snapshot, snapshot_path
+                        features_json = json.dumps(compact_features, separators=(",", ":"), allow_nan=False)
+                    # Live and recorded writes can race, as can delayed
+                    # attempts. Only a newer attempt may settle an unknown.
+                    updated = conn.execute(
                         """
                         update motion_audits
                         set event_id = coalesce(?, event_id),
@@ -291,7 +321,14 @@ class EventStoreMotionIntelligenceMixin:
                             sensitivity = ?, score = ?, threshold = ?, reason = ?,
                             object_detected = ?, trigger_count = ?, features_json = ?,
                             category = ?
-                        where id = ?
+                        where id = ? and (
+                            not json_valid(features_json)
+                            or json_extract(features_json, '$.late_object_refinement') is not 1
+                            or (? and (object_detected is null or (
+                                json_extract(features_json, '$.live_object_detected') is 1 and
+                                json_type(features_json, '$.recorded_object_detected') is 'null'))
+                                and coalesce(json_extract(features_json, '$.refinement_attempt'), 0) < ?)
+                        )
                         """,
                         (
                             event_id,
@@ -309,8 +346,12 @@ class EventStoreMotionIntelligenceMixin:
                             features_json,
                             normalized_category,
                             audit_id,
+                            refined,
+                            int(compact_features.get("refinement_attempt") or 0),
                         ),
                     )
+                    if not updated.rowcount:
+                        replaced_snapshot, persisted_snapshot = snapshot_path, str(existing["snapshot_path"] or "")
             elif audit_id is None and event_id is None:
                 existing = conn.execute(
                     """
@@ -550,7 +591,11 @@ class EventStoreMotionIntelligenceMixin:
         if require_snapshot:
             clauses.append("snapshot_path != ''")
         if exclude_confirmed_objects:
-            clauses.append("object_detected is not 1")
+            # Pending or incomplete evidence has no negative label.
+            clauses.append("object_detected = 0")
+            # This check may well have found its object; the route watch had
+            # already produced the incident, so the result was not kept.
+            clauses.append("reason != 'route_target_already_admitted'")
         parameters.append(bounded_limit)
         with self._connect() as conn:
             rows = conn.execute(

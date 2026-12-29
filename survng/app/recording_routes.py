@@ -481,6 +481,7 @@ def create_recording_router(deps: RecordingRouteDependencies) -> RecordingRouteB
             limit=RECORDING_LOOKUP_LIMIT,
             source=recording_source(source),
         )
+        rows = [row for row in rows if not row.get("timing_uncertain")]
         if not rows:
             return []
         start_epoch = rows[0].get("start_epoch")
@@ -542,6 +543,10 @@ def create_recording_router(deps: RecordingRouteDependencies) -> RecordingRouteB
             "start_epoch": start_epoch,
             "end_epoch": end_epoch,
             "recordings": availability["ranges"],
+            "approximate_clips": sorted(
+                (clip for stream in source_availability.values() for clip in stream.get("approximate_clips", [])),
+                key=lambda clip: clip["start_epoch"],
+            ),
             "availability": availability["ranges"],
             "recording_count": availability["segment_count"],
             "events": public_events,
@@ -962,6 +967,7 @@ def create_recording_router(deps: RecordingRouteDependencies) -> RecordingRouteB
         epoch: float,
         source: str = "main",
         mobile: bool = False,
+        approximate: str | None = None,
     ) -> FileResponse:
         """Serve one indexed recording segment for native browser playback.
 
@@ -969,7 +975,7 @@ def create_recording_router(deps: RecordingRouteDependencies) -> RecordingRouteB
         it, while the playback lease keeps the source segment from retention.
         """
         with manager_generation_lease(deps.manager_access, deps.manager_lock, deps.get_manager):
-            resolved = _resolve_recording_segment(camera_id, epoch, source, mobile)
+            resolved = _resolve_recording_segment(camera_id, epoch, source, mobile, approximate)
         path, lease_token, release = resolved
         try:
             path = built_event_clip(path)
@@ -979,7 +985,7 @@ def create_recording_router(deps: RecordingRouteDependencies) -> RecordingRouteB
             return FileResponse(
                 path,
                 media_type="video/mp4",
-                headers={"Cache-Control": "private, max-age=3600"},
+                headers={"Cache-Control": "private, no-store" if approximate is not None else "private, max-age=3600"},
                 background=background,
             )
         except BaseException:
@@ -992,15 +998,19 @@ def create_recording_router(deps: RecordingRouteDependencies) -> RecordingRouteB
         epoch: float,
         source: str,
         mobile: bool,
+        approximate: str | None,
     ) -> tuple[Path | PendingEventClip, Any, Any]:
         active_manager = _require_recording_camera(deps, camera_id)
         if not math.isfinite(epoch) or epoch <= 0:
             raise HTTPException(status_code=400, detail="invalid recording segment time")
+        if mobile and approximate is not None:
+            raise HTTPException(status_code=400, detail="approximate clips require original playback")
         leased = deps.recording_segment_path(
             active_manager,
             camera_id,
             epoch,
             recording_source(source),
+            **({"approximate": approximate} if approximate is not None else {}),
         )
         path: Path = getattr(leased, "path", leased)
         clip: Path | PendingEventClip = path
@@ -1369,6 +1379,7 @@ def create_recording_router(deps: RecordingRouteDependencies) -> RecordingRouteB
             "source": selected_source,
             "start_epoch": update_start,
             "end_epoch": end_epoch,
+            "approximate_clips": availability.get("approximate_clips", []),
             "availability": availability["ranges"],
             "events": public_events,
             "incidents": [

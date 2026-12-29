@@ -121,6 +121,12 @@ try {
   assert.ok(homekit.x > frame.x && Math.abs(homekit.y - frame.y) < 1, "HomeKit sits to the right of framing");
   assert.ok(Math.abs(homekit.width - frame.width) < 1, "presentation columns have equal width");
   assert.ok(Math.abs(streams.y - onvif.y) < 1 && Math.abs(streams.height - onvif.height) < 1 && Math.abs(streams.width - onvif.width) < 1, "Streams and ONVIF align evenly");
+  const transport = page.getByLabel("Event transport");
+  assert.equal(await transport.inputValue(), "pullpoint");
+  await transport.selectOption("push");
+  assert.equal(JSON.parse(await page.getByTestId("config").textContent()).cameras[0].onvif.transport, "push");
+  await transport.selectOption("pullpoint");
+  assert.equal(JSON.parse(await page.getByTestId("config").textContent()).cameras[0].onvif.transport, "pullpoint");
   const source = await page.getByRole("group", { name: "Stream to frame" }).boundingBox();
   const controls = await page.getByRole("heading", { name: "Framing controls" }).boundingBox();
   assert.ok(source.y + source.height <= controls.y + 1, "Main/Sub controls sit above framing controls");

@@ -201,6 +201,17 @@ def test_device_gate_is_allowlisted() -> None:
     assert secret not in json.dumps(detector)
 
 
+def test_live_frame_times_are_reported_without_free_text() -> None:
+    from survng.app.local_observability import _camera_snapshot
+
+    secret = "rtsp://viewer:secret@camera/main"
+    live = _camera_snapshot({"capture_stats": {"live": {
+        "frames_received": 9, "frames_timed_by_packet": 7, "capture_delay_last_ms": 412.5, "note": secret,
+    }}})["live_frames"]
+    assert live == {"received": 9, "timed_by_packet": 7, "out_of_order": 0, "capture_delay_ms": 412.5}
+    assert _camera_snapshot({})["live_frames"]["received"] == 0
+
+
 def test_runtime_status_log_tail_is_bounded_allowlisted_and_redacted() -> None:
     secret = "observer-secret-value"
     log_rows = [

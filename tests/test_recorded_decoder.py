@@ -238,6 +238,45 @@ def test_a_decoder_still_seeking_to_its_first_frame_is_not_stalled():
     assert not decoder.stalled and result.ok
 
 
+@pytest.mark.parametrize("prefix", [b"", b"short"])
+def test_cancel_stream_during_a_blocking_read_without_waiting_for_stall(prefix):
+    from survng.app.evidence_work import EvidenceWorkPreempted, cancellable_evidence_work
+
+    code = (
+        f"import sys, time\nsys.stdout.buffer.write({prefix!r}); sys.stdout.flush()\n"
+        "time.sleep(4)\n"
+    )
+    started = time.monotonic()
+    with pytest.raises(EvidenceWorkPreempted), cancellable_evidence_work(
+        lambda: time.monotonic() - started > 0.25, source="face_capture",
+    ):
+        with StreamingDecode(_python(code), backend="cpu", first_output_timeout=60) as decoder:
+            decoder.read_exact(16)
+            pytest.fail("a cancelled read must not be reported as EOF")
+    assert time.monotonic() - started < 2
+    assert decoder._process.poll() is not None
+    assert not decoder.stalled
+
+
+def test_cancel_even_when_partial_output_never_stalls():
+    from survng.app.evidence_work import EvidenceWorkPreempted, cancellable_evidence_work
+
+    code = (
+        "import os, time\n"
+        "for i in range(250):\n"
+        "    os.write(1, b'x'); time.sleep(0.01)\n"
+    )
+    started = time.monotonic()
+    with pytest.raises(EvidenceWorkPreempted), cancellable_evidence_work(
+        lambda: time.monotonic() - started > 0.25, source="face_capture",
+    ):
+        with StreamingDecode(_python(code), backend="cpu") as decoder:
+            decoder.read_exact(1024)
+    assert time.monotonic() - started < 2
+    assert decoder._process.poll() is not None
+    assert not decoder.stalled
+
+
 def test_a_hung_streaming_decoder_is_killed_and_reported_as_stalled():
     code = (
         "import sys, time\n"

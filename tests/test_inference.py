@@ -22,6 +22,7 @@ from survng.app.inference import (
     InferenceUnavailable,
     _InferenceWorker,
 )
+from survng.app.inference_runtime.supervisor import OPTIONAL_OBJECT_WAIT_SECONDS
 
 
 def _single_object_detector(**overrides) -> DetectorConfig:
@@ -388,6 +389,49 @@ class InferenceSupervisorTest(unittest.TestCase):
                     self.assertEqual(call.result(timeout=1), [])
                 self.assertEqual(sent, [0, 3, 1, 2] if incident else [0, 1, 2])
                 self.assertEqual(supervisor.workload_status()["optional_object_queue"]["waiting"], 0)
+
+    def test_evidence_jobs_take_turns_but_yield_to_incidents_at_once(self) -> None:
+        from survng.app.evidence_work import EvidenceWorkPreempted, cancellable_evidence_work
+
+        supervisor = self.supervisor
+        frame = np.zeros((8, 8, 3), dtype=np.uint8)
+        running = threading.Event()
+        release = threading.Event()
+
+        def hold(*args, **kwargs):
+            running.set()
+            self.assertTrue(release.wait(3))
+            return []
+
+        def job(source, detect):
+            with cancellable_evidence_work(lambda: False, source=source):
+                return detect(frame)
+
+        for worker in supervisor._object_workers:
+            worker.request = Mock(side_effect=hold)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            faces = pool.submit(job, "face_capture", supervisor.detect_enrichment)
+            try:
+                self.assertTrue(running.wait(1))
+                verification = pool.submit(job, "scene_confirmation", supervisor.detect_refinement)
+                self._wait_for_optional_queue(supervisor, verification, 1)
+            finally:
+                release.set()
+            self.assertEqual(faces.result(timeout=1), [])
+            self.assertEqual(verification.result(timeout=1), [])
+
+        self.assertTrue(supervisor._enter_device_workload(InferenceWorkload.INCIDENT_REFINEMENT))
+        try:
+            started = time.monotonic()
+            with self.assertRaises(EvidenceWorkPreempted):
+                job("scene_confirmation", supervisor.detect_refinement)
+            self.assertLess(time.monotonic() - started, OPTIONAL_OBJECT_WAIT_SECONDS / 2)
+        finally:
+            supervisor._leave_device_workload(InferenceWorkload.INCIDENT_REFINEMENT)
+        self.assertEqual(supervisor.workload_status()["enrichment_sources"], {
+            "face_capture": {"admitted": 1, "rejected": 0},
+            "scene_confirmation": {"admitted": 1, "rejected": 1},
+        })
 
     def test_pending_object_cancellation_and_shutdown_release_waiters(self) -> None:
         from survng.app.evidence_work import EvidenceWorkPreempted, cancellable_evidence_work

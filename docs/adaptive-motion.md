@@ -42,7 +42,11 @@ When the camera stays silent:
 - After **Scene learning time** and a quiet baseline, strong motion that passes the score and persistence safeguards (below) requests detection as a visual backup.
 - Accepted motion below that score is not discarded: a slower lane requests one verification pass if it persists longer.
 - Motion rejected as illumination, insects, persistent scene motion or stationary foreground is never eligible.
-- A confirmed object can open a short window on the next camera of a configured camera route (see [Camera routes](detection-settings.md#camera-routes)); in that window one accepted EMA sample is enough to request analysis. After ONVIF has repeatedly failed to match qualified EMA evidence, the slower lane uses the normal persistence duration.
+- A confirmed object can open a short window on the next camera of a configured camera route (see [Camera routes](detection-settings.md#camera-routes)). In that window one accepted EMA sample is enough to request analysis. After ONVIF has repeatedly failed to match qualified EMA evidence, the slower lane uses the normal persistence duration.
+
+A route window stays open until it expires or the next camera confirms an incident. Each motion gets its own record. When several motions are waiting, the camera gives other notices a turn. After an empty live check, it samples unchanged motion on the same track once per second while behind and checks the last motion in the burst. Each skipped live check still goes to recorded review.
+
+A parked car can end a check without closing the route window. A later motion can still find a person. Only footage actually sampled under the same rules can answer another request. During a recording outage, requests share the wait for video, and each checks whether footage has appeared for its own time range. Missing footage stays unknown.
 
 These signals only authorize detection. A backup never creates an empty incident: recorded-frame refinement must find an eligible object that either moves across detector samples or explains the EMA motion region. Every completed backup attempt is listed in **Motion Audit** under the **Visual backup** category, including attempts that found nothing.
 
@@ -108,7 +112,7 @@ Only enabled visual processors use analysis time; Camera + EMA validation, Camer
 EMA produces one qualified edge per burst rather than detector work for every sample. A per-camera episode controller merges that edge with camera notices and owns detector reservation, admission, follow-up limits, completion and incident linkage. An ONVIF notice suppresses duplicate EMA work only after detection for that episode was actually admitted.
 
 - Each controller generation has its own durable namespace, so a restart or a replaced camera runtime cannot reuse an old episode, refinement job or event key. Exact retries coalesce; a conflicting reuse is an error.
-- Queue pressure defers admitted work durably instead of dropping it. Cooldowns and request budgets still protect against nuisance motion; only a one-shot confirmed route watch bypasses them.
+- Queue pressure defers admitted work durably instead of dropping it. Cooldowns and request budgets still protect against nuisance motion; only a confirmed route watch bypasses them during its active window.
 - Accepted EMA route candidates are kept for ten minutes in a separate bounded cache database, so a restart during delayed upstream confirmation keeps downstream evidence.
 - Detector retry exhaustion is recorded separately from nuisance rejection.
 

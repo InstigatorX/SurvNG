@@ -23,8 +23,9 @@ from typing import BinaryIO, Callable, Iterator, Sequence
 from .main_database import connect_database
 from .schema_bootstrap import schema_bootstrap
 from .schema_migrations import migrate_schema, preflight_schema
-from .recording_media import concatenated_clip_timing, recording_concat_input_args, recording_concat_timing
+from .recording_media import concatenated_clip_timing, recording_concat_input_args, recording_concat_timing, recording_video_lead
 from .recorder import Recorder
+from .recording_names import untrusted_recording_path
 from .media_storage import MediaStorageRegistry
 from .media_sessions import (
     MediaResourceClass,
@@ -962,7 +963,8 @@ class MediaExportManager:
             if cancel.is_set() or self._stop.is_set():
                 raise InterruptedError
             self.store.update(job_id, phase="Finalizing", progress=92)
-            final_path, output_name = self._publish(job, output, cancel, exports_dir=exports_dir)
+            self._verify_recording_clocks(rows)
+            final_path, output_name = self._publish(job, output, cancel, exports_dir=exports_dir, rows=rows)
             if cancel.is_set() or self._stop.is_set():
                 raise InterruptedError
             manifest = {
@@ -1002,7 +1004,9 @@ class MediaExportManager:
         work: Path,
         cancel: threading.Event,
     ) -> tuple[Path, list[dict[str, float]]]:
-        groups, gaps = self._continuous_groups(rows, float(job["start_epoch"]), float(job["end_epoch"]))
+        groups, gaps = self._continuous_groups(
+            rows, float(job["start_epoch"]), float(job["end_epoch"]), include_edges=True,
+        )
         if not groups:
             raise RuntimeError("no continuous recording spans exist in the selected range")
         profiles = [self._probe_source(Path(str(group[0]["path"]))) for group in groups]
@@ -1068,6 +1072,7 @@ class MediaExportManager:
                 raise RuntimeError(last_error)
             if not encoded:
                 raise RuntimeError(last_error)
+            self._verify_recording_clocks(group)
             parts.append(output)
             self.store.update(
                 str(job["id"]),
@@ -1220,7 +1225,9 @@ class MediaExportManager:
         work: Path,
         cancel: threading.Event,
     ) -> tuple[Path, list[dict[str, float]]]:
-        groups, gaps = self._continuous_groups(rows, float(job["start_epoch"]), float(job["end_epoch"]))
+        groups, gaps = self._continuous_groups(
+            rows, float(job["start_epoch"]), float(job["end_epoch"]), include_edges=True,
+        )
         if not groups:
             raise RuntimeError("no continuous recording spans exist in the selected range")
         options = dict(job.get("options") or {})
@@ -1241,6 +1248,7 @@ class MediaExportManager:
             scale_filter = f"scale='min({width},iw)':-2,setsar=1"
         # A concat demuxer collapses recording gaps. That is desirable for a
         # timelapse: missing source time does not become a frozen video span.
+        rows = [row for group in groups for row in group]
         local_start, available_duration = concatenated_clip_timing(
             rows, float(job["start_epoch"]), float(job["end_epoch"])
         )
@@ -1277,6 +1285,8 @@ class MediaExportManager:
                     continue
                 raise
             if self._valid_video_output(output):
+                for group in groups:
+                    self._verify_recording_clocks(group)
                 return output, gaps
             last_error = f"{backend_name} timelapse produced no playable video frames"
             if backend_name != "cpu":
@@ -1462,17 +1472,36 @@ class MediaExportManager:
             raise InterruptedError
         return path
 
+    def _verify_recording_clocks(self, rows: Sequence[dict]) -> None:
+        uncertain = getattr(self._recorder(), "recording_time_uncertain", None)
+        if any(
+            row.get("timing_uncertain") or (callable(uncertain) and uncertain(row["path"]) is True)
+            or untrusted_recording_path(row["path"]) for row in rows
+        ):
+            raise RuntimeError("Source timing changed during export. Retry with verified recordings.")
+
     @staticmethod
     def _continuous_groups(
-        rows: list[dict], start_epoch: float, end_epoch: float
+        rows: list[dict], start_epoch: float, end_epoch: float, *, include_edges: bool = False,
     ) -> tuple[list[list[dict]], list[dict[str, float]]]:
         ordered = sorted(rows, key=lambda row: float(row["start_epoch"]))
         groups: list[list[dict]] = []
         gaps: list[dict[str, float]] = []
+        withheld = False
+
+        def gap(start: float, end: float) -> None:
+            if start < end:
+                gaps.append({"start_epoch": start, "end_epoch": end, "duration_seconds": end - start})
+
         for row in ordered:
             row_start = float(row["start_epoch"])
             row_end = float(row["end_epoch"])
             if row_end <= start_epoch or row_start >= end_epoch:
+                continue
+            if row.get("timing_uncertain") or untrusted_recording_path(row.get("path", "")):
+                # Frozen export plans may predate the rollback. Even a small
+                # untimed interval breaks continuity across its neighbours.
+                withheld = True
                 continue
             previous = groups[-1][-1] if groups else None
             has_gap = previous is not None and row_start > float(previous["end_epoch"]) + 0.5
@@ -1481,14 +1510,20 @@ class MediaExportManager:
             stream_changed = bool(
                 previous_fingerprint and row_fingerprint and previous_fingerprint != row_fingerprint
             )
-            if not groups or has_gap or stream_changed:
-                if groups:
-                    gap_start = float(groups[-1][-1]["end_epoch"])
-                    if row_start > gap_start:
-                        gaps.append({"start_epoch": gap_start, "end_epoch": row_start, "duration_seconds": row_start - gap_start})
+            if not groups or withheld or has_gap or stream_changed:
+                if previous is not None:
+                    gap(float(previous["end_epoch"]), row_start)
+                elif withheld or include_edges:
+                    # A measured audio lead belongs to this verified file.
+                    gap(start_epoch, row_start if withheld else row_start - recording_video_lead(row))
                 groups.append([row])
             else:
                 groups[-1].append(row)
+            withheld = False
+        # A partial list can end before the request. Only an explicit
+        # withdrawal or the full export plan establishes a missing edge.
+        if withheld or include_edges:
+            gap(float(groups[-1][-1]["end_epoch"]) if groups else start_epoch, end_epoch)
         return groups, gaps
 
     def _prepare_output_directory(self) -> Path:
@@ -1517,6 +1552,7 @@ class MediaExportManager:
         cancel: threading.Event,
         *,
         exports_dir: Path | None = None,
+        rows: Sequence[dict] = (),
     ) -> tuple[Path, str]:
         exports_dir = exports_dir or self._prepare_output_directory()
         timestamp = datetime.fromtimestamp(float(job["start_epoch"]), timezone.utc).strftime("%Y%m%d-%H%M%S")
@@ -1526,7 +1562,7 @@ class MediaExportManager:
         destination_dir = exports_dir / ("recording" if job["kind"] == "recording" else "timelapse")
         final = destination_dir / f"{job['id']}-{name}"
         with source.open("rb") as source_handle, self._publication(
-            final, job_id=str(job["id"]), cancel=cancel,
+            final, job_id=str(job["id"]), cancel=cancel, rows=rows,
         ) as destination_handle:
             while True:
                 if cancel.is_set() or self._stop.is_set():
@@ -1546,6 +1582,7 @@ class MediaExportManager:
     @contextmanager
     def _publication(
         self, final: Path, *, job_id: str | None = None, cancel: threading.Event | None = None,
+        rows: Sequence[dict] = (),
     ) -> Iterator[BinaryIO]:
         # Keep creation and rename on the same directory even if a mount
         # disappears during a copy or while SQLite waits for a writer.
@@ -1578,6 +1615,8 @@ class MediaExportManager:
                 written, os.stat(partial.name, dir_fd=directory, follow_symlinks=False)
             ):
                 raise OSError("Export destination changed")
+            if rows:
+                self._verify_recording_clocks(rows)
             os.replace(partial.name, final.name, src_dir_fd=directory, dst_dir_fd=directory)
             self._sync_directory(final.parent)
         except BaseException:

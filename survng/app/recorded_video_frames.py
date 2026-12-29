@@ -12,6 +12,8 @@ from pathlib import Path
 
 import numpy as np
 
+from .recording_media import recording_decode_seek
+from .recording_names import untrusted_recording_path
 from .recorded_decoder import (
     DecodePlan,
     StreamingDecode,
@@ -54,6 +56,9 @@ def sampled_video_frames(
     """
     if not ffmpeg_path:
         raise ValueError("ffmpeg_path is required for video frame sampling")
+    if untrusted_recording_path(path) or (probe_path is not None and probe_path != path
+                                          and untrusted_recording_path(probe_path)):
+        raise RuntimeError("recording clock is uncertain")
     yield from _ffmpeg_sampled_video_frames(
         path,
         start_epoch=start_epoch,
@@ -102,7 +107,8 @@ def _ffmpeg_sampled_video_frames(
         # segment from its beginning. -copyts keeps the source timeline, so
         # trim, showinfo PTS and frame references are unchanged; a container
         # start offset would shift that timeline, so only zero-start files seek.
-        seek = f"{offset - INPUT_SEEK_MARGIN_SECONDS:.6f}"
+        position = recording_decode_seek(path, offset, offset - INPUT_SEEK_MARGIN_SECONDS)
+        seek = f"{position:.6f}" if position else None
     trim = f"trim=start={offset:.6f}:end={offset + duration:.6f}"
     sampling = (
         f"showinfo@source,fps={max(0.1, float(sample_fps)):.6f},showinfo@sampled"
@@ -411,7 +417,7 @@ def video_frame_at_reference(
     maximum_width: int,
 ) -> DecodedVideoFrame | None:
     """Re-decode the exact source PTS identified during recorded sampling."""
-    if not reference.exact or maximum_width <= 0:
+    if not reference.exact or maximum_width <= 0 or untrusted_recording_path(reference.source_path):
         return None
     source_width, source_height, _time_base_num, _time_base_den, _start = (
         _ffprobe_video_metadata(reference.source_path, ffmpeg_path)
@@ -438,7 +444,7 @@ def video_frame_at_reference(
         warn_decoder_failure("best-cover-exact-frame", reference.source_path, result)
         return None
     expected_bytes = output_width * output_height * 3
-    if len(result.output or b"") != expected_bytes:
+    if len(result.output or b"") != expected_bytes or untrusted_recording_path(reference.source_path):
         return None
     frame = np.frombuffer(result.output, dtype=np.uint8).reshape(
         (output_height, output_width, 3)

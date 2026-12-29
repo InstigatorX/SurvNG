@@ -55,6 +55,8 @@ def audio_listener_command(camera: CameraConfig, ffmpeg_path: str) -> list[str]:
         "-nostdin",
         "-loglevel",
         "error",
+        "-allowed_media_types",
+        "audio",
         *ffmpeg_input_args(camera, camera.speech.source),
         "-vn",
         "-sn",

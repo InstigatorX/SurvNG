@@ -150,10 +150,11 @@ export function recordingDayHlsUrl(cameraId, startEpoch, endEpoch, source, start
   return appUrl(`/api/cameras/${cameraId}/recordings/day.m3u8?${params.toString()}`);
 }
 
-export function recordingSegmentUrl(cameraId, epoch, source, transcode = false) {
+export function recordingSegmentUrl(cameraId, epoch, source, transcode = false, approximate = null) {
   // This lookup uses the inclusive start of a half-open index interval.
   // Rounding down, even by a fraction of a millisecond, can select its predecessor.
   const params = new URLSearchParams({ epoch: String(epoch), source, mobile: String(transcode) });
+  if (approximate) params.set("approximate", approximate);
   return appUrl(`/api/cameras/${cameraId}/recordings/segment.mp4?${params.toString()}`);
 }
 

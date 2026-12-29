@@ -73,7 +73,7 @@ class EventStoreEvidenceMixin:
             raise EventSnapshotChangedError("event evidence revision changed")
 
 
-    def _evidence_outbox(self, conn, row, kind, **extra) -> None:
+    def _evidence_outbox(self, conn, row, kind, *, publish=True, **extra) -> None:
         payload = {"event_id": int(row["id"]), "camera_id": row["camera_id"],
                    "evidence_revision": int(row["evidence_revision"]),
                    "scene_media_revision": int(row["scene_media_revision"] or 0),
@@ -81,8 +81,8 @@ class EventStoreEvidenceMixin:
                    **extra}
         inserted = conn.execute(
             "insert or ignore into event_evidence_outbox "
-            "(event_id,evidence_revision,kind,payload_json,created_at) values(?,?,?,?,?)",
-            (row["id"], row["evidence_revision"], kind, json.dumps(payload), time.time()),
+            "(event_id,evidence_revision,kind,payload_json,created_at,publication_done) values(?,?,?,?,?,?)",
+            (row["id"], row["evidence_revision"], kind, json.dumps(payload), time.time(), int(not publish)),
         )
         if not inserted.rowcount and kind in {"evidence_updated", "gallery_updated"}:
             # Scene media can advance without changing the event evidence
@@ -99,11 +99,17 @@ class EventStoreEvidenceMixin:
                  kind, int(row["scene_media_revision"] or 0), bool(payload["notify"])),
             )
 
-    def _admit_event_evidence(self, conn, event_id: int) -> None:
+    def _admit_event_evidence(self, conn, event_id: int, *, route: bool = False) -> None:
         conn.execute("update events set evidence_revision=1 where id=?", (event_id,))
         row = conn.execute("select * from events where id=?", (event_id,)).fetchone()
         objects = _objects(row["objects_json"])
-        self._scene_ingest(conn, row, objects=objects, zone_alert_objects=objects)
+        incident = self._scene_ingest(conn, row, objects=objects, zone_alert_objects=objects)
+        if route and incident is None:
+            # The acquisition remains available to scene context and search.
+            # It did not establish an incident or a cover obligation.
+            self._evidence_outbox(conn, row, "evidence_updated", reason="route_observation",
+                                  notify=False, publish=False)
+            return
         # Initial callbacks are best effort too. The projection obligation is
         # durable even if the process stops immediately after event admission.
         self._evidence_outbox(conn, row, "evidence_updated", reason="incident_admitted")
@@ -326,9 +332,17 @@ class EventStoreEvidenceMixin:
         if row is None:
             raise EventSnapshotChangedError("cover requirement lease changed or expired")
 
+    @staticmethod
+    def _event_record(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+        # A separate snapshot time origin exists only on backdated events.
+        event = dict(row)
+        if event.get("evidence_at") is None:
+            event.pop("evidence_at", None)
+        return event
+
     def _event_views(self, rows) -> list[dict[str, Any]]:
         """Expose bounded operational state, never frozen private job payloads."""
-        result = [dict(row) for row in rows]
+        result = [self._event_record(row) for row in rows]
         by_id = {int(row["id"]): row for row in result}
         ids = list(by_id)
         if not ids:
@@ -377,13 +391,15 @@ class EventStoreEvidenceMixin:
         return max(areas, default=0)
 
     @staticmethod
-    def _cover_shows_detection(objects: Any) -> bool:
-        """Whether the event's picture has a detection drawn on it."""
-        return isinstance(objects, list) and any(
-            isinstance(item, dict) and item.get("label")
+    def _cover_labels(objects: Any) -> set[str]:
+        """Labels drawn on the event's picture."""
+        if not isinstance(objects, list):
+            return set()
+        return {
+            str(item["label"]) for item in objects
+            if isinstance(item, dict) and item.get("label")
             and item.get("snapshot_visible") is not False and display_confidence(item)
-            for item in objects
-        )
+        }
 
     def mark_evidence_publication(
         self, outbox_ids: list[int], *,

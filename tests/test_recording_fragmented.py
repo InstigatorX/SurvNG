@@ -62,6 +62,7 @@ def test_the_recorder_command_carries_the_layout_per_camera(tmp_path):
         process.wait.return_value = 0
     with (
         patch("survng.app.recording_process.recorder.subprocess.Popen", side_effect=processes) as popen,
+        patch("survng.app.recording_process.recorder.packet_reports_supported", return_value=False),
         patch.object(recorder, "_audio_output_args", return_value=[]),
         patch.object(recorder, "_owned_ffmpeg_recorders", return_value={}),
         patch.object(recorder, "_kill_pid"),
@@ -76,6 +77,8 @@ def test_the_recorder_command_carries_the_layout_per_camera(tmp_path):
                 recorder.stop(camera.id, "main")
     fragmented, plain = (call.args[0] for call in popen.call_args_list[:2])
     assert "survng_camera=gate" in fragmented and "survng_camera=door" in plain
+    for command in (fragmented, plain):
+        assert command[command.index("-copytb") + 1] == "1"
     position = fragmented.index("-segment_format_options")
     # Muxer options belong to the output: after -segment_format, before the path.
     assert fragmented.index("-segment_format") < position == len(fragmented) - 3
@@ -379,14 +382,25 @@ def test_recorder_recognizes_its_own_generation_template_only(tmp_path):
     recorder = Recorder("ffmpeg", tmp_path)
     camera = recorder._camera_dir("gate")
     template = f".survng-{'a'*32}/%09d.mp4"
+    legacy = (
+        r"-map 0:v:0 -map 0:a:0? -c copy -copyinkf:v -bsf:v noise=drop=eq(pts\,nopts)+eq(dts\,nopts) "
+        "-t 12 -f fifo -fifo_format framecrc -queue_size 600 -drop_pkts_on_overflow 1 -attempt_recovery 1 "
+        "-recover_any_error 1 -format_opts flush_packets=1 pipe:24"
+    )
     ps = (
         f"101 ffmpeg -f segment {camera}/{template}\n"
         f"102 ffmpeg -f segment {camera}/.survng-other/%09d.mp4\n"
         f"103 ffmpeg -f segment {camera}/{template} extra\n"
         f"104 ffmpeg -f segment {camera.parent}/live/{template}\n"
+        f"105 ffmpeg -f segment {camera}/{template} {' '.join(Recorder._report_args(23))}\n"
+        f"108 ffmpeg -f segment {camera}/{template} {' '.join(Recorder._report_args(23, 24))}\n"
+        f"109 ffmpeg -f segment {camera}/{template} {' '.join(Recorder._report_args(23))} {legacy}\n"
+        f"110 ffmpeg -f segment {camera}/{template} {' '.join(Recorder._report_args(23))} {legacy} extra\n"
+        f"106 ffmpeg -f segment {camera}/{template} {' '.join(Recorder._report_args(23))} extra\n"
+        f"107 ffmpeg -f segment {camera}/{template} -f null pipe:23\n"
     )
     with patch("subprocess.check_output", return_value=ps):
-        assert recorder._owned_ffmpeg_recorders({("gate", "main")}) == {("gate", "main"): [101]}
+        assert recorder._owned_ffmpeg_recorders({("gate", "main")}) == {("gate", "main"): [101, 105, 108, 109]}
 
 
 def test_startup_recovers_a_disabled_stream_on_the_previous_disk_only_after_verification(tmp_path):
@@ -532,6 +546,15 @@ def test_recovery_retries_a_late_mount_and_temporary_queue_failure_without_a_new
         assert recorder.recording_start_epoch(paths[1]) - recorder.recording_start_epoch(paths[0]) == 10000
 
 
+def _timed_publisher(root: Path) -> SegmentPublisher:
+    """Fixtures for media offsets have a known packet origin at handover."""
+    publisher = SegmentPublisher.start(root)
+    publisher.report = Mock(uncertain_start=False)
+    publisher.report.recording_start.side_effect = lambda *, seen, final: (seen, 0.0)
+    publisher.report.recording_cut.return_value = None
+    return publisher
+
+
 def _stage_cut(publisher: SegmentPublisher, cut: int) -> Path:
     path = publisher.directory / f"{cut:09d}.mp4"
     path.write_bytes(b"fixture")
@@ -578,7 +601,7 @@ def test_first_cut_video_range_survives_rediscovery_and_replay(tmp_path, first_c
     recorder = Recorder("ffmpeg", tmp_path, segment_seconds=2)
     root = recorder._camera_dir("gate", "live")
     root.mkdir(parents=True)
-    publisher = SegmentPublisher.start(root)
+    publisher = _timed_publisher(root)
     publisher.correct = lambda *args: recorder._store_segment_timing("gate", "live", *args)
     try:
         shutil.copyfile(source, _stage_cut(publisher, 0))
@@ -677,13 +700,13 @@ def cut_probe(tmp_path, request):
     recorder = Recorder("ffmpeg", tmp_path, segment_seconds=2)
     root = recorder._camera_dir("gate", "main")
     root.mkdir(parents=True)
-    publisher = SegmentPublisher.start(root)
+    publisher = _timed_publisher(root)
     publisher.correct = lambda *args: recorder._store_segment_timing("gate", "main", *args)
     try:
         _stage_cut(publisher, 0)
         first_end = 0 if getattr(request, "param", None) == "zero_end" else 3.8
         publisher.journal.write_text(f"000000000.mp4,0,{first_end}\n")
-        with patch("time.time", return_value=1_735_689_600.0):
+        with patch("time.time", return_value=1_735_689_600.0), patch("time.monotonic", return_value=50.0):
             publisher.publish()
             _stage_cut(publisher, 1)
             if getattr(request, "param", None) == "delayed_link":
@@ -764,14 +787,14 @@ def long_cut(tmp_path, request):
     recorder = Recorder("ffmpeg", tmp_path, segment_seconds=nominal)
     root = recorder._camera_dir("gate", "live")
     root.mkdir(parents=True)
-    publisher = SegmentPublisher.start(root)
+    publisher = _timed_publisher(root)
     publisher.segment_seconds = recorder.segment_seconds
     publisher.correct = lambda *args: recorder._store_segment_timing("gate", "live", *args)
     try:
         publisher.sequence = 321
         publisher.journal.write_text("000000320.mp4,3200,3210\n")
         _stage_cut(publisher, 321).write_bytes(b"video" * 500)
-        with patch("time.time", return_value=1_735_689_600.0):
+        with patch("time.time", return_value=1_735_689_600.0), patch("time.monotonic", return_value=50.0):
             publisher.publish()
         path = publisher.published_paths[-1]
         start = recorder.recording_start_epoch(path)
@@ -1869,7 +1892,7 @@ def test_first_cut_remux_and_concat_keep_all_frames(tmp_path, first_cut_video):
     recorder = Recorder(ffmpeg, tmp_path, segment_seconds=2)
     root = recorder._camera_dir("gate", "live")
     root.mkdir(parents=True)
-    publisher = SegmentPublisher.start(root)
+    publisher = _timed_publisher(root)
     try:
         shutil.copyfile(source, _stage_cut(publisher, 0))
         publisher.publish()
@@ -1936,7 +1959,7 @@ def test_closed_cut_uses_its_own_start_and_keeps_its_path(tmp_path, jump, recove
     recorder = Recorder("ffmpeg", tmp_path)
     root = recorder._camera_dir("gate", "main")
     root.mkdir(parents=True)
-    publisher = SegmentPublisher.start(root)
+    publisher = _timed_publisher(root)
     publisher.correct = lambda *args: recorder._store_segment_timing("gate", "main", *args)
     try:
         _stage_cut(publisher, 0)
@@ -1963,6 +1986,9 @@ def test_closed_cut_uses_its_own_start_and_keeps_its_path(tmp_path, jump, recove
             _opened, closed = recorder._find_open_segment("gate", "main", anchor + 20)
             assert closed[0] == provisional
             assert closed[1] - anchor == pytest.approx(8 + jump, abs=1e-6)
+            # The file did not change names. A worker can still be running
+            # against the old mapping while the correction is queued.
+            assert not recorder.recording_clocks_current("gate", {str(provisional): anchor + 8}, fresh=True)
             recorder._drain_segment_timings()
         # Both delayed discovery and a final probe carry the filename time.
         recorder._store_recording_rows("gate", "main", initial)
@@ -1972,6 +1998,8 @@ def test_closed_cut_uses_its_own_start_and_keeps_its_path(tmp_path, jump, recove
         rows = sorted(restarted.recording_rows("gate"), key=lambda r: r["start_epoch"])
         assert [r["path"] for r in rows] == [str(previous), str(provisional)]
         assert rows[1]["start_epoch"] - anchor == pytest.approx(8 + jump, abs=1e-6)
+        assert not restarted.recording_clocks_current("gate", {str(provisional): anchor + 8}, fresh=False)
+        assert restarted.recording_clocks_current("gate", {str(provisional): anchor + 8 + jump}, fresh=False)
         assert rows[1]["end_epoch"] - anchor == pytest.approx(17 + jump, abs=1e-6)
         assert rows[1]["duration_seconds"] == 9.0
         groups, gaps = MediaExportManager._continuous_groups(rows, anchor, anchor + 30)
@@ -2088,18 +2116,51 @@ def test_drift_is_still_corrected_both_ways_during_and_after_a_delay(speed):
     assert max(abs(error) for _, error in errors) < 1.6
 
 
+@pytest.mark.parametrize("speed", [0.9995, 1.0005])
+def test_early_delay_with_fast_drift_clears_after_catchup(speed):
+    clock, errors = _late_labels(lambda t: 9.0 if 600 <= t < 7800 else 0.0, speed=speed)
+    assert clock.held == 0
+    assert max(abs(error) for _, error in errors) < 2.0
 
-def test_a_delay_is_held_while_a_late_start_is_still_being_corrected():
+
+@pytest.mark.parametrize("drift", [0.0002, 0.0005])
+@pytest.mark.parametrize("drain", [0, 600, 3600, 10800])
+def test_early_delay_with_polled_cuts_does_not_freeze_drift_correction(drift, drain):
+    # The publisher wakes just before a cut, then polls every half second.
+    # A short run of these readings can hide a camera's drift completely.
+    clock = SegmentClock()
+    now = 0.0
+    errors = []
+    for offset in range(10, 86400, 10):
+        true = offset * (1 + drift)
+        late = 9 if 600 <= offset < 7800 else 0
+        if 7800 <= offset < 7800 + drain:
+            late = 9 * (1 - (offset - 7800) / drain)
+        arrival = true + late
+        now += min(10, max(0.5, offset + clock.shift - now - 0.25))
+        while now < arrival:
+            now += 0.5
+        errors.append(abs(offset + clock.observe(offset, now) - true))
+        if offset == 7200:
+            assert clock.held == pytest.approx(9, abs=1)
+    assert clock.held == 0
+    # While the queue drains its arrival rate hides the drift. Once it
+    # empties the labels must converge again.
+    assert max(errors[:780]) < 2
+    assert max(errors[-360:]) < 2
+
+
+@pytest.mark.parametrize("late", [3.0, 9.0])
+def test_a_delay_is_held_while_a_late_start_is_still_being_corrected(late):
     # FFmpeg probes a stream for seconds before it opens the first file, so
     # labels start late by that much and are walked back over minutes.
     clock = SegmentClock()
     held = []
     for cut in range(1, 720):
-        shift = clock.observe(cut * 10, cut * 10 - 5.0 + (9.0 if cut >= 12 else 0.0))
+        shift = clock.observe(cut * 10, cut * 10 - 5.0 + (late if cut >= 12 else 0.0))
         held.append(clock.held)
-    assert min(held[20:]) == pytest.approx(9.0, abs=0.3)
+    assert min(held[20:]) == pytest.approx(late, abs=0.3)
     assert shift == pytest.approx(-5.0, abs=0.6)
-
 
 
 def test_a_long_delay_of_a_slow_camera_is_released_when_it_clears():
@@ -2108,12 +2169,12 @@ def test_a_long_delay_of_a_slow_camera_is_released_when_it_clears():
     assert max(abs(error) for t, error in errors if t > 3600) < 2.0
 
 
-def _day_of_labels(delay, sigma=0.05, drift=12e-6):
+def _day_of_labels(delay, sigma=0.05, drift=12e-6, *, clock=None):
     """Label errors over a day of 10 s cuts, for a camera clock that drifts a second a day."""
     import random
 
     rng = random.Random(5)
-    clock = SegmentClock()
+    clock = clock or SegmentClock()
     errors = []
     for cut in range(1, 8640):
         true = cut * 10 * (1 + drift)
@@ -2137,28 +2198,19 @@ def test_a_delay_is_let_go_however_slowly_it_drains(held, drained, sigma):
 
 @pytest.mark.parametrize("sigma", [0.05, 0.3, 0.5])
 @pytest.mark.parametrize("period", [600, 3600, 4 * 3600])
-def test_a_delay_that_wobbles_is_never_held_as_more_than_it_was(period, sigma):
+@pytest.mark.parametrize("drift", [0, 12e-6])
+def test_a_delay_that_wobbles_is_never_held_as_more_than_it_was(period, sigma, drift):
+    clock = SegmentClock()
     held = []
 
     def delay(t):
-        held.append(clock_held())
+        held.append(clock.held)
         return 0.0 if t < 4 * 3600 else 8.0 + 2.0 * math.sin(t * 2 * math.pi / period)
 
-    current = []
-    original = SegmentClock.__init__
-
-    def remember(self):
-        original(self)
-        current.append(self)
-
-    def clock_held():
-        return current[-1].held
-
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(SegmentClock, "__init__", remember)
-        _clock, errors = _day_of_labels(delay, sigma)
+    _, errors = _day_of_labels(delay, sigma, drift, clock=clock)
     assert max(abs(error) for _, error in errors) < 1.1 + 2 * sigma
     assert max(held) < 10.5 + sigma
+
 
 @pytest.mark.parametrize("late_start", [0.0, 3.0])
 @pytest.mark.parametrize("hours, steps", [
@@ -2226,6 +2278,14 @@ def test_the_end_of_a_delay_is_not_taken_for_a_new_one(minutes, seed):
     assert changes[1] == pytest.approx(20 * 3600, abs=120)
 
 
+def test_partial_drain_does_not_count_measured_drift_twice():
+    clock, errors = _late_labels(
+        lambda t: 0 if t < 3600 else 9 if t < 14400 else 3, hours=10, speed=0.9995,
+    )
+    assert clock.held == pytest.approx(3, abs=0.5)
+    assert max(abs(error) for _, error in errors) < 2
+
+
 def test_a_second_delay_adds_to_the_first():
     clock, errors = _late_labels(lambda t: 0.0 if t < 3600 else 4.0 if t < 7200 else 9.0)
     assert max(abs(error) for _, error in errors) < 0.2
@@ -2246,8 +2306,11 @@ def test_the_publisher_sees_a_delay_clear_however_late_it_expected_the_cut(tmp_p
     def arrives(cut):
         return 1000.0 + cut * 10 + (9.0 if 60 <= cut < 120 else 0.0)
 
-    class Stop:
+    class Wake:
         opened = 0
+
+        def clear(self):
+            pass
 
         def wait(self, delay):
             now[0] += delay
@@ -2259,17 +2322,42 @@ def test_the_publisher_sees_a_delay_clear_however_late_it_expected_the_cut(tmp_p
                 (publisher.directory / f"{cut:09d}.mp4").touch()
                 self.opened += 1
             held.append((now[0] - 1000, publisher.clock.held))
-            return now[0] >= 1000 + 1800
+
+    publisher.wake = Wake()
+    stop = SimpleNamespace(is_set=lambda: now[0] >= 1000 + 1800)
 
     monkeypatch.setattr(segments, "time", SimpleNamespace(monotonic=lambda: now[0], time=lambda: now[0]))
     process = Mock(pid=1)
     process.poll.return_value = None
-    publisher.run(process, Stop(), 10, lambda paths: None, lambda: None)
+    publisher.run(process, stop, 10, lambda paths: None, lambda: None)
     assert max(late for at, late in held if at < 600) == 0
     assert min(late for at, late in held if 700 < at < 1190) == pytest.approx(9.0, abs=0.6)
     assert max(late for at, late in held if at > 1300) == 0
     # Reported once a cut while it lasts, and once that it is over.
     assert min(reports[:-1]) > 0 and reports[-1] == 0 and 50 <= len(reports) <= 65
+
+
+@pytest.mark.parametrize("speed", [0.9995, 0.9998, 1.0, 1.0002, 1.0005])
+def test_measured_arrival_keeps_names_within_a_few_frames(speed):
+    clock, changes, last = SegmentClock(), [], 0.0
+    for cut in range(1, 6 * 360):
+        offset = cut * 10
+        late = offset / speed - offset
+        shift = clock.follow(late, offset / speed)
+        assert abs(late - shift) <= 0.06
+        if shift != last:
+            changes.append(offset / speed)
+        last = shift
+    assert all(later - earlier >= 59 for earlier, later in zip(changes[1:], changes[2:]) if earlier > 60)
+    assert speed != 1.0 or not changes
+
+
+def test_a_stream_that_slips_is_followed_in_small_steps():
+    clock, shifts = SegmentClock(), []
+    for cut in range(1, 360):
+        shifts.append(clock.follow(1.07 if cut >= 60 else 0.0, cut * 10.0))
+    assert shifts[58] == 0.0 and max(b - a for a, b in zip(shifts, shifts[1:])) <= 0.0501
+    assert shifts[60 + 22 * 6] == pytest.approx(1.07, abs=0.021)
 
 
 def test_index_failure_preserves_the_csv_and_retries_on_recovery(tmp_path):
@@ -2307,7 +2395,10 @@ def test_muxer_gap_precedes_the_cut_in_real_playback_and_export(tmp_path):
     with (
         patch.object(recorder, "_audio_output_args", return_value=[]),
         patch.object(recorder, "_owned_ffmpeg_recorders", return_value={}),
-        patch("survng.app.recording_process.recorder.ffmpeg_input_args", return_value=["-i", str(source)]),
+        # Pace packets like the camera. A whole remux in one burst has no
+        # wall-clock anchor against which to verify this seek.
+        patch("survng.app.recording_process.recorder.ffmpeg_input_args",
+              return_value=["-readrate", "1", "-readrate_initial_burst", "0", "-i", str(source)]),
     ):
         recorder.start(camera)
         try:

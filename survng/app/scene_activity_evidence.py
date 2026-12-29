@@ -59,7 +59,8 @@ def scene_sample_records(samples, observations, event_epoch, camera_id, confirma
     available=[]
     for sample in sorted(samples,key=lambda item:item.offset):
         captured=round(event_epoch+sample.offset,6)
-        good=sample.frame is not None and not detection_failure(sample.objects)
+        damaged = bool(getattr(sample, "decoder_damage", False))
+        good=sample.frame is not None and not damaged and not detection_failure(sample.objects)
         height, width = sample.frame.shape[:2] if sample.frame is not None else (0, 0)
         frame_observations=[o for o in observations if abs(o["captured_at_epoch"]-captured)<1e-6]
         # An analysis variant retains its own detections. The activity evaluator
@@ -71,6 +72,10 @@ def scene_sample_records(samples, observations, event_epoch, camera_id, confirma
                 "metadata":{"source":source,"recording_path":sample.recording_path,
                             "frame_width":width,"frame_height":height,"frame_timestamp_exact":sample.exact_timestamp,
                             "activity_witnesses":[],"confirmation_complete":confirmation_offsets is not None}}
+        if damaged:
+            record["metadata"].update(decoder_damage=True, reason="recording_decode_failed")
+            for observation in frame_observations:
+                observation["decoder_damage"] = True
         records.append(record)
         if good:
             record["metadata"]["frame_monochrome"], gray = _comparison_pixels(sample.frame)

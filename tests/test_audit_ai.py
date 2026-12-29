@@ -111,6 +111,16 @@ class AuditAiTest(unittest.TestCase):
         )
         self.assertFalse(interpretation["object_detection_miss"])
 
+    def test_check_of_a_settled_route_is_not_treated_as_detector_miss(self) -> None:
+        interpretation = motion_audit_interpretation(
+            reason="route_target_already_admitted",
+            event_id=None,
+            object_detected=False,
+        )
+
+        self.assertEqual(interpretation["label"], "Already covered by an incident")
+        self.assertFalse(interpretation["object_detection_miss"])
+
     def test_startup_readiness_hold_is_not_treated_as_detector_miss(self) -> None:
         interpretation = motion_audit_interpretation(
             reason="startup_not_ready",

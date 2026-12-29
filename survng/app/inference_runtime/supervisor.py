@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -10,7 +10,10 @@ from typing import Any
 
 import numpy as np
 
-from ..evidence_work import EvidenceWorkPreempted, check_evidence_cancellation, evidence_wait_timeout, inference_source, optional_evidence_work_active
+from ..evidence_work import (
+    EvidenceWorkPreempted, admission_budget, check_evidence_cancellation,
+    evidence_wait_timeout, inference_source, optional_evidence_work_active,
+)
 from ..config import DetectorConfig
 from ..perf_samples import RollingLatencySamples
 from .process import load_detector_labels, stop_multiprocessing_resource_tracker
@@ -35,6 +38,8 @@ MAX_ENRICHMENT_SOURCES = 16
 # and a short incident drain. Bound both the frame references and their age.
 MAX_OPTIONAL_OBJECT_WAITERS = 16
 OPTIONAL_OBJECT_WAIT_SECONDS = 0.65
+# Ignore peer notifications during the first cancellation interval.
+PRODUCER_HOLD_SECONDS = 0.05
 
 
 @dataclass
@@ -73,6 +78,7 @@ class InferenceSupervisor:
         self._object_route_cursor = 0
         self._device_condition = threading.Condition(threading.Lock())
         self._device_accepting = True
+        self._face_capture_generation = object()
         self._object_model_unavailable = False
         self._stopping = False
         # Only restoration of every affected role may release a rollback fence.
@@ -101,6 +107,8 @@ class InferenceSupervisor:
                 "completed": 0,
                 "shed": 0,
                 "timed_out": 0,
+                "waited": 0,
+                "blocked_ms": 0.0,
                 "wait_total_ms": 0.0,
                 "wait_max_ms": 0.0,
             }
@@ -198,6 +206,7 @@ class InferenceSupervisor:
         confirmation, cover retry, backfill) takes precedence over it.
         """
         admitted = False
+        cancelled = False
         try:
             admitted = self._admit_device_workload(
                 workload,
@@ -206,8 +215,11 @@ class InferenceSupervisor:
                 route=route,
             )
             return admitted
+        except EvidenceWorkPreempted:
+            cancelled = True
+            raise
         finally:
-            if workload is InferenceWorkload.ENRICHMENT:
+            if workload is InferenceWorkload.ENRICHMENT and not cancelled:
                 self._count_enrichment_source(
                     inference_source() or source or "unattributed",
                     admitted,
@@ -221,17 +233,77 @@ class InferenceSupervisor:
             counts = stats.setdefault(source, {"admitted": 0, "rejected": 0})
             counts["admitted" if admitted else "rejected"] += 1
 
+    @contextmanager
+    def _optional_wait_locked(self, workload: InferenceWorkload, deadline: float):
+        """One wait per admission, including both priority and peer contention.
+
+        Only a blocked admission consumes the caller's budget. Callbacks may
+        read application state or close a producer outside the gate.
+        """
+        budget = admission_budget() if workload is InferenceWorkload.ENRICHMENT else None
+        started = None
+        if budget is not None:
+            deadline = time.monotonic() + budget.remaining
+
+        def wait():
+            nonlocal started
+            now = time.monotonic()
+            remaining = deadline - now
+            if remaining <= 0:
+                return False
+            # The next wake may be for another worker. Bound the hold by
+            # elapsed time so brief contention does not restart a decoder.
+            release = None
+            if started is None:
+                started = now
+            if budget is not None and budget.on_blocked is not None:
+                release_at = started + PRODUCER_HOLD_SECONDS
+                if now >= release_at:
+                    release, budget.on_blocked = budget.on_blocked, None
+                else:
+                    remaining = min(remaining, release_at - now)
+            if release is None:
+                self._device_condition.wait(evidence_wait_timeout(remaining))
+            self._device_condition.release()
+            try:
+                if release is not None:
+                    release()
+                check_evidence_cancellation()
+            finally:
+                self._device_condition.acquire()
+            # Recheck both the admission predicate and the generation after
+            # every unlock. Capacity signalled exactly at the budget boundary
+            # can be used immediately but there is no further wait.
+            now = time.monotonic()
+            return now < deadline or (budget is not None and now == deadline)
+
+        try:
+            yield wait
+        finally:
+            if started is not None:
+                elapsed = max(0.0, time.monotonic() - started)
+                stats = self._device_workload_stats[workload]
+                stats["waited"] += 1
+                stats["blocked_ms"] += elapsed * 1000
+                if budget is not None:
+                    budget.remaining = max(0.0, budget.remaining - elapsed)
+
     def _reserve_optional_object_locked(
-        self, workload: InferenceWorkload, route: _OptionalObjectRoute, deadline: float,
+        self, workload: InferenceWorkload, route: _OptionalObjectRoute, wait: Callable[[], bool],
     ) -> bool:
         """Reserve a peer in FIFO order without blocking incident admission."""
         waiters = self._optional_object_waiters
         route.candidates = self._ordered_object_workers(workload)
         interactive = workload is InferenceWorkload.INTERACTIVE
-        if (interactive or not waiters) and route.reserve(self._optional_object_workers):
+        if (
+            not (self._security_waiting or self._security_active or self._offline_active)
+            and (interactive or not waiters) and route.reserve(self._optional_object_workers)
+        ):
             return True
-        # Keep interactive probes and preemptible evidence jobs opportunistic.
-        if interactive or optional_evidence_work_active():
+        # Interactive probes stay opportunistic. Evidence jobs take their turn:
+        # face search asks again and again, so a job that gave up at once here
+        # would hardly ever get one.
+        if interactive:
             return False
 
         stats = self._optional_queue_stats
@@ -246,10 +318,6 @@ class InferenceSupervisor:
                 if waiters is not self._optional_object_waiters or not self._device_accepting:
                     stats["fenced"] += 1
                     return False
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    stats["expired"] += 1
-                    return False
                 if (
                     waiters[0] is token
                     and not self._security_waiting
@@ -258,14 +326,9 @@ class InferenceSupervisor:
                     and route.reserve(self._optional_object_workers)
                 ):
                     return True
-                self._device_condition.wait(evidence_wait_timeout(remaining))
-                # A cancellation callback may consult application state.
-                # Keep it outside the gate, then recheck every predicate.
-                self._device_condition.release()
-                try:
-                    check_evidence_cancellation()
-                finally:
-                    self._device_condition.acquire()
+                if not wait():
+                    stats["expired"] += 1
+                    return False
         except EvidenceWorkPreempted:
             stats["cancelled"] += 1
             raise
@@ -337,7 +400,8 @@ class InferenceSupervisor:
             else:
                 offline = workload is InferenceWorkload.OFFLINE
                 interactive = workload is InferenceWorkload.INTERACTIVE
-                if shed_optional and (
+                can_wait = workload is InferenceWorkload.ENRICHMENT and admission_budget() is not None
+                if shed_optional and not can_wait and (
                     self._security_waiting
                     or self._security_active
                     or self._offline_active
@@ -347,28 +411,28 @@ class InferenceSupervisor:
                         self._optional_queue_stats["priority_deferred"] += 1
                     self._device_workload_stats[workload]["shed"] += 1
                     return False
-                while (
-                    self._security_waiting
-                    or self._security_active
-                    or (offline and self._optional_active)
-                    or (not offline and self._offline_active)
-                ):
-                    check_evidence_cancellation()
-                    if not self._device_accepting:
-                        self._device_workload_stats[workload]["shed"] += 1
-                        return False
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        self._device_workload_stats[workload]["timed_out"] += 1
-                        return False
-                    self._device_condition.wait(evidence_wait_timeout(remaining))
-                # Waiting in a worker queue must not count as running on the
-                # device. Reserve just one eligible peer before admission.
-                if route is not None and not self._reserve_optional_object_locked(
-                    workload, route, min(deadline, started + OPTIONAL_OBJECT_WAIT_SECONDS),
-                ):
-                    self._device_workload_stats[workload]["shed"] += 1
-                    return False
+                # A waiting caller holds neither the device nor a worker.
+                # A pool fence invalidates all pending reservations.
+                generation = self._optional_object_waiters
+                if route is not None:
+                    deadline = min(deadline, started + OPTIONAL_OBJECT_WAIT_SECONDS)
+                with self._optional_wait_locked(workload, deadline) as wait:
+                    if route is not None:
+                        if not self._reserve_optional_object_locked(workload, route, wait):
+                            self._device_workload_stats[workload]["shed"] += 1
+                            return False
+                    else:
+                        while (
+                            self._security_waiting or self._security_active
+                            or (offline and self._optional_active)
+                            or (not offline and self._offline_active)
+                        ):
+                            if not wait():
+                                self._device_workload_stats[workload]["timed_out"] += 1
+                                return False
+                            if not self._device_accepting or generation is not self._optional_object_waiters:
+                                self._device_workload_stats[workload]["shed"] += 1
+                                return False
                 self._optional_active += 1
                 if interactive:
                     self._interactive_active += 1
@@ -441,6 +505,8 @@ class InferenceSupervisor:
                     "completed": int(raw["completed"]),
                     "shed": int(raw["shed"]),
                     "timed_out": int(raw["timed_out"]),
+                    "waited": int(raw["waited"]),
+                    "blocked_ms": round(raw["blocked_ms"], 3),
                     "average_wait_ms": round(
                         float(raw["wait_total_ms"]) / max(1, admitted), 3
                     ),
@@ -522,6 +588,7 @@ class InferenceSupervisor:
         self._device_accepting = False
         # Invalidate queued routes even if admission reopens before wakeup.
         self._optional_object_waiters = []
+        self._face_capture_generation = object()
         self._device_condition.notify_all()
 
     def reconfigure_roles(
@@ -1065,6 +1132,11 @@ class InferenceSupervisor:
             "status": "detector_unavailable",
             "error": f"{workload.name.lower()} inference admission timed out",
         }]
+
+    @property
+    def face_capture_generation(self) -> object:
+        """Opaque identity of the currently admitted set of inference roles."""
+        return self._face_capture_generation
 
     def face_capture_unavailable(self) -> str:
         """Why face capture cannot run, from the face worker's last status; "" when it may.

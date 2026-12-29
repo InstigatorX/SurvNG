@@ -74,6 +74,9 @@ assert.equal(nextTabId(["one", "two", "three"], "two", "End"), "three");
 assert.equal(nextTabId(["one"], "one", "Tab"), null);
 
 const configPageSource = readFileSync(new URL("../src/admin/ConfigPage.jsx", import.meta.url), "utf8");
+assert.match(configPageSource, /delivery_delay_seconds.*video .* s late/);
+assert.match(configPageSource, /clock_warning === "local_estimate".*local clock estimate/);
+assert.match(configPageSource, /clock_warning === "incomplete_reports".*final cut unverified/);
 assert.match(configPageSource, /detectionSection === "faces" \? <FaceCaptureSettings /);
 const faceCaptureSource = readFileSync(new URL("../src/admin/FaceCaptureSettings.jsx", import.meta.url), "utf8");
 assert.match(faceCaptureSource, /Face capture enabled/);

@@ -87,6 +87,7 @@ def snapshot_captured_epoch(
 def _event_row(row: dict) -> dict:
     event = dict(row)
     event["evidence_revision"] = int(event.get("evidence_revision") or 0)
+    evidence_at = event.pop("evidence_at", None) or event.get("created_at")
     stored_snapshot_path = event.get("snapshot_path")
     event["snapshot_path"] = "available" if event.get("snapshot_path") else ""
     event["recording_path"] = "available" if event.get("recording_path") else ""
@@ -143,7 +144,7 @@ def _event_row(row: dict) -> dict:
     ]
     event["objects"] = objects
     captured_epoch = (
-        snapshot_captured_epoch(event.get("created_at"), objects, stored_snapshot_path)
+        snapshot_captured_epoch(evidence_at, objects, stored_snapshot_path)
         if stored_snapshot_path else None
     )
     if captured_epoch is not None:
