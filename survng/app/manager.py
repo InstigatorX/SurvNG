@@ -14,6 +14,7 @@ from urllib.parse import quote
 from .activity_events import ActivityEventBus, ActivityTransition
 from .homekit import HomeKitService
 from .camera import CameraWorker
+from .onvif_handoff import PushContinuity
 from .camera_capture import (
     CaptureOpenLimiter,
     FfmpegCaptureOptions,
@@ -451,6 +452,7 @@ class AppManager:
         self.speech = self._build_speech(config)
         self._process_started_monotonic = time.monotonic()
         self._process_started_at = datetime.now(timezone.utc).isoformat()
+        self.push_continuity: PushContinuity | None = None
         self._lifecycle_lock = threading.RLock()
         # Camera, recording, and detection preferences are restored by the
         # control service. In-process reloads explicitly transfer the same
@@ -1188,6 +1190,15 @@ class AppManager:
             # cannot be drained; a replacement must not share its identity.
             self.homekit.close()
         preferences = self.camera_controls.quiesce()
+        continuity = getattr(self, "push_continuity", None)
+        if continuity is not None:
+            self.camera_fleet.cancel_admission()
+            for camera_id, worker in self.workers.items():
+                if (
+                    preferences["camera_enabled"].get(camera_id, True)
+                    and preferences["detection_enabled"].get(camera_id, True)
+                ):
+                    continuity.park(worker)
         self.ema_route_candidates.close_admission()
         media_sessions = getattr(self, "media_sessions", None)
         if media_sessions is not None:
@@ -1603,8 +1614,12 @@ class AppManager:
                     replacements[camera_id] = self._create_camera_worker(camera)
 
                 for camera_id, old_worker in previous.items():
-                    old_worker.stop()
                     replacement = replacements[camera_id]
+                    with PushContinuity([cameras[camera_id]]) as continuity:
+                        if enabled[camera_id] and detection[camera_id] and self.camera_fleet.status().get("complete"):
+                            continuity.park(old_worker)
+                        old_worker.stop()
+                        continuity.adopt(replacement)
                     replacement.set_detection_enabled(detection[camera_id])
                     if enabled[camera_id]:
                         # start() can fail after launching a subset of owned
@@ -1627,7 +1642,10 @@ class AppManager:
                     replacement_stopped[camera_id] = True
                     if camera_id in replacement_start_attempted:
                         try:
-                            replacement.stop()
+                            with PushContinuity([previous[camera_id].camera]) as rollback:
+                                rollback.park(replacement)
+                                replacement.stop()
+                                rollback.adopt(previous[camera_id])
                         except Exception:
                             LOGGER.exception(
                                 "failed to stop replacement camera %s during rollback",

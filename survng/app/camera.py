@@ -532,10 +532,10 @@ class CameraWorker:
             on_doorbell=self.handle_doorbell_press,
         )
         self.motion_analysis.set_onvif_effectiveness_observer(
-            self.onvif.record_ema_observation
+            lambda *args, **kwargs: self.onvif.record_ema_observation(*args, **kwargs)
         )
         self.motion_analysis.set_security_verification_context(
-            onvif_effectiveness=self.onvif.effectiveness_snapshot,
+            onvif_effectiveness=lambda: self.onvif.effectiveness_snapshot(),
             route_watch=route_detection_watch,
             record_ema_candidate=record_ema_route_candidate,
             load_ema_candidates=load_ema_route_candidates,
@@ -1058,14 +1058,20 @@ class CameraWorker:
         event_at: datetime | None = None,
         *,
         active: bool = True,
+        received_epoch: float | None = None,
     ) -> None:
-        self.motion_runtime.handle_event(topic, message, event_at, active=active)
+        if received_epoch is None:
+            self.motion_runtime.handle_event(topic, message, event_at, active=active)
+        else:
+            self.motion_runtime.handle_event(topic, message, event_at, active=active, received_epoch=received_epoch)
 
     def handle_doorbell_press(
         self,
         topic: str,
         message: str = "",
         event_at: datetime | None = None,
+        *,
+        received_epoch: float | None = None,
     ) -> bool:
         """Queue an incident check for a doorbell press (not camera motion)."""
         doorbell = self.camera.doorbell
@@ -1075,6 +1081,7 @@ class CameraWorker:
             message=message,
             cooldown_seconds=doorbell.cooldown_seconds,
             max_per_5m=doorbell.max_per_5m,
+            **({} if received_epoch is None else {"received_epoch": received_epoch}),
         )
         LOGGER.info(
             "Doorbell press on %s (%s): %s",

@@ -122,6 +122,20 @@ def manager_with_mocks() -> AppManager:
 
 
 class ManagerLifecycleTest(unittest.TestCase):
+    def test_reload_parks_only_active_detection_before_listener_release(self) -> None:
+        for enabled in (True, False):
+            with self.subTest(enabled=enabled):
+                manager = manager_with_mocks()
+                manager.camera_controls.apply({"detection_enabled": {"gate": enabled}})
+                manager.push_continuity = Mock()
+                worker = manager.workers["gate"]
+                order = []
+                manager.push_continuity.park.side_effect = lambda item: order.append(("park", item))
+                worker.request_onvif_stop.side_effect = lambda: order.append(("stop", worker))
+                manager.stop_all()
+                self.assertEqual(order, ([("park", worker)] if enabled else []) + [("stop", worker)])
+
+
     def test_first_recording_plan_depends_on_admission_not_retention_state(self) -> None:
         manager = manager_with_mocks()
         manager.wait_for_camera_startup = Mock(return_value=False)

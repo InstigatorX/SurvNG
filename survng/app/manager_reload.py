@@ -6,9 +6,13 @@ import logging
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from .config import AppConfig
-from .manager import AppManager
+from .onvif_handoff import PushContinuity
+
+if TYPE_CHECKING:
+    from .manager import AppManager
 
 LOGGER = logging.getLogger(__name__)
 
@@ -136,7 +140,7 @@ class ManagerGenerationLifecycle:
         and the process must restart; with ``keep_unapplied`` (the caller can
         tell the user so) it is saved first and the restart applies it.
         """
-        with self._lock:
+        with self._lock, PushContinuity(effective_config.cameras) as continuity:
             if self._stopping.is_set():
                 raise RuntimeError(
                     "configuration reload refused while SurvNG is shutting down"
@@ -162,8 +166,14 @@ class ManagerGenerationLifecycle:
                 # can still change preferences until command admission closes.
                 previous_manager.runtime_preferences()
                 previous_stop_attempted = True
-                preferences = previous_manager.stop_all_with_runtime_preferences()
+                previous_manager.push_continuity = continuity
+                try:
+                    preferences = previous_manager.stop_all_with_runtime_preferences()
+                finally:
+                    previous_manager.push_continuity = None
                 previous_stopped = True
+                continuity.adopt_all(candidate, preferences)
+                candidate.push_continuity = continuity
                 # Transfer once before startup. Reapplying after MQTT starts can
                 # overwrite commands accepted by the replacement generation.
                 candidate.apply_runtime_preferences(preferences, persist=True)
@@ -179,6 +189,8 @@ class ManagerGenerationLifecycle:
                     LOGGER.exception(
                         "failed to clean up replacement manager after reload failure"
                     )
+                finally:
+                    candidate.push_continuity = None
                 if previous_stop_attempted and not previous_stopped:
                     # The old generation would not stop, so the new
                     # configuration never ran. Save it, when the caller can
@@ -216,6 +228,7 @@ class ManagerGenerationLifecycle:
                 recovery = None
                 try:
                     recovery = self._manager_factory(previous_config)
+                    continuity.adopt_all(recovery, preferences)
                     recovery.apply_runtime_preferences(preferences, persist=True)
                     recovery.start_all()
                 except BaseException as recovery_error:
@@ -239,6 +252,7 @@ class ManagerGenerationLifecycle:
                     "configuration reload failed; the previous configuration was restored"
                 ) from reload_error
 
+            candidate.push_continuity = None
             self._hooks.publish_runtime(effective_config, candidate)
             self._hooks.refresh_runtime_caches()
             if prewarmer_was_running:

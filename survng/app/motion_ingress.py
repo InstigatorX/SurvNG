@@ -159,12 +159,13 @@ class MotionEventIngressService:
         event_at: datetime | None = None,
         *,
         active: bool = True,
+        received_epoch: float | None = None,
     ) -> None:
         generation = self.state.begin_ingress()
         if generation is None:
             return
         try:
-            received_at = self.epoch_now()
+            received_at = self.epoch_now() if received_epoch is None else received_epoch
             receipt_time = datetime.fromtimestamp(received_at, timezone.utc)
             self.state.set_last_motion_at(receipt_time.isoformat())
             manual = is_manual_topic(topic)
@@ -320,6 +321,7 @@ class MotionEventIngressService:
         message: str = "",
         cooldown_seconds: float = 30.0,
         max_per_5m: int = 5,
+        received_epoch: float | None = None,
     ) -> bool:
         """Queue an incident check for a recognized doorbell press.
 
@@ -335,8 +337,11 @@ class MotionEventIngressService:
         if generation is None:
             return False
         try:
-            received_at = self.epoch_now()
-            monotonic_now = time.monotonic()
+            now = self.epoch_now()
+            received_at = now if received_epoch is None else received_epoch
+            # Replay can drain several presses together. Preserve their receipt
+            # spacing without changing the monotonic clock used by live presses.
+            monotonic_now = time.monotonic() - max(0.0, now - received_at)
             with self._doorbell_lock:
                 accepted = self._doorbell_accepted
                 while accepted and monotonic_now - accepted[0] > 300.0:

@@ -12,10 +12,12 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import StrEnum
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
-from .camera_capture import CameraCaptureService
-from .motion_runtime import MotionRuntimeService
+if TYPE_CHECKING:
+    from .camera_capture import CameraCaptureService
+    from .motion_runtime import MotionRuntimeService
+
 from .onvif_events import OnvifEventListener, OnvifStopTicket
 from .security import redact_secret_text
 
@@ -132,6 +134,9 @@ class CameraLifecycleService:
         self._disabled_cutoff: float | None = None
         self._pending_detection_join: tuple[int, int] | None = None
 
+    def _pending_push(self) -> bool:
+        return getattr(self.onvif, "handoff", None) is not None and self.onvif.handoff.pending is True
+
     def start(self) -> None:
         with self._operation_lock:
             with self.state.lock:
@@ -147,7 +152,7 @@ class CameraLifecycleService:
                         f"cannot start camera {self.camera_id} while lifecycle "
                         f"phase is {self.state.phase.value}"
                     )
-            residual_workers = self._residual_workers()
+            residual_workers = self._residual_workers(starting=True)
             if residual_workers:
                 message = (
                     f"cannot start camera {self.camera_id} while stale workers remain: "
@@ -179,6 +184,10 @@ class CameraLifecycleService:
                 # a camera subscription that cannot produce useful work.
                 if detection_enabled:
                     self.onvif.start()
+                    if self._pending_push():
+                        self.onvif.handoff.resume(self.onvif)
+                elif self._pending_push():
+                    self.onvif.stop()
             except BaseException as startup_error:
                 try:
                     self._stop_runtime(
@@ -574,6 +583,8 @@ class CameraLifecycleService:
                 self.state.detection_generation += 1
             motion_changed = False
             try:
+                if not desired and self._pending_push():
+                    self.onvif.stop()
                 if not desired or self._detection_recovery_required:
                     # Whether retrying OFF or requesting ON after a timeout,
                     # finish the old generation with admission still closed.
@@ -757,7 +768,7 @@ class CameraLifecycleService:
         }:
             self.state.last_failure = ""
 
-    def _residual_workers(self) -> list[str]:
+    def _residual_workers(self, *, starting: bool = False) -> list[str]:
         workers = list(self.motion_runtime.active_workers())
         workers.extend(
             label
@@ -769,7 +780,7 @@ class CameraLifecycleService:
                         for thread in self.capture.threads().values()
                     ),
                 ),
-                ("ONVIF", self.onvif.running),
+                ("ONVIF", self.onvif.running and not (starting and self._pending_push())),
             )
             if running
         )

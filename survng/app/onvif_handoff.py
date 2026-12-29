@@ -1,0 +1,167 @@
+"""Push subscription continuity across application and camera generations."""
+from __future__ import annotations
+
+import logging
+import threading
+from collections import deque
+from typing import Any
+
+from .onvif_inspector import ONVIF_INSPECTOR
+
+LOGGER = logging.getLogger("uvicorn.error")
+
+
+class PushHandoff:
+    """Fence dispatch to a retiring worker while continuing to receive Push."""
+
+    def __init__(self) -> None:
+        self._changed = threading.Condition()
+        self._busy = 0
+        self._draining = False
+        self.pending = False
+        self.queue: deque[tuple[str, tuple, dict]] = deque()
+        self.transfers = self.dropped = self.timeouts = 0
+
+    def deliver(self, listener, stop, received_at, kind: str, *args, **kwargs) -> None:
+        if listener.camera.onvif.transport != "push":
+            getattr(listener, kind)(*args, **kwargs)
+            return
+        with self._changed:
+            # During the finite replay the existing receiver queue supplies
+            # backpressure. Never let arrivals prolong startup indefinitely.
+            if self.pending:
+                kwargs["received_epoch"] = received_at.timestamp()
+            while self._draining and not stop.is_set():
+                self._changed.wait(0.05)
+            if stop.is_set():
+                return
+            if self.pending:
+                # Only normalized transitions and presses need buffering.
+                if len(self.queue) >= 128:
+                    self.dropped += 1
+                else:
+                    self.queue.append((kind, args, kwargs))
+                return
+            callback = getattr(listener, kind)
+            self._busy += 1
+        try:
+            callback(*args, **kwargs)
+        finally:
+            with self._changed:
+                self._busy -= 1
+                self._changed.notify_all()
+
+    def pause(self, listener) -> bool:
+        with self._changed:
+            if not self._changed.wait_for(lambda: not self._busy, timeout=0.25):
+                self.timeouts += 1
+                LOGGER.warning("ONVIF callback still busy for %s, replacing subscription", listener.camera.id)
+                return False
+            if not listener.running or listener._stop.is_set():
+                return False
+            self.pending = True
+            self.transfers += 1
+            return True
+
+    def resume(self, listener) -> None:
+        # Called by the serialized startup path after motion admission opens.
+        # A callback can take worker locks. Never run one under the condition.
+        stop = listener._stop
+        with self._changed:
+            self._draining = True
+        try:
+            while True:
+                with self._changed:
+                    if stop.is_set() or not self.queue:
+                        return
+                    kind, args, kwargs = self.queue.popleft()
+                try:
+                    getattr(listener, kind)(*args, **kwargs)
+                except Exception:
+                    listener.callback_errors += 1
+                    LOGGER.exception("ONVIF handoff callback failed for %s", listener.camera.id)
+        finally:
+            self.discard()
+
+    def discard(self) -> None:
+        with self._changed:
+            self.dropped += len(self.queue)
+            self.queue.clear()
+            self.pending = False
+            self._draining = False
+            self._changed.notify_all()
+
+
+def _bind(worker, listener) -> None:
+    worker.onvif = worker.lifecycle.onvif = worker.status_reporter.onvif = listener
+    listener.camera = worker.camera
+    listener.on_motion = worker.handle_motion_event
+    listener.on_doorbell = worker.handle_doorbell_press
+
+
+def _compatible(source, target) -> bool:
+    return (
+        source.camera.id == target.camera.id
+        and source.camera.onvif == target.camera.onvif
+        and source.camera.doorbell == target.camera.doorbell
+        and source._cache_dir == target._cache_dir
+        and not target.running
+    )
+
+
+class PushContinuity:
+    """Own compatible Push listeners between quiesced workers.
+
+    This object belongs to one serialized reload. Only a fully stopped
+    generation can be succeeded. Unclaimed sessions stop on every exit.
+    """
+
+    def __init__(self, cameras) -> None:
+        self.cameras = {camera.id: camera for camera in cameras}
+        self.parked: dict[str, Any] = {}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc) -> None:
+        tickets = [(listener, listener.request_stop()) for listener in self.parked.values()]
+        for listener, ticket in tickets:
+            listener.wait_stopped(1.0, ticket)
+        self.parked.clear()
+
+    def park(self, worker) -> None:
+        listener = getattr(worker, "onvif", None)
+        if not isinstance(getattr(listener, "handoff", None), PushHandoff):
+            return
+        camera = listener.camera
+        desired = self.cameras.get(camera.id)
+        if (
+            desired is None or not camera.onvif.enabled or camera.onvif.transport != "push"
+            or camera.onvif != desired.onvif or camera.doorbell != desired.doorbell
+            or not listener.running or camera.id in self.parked
+        ):
+            return
+        idle = listener.idle_copy()
+        if listener.handoff.pause(listener):
+            self.parked[camera.id] = listener
+            _bind(worker, idle)
+
+    def adopt(self, worker) -> None:
+        if not self.parked:
+            return
+        listener = self.parked.get(worker.camera.id)
+        if listener is not None and _compatible(listener, worker.onvif):
+            _bind(worker, listener)
+            ONVIF_INSPECTOR.register_listener(worker.camera.id, listener)
+            del self.parked[worker.camera.id]
+
+    def adopt_all(self, manager, preferences) -> None:
+        for camera_id in list(self.parked):
+            if not (
+                preferences.get("camera_enabled", {}).get(camera_id, True)
+                and preferences.get("detection_enabled", {}).get(camera_id, True)
+            ):
+                continue
+            worker = manager.workers.get(camera_id)
+            if worker is not None:
+                self.adopt(worker)

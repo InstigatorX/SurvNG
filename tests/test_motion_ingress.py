@@ -319,3 +319,39 @@ def test_enqueue_reports_trigger_and_drop_stats_through_injected_counter() -> No
     assert owned.increment_stat.call_args_list[0].args == ("triggers", 1)
     assert owned.increment_stat.call_args_list[1].args == ("dropped_triggers", 1)
     assert owned.events.enqueue.call_args.kwargs["evict_oldest"] is False
+
+
+def test_buffered_motion_uses_original_receipt_without_a_camera_timestamp() -> None:
+    service, owned = _service()
+    received = 1_699_999_955.25
+    original = datetime.fromtimestamp(received, timezone.utc)
+
+    service.handle("onvif/person", "person", received_epoch=received)
+
+    owned.set_last_motion_at.assert_called_once_with(original.isoformat())
+    owned.observe_event.assert_called_once_with("onvif/person", "person", original, received)
+    trigger = owned.events.enqueue.call_args.args[0]
+    assert trigger.received_at == received
+    assert trigger.event_at == trigger.event_timing.received_at == original
+    assert trigger.event_timing.camera_event_at is None
+    assert trigger.event_timing.selection_reason == "camera_time_missing"
+
+
+def test_buffered_doorbell_preserves_receipt_spacing_and_limits() -> None:
+    service, owned = _service()
+
+    def press(age: float) -> bool:
+        return service.handle_doorbell(
+            None, source_topic="onvif/press", received_epoch=1_700_000_000.0 - age,
+            cooldown_seconds=30, max_per_5m=2,
+        )
+
+    assert press(100)
+    assert not press(90)
+    assert press(60)
+    assert not press(15)
+    assert [call.args[0].event_at.timestamp() for call in owned.events.enqueue.call_args_list] == [
+        1_699_999_900.0, 1_699_999_940.0,
+    ]
+    owned.increment_stat.assert_any_call("doorbell_cooldown_dropped", 1)
+    owned.increment_stat.assert_any_call("doorbell_rate_limited", 1)

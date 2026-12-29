@@ -151,9 +151,14 @@ def test_push_endpoint_accepts_expanded_spelling_of_pinned_ipv6_peer():
     assert wire.sent[0][0] == producer
 
 
-def listener(tmp_path, on_motion):
+@pytest.fixture(autouse=True)
+def isolated_push_admissions(monkeypatch):
+    monkeypatch.setattr(events, "_PUSH_ADMISSIONS", events.PushAdmissions())
+
+
+def listener(tmp_path, on_motion, camera_id="test"):
     camera = CameraConfig.model_validate({
-        "id": "test", "name": "Camera", "stream_url": "rtsp://fixture.invalid/main",
+        "id": camera_id, "name": "Camera", "stream_url": "rtsp://fixture.invalid/main",
         "onvif": {"host": "127.0.0.1", "port": 2020, "enabled": True, "transport": "push"},
     })
     return events.OnvifEventListener(camera, on_motion, cache_dir=tmp_path)
@@ -851,7 +856,7 @@ def test_transport_neutral_event_preserves_raw_camera_fields(tmp_path):
 
 
 def test_saturated_discovery_does_not_strand_stops_or_block_release(tmp_path, monkeypatch):
-    healthy, first, second, waiting = [listener(tmp_path, Mock()) for _ in range(4)]
+    healthy, first, second, waiting = [listener(tmp_path, Mock(), f"camera{i}") for i in range(4)]
     release = threading.Event()
     subscribed = threading.Event()
     blocked = [threading.Event(), threading.Event()]
@@ -942,7 +947,7 @@ def test_slow_camera_dispatch_preserves_peer_progress_and_lease_renewal(tmp_path
             unblock.wait(5)
 
     first = listener(tmp_path, slow)
-    second = listener(tmp_path, lambda *args, **kwargs: peer.set())
+    second = listener(tmp_path, lambda *args, **kwargs: peer.set(), "peer")
     now = datetime.now(timezone.utc)
     grant = SimpleNamespace(CurrentTime=now, TerminationTime=now + timedelta(seconds=2))
     manager = Mock()
@@ -1199,3 +1204,393 @@ def test_invalid_push_policy_rejected():
     for values in ({"push_lease_seconds": 0}, {"push_lease_seconds": 601}, {"push_renewal_profile": "any"}):
         with pytest.raises(ValidationError):
             OnvifConfig.model_validate(values)
+
+
+@pytest.mark.parametrize("duration", [105, 300, 600])
+def test_reload_preserves_previous_holdoff_even_if_replacement_stops(monkeypatch, tmp_path, duration):
+    clock = [100.0]
+    monkeypatch.setattr(events, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    delays = []
+    starts = []
+
+    async def wait(signal, delay):
+        delays.append(delay)
+        if len(delays) == 1:
+            clock[0] += 5
+            return True
+        clock[0] += delay
+        return False
+
+    monkeypatch.setattr(events, "wait_until_signal", wait)
+    for index in range(3):
+        worker = listener(tmp_path, Mock())
+        worker.camera.onvif.host = ("Camera.Test.", "camera.test", "CAMERA.TEST")[index]
+
+        async def listen(*args):
+            starts.append(clock[0])
+            worker._push.retry_after = clock[0] + duration
+            clock[0] += 10
+            worker._stop.set()
+
+        monkeypatch.setattr(worker, "_listen_push", listen)
+        _exercise(worker)
+    assert starts == [100, 100 + duration]
+    assert delays == [duration - 10, duration - 15]
+
+
+@pytest.mark.parametrize("released", [True, False])
+def test_retired_push_owner_blocks_reload_until_cleanup(monkeypatch, tmp_path, released):
+    clock = [0.0]
+    monkeypatch.setattr(events, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    first, other = listener(tmp_path, Mock()), listener(tmp_path, Mock())
+    starts = []
+
+    async def listen(*args):
+        starts.append(clock[0])
+        other._stop.set()
+
+    async def wait(signal, delay):
+        clock[0] += 1
+        state = other.lease_diagnostics()
+        assert state["push_callback_wait_seconds"] == 1
+        if delay == 0.25:
+            assert state["push_waiting_for_owner"]
+            assert state["push_holdoff_seconds"] is None
+            return True
+        assert not state["push_waiting_for_owner"]
+        assert state["push_holdoff_seconds"] == delay - 1
+        clock[0] += delay - 1
+        return False
+
+    async def retire(*args):
+        first._stop.set()
+        first._generation += 1
+        previous = first._reserve_push_lease()
+        clock[0] += 60
+        first._finish_push_request(0, previous, TimeoutError())
+        assert first._push.retry_after == 165
+        await other._run_push(args[-2], asyncio.Event(), other._generation, other._stop)
+        assert not starts
+        assert not other.lease_diagnostics()["push_waiting_for_owner"]
+        manager = Mock()
+        if not released:
+            manager.Unsubscribe.side_effect = TimeoutError()
+        first._release_detached_resources(manager, None, 0)
+
+    monkeypatch.setattr(first, "_listen_push", retire)
+    monkeypatch.setattr(other, "_listen_push", listen)
+    monkeypatch.setattr(events, "wait_until_signal", wait)
+    _exercise(first)
+    _exercise(other)
+    assert starts == [61 if released else 165]
+
+
+@pytest.mark.parametrize("requested,granted,renew", [
+    (105, 600, False), (600, 105, False), (600, None, False),
+    (105, 600, True), (600, 105, True), (600, None, True), (600, "stale", True),
+    (600, "end_only", True),
+])
+def test_late_push_reply_hands_off_grant_without_reviving_status(
+    monkeypatch, tmp_path, renew, requested, granted,
+):
+    first = listener(tmp_path, Mock())
+    first.camera.onvif.push_lease_seconds = requested
+    other = listener(tmp_path, Mock())
+    clock = [0.0]
+    monkeypatch.setattr(events, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(events, "PushConsumer", MagicMock())
+    svc = service(LocalTransport(BASE, ""))
+    monkeypatch.setattr(first, "_open_events", lambda *args: (None, svc))
+    now = datetime.now(timezone.utc)
+    manager = Mock()
+    manager.Unsubscribe.side_effect = TimeoutError()
+
+    def late(**kwargs):
+        first._stop.set()
+        first._generation += 1
+        clock[0] += 5
+        current = now + timedelta(seconds=clock[0])
+        if granted == "end_only":
+            return SimpleNamespace(TerminationTime=current + timedelta(seconds=105))
+        if granted == "stale":
+            return SimpleNamespace(CurrentTime=now, TerminationTime=now + timedelta(seconds=105))
+        if granted is None:
+            return SimpleNamespace()
+        return SimpleNamespace(CurrentTime=current, TerminationTime=current + timedelta(seconds=granted))
+
+    def subscribe(*args):
+        if not renew:
+            return late(), None, "unscoped"
+        return SimpleNamespace(CurrentTime=now, TerminationTime=now + timedelta(seconds=105)), manager, "scoped_path"
+
+    manager.Renew.side_effect = late
+    monkeypatch.setattr(events, "subscribe_push", subscribe)
+
+    async def listen(*args):
+        with ExitStack() as stack:
+            result = first._connect_push(None, None, None, 0, first._stop, stack)
+            if renew:
+                clock[0] = 100
+                await first._manage_push_lease(*result, 0, first._stop, args[-2], asyncio.Event())
+                first._release_detached_resources(manager, None, 0)
+            else:
+                assert result is None
+
+    delays = []
+
+    async def wait(signal, delay):
+        delays.append(delay)
+        return True
+
+    monkeypatch.setattr(first, "_listen_push", listen)
+    monkeypatch.setattr(events, "wait_until_signal", wait)
+    _exercise(first)
+    assert first.renewals == 0 and not first.connected
+    assert first._subscription_expires_monotonic == (105 if renew else None)
+    _exercise(other)
+    expected = 105 if granted == "end_only" else granted if isinstance(granted, int) else requested
+    assert delays == [expected]
+
+
+def _handoff_worker(tmp_path, camera_id="handoff"):
+    from survng.app.camera_lifecycle import CameraLifecycleService, CameraRuntimeState
+
+    motion = Mock()
+    doorbell = Mock()
+    instance = listener(tmp_path, motion, camera_id)
+    instance.on_doorbell = doorbell
+    capture = Mock()
+    capture.threads.return_value = {}
+    capture.wait_stopped.return_value = {}
+    runtime = Mock()
+    runtime.active_workers.return_value = []
+    runtime.wait_stopped.return_value = True
+    lifecycle = CameraLifecycleService(
+        camera_id=camera_id, state=CameraRuntimeState(), capture=capture,
+        onvif=instance, motion_runtime=runtime,
+    )
+    return SimpleNamespace(
+        onvif=instance, lifecycle=lifecycle, status_reporter=SimpleNamespace(onvif=instance),
+        camera=instance.camera, handle_motion_event=motion, handle_doorbell_press=doorbell,
+    )
+
+
+def _wait_push(predicate):
+    end = time.monotonic() + 4
+    while not predicate():
+        assert time.monotonic() < end
+        time.sleep(0.005)
+
+
+def _handoff_post(url, active):
+    parsed = urlsplit(url)
+    with closing(HTTPConnection("127.0.0.1", parsed.port, timeout=2)) as client:
+        payload = f"""
+        <s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"
+            xmlns:n="http://docs.oasis-open.org/wsn/b-2"
+            xmlns:tt="http://www.onvif.org/ver10/schema">
+          <s:Body><n:Notify><n:NotificationMessage>
+            <n:Topic>tns1:RuleEngine/CellMotionDetector/Motion</n:Topic>
+            <n:Message><tt:Message PropertyOperation="Changed">
+              <tt:Data><tt:SimpleItem Name="IsMotion" Value="{str(active).lower()}"/></tt:Data>
+            </tt:Message></n:Message>
+          </n:NotificationMessage></n:Notify></s:Body>
+        </s:Envelope>""".encode()
+        client.request("POST", parsed.path, payload, {"Content-Type": "application/soap+xml"})
+        return client.getresponse().status
+
+
+def test_push_keeps_one_live_callback_through_worker_replacement(tmp_path):
+    from survng.app.onvif_handoff import PushContinuity
+
+    first = _handoff_worker(tmp_path)
+    source = first.onvif
+    wire = LocalTransport(BASE, "")
+    source._open_events = lambda *args: (Mock(), service(wire))
+    first.lifecycle.start()
+    try:
+        _wait_push(lambda: source.last_connected_at)
+        generation = source.listener_generation
+        url = source._push_consumer.url
+        second = _handoff_worker(tmp_path)
+        second.camera.name = "Changed name"
+        with PushContinuity([second.camera]) as continuity:
+            continuity.park(first)
+            first.lifecycle.stop()
+            before = time.time()
+            for active in [True, False, True, False]:
+                assert _handoff_post(url, active) == 202
+            _wait_push(lambda: len(source.handoff.queue) == 4)
+            after = time.time()
+            continuity.adopt(second)
+            assert second.onvif is second.lifecycle.onvif is second.status_reporter.onvif is source
+            assert not first.handle_motion_event.called and not second.handle_motion_event.called
+            second.lifecycle.start()
+        calls = second.handle_motion_event.call_args_list
+        assert [call.kwargs["active"] for call in calls] == [True, False, True, False]
+        assert all(before <= call.kwargs["received_epoch"] <= after for call in calls)
+        assert _handoff_post(url, True) == 202
+        _wait_push(lambda: len(calls) == 5)
+        assert source.listener_generation == generation
+        assert len(wire.sent) == 1
+        assert source.lease_diagnostics()["push_handoff_dropped"] == 0
+        second.lifecycle.stop()
+        assert not source.running
+    finally:
+        source.stop()
+
+
+@pytest.mark.parametrize("change", ["password", "port", "transport", "enabled", "push_lease_seconds"])
+def test_changed_push_inputs_do_not_inherit_listener(tmp_path, change):
+    from survng.app.onvif_handoff import PushContinuity
+
+    old, new = _handoff_worker(tmp_path), _handoff_worker(tmp_path)
+    setattr(new.camera.onvif, change, {
+        "password": "changed", "port": 81, "transport": "pullpoint", "enabled": False,
+        "push_lease_seconds": 600,
+    }[change])
+    old.onvif._thread = Mock(is_alive=lambda: True)
+    with PushContinuity([new.camera]) as continuity:
+        continuity.park(old)
+        assert not continuity.parked
+
+
+def test_push_transfer_waits_for_inflight_target_and_bounds_backlog(tmp_path):
+    from survng.app.onvif_handoff import PushContinuity
+
+    old, new = _handoff_worker(tmp_path), _handoff_worker(tmp_path)
+    source = old.onvif
+    source._thread = Mock(is_alive=lambda: True)
+    entered, release = threading.Event(), threading.Event()
+    source.on_motion = lambda: (entered.set(), release.wait(2))
+    now = datetime.now(timezone.utc)
+    thread = threading.Thread(target=source.handoff.deliver, args=(source, source._stop, now, "on_motion"))
+    thread.start()
+    assert entered.wait(1)
+    timer = threading.Timer(0.03, release.set)
+    timer.start()
+    with PushContinuity([new.camera]) as continuity:
+        continuity.park(old)
+        thread.join(1)
+        timer.join(1)
+        assert source.handoff.pending
+        for _ in range(129):
+            source.handoff.deliver(source, source._stop, now, "on_doorbell", "press")
+        assert len(source.handoff.queue) == 128 and source.handoff.dropped == 1
+        continuity.adopt(new)
+        source.handoff.resume(source)
+        assert new.handle_doorbell_press.call_count == 128
+        assert not old.handle_doorbell_press.called
+
+
+def test_disable_while_awaiting_admission_discards_parked_delivery(tmp_path):
+    from survng.app.onvif_handoff import PushContinuity
+
+    first, second = _handoff_worker(tmp_path), _handoff_worker(tmp_path)
+    source = first.onvif
+    wire = LocalTransport(BASE, "")
+    source._open_events = lambda *args: (Mock(), service(wire))
+    first.lifecycle.start()
+    try:
+        _wait_push(lambda: source.last_connected_at)
+        with PushContinuity([second.camera]) as continuity:
+            continuity.park(first)
+            first.lifecycle.stop()
+            continuity.adopt(second)
+            assert _handoff_post(source._push_consumer.url, True) == 202
+            _wait_push(lambda: len(source.handoff.queue) == 1)
+            second.lifecycle.set_detection_enabled(False)
+            assert not source.running and not source.handoff.queue
+            assert source.handoff.dropped == 1
+            second.lifecycle.set_detection_enabled(True)
+            assert not second.handle_motion_event.called
+    finally:
+        source.stop()
+
+
+def test_failed_settings_save_reuses_original_push_route_during_recovery(tmp_path):
+    from survng.app.config import AppConfig
+    from survng.app.manager_reload import ManagerGenerationLifecycle, ManagerReloadHooks
+
+    first, second, recovery = [_handoff_worker(tmp_path) for _ in range(3)]
+    source = first.onvif
+    wire = LocalTransport(BASE, "")
+    source._open_events = lambda *args: (Mock(), service(wire))
+
+    def manager(worker):
+        instance = Mock(workers={worker.camera.id: worker})
+
+        def stop():
+            instance.push_continuity.park(worker)
+            worker.lifecycle.stop()
+            return {}
+
+        instance.stop_all_with_runtime_preferences.side_effect = stop
+        instance.stop_all.side_effect = stop
+        instance.start_all.side_effect = worker.lifecycle.start
+        return instance
+
+    first.lifecycle.start()
+    try:
+        _wait_push(lambda: source.last_connected_at)
+        url = source._push_consumer.url
+        second.camera.name = "New name"
+
+        def fail(*args, **kwargs):
+            assert second.onvif is source
+            raise OSError("disk full")
+
+        hooks = ManagerReloadHooks(
+            active_storage_tasks=lambda _: [], active_ai_operations=lambda: {},
+            prewarmer_running=lambda: False, stop_prewarmer=Mock(), start_prewarmer=Mock(),
+            save_config=fail, publish_runtime=Mock(), refresh_runtime_caches=Mock(),
+            storage_error=RuntimeError, ai_error=RuntimeError,
+        )
+        controller = ManagerGenerationLifecycle(
+            lock=threading.RLock(), stopping=threading.Event(),
+            manager_factory=Mock(side_effect=[manager(second), manager(recovery)]), hooks=hooks,
+        )
+        with pytest.raises(RuntimeError, match="previous configuration was restored"):
+            controller.reload(
+                AppConfig(cameras=[first.camera]), manager(first), AppConfig(cameras=[second.camera]), persist=True,
+            )
+        assert recovery.onvif is source
+        assert _handoff_post(url, True) == 202
+        _wait_push(lambda: recovery.handle_motion_event.called)
+        assert not second.handle_motion_event.called
+        assert len(wire.sent) == 1 and source.handoff.transfers == 2
+        state = events.ONVIF_INSPECTOR.state_snapshot()["cameras"][source.camera.id]
+        assert state["listener_generation"] == source.listener_generation
+        recovery.lifecycle.stop()
+    finally:
+        source.stop()
+
+
+def test_live_arrival_cannot_extend_startup_replay(tmp_path):
+    order = []
+    entered, release = threading.Event(), threading.Event()
+
+    def callback(value, **kwargs):
+        order.append((value, threading.current_thread(), kwargs.get("received_epoch")))
+        if value == 1:
+            entered.set()
+            release.wait(2)
+
+    source = listener(tmp_path, callback)
+    bridge = source.handoff
+    bridge.pending = True
+    args = (source, source._stop, datetime.now(timezone.utc), "on_motion")
+    bridge.deliver(*args, 1)
+    bridge.deliver(*args, 2)
+    startup = threading.Thread(target=bridge.resume, args=(source,))
+    startup.start()
+    assert entered.wait(1)
+    live = threading.Thread(target=bridge.deliver, args=(*args, 3))
+    live.start()
+    live.join(0.05)
+    release.set()
+    startup.join(1)
+    live.join(1)
+    assert not startup.is_alive() and not live.is_alive()
+    epoch = args[2].timestamp()
+    assert order == [(1, startup, epoch), (2, startup, epoch), (3, live, epoch)]
