@@ -27,6 +27,12 @@ _MAX_BATCHES = 32
 _MAX_HEADERS = 16 * 1024
 _MAX_CLIENTS = 256
 _CLIENTS_PER_CAMERA = 4
+# Allow for initialization bursts while keeping the receiver bounded.
+_BURST_SLOTS = 8
+# Within the global connection limit, let shared sources identify overflow
+# requests before a busy route can crowd out siblings in the same TCP burst.
+_CLASSIFY_SLOTS = 32
+_CLASSIFY_SECONDS = 0.25
 _LOG = logging.getLogger(__name__)
 
 
@@ -156,6 +162,8 @@ _counter_lock = threading.Lock()
 _counts = dict.fromkeys((
     "routes_registered", "routes_removed", "receiver_errors", "request_errors",
     "rejected_connections", "rejected_requests", "rejected_notifications",
+    "rejected_no_route", "rejected_global_limit", "rejected_source_limit",
+    "rejected_route_limit", "rejected_route_lookup",
     "dropped_notifications", "wakeup_errors", "dispatch_errors",
 ), 0)
 
@@ -163,6 +171,12 @@ _counts = dict.fromkeys((
 def record_push_count(key: str, count: int = 1) -> None:
     with _counter_lock:
         _counts[key] += count
+
+
+def _connection_rejection(reason: str) -> None:
+    with _counter_lock:
+        _counts["rejected_connections"] += 1
+        _counts[reason] += 1
 
 
 def receiver_snapshot() -> dict[str, int | bool]:
@@ -197,6 +211,7 @@ class _Receiver:
         # Only the event loop touches client tasks and stream state.
         self.clients: dict[asyncio.Task, tuple[str, asyncio.StreamWriter]] = {}
         self.counts: Counter[str] = Counter()
+        self.classifying: set[asyncio.Task] = set()
         self.sock = socket.create_server(binding, family=family, backlog=_MAX_CLIENTS)
         self.sock.setblocking(False)
         self.address = self.sock.getsockname()
@@ -247,19 +262,35 @@ class _Receiver:
         host = peer[0] if peer else ""
         with _registry_lock:
             routes = self.sources[host]
-            # Allow a short burst while identifying requests from cameras on
-            # the same NVR. Each identified route has its own stricter quota.
-            limit = _CLIENTS_PER_CAMERA * routes + (4 if routes > 1 else 0)
-        if len(self.clients) >= _MAX_CLIENTS or self.counts[host] >= limit:
-            record_push_count("rejected_connections")
-            writer.close()
-            return
+            # Limit *additional* burst slots to available per-route headroom.
+            # Preserve the existing pre-routing allowance for shared NVRs:
+            # the route is unknown until we have read the request line.
+            share = _MAX_CLIENTS // max(1, len(self.routes))
+            base = _CLIENTS_PER_CAMERA * routes
+            minimum = base + (_CLIENTS_PER_CAMERA if routes > 1 else 0)
+            limit = max(minimum, min(share * routes, base + _BURST_SLOTS))
+        if not routes:
+            _connection_rejection("rejected_no_route")
+        elif len(self.clients) >= _MAX_CLIENTS:
+            _connection_rejection("rejected_global_limit")
+        else:
+            overflow = self.counts[host] >= limit
+            if not overflow or (routes > 1 and len(self.classifying) < _CLASSIFY_SLOTS):
+                self._start_request(reader, writer, peer, host, overflow)
+                return
+            _connection_rejection("rejected_source_limit")
+        writer.close()
+
+    def _start_request(self, reader, writer, peer, host, overflow: bool) -> None:
         task = asyncio.create_task(self._request(reader, writer, peer))
+        if overflow:
+            self.classifying.add(task)
         self.clients[task] = (host, writer)
         self.counts[host] += 1
         task.add_done_callback(self._done)
 
     def _done(self, task: asyncio.Task) -> None:
+        self.classifying.discard(task)
         host, writer = self.clients.pop(task)
         writer.close()
         self.counts[host] -= 1
@@ -267,22 +298,34 @@ class _Receiver:
             del self.counts[host]
 
     async def _post(self, reader: asyncio.StreamReader, peer: tuple) -> HTTPStatus:
-        request = await reader.readuntil(b"\r\n")
+        task = asyncio.current_task()
+        assert task is not None
+        if task in self.classifying:
+            async with asyncio.timeout(_CLASSIFY_SECONDS):
+                request = await reader.readuntil(b"\r\n")
+            self.classifying.remove(task)
+        else:
+            request = await reader.readuntil(b"\r\n")
         method, path, version = request[:-2].split(b" ")
         if method != b"POST" or version not in (b"HTTP/1.0", b"HTTP/1.1"):
             return HTTPStatus.BAD_REQUEST
         with _registry_lock:
             lease = self.routes.get(path.decode("ascii"))
-            limit = max(1, min(_CLIENTS_PER_CAMERA, _MAX_CLIENTS // max(1, len(self.routes))))
+            # Only a dedicated source may spend burst slots on one route.
+            # An NVR with multiple routes keeps the strict per-camera cap.
+            per_route = _CLIENTS_PER_CAMERA
+            if self.sources[peer[0]] == 1:
+                per_route += _BURST_SLOTS
+            limit = max(1, min(per_route, _MAX_CLIENTS // max(1, len(self.routes))))
         if lease is None or not lease.matches(peer):
+            record_push_count("rejected_route_lookup")
             return HTTPStatus.NOT_FOUND
         # Include incomplete headers and requests queued on the serial lock.
         if len(lease.inflight) >= limit:
+            record_push_count("rejected_route_limit")
             return HTTPStatus.SERVICE_UNAVAILABLE
         # Serialize same-lease POSTs in request line order. A stalled body
         # only occupies its own camera's budget and cannot stall other leases.
-        task = asyncio.current_task()
-        assert task is not None
         lease.inflight.add(task)
         try:
             async with lease.serial:
