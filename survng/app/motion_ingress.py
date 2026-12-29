@@ -53,26 +53,40 @@ class PushHistory:
     clock_deltas: tuple[float, ...]
     accepted_presses: tuple[float, ...]
     last_timing: MotionEventTiming | None = None
+    sibling_timings: tuple[MotionEventTiming, ...] = ()
 
 
 class MotionEventClock:
     """Estimate camera clock offset separately from notification delivery delay."""
 
+    # One accepted Push batch carries at most 64 notifications. Also bound
+    # the cache for other ingress paths that can supply the same receipt.
+    _SIBLING_LIMIT = 64
+
     def __init__(self, *, history_size: int = 32, warmup_samples: int = 3) -> None:
         self._deltas: deque[float] = deque(maxlen=max(4, history_size))
         self._last: MotionEventTiming | None = None
+        self._siblings: dict[datetime, MotionEventTiming] = {}
         self._warmup_samples = max(2, warmup_samples)
         self._lock = threading.Lock()
 
-    def snapshot(self) -> tuple[tuple[float, ...], MotionEventTiming | None]:
+    def snapshot(self) -> tuple[tuple[float, ...], MotionEventTiming | None, tuple[MotionEventTiming, ...]]:
         with self._lock:
-            return tuple(self._deltas), self._last
+            return tuple(self._deltas), self._last, tuple(self._siblings.values())
 
-    def restore(self, deltas: tuple[float, ...], last: MotionEventTiming | None) -> None:
+    def restore(
+        self, deltas: tuple[float, ...], last: MotionEventTiming | None,
+        siblings: tuple[MotionEventTiming, ...] = (),
+    ) -> None:
         with self._lock:
             self._deltas.clear()
             self._deltas.extend(deltas)
             self._last = last
+            self._siblings.clear()
+            if last is not None:
+                for timing in (siblings or (last,))[:self._SIBLING_LIMIT]:
+                    if timing.received_at == last.received_at and timing.camera_event_at is not None:
+                        self._siblings[timing.camera_event_at] = timing
 
     def resolve(
         self,
@@ -91,8 +105,12 @@ class MotionEventClock:
         with self._lock:
             last = self._last
             # Sibling topics from one Notify must share both the vote and decision.
-            if last and received_at == last.received_at and camera_at == last.camera_event_at:
-                return last
+            if last is None or received_at != last.received_at:
+                self._siblings.clear()
+            elif camera_at in self._siblings:
+                # Other clock domains may have reset the model in between.
+                # Reuse the published decision without undoing that reset.
+                return self._siblings[camera_at]
 
             prior = sorted(self._deltas)
             baseline = prior[max(0, int(len(prior) * 0.1) - 1)] if prior else None
@@ -152,6 +170,8 @@ class MotionEventClock:
                 ),
                 selection_reason=reason,
             )
+            if len(self._siblings) < self._SIBLING_LIMIT:
+                self._siblings[camera_at] = self._last
             return self._last
 
     def status(self) -> dict[str, float | int | None]:
@@ -197,14 +217,14 @@ class MotionEventIngressService:
         """Capture after the listener has fenced and drained the old target."""
         with self._doorbell_lock:
             accepted = tuple(self._doorbell_accepted)
-        deltas, last = self.event_clock.snapshot()
-        return PushHistory(self.camera_id, deltas, accepted, last)
+        deltas, last, siblings = self.event_clock.snapshot()
+        return PushHistory(self.camera_id, deltas, accepted, last, siblings)
 
     def restore_push_history(self, history: PushHistory) -> None:
         """Restore before replay, after the caller checks endpoint and policy."""
         if history.camera_id != self.camera_id:
             raise ValueError("ONVIF history belongs to a different camera")
-        self.event_clock.restore(history.clock_deltas, history.last_timing)
+        self.event_clock.restore(history.clock_deltas, history.last_timing, history.sibling_timings)
         with self._doorbell_lock:
             self._doorbell_accepted.clear()
             self._doorbell_accepted.extend(history.accepted_presses)
