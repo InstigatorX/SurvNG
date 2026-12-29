@@ -1041,6 +1041,36 @@ class EventStoreTest(unittest.TestCase):
                     store.complete_detection_job(claim["id"], None, lease_owner="worker")
             self.assertEqual(store.detection_job_status("gate")["completed"], 8)
 
+    def test_rolled_back_claim_preserves_the_protected_probe_turn(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir, patch("survng.app.event_store.jobs.time") as clock:
+            store = EventStore(Path(tmpdir))
+            start = 1_800_000_000
+            for tick in (0, 1, 42):
+                clock.time.return_value = start + tick
+                store.enqueue_detection_job(
+                    job_id=str(tick), camera_id="gate", dedupe_key=str(tick),
+                    payload={"existing_event_id": 7} if tick < 42 else {},
+                )
+            first = store.claim_detection_job("gate", event_maximum_age_seconds=60)
+            self.assertEqual(first["id"], "0")
+            store.complete_detection_job(first["id"], None)
+            connect = store._connect_jobs
+
+            def reject_commit():
+                connection = connect()
+                connection.set_authorizer(
+                    lambda opcode, operation, *_: sqlite3.SQLITE_DENY
+                    if opcode == sqlite3.SQLITE_TRANSACTION and operation == "COMMIT" else sqlite3.SQLITE_OK
+                )
+                return connection
+
+            clock.time.return_value = start + 43
+            with patch.object(store, "_connect_jobs", reject_commit), self.assertRaises(sqlite3.DatabaseError):
+                store.claim_detection_job("gate", event_maximum_age_seconds=60)
+            clock.time.return_value = start + 44
+            retry = store.claim_detection_job("gate", event_maximum_age_seconds=60)
+            self.assertEqual((retry["id"], retry["attempts"]), ("42", 1))
+
     def test_stale_status_seeks_only_linked_failures(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             store = EventStore(Path(tmpdir))

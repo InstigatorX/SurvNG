@@ -988,16 +988,6 @@ class EventStoreJobsMixin:
                 result["attempts"] = int(row["attempts"]) + 1
                 result["payload"] = json.loads(str(row["payload_json"]))
                 watch = row["route_watch_id"]
-                payload = result["payload"]
-                completion = isinstance(payload.get("refined_outcome"), dict)
-                if reserved:
-                    self._yield_to_probes.add(camera_id)
-                elif row["state"] == "queued" and not completion:
-                    self._yield_to_probes.discard(camera_id)
-                qualification = payload.get("qualification")
-                discovery = isinstance(qualification, dict) and qualification.get("scene_discovery")
-                if payload.get("existing_event_id") is None and not discovery and not completion:
-                    self._last_probe_turn[camera_id] = (watch is not None, watch or last_watch)
                 if (
                     row["requested_from"] is not None and not result["payload"].get("refined_outcome")
                     and row["route_policy"] and row["route_policy"] == route_policy(result["payload"])
@@ -1015,6 +1005,19 @@ class EventStoreJobsMixin:
                     if previous and previous["sampled_look"]:
                         result["sampled_by"] = previous["id"]
                         result["sampled_look"] = json.loads(previous["sampled_look"])
+                # A failed commit rolls back the lease. Keep the protected
+                # turn and watch order intact until that lease is durable.
+                conn.commit()
+                payload = result["payload"]
+                completion = isinstance(payload.get("refined_outcome"), dict)
+                if reserved:
+                    self._yield_to_probes.add(camera_id)
+                elif row["state"] == "queued" and not completion:
+                    self._yield_to_probes.discard(camera_id)
+                qualification = payload.get("qualification")
+                discovery = isinstance(qualification, dict) and qualification.get("scene_discovery")
+                if payload.get("existing_event_id") is None and not discovery and not completion:
+                    self._last_probe_turn[camera_id] = (watch is not None, watch or last_watch)
         if expired:
             self.reconcile_motion_audits()
         return result
