@@ -724,6 +724,180 @@ def _admit_and_complete(controller, decision, at: float) -> None:
     controller.complete(decision.intent.intent_id, occurred_monotonic=at + 0.1)
 
 
+@pytest.mark.parametrize("maximum,cooldown,bypass,at,expected", [
+    (1, 0.0, False, 1013.0, EpisodeDecisionReason.EMA_RATE_LIMITED),
+    (2, 10.0, False, 1013.0, EpisodeDecisionReason.COOLDOWN_ACTIVE),
+    (2, 0.0, False, 1013.0, EpisodeDecisionReason.REQUEST_RESERVED),
+    (1, 10.0, True, 1013.0, EpisodeDecisionReason.REQUEST_RESERVED),
+    (1, 0.0, False, 1311.0, EpisodeDecisionReason.REQUEST_RESERVED),
+])
+def test_ema_fallback_checks_same_limits_as_direct_admission(maximum, cooldown, bypass, at, expected):
+    for fallback in (False, True):
+        controller = MotionEpisodeController(
+            "gate", maximum_ema_requests_5m=maximum, cooldown_seconds=cooldown,
+        )
+        first = controller.observe_ema(_qualified(), generation=0)
+        _admit_and_complete(controller, first, 1011.0)
+        controller.note_motion_inactive(observed_monotonic=1011.5, generation=0)
+        candidate = replace(
+            _qualified(), captured_at=at - 1000.0, observed_monotonic=at,
+            result=replace(_result(0.8), features={"security_verification_bypass_limits": bypass}),
+        )
+        if fallback:
+            camera = controller.observe_camera(
+                CameraNotice("gate", at - 1000.2, at - 0.2, "motion"), generation=0,
+            )
+            assert camera.intent is not None
+            # A five-minute slot can become available while the write is pending.
+            candidate = replace(candidate, observed_monotonic=at - 0.1)
+            merged = controller.observe_ema(candidate, generation=0)
+            assert merged.reason is EpisodeDecisionReason.MERGED_WITH_REQUEST
+            decision = controller.acknowledge_admission(
+                camera.intent.intent_id, admitted=False, occurred_monotonic=at,
+            )
+        else:
+            decision = controller.observe_ema(candidate, generation=0)
+        assert controller.transitions()[-1].reason is expected
+        if expected is EpisodeDecisionReason.REQUEST_RESERVED:
+            assert decision.intent is not None and decision.intent.primary_source == "ema"
+            assert decision.intent.ema == candidate and not decision.intent.live_probe
+            _admit_and_complete(controller, decision, at)
+        else:
+            assert decision.intent is None
+            if fallback:
+                assert controller.snapshot()["request_status"] == "aborted"
+                assert controller.snapshot()["admitted_sources"] == ()
+                fresh = controller.observe_camera(
+                    CameraNotice("gate", 14.0, 1014.0, "motion"), generation=0,
+                )
+                assert fresh.intent is not None and fresh.intent.ema is None
+                _admit_and_complete(controller, fresh, 1014.1)
+
+
+@pytest.mark.parametrize("alternate", ["camera", "manual", "speech"])
+def test_limited_ema_fallback_keeps_evidence_for_other_eligible_sources(alternate):
+    controller = MotionEpisodeController("gate", maximum_ema_requests_5m=1)
+    _admit_and_complete(controller, controller.observe_ema(_qualified(), generation=0), 1011.0)
+    controller.note_motion_inactive(observed_monotonic=1011.5, generation=0)
+    initial = controller.observe_speech if alternate == "camera" else controller.observe_camera
+    primary = initial(CameraNotice("gate", 12.0, 1012.0, "first"), generation=0)
+    assert primary.intent is not None
+    candidate = replace(_qualified(), captured_at=12.1, observed_monotonic=1012.1)
+    controller.observe_ema(candidate, generation=0)
+    notice = CameraNotice("gate", 12.2, 1012.2, alternate, manual=alternate == "manual")
+    observe = controller.observe_speech if alternate == "speech" else controller.observe_camera
+    observe(notice, generation=0)
+    fallback = controller.acknowledge_admission(
+        primary.intent.intent_id, admitted=False, occurred_monotonic=1012.3,
+    )
+    assert fallback.intent is not None and fallback.intent.primary_source == alternate
+    assert fallback.intent.ema == candidate
+    assert (fallback.intent.speech_notice if alternate == "speech" else fallback.intent.camera_notice) == notice
+    _admit_and_complete(controller, fallback, 1012.4)
+    assert set(controller.snapshot()["admitted_sources"]) == {"ema", alternate}
+
+
+def test_limited_ema_fallback_after_two_failures_restores_prior_admitted_evidence():
+    controller = MotionEpisodeController("gate", maximum_ema_requests_5m=1)
+    prior = _qualified()
+    _admit_and_complete(controller, controller.observe_ema(prior, generation=0), 1011.0)
+    camera = controller.observe_camera(CameraNotice("gate", 12.0, 1012.0, "motion"), generation=0)
+    assert camera.intent is not None
+    controller.observe_ema(replace(prior, captured_at=12.1, observed_monotonic=1012.1), generation=0)
+    controller.observe_speech(CameraNotice("gate", 12.2, 1012.2, "speech"), generation=0)
+    speech = controller.acknowledge_admission(
+        camera.intent.intent_id, admitted=False, occurred_monotonic=1012.3,
+    )
+    assert speech.intent is not None and speech.intent.primary_source == "speech"
+    stopped = controller.acknowledge_admission(
+        speech.intent.intent_id, admitted=False, occurred_monotonic=1012.4,
+    )
+    assert stopped.reason is EpisodeDecisionReason.REQUEST_ABORTED and stopped.intent is None
+    assert controller.snapshot()["request_status"] == "aborted"
+    fresh = controller.observe_camera(CameraNotice("gate", 13.0, 1013.0, "motion"), generation=0)
+    assert fresh.intent is not None and fresh.intent.ema == prior and fresh.intent.speech_notice is None
+    _admit_and_complete(controller, fresh, 1013.1)
+
+
+@pytest.mark.parametrize("manual,delay", [(True, 0.2), (False, 4.0)])
+def test_refunded_followup_keeps_next_direct_ema_probe_eligible(manual, delay):
+    controller = MotionEpisodeController("gate", maximum_ema_requests_5m=1, maximum_live_probes=1)
+    _admit_and_complete(controller, controller.observe_ema(_qualified(), generation=0), 1011.1)
+    notice = CameraNotice("gate", 15.0, 1015.0, "notice", manual=manual)
+    observe = controller.observe_camera if manual else controller.observe_speech
+    pending = observe(notice, generation=0)
+    assert pending.intent is not None
+    candidate = _qualified_region(track_id=2, region=(0.6, 0.1, 0.9, 0.4), started_at=14.1)
+    controller.observe_ema(candidate, generation=0)
+    stopped = controller.acknowledge_admission(
+        pending.intent.intent_id, admitted=False, occurred_monotonic=1015.2,
+    )
+    assert stopped.intent is None and controller.snapshot()["live_probe_count"] == 0
+    at = 1015.2 + delay
+    probe = controller.observe_ema(
+        replace(candidate, captured_at=at - 1000.0, observed_monotonic=at), generation=0,
+    )
+    assert probe.intent is not None and probe.intent.live_probe
+    assert controller.snapshot()["followup_count"] == 0
+    _admit_and_complete(controller, probe, at)
+    exhausted = controller.observe_ema(
+        replace(candidate, captured_at=at - 996.0, observed_monotonic=at + 4.0), generation=0,
+    )
+    assert exhausted.reason is EpisodeDecisionReason.FOLLOWUP_DUPLICATE
+    assert controller.snapshot()["live_probe_count"] == 1
+
+
+def test_first_abort_does_not_create_terminal_history_for_ema():
+    controller = MotionEpisodeController("gate", maximum_followups=0)
+    camera = controller.observe_camera(CameraNotice("gate", 5.0, 1005.0, "motion"), generation=0)
+    assert camera.intent is not None
+    controller.acknowledge_admission(
+        camera.intent.intent_id, admitted=False, occurred_monotonic=1005.1,
+    )
+    initial = controller.observe_ema(_qualified(), generation=0)
+    assert initial.reason is EpisodeDecisionReason.REQUEST_RESERVED
+    assert initial.intent is not None and not initial.intent.live_probe
+    _admit_and_complete(controller, initial, 1011.1)
+
+
+@pytest.mark.parametrize("maximum,at,track_id,expected", [
+    (0, 1015.0, 2, EpisodeDecisionReason.FOLLOWUP_LIMIT_REACHED),
+    (1, 1012.0, 2, EpisodeDecisionReason.FOLLOWUP_RATE_LIMITED),
+    (1, 1015.0, 1, EpisodeDecisionReason.FOLLOWUP_DUPLICATE),
+    (1, 1015.0, 2, EpisodeDecisionReason.FOLLOWUP_RESERVED),
+])
+def test_ema_fallback_checks_prior_terminal_followup_policy(maximum, at, track_id, expected):
+    for fallback in (False, True):
+        controller = MotionEpisodeController("gate", maximum_followups=maximum, maximum_live_probes=0)
+        first = controller.observe_camera(CameraNotice("gate", 11.0, 1011.0, "motion"), generation=0)
+        controller.observe_ema(
+            _qualified_region(track_id=1, region=(0.1, 0.1, 0.3, 0.4), started_at=10.0), generation=0,
+        )
+        _admit_and_complete(controller, first, 1011.1)
+        candidate = _qualified_region(
+            track_id=track_id, region=(0.6, 0.1, 0.9, 0.4), started_at=at - 1001.0,
+        )
+        if fallback:
+            camera = controller.observe_camera(
+                CameraNotice("gate", at - 1000.1, at - 0.1, "motion"), generation=0,
+            )
+            assert camera.intent is not None
+            controller.observe_ema(candidate, generation=0)
+            decision = controller.acknowledge_admission(
+                camera.intent.intent_id, admitted=False, occurred_monotonic=at + 0.1,
+            )
+        else:
+            decision = controller.observe_ema(candidate, generation=0)
+        assert controller.transitions()[-1].reason is expected
+        if expected is EpisodeDecisionReason.FOLLOWUP_RESERVED:
+            assert decision.intent is not None and decision.intent.followup and not decision.intent.live_probe
+            _admit_and_complete(controller, decision, at + 0.2)
+        elif fallback:
+            assert decision.intent is None
+            assert controller.snapshot()["followup_count"] == 0
+            assert controller.snapshot()["request_status"] == "aborted"
+
+
 def test_unresolved_episode_live_probes_same_track_through_cooldown() -> None:
     # One continuous motion track (a person walking through a dark room) must
     # keep being rechecked while no incident exists, even inside cooldown.

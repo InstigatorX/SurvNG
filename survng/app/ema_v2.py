@@ -369,6 +369,8 @@ class _Episode:
     intent_sequence: int = 0
     followup_count: int = 0
     live_probe_count: int = 0
+    # Creation time of the last completed or failed request. A refunded
+    # reservation must not advance follow-up or live-probe spacing.
     last_request_monotonic: float = 0.0
     known_track_ids: set[int] = field(default_factory=set)
     covered_regions: list[tuple[float, float, float, float]] = field(
@@ -524,10 +526,6 @@ class MotionEpisodeController:
                 episode.camera_notice = camera_notice
             if speech_notice is not None:
                 episode.speech_notice = speech_notice
-            bypass_ema_limits = bool(
-                ema is not None
-                and ema.result.features.get("security_verification_bypass_limits")
-            )
             if episode.status in {
                 DetectionRequestStatus.RESERVED,
                 DetectionRequestStatus.ADMITTED,
@@ -572,10 +570,9 @@ class MotionEpisodeController:
                     episode.intent,
                 )
             live_probe_allowed = False
-            if episode.status in {
-                DetectionRequestStatus.COMPLETED,
-                DetectionRequestStatus.FAILED,
-            }:
+            # A rejected follow-up leaves status ABORTED without erasing
+            # terminal work. A rejected first request has no such history.
+            if episode.completed_monotonic is not None:
                 if ema is None:
                     # Camera-only notices after a terminal request must be able
                     # to reserve new work. Merging them only refreshed the gap
@@ -608,46 +605,19 @@ class MotionEpisodeController:
                         episode,
                         episode.intent,
                     )
-            if (
-                source is MotionSource.EMA
-                and not bypass_ema_limits
-                and self._last_completed_monotonic is not None
-                and observed_monotonic - self._last_completed_monotonic
-                < self.cooldown_seconds
-            ):
-                if live_probe_allowed:
-                    return self._reserve_live_probe(
-                        episode,
-                        event_at=event_at,
-                        observed_monotonic=observed_monotonic,
-                        generation=generation,
-                    )
-                return self._decision(
-                    EpisodeDecisionReason.COOLDOWN_ACTIVE,
-                    source,
-                    observed_monotonic,
-                    episode,
-                )
-            if (
-                source is MotionSource.EMA
-                and not bypass_ema_limits
-                and self._ema_limit_reached(observed_monotonic)
-            ):
-                if live_probe_allowed:
-                    return self._reserve_live_probe(
-                        episode,
-                        event_at=event_at,
-                        observed_monotonic=observed_monotonic,
-                        generation=generation,
-                    )
-                if ema is not None:
-                    self._remember_ema(episode, ema)
-                return self._decision(
-                    EpisodeDecisionReason.EMA_RATE_LIMITED,
-                    source,
-                    observed_monotonic,
-                    episode,
-                )
+            if ema is not None:
+                limit = self._ema_admission_limit(ema, observed_monotonic)
+                if limit is not None:
+                    if live_probe_allowed:
+                        return self._reserve_live_probe(
+                            episode,
+                            event_at=event_at,
+                            observed_monotonic=observed_monotonic,
+                            generation=generation,
+                        )
+                    if limit is EpisodeDecisionReason.EMA_RATE_LIMITED:
+                        self._remember_ema(episode, ema)
+                    return self._decision(limit, source, observed_monotonic, episode)
             return self._reserve_intent(
                 episode,
                 source=source,
@@ -784,7 +754,6 @@ class MotionEpisodeController:
         episode.status = DetectionRequestStatus.RESERVED
         episode.admission_acknowledged = False
         episode.pending_sources = pending_sources
-        episode.last_request_monotonic = observed_monotonic
         if live_probe:
             episode.live_probe_count += 1
         elif followup:
@@ -851,18 +820,28 @@ class MotionEpisodeController:
         occurred_monotonic: float,
         sources: set[MotionSource],
     ) -> EpisodeDecision | None:
-        if (
-            episode.ema is not None
-            and MotionSource.EMA in sources
-        ):
-            return self._reserve_intent(
-                episode,
-                source=MotionSource.EMA,
-                event_at=episode.ema.captured_at,
-                observed_monotonic=occurred_monotonic,
-                generation=episode.generation,
-                sources=sources,
-            )
+        limit = None
+        if episode.ema is not None and MotionSource.EMA in sources:
+            # Evaluate the observation against the previous terminal request,
+            # then check the budget at promotion. Only direct observations
+            # can build a live probe, which has different delivery semantics.
+            if episode.completed_monotonic is not None:
+                followup = self._followup_reason(
+                    episode, episode.ema, episode.ema.observed_monotonic,
+                )
+                if followup is not EpisodeDecisionReason.FOLLOWUP_RESERVED:
+                    limit = followup
+            if limit is None:
+                limit = self._ema_admission_limit(episode.ema, occurred_monotonic)
+            if limit is None:
+                return self._reserve_intent(
+                    episode,
+                    source=MotionSource.EMA,
+                    event_at=episode.ema.captured_at,
+                    observed_monotonic=occurred_monotonic,
+                    generation=episode.generation,
+                    sources=sources,
+                )
         notice = episode.camera_notice
         camera_source = (
             MotionSource.MANUAL
@@ -891,6 +870,11 @@ class MotionEpisodeController:
                 generation=episode.generation,
                 sources=sources,
             )
+        if limit is not None:
+            # No eligible primary can carry this evidence. Preserve only
+            # previously admitted evidence for subsequent independent work.
+            self._restore_fallback_evidence(episode, set())
+            self._decision(limit, MotionSource.EMA, occurred_monotonic, episode)
         return None
 
     def _settled_admission(self, intent_id: str) -> EpisodeDecision | None:
@@ -1000,6 +984,7 @@ class MotionEpisodeController:
                 }),
             )
             episode.completed_monotonic = occurred_monotonic
+            episode.last_request_monotonic = episode.intent.created_monotonic
             self._last_completed_monotonic = occurred_monotonic
             return self._decision(
                 EpisodeDecisionReason.REQUEST_COMPLETED,
@@ -1023,6 +1008,7 @@ class MotionEpisodeController:
                 }),
             )
             episode.completed_monotonic = occurred_monotonic
+            episode.last_request_monotonic = episode.intent.created_monotonic
             self._last_completed_monotonic = occurred_monotonic
             return self._decision(
                 EpisodeDecisionReason.DETECTOR_FAILED,
@@ -1210,9 +1196,20 @@ class MotionEpisodeController:
         elif intent.followup:
             episode.followup_count = max(0, episode.followup_count - 1)
 
-    def _ema_limit_reached(self, observed_monotonic: float) -> bool:
+    def _ema_admission_limit(
+        self, ema: EmaQualified, observed_monotonic: float,
+    ) -> EpisodeDecisionReason | None:
+        if ema.result.features.get("security_verification_bypass_limits"):
+            return None
+        if (
+            self._last_completed_monotonic is not None
+            and observed_monotonic - self._last_completed_monotonic < self.cooldown_seconds
+        ):
+            return EpisodeDecisionReason.COOLDOWN_ACTIVE
         self._prune_ema_admissions(observed_monotonic)
-        return len(self._ema_admitted_times) >= self.maximum_ema_requests_5m
+        if len(self._ema_admitted_times) >= self.maximum_ema_requests_5m:
+            return EpisodeDecisionReason.EMA_RATE_LIMITED
+        return None
 
     def _record_ema_admission(self, occurred_monotonic: float) -> None:
         self._prune_ema_admissions(occurred_monotonic)
