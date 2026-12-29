@@ -3,6 +3,7 @@ from __future__ import annotations
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 from survng.app.config import DetectorConfig
 from survng.app.motion_pipeline.object_detection import (
@@ -16,6 +17,122 @@ from survng.app.motion_pipeline.recorded_decode_budget import (
 
 
 class RecordedDecodeBudgetTest(unittest.TestCase):
+    def test_workflow_wait_distinguishes_slot_timeout_from_memory_and_process(self):
+        budget = RecordedDecodeBudget(max_processes=1, memory_budget_bytes=16, estimated_frame_bytes=1)
+        clock = [100.0]
+        snapshots = []
+
+        def advance(*, timeout):
+            snapshots.append(budget.status())
+            clock[0] += timeout
+
+        with patch("survng.app.motion_pipeline.recorded_decode_budget.time", monotonic=lambda: clock[0]), \
+             patch.object(budget._condition, "wait", side_effect=advance):
+            holder = budget.reserve_workflow(maximum_frames=1, incident_epoch=1)
+            assert holder is not None
+            blocked = budget.reserve_workflow(maximum_frames=1, incident_epoch=2, deadline=100.05)
+            self.assertIsNone(blocked)
+            holder.release()
+
+        during = snapshots[0]
+        self.assertEqual((during["active_workflows"], during["active_processes"]), (1, 0))
+        self.assertEqual((during["waiting"], during["waiting_workflow"]), (1, 1))
+        self.assertEqual((during["waiting_memory"], during["waiting_process"]), (0, 0))
+        status = budget.status()
+        self.assertEqual(status["workflow_timeouts"], 1)
+        self.assertEqual(status["workflow_timeout_wait_ms"], 50.0)
+        self.assertEqual(status["workflow_wait_count"], 1)
+        self.assertEqual(status["workflow_wait_ms"], 0.0)
+        self.assertEqual(status["memory_timeouts"] + status["process_timeouts"], 0)
+        self.assertEqual(status["waiting"] + status["active_workflows"], 0)
+
+    def test_workflow_wait_grant_counts_only_time_before_memory(self):
+        budget = RecordedDecodeBudget(max_processes=1, estimated_frame_bytes=1)
+        clock = [100.0]
+
+        def release(*, timeout):
+            clock[0] += 0.04
+            holder.release()
+
+        with patch("survng.app.motion_pipeline.recorded_decode_budget.time", monotonic=lambda: clock[0]), \
+             patch.object(budget._condition, "wait", side_effect=release):
+            holder = budget.reserve_workflow(maximum_frames=1, incident_epoch=1)
+            assert holder is not None
+            lease = budget.reserve_workflow(maximum_frames=1, incident_epoch=2, deadline=100.1)
+            assert lease is not None
+            lease.release()
+        status = budget.status()
+        self.assertEqual(status["workflow_wait_count"], 2)
+        self.assertEqual(status["workflow_wait_ms"], 40.0)
+        self.assertEqual(status["memory_wait_ms"], 0.0)
+        self.assertEqual(status["decode_workflow_wait_ms_p95"], 40.0)
+        self.assertEqual(status["decode_workflow_wait_ms_p99"], 40.0)
+
+    def test_expired_budget_does_not_grant_available_capacity(self):
+        budget = RecordedDecodeBudget()
+        self.assertIsNone(budget.acquire_process(incident_epoch=1, deadline=0))
+        self.assertIsNone(budget.reserve_workflow(maximum_frames=1, incident_epoch=1, deadline=0))
+        status = budget.status()
+        self.assertEqual(status["workflow_timeouts"], 1)
+        self.assertEqual(status["process_timeouts"], 1)
+        self.assertEqual(status["admitted_processes"] + status["admitted_workflows"], 0)
+        self.assertEqual(status["active_processes"] + status["active_workflows"], 0)
+
+    def test_late_release_cannot_grant_expired_memory_or_process(self):
+        for kind in ("memory", "process"):
+            with self.subTest(kind=kind):
+                budget = RecordedDecodeBudget(max_processes=2, memory_budget_bytes=1, estimated_frame_bytes=1)
+                clock = [100.0]
+                seen = []
+
+                def release(*, timeout):
+                    seen.append(budget.status())
+                    clock[0] += timeout
+                    holder.release()
+
+                with patch("survng.app.motion_pipeline.recorded_decode_budget.time", monotonic=lambda: clock[0]), \
+                     patch.object(budget._condition, "wait", side_effect=release):
+                    if kind == "memory":
+                        holder = budget.reserve_workflow(maximum_frames=1, incident_epoch=1)
+                        lease = budget.reserve_workflow(maximum_frames=1, incident_epoch=2, deadline=100.05)
+                    else:
+                        holder = budget.acquire_process(incident_epoch=1)
+                        other = budget.acquire_process(incident_epoch=2)
+                        lease = budget.acquire_process(incident_epoch=3, deadline=100.05)
+                        other.release()
+                self.assertIsNone(lease)
+                self.assertEqual(seen[0]["waiting_" + kind], 1)
+                status = budget.status()
+                self.assertEqual(status[kind + "_timeouts"], 1)
+                self.assertEqual(status["workflow_timeouts"], 0)
+                self.assertEqual(status["waiting"] + status["reserved_bytes"], 0)
+                self.assertEqual(status["active_workflows"] + status["active_processes"], 0)
+                if kind == "memory":
+                    self.assertEqual((status["workflow_wait_count"], status["admitted_workflows"]), (2, 1))
+
+    def test_memory_cancellation_error_releases_workflow_and_propagates(self):
+        budget = RecordedDecodeBudget(max_processes=1)
+        error = RuntimeError("cancellation check failed")
+
+        def cancel():
+            if budget.status()["active_workflows"]:
+                raise error
+            return False
+
+        with self.assertRaises(RuntimeError) as raised:
+            budget.reserve_workflow(maximum_frames=1, incident_epoch=1, cancelled=cancel)
+        self.assertIs(raised.exception, error)
+        status = budget.status()
+        self.assertEqual(status["active_workflows"], 0)
+        self.assertEqual(status["waiting"] + status["reserved_bytes"], 0)
+        self.assertEqual(status["admitted_workflows"] + status["cancellations"], 0)
+        self.assertEqual(status["memory_timeouts"] + status["workflow_timeouts"], 0)
+        recovered = budget.reserve_workflow(
+            maximum_frames=1, incident_epoch=2, deadline=time.monotonic() + 0.5,
+        )
+        assert recovered is not None
+        recovered.release()
+
     def test_process_capacity_blocks_until_release(self) -> None:
         budget = RecordedDecodeBudget(max_processes=2, memory_budget_bytes=64 << 20)
         first = budget.acquire_process(incident_epoch=1.0)

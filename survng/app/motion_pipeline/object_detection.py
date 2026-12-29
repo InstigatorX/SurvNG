@@ -2594,6 +2594,14 @@ class RecordedMotionObjectDetector:
                 timing["depth_inference_ms"] = float(metadata["inference_ms"])
         return merged
 
+    @staticmethod
+    def _decode_timeout(deadline: float | None) -> float:
+        # Command construction and slot admission consume the same stage
+        # deadline as the decoder. Refresh this for every backend attempt.
+        if deadline is None:
+            return RECORDED_DECODE_TIMEOUT_SECONDS
+        return min(RECORDED_DECODE_TIMEOUT_SECONDS, deadline - time.monotonic())
+
     def _acquire_decode_process(
         self,
         *,
@@ -2648,13 +2656,9 @@ class RecordedMotionObjectDetector:
             seek = recording_decode_seek(path, sample_at, sample_at)
             for plan in decode_plans:
                 backend = plan.backend
-                timeout = RECORDED_DECODE_TIMEOUT_SECONDS
-                if deadline is not None:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        last_error = "recorded-frame deadline expired"
-                        break
-                    timeout = min(timeout, remaining)
+                if deadline is not None and time.monotonic() >= deadline:
+                    last_error = "recorded-frame deadline expired"
+                    break
                 command = build_decode_command(
                     self.recorder.ffmpeg_path,
                     path,
@@ -2679,6 +2683,11 @@ class RecordedMotionObjectDetector:
                         failed(SamplingFailure.BUDGET)
                     return None
                 try:
+                    timeout = self._decode_timeout(deadline)
+                    if timeout <= 0:
+                        if failed:
+                            failed(SamplingFailure.BUDGET)
+                        return None
                     result = run_decoder(command, backend=backend, timeout=timeout)
                 finally:
                     if process_lease is not None:
@@ -2762,12 +2771,8 @@ class RecordedMotionObjectDetector:
         process_count = 0
         for plan in recorded_decode_plans(self.recorder.hardware_acceleration):
             backend = plan.backend
-            timeout = RECORDED_DECODE_TIMEOUT_SECONDS
-            if deadline is not None:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                timeout = min(timeout, remaining)
+            if deadline is not None and time.monotonic() >= deadline:
+                break
             # Download only the selected surfaces from the hardware decoder.
             download_filter = f"{plan.download_filter}," if plan.download_filter else ""
             command = build_decode_command(
@@ -2794,6 +2799,11 @@ class RecordedMotionObjectDetector:
                     failed(SamplingFailure.BUDGET)
                 return {}, process_count
             try:
+                timeout = self._decode_timeout(deadline)
+                if timeout <= 0:
+                    if failed:
+                        failed(SamplingFailure.BUDGET)
+                    return {}, process_count
                 process_count += 1
                 result = run_decoder(
                     command,
