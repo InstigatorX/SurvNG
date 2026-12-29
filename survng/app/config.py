@@ -127,8 +127,8 @@ class TlsConfig(BaseModel):
 class OnvifConfig(BaseModel):
     enabled: bool = False
     transport: Literal["pullpoint", "push"] = "pullpoint"
-    push_lease_seconds: Literal[105, 300, 600] = 105
-    push_renewal_profile: Literal["standard", "subscription_idx", "notification_idx", "tapo_path"] = "standard"
+    push_lease_seconds: Literal["auto", 105, 300, 600] = "auto"
+    push_renewal_profile: Literal["auto", "standard", "subscription_idx", "notification_idx", "tapo_path"] = "auto"
     host: str = Field(default="", max_length=255)
     port: int = Field(default=8000, ge=1, le=65535)
     username: str = Field(default="", max_length=256)

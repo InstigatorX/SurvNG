@@ -55,6 +55,9 @@ class LocalTransport(zeep.Transport):
             # The bundled WS-Notification schema reverses these for Renew.
             current = "<n:CurrentTime>2026-04-12T12:00:00Z</n:CurrentTime>"
             end = "<n:TerminationTime>2026-04-12T12:01:30Z</n:TerminationTime>"
+            if name == "Renew":
+                current = "<n:CurrentTime>2026-04-12T12:01:12Z</n:CurrentTime>"
+                end = "<n:TerminationTime>2026-04-12T12:02:42Z</n:TerminationTime>"
             payload += current + end if name == "Subscribe" else end + current
         response = Response()
         response.status_code = 200
@@ -733,6 +736,8 @@ def test_renewals_do_not_refresh_push_delivery_evidence(tmp_path, monkeypatch):
     assert worker.push_delivery_state == "verified"
     for _ in range(3):
         clock[0] += 84
+        grant.CurrentTime += timedelta(seconds=84)
+        grant.TerminationTime += timedelta(seconds=84)
         worker._record_renewal(grant, push=True)
     assert worker.connected and worker.push_delivery_state == "quiet"
     worker._deliver_push_batch(batch, worker._generation, worker._stop)
@@ -1135,7 +1140,7 @@ def test_explicit_vendor_profile_only_renews_own_reference(tmp_path, monkeypatch
         response, stamp = worker._renew_push(
             manager, worker._generation, worker._stop, consumer, worker._subscription_expires_monotonic,
         )
-        worker._record_renewal(response, push=True, received_at=stamp)
+        worker._record_renewal(response, push=True, received_at=(stamp[0], stamp[1] + 72))
         deadline = worker._push.retry_after
         worker._unsubscribe(worker._generation)
         worker._release_detached_resources(manager, None)
@@ -1175,9 +1180,9 @@ def test_push_request_grant_and_quiet_threshold_are_independent(tmp_path, monkey
         response, stamp = worker._renew_push(
             manager, worker._generation, worker._stop, consumer, worker._subscription_expires_monotonic,
         )
-        worker._record_renewal(response, push=True, received_at=stamp)
+        worker._record_renewal(response, push=True, received_at=(stamp[0], stamp[1] + 72))
         assert worker.lease_diagnostics()["granted_seconds"] == 90
-        assert worker._push.retry_after == stamp[1] + 90
+        assert worker._push.retry_after == stamp[1] + 72 + 90
         assert wire.sent[0][1].findtext(".//{*}InitialTerminationTime") == f"PT{seconds}S"
         assert wire.sent[1][1].findtext(".//{*}TerminationTime") == f"PT{seconds}S"
         worker._unsubscribe(worker._generation)
@@ -1194,8 +1199,115 @@ def test_invalid_push_policy_rejected():
     from pydantic import ValidationError
     from survng.app.config import OnvifConfig
 
-    assert OnvifConfig().push_lease_seconds == 105
-    assert OnvifConfig().push_renewal_profile == "standard"
+    assert OnvifConfig().push_lease_seconds == "auto"
+    assert OnvifConfig().push_renewal_profile == "auto"
     for values in ({"push_lease_seconds": 0}, {"push_lease_seconds": 601}, {"push_renewal_profile": "any"}):
         with pytest.raises(ValidationError):
             OnvifConfig.model_validate(values)
+
+
+@pytest.mark.parametrize("current,end,valid", [
+    (84, 105, False), (84, 104, False), (0, 104, False), (80, 104, False), (0, 105, False), (204, 225, False),
+    (-36, 69, True), (84, 114, True), (84, 189, True), (None, 105, False),
+    (None, 189, True), (None, 104, False), (None, None, False),
+])
+def test_push_renewal_requires_deadline_progress(tmp_path, current, end, valid):
+    worker = listener(tmp_path, Mock())
+    now = datetime.now(timezone.utc)
+    def grant(start, stop):
+        return SimpleNamespace(
+            CurrentTime=None if start is None else now + timedelta(seconds=start),
+            TerminationTime=None if stop is None else now + timedelta(seconds=stop),
+        )
+    worker._record_subscription_times(grant(0, 105), received_at=(now, 0))
+    worker._push.retry_after = 189
+    reply = grant(current, end)
+    stamp = (now + timedelta(seconds=84), 84)
+    if valid:
+        worker._record_renewal(reply, push=True, received_at=stamp)
+        assert worker.renewals == 1
+        assert worker._subscription_expires_monotonic == (114 if end == 114 else 189)
+    else:
+        with pytest.raises(RuntimeError):
+            worker._record_renewal(reply, push=True, received_at=stamp)
+        assert worker.renewals == 0 and worker._subscription_expires_monotonic == 105
+        assert worker._push.retry_after == 189
+
+
+@pytest.mark.parametrize("cap,next_seconds", [(105, 105), (300, 300), (600, 600)])
+def test_auto_honors_capped_extensions(tmp_path, cap, next_seconds):
+    worker = listener(tmp_path, Mock())
+    now = datetime.now(timezone.utc)
+    worker._push.last_delivery = 0
+    worker._push.requested = 600
+    worker._record_renewal(
+        SimpleNamespace(CurrentTime=now, TerminationTime=now + timedelta(seconds=cap)),
+        push=True, received_at=(now, 100),
+    )
+    assert worker._push.next_request == next_seconds
+    assert worker._subscription_expires_monotonic == 100 + cap
+
+
+@pytest.mark.parametrize("invalid", [True, False])
+def test_auto_recovers_from_failed_long_request(tmp_path, monkeypatch, invalid):
+    worker = listener(tmp_path, Mock())
+    clock = [0.0]
+    now = datetime.now(timezone.utc)
+    manager = Mock()
+    calls = []
+    monkeypatch.setattr(events, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(events, "PushConsumer", MagicMock())
+    svc = service(LocalTransport(BASE, ""))
+    monkeypatch.setattr(worker, "_open_events", lambda *args: (None, svc))
+
+    def grant(duration):
+        current = now + timedelta(seconds=clock[0])
+        return SimpleNamespace(CurrentTime=current, TerminationTime=current + timedelta(seconds=duration))
+
+    monkeypatch.setattr(events, "subscribe_push", lambda *args: (grant(105), manager, "scoped_path"))
+
+    def renew(TerminationTime):
+        calls.append(TerminationTime)
+        if len(calls) == 2 and invalid:
+            return SimpleNamespace()
+        if TerminationTime != "PT105S":
+            raise Fault("rejected", code="s:Sender")
+        return grant(105)
+
+    manager.Renew.side_effect = renew
+
+    async def wait(signal, delay):
+        if not invalid and len(calls) >= 4:
+            return True
+        clock[0] += delay
+        return False
+
+    monkeypatch.setattr(events, "wait_until_signal", wait)
+    scheduler = events.PushScheduler()
+    try:
+        with ExitStack() as stack:
+            def connect():
+                return worker._connect_push(None, None, None, worker._generation, worker._stop, stack)
+
+            consumer, proxy = connect()
+            worker._push.last_delivery = 0
+            asyncio.run(worker._manage_push_lease(
+                consumer, proxy, worker._generation, worker._stop, scheduler, asyncio.Event(),
+            ))
+            if invalid:
+                assert calls == ["PT105S", "PT600S"]
+                assert clock[0] == 768 and worker.renewals == 1
+                worker._unsubscribe(worker._generation)
+                assert connect()[1] is None
+                assert worker.lease_diagnostics()["push_manager_decision"] == "auto_recovery"
+                clock[0] += 105
+                assert connect()[1] is manager
+                worker._push.last_delivery = clock[0]
+                clock[0] += 84
+                worker._record_renewal(grant(105), push=True)
+                assert worker._push.next_request == 300
+            else:
+                assert calls == ["PT105S", "PT600S", "PT300S", "PT105S"]
+                assert worker._push.next_request == 105 and worker.renewals == 2
+    finally:
+        scheduler.close()

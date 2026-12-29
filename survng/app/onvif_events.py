@@ -384,7 +384,9 @@ class OnvifEventListener(NotificationDecoder):
             return {
                 **lease,
                 "safe_renewal": safe,
-                "push_requested_seconds": self.camera.onvif.push_lease_seconds if push else None,
+                "push_requested_seconds": self._push.requested if live else None,
+                "push_lease_policy": self.camera.onvif.push_lease_seconds if push else None,
+                "push_next_renew_seconds": self._push.next_request if safe else None,
                 "push_renewal_profile": self.camera.onvif.push_renewal_profile if push else None,
                 "push_unsubscribe_allowed": (
                     safe and not isinstance(self._subscription_manager, RenewOnly) if live else None
@@ -485,6 +487,8 @@ class OnvifEventListener(NotificationDecoder):
                 return
             self._generation += 1
             generation = self._generation
+            self._push.skip_next = False
+            self._push.auto_limit = 600
             stop_event = threading.Event()
             self._stop = stop_event
             thread: threading.Thread | PushJob
@@ -1001,12 +1005,13 @@ class OnvifEventListener(NotificationDecoder):
             self._doorbell_states.clear()
             self._last_delivered = {}
             self._push_consumer = consumer
-            self._push.manager_decision = None
+            self.subscription_current_time = ""
+            self._push.begin(self.camera.onvif.push_lease_seconds)
             previous = self._reserve_push_lease()
         try:
             response, manager, decision = subscribe_push(
                 events, consumer, self.camera.onvif.host,
-                f"PT{self.camera.onvif.push_lease_seconds}S", SUBSCRIPTION_MANAGER_BINDING,
+                f"PT{self._push.requested}S", SUBSCRIPTION_MANAGER_BINDING,
                 self.camera.onvif.push_renewal_profile,
             )
         except Exception as exc:
@@ -1022,6 +1027,11 @@ class OnvifEventListener(NotificationDecoder):
             LOGGER.warning("%s for %s, retaining callback until retry", self.last_error, self.camera.id)
             return consumer, None
         self._finish_push_request(generation, previous)
+        with self._lifecycle_lock:
+            if generation == self._generation and self._push.skip_next:
+                self._push.skip_next = False
+                if manager is not None:
+                    manager, decision = None, "auto_recovery"
         if manager is not None and not self._adopt_manager(generation, manager):
             return None
         with self._lifecycle_lock:
@@ -1030,7 +1040,7 @@ class OnvifEventListener(NotificationDecoder):
             self._record_subscription_times(response)
             if self._subscription_expires_monotonic is None:
                 self._subscription_expires_monotonic = self._push.retry_after
-                self._subscription_granted_lifetime_seconds = self.camera.onvif.push_lease_seconds
+                self._subscription_granted_lifetime_seconds = self._push.requested
             self._push.retry_after = self._subscription_expires_monotonic
             if (self._subscription_granted_lifetime_seconds or 0) < 2:
                 raise RuntimeError("Unusable Push lifetime")
@@ -1092,7 +1102,7 @@ class OnvifEventListener(NotificationDecoder):
     def _reserve_push_lease(self) -> float:
         return self._push.reserve(
             time.monotonic(), TRANSPORT_CONNECT_TIMEOUT_SECONDS + TRANSPORT_READ_TIMEOUT_SECONDS,
-            self.camera.onvif.push_lease_seconds,
+            self._push.requested,
         )
 
     def _finish_push_request(
@@ -1101,7 +1111,7 @@ class OnvifEventListener(NotificationDecoder):
         with self._lifecycle_lock:
             if generation == self._generation:
                 self._push.finish(
-                    time.monotonic(), previous, push_request_rejected(error), self.camera.onvif.push_lease_seconds,
+                    time.monotonic(), previous, push_request_rejected(error), self._push.requested,
                 )
 
     def _renew_push(
@@ -1111,10 +1121,11 @@ class OnvifEventListener(NotificationDecoder):
         with self._lifecycle_lock:
             if generation != self._generation or stop_event.is_set() or time.monotonic() >= expires:
                 raise NotStarted()
+            self._push.requested = self._push.next_request
             self._reserve_push_lease()
             consumer.set_deadline(self._push.retry_after)
             self.renewal_attempts += 1
-        response = manager.Renew(TerminationTime=f"PT{self.camera.onvif.push_lease_seconds}S")
+        response = manager.Renew(TerminationTime=f"PT{self._push.requested}S")
         return response, (datetime.now(timezone.utc), time.monotonic())
 
     async def _serve_push(
@@ -1195,9 +1206,9 @@ class OnvifEventListener(NotificationDecoder):
                     response, received_at = result
                     self._record_renewal(response, push=True, received_at=received_at)
                 except Exception as exc:
+                    if self.camera.onvif.push_lease_seconds == "auto":
+                        self._push.step_down()
                     if error is None:
-                        self._subscription_expires_monotonic = expires
-                        self._push.granted_seconds = None
                         attempts = SUBSCRIPTION_RENEW_RETRY_ATTEMPTS
                     self._report_renewal_failure(exc, invalid_response=error is None)
                     reason = "renewal_failed"
@@ -1211,6 +1222,8 @@ class OnvifEventListener(NotificationDecoder):
         with self._lifecycle_lock:
             if generation == self._generation and not stop_event.is_set() and not finished.is_set():
                 self._push.replacement_reason = reason
+                if reason == "renewal_failed" and self.camera.onvif.push_renewal_profile == "auto":
+                    self._push.skip_next = True
 
     def _deliver_push_batch(
         self, notices: list[_RawOnvifNotification], generation: int, stop_event: threading.Event,
@@ -1468,7 +1481,7 @@ class OnvifEventListener(NotificationDecoder):
                 camera_now = now + timedelta(seconds=self._camera_clock_offset_seconds or 0.0)
                 lifetime = (termination - camera_now).total_seconds()
                 requested = (
-                    self.camera.onvif.push_lease_seconds if self.camera.onvif.transport == "push"
+                    self._push.requested if self.camera.onvif.transport == "push"
                     else SUBSCRIPTION_DURATION_SECONDS
                 )
                 if not 0.0 < lifetime <= requested:
@@ -1576,18 +1589,51 @@ class OnvifEventListener(NotificationDecoder):
     def _record_renewal(
         self, response: Any, *, push: bool = False, received_at: tuple[datetime, float] | None = None,
     ) -> None:
-        if self._parse_event_time(getattr(response, "TerminationTime", None)) is None:
+        end = self._parse_event_time(getattr(response, "TerminationTime", None))
+        if end is None:
             raise RuntimeError("ONVIF renewal did not return subscription times")
+        if push:
+            received_at = received_at or (datetime.now(timezone.utc), time.monotonic())
+            current = self._parse_event_time(getattr(response, "CurrentTime", None))
+            prior_end = self._parse_event_time(self.subscription_termination_time)
+            prior_deadline = self._subscription_expires_monotonic
+            if current is None:
+                # Optional CurrentTime. Translate only the change in camera
+                # deadline, never substitute a full request for a stale reply.
+                if prior_end is None or prior_deadline is None:
+                    raise RuntimeError("Push renewal has no clock reference")
+                remaining = prior_deadline + (end - prior_end).total_seconds() - received_at[1]
+                if remaining > self._push.requested + 1:
+                    raise RuntimeError("Push renewal clock is uncertain")
+            else:
+                remaining = (end - current).total_seconds()
+            # Absolute time can move backwards when the device resyncs.
+            # Accept an earlier end only with paired evidence of that jump.
+            prior_current = self._parse_event_time(self.subscription_current_time)
+            clock_regressed = (
+                current is not None and prior_current is not None
+                and self._push.granted_seconds is not None and current < prior_current
+            )
+            stale = prior_end is not None and (end == prior_end or (end < prior_end and not clock_regressed))
+            if remaining < 2 or stale or (
+                prior_deadline is not None and received_at[1] + remaining <= prior_deadline + 0.5
+            ):
+                raise RuntimeError("Push renewal did not advance the lease")
         self._subscription_granted_lifetime_seconds = None
         self._subscription_expires_monotonic = None
         self.subscription_lifetime_seconds = None
         self._record_subscription_times(response, received_at=received_at)
+        if push and current is None:
+            self._subscription_granted_lifetime_seconds = remaining
+            self._subscription_expires_monotonic = received_at[1] + remaining
         if self.subscription_lifetime_seconds is None or self._subscription_expires_monotonic is None:
             raise RuntimeError("ONVIF renewal did not return subscription times")
         if push:
             if (self._subscription_granted_lifetime_seconds or 0) < 2:
                 raise RuntimeError("Unusable Push renewal lifetime")
             self._push.retry_after = self._subscription_expires_monotonic
+            if self.camera.onvif.push_lease_seconds == "auto":
+                self._push.adapt()
         self.renewals += 1
         self.last_renewed_at = datetime.now(timezone.utc).isoformat()
         self.last_error = ""

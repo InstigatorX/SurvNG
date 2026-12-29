@@ -67,7 +67,11 @@ For a live Push lease, the Inspector state field `push_manager_decision` explain
 * `missing_address`, `untrusted_endpoint`, `scheme_mismatch`, `port_mismatch`, `unsupported_parameters`, `pullpoint_path` or `invalid_reference` means the listener could not safely use the manager.
 * `unscoped_query`, `unscoped_parameters` or `unscoped_path` means no recognized identifier distinguished this lease. SurvNG keeps accepting callbacks until expiry and skips both management operations. These decisions alone cannot establish whether the camera supports renewal.
 
-The advanced per-camera setting `onvif.push_renewal_profile` defaults to `standard`. Leave this unchanged on production cameras until a spare device on matching firmware proves subscription isolation, including stale identifier reuse. Experimental profiles permit Renew only. They skip Unsubscribe even at shutdown, so a slot may remain occupied until expiry. Inspect `push_unsubscribe_allowed` and `push_manager_decision`. A profile mismatch waits for expiry.
+**Renewal strategy** and **Lease duration** default to Auto when omitted. Existing explicit values remain in effect. This does not change the default transport (PullPoint).
+
+Auto strategy (`onvif.push_renewal_profile: auto`) checks each returned reference against the standard scope rules. Unknown indexes and opaque paths still expire and resubscribe. After an unsuccessful renewal cycle Auto skips management on the next lease (`auto_recovery`), then evaluates a fresh reference. Standard uses the same scope rules without the recovery lease. Neither selects an experimental profile by inference.
+
+Only select a manual profile after a spare device on matching firmware proves subscription isolation, including stale identifier reuse. Experimental profiles permit Renew only. They skip Unsubscribe even at shutdown, so a slot may remain occupied until expiry. Inspect `push_unsubscribe_allowed` and `push_manager_decision`. A profile mismatch waits for expiry.
 
 | Lab profile | Required producer | Required manager |
 |---|---|---|
@@ -77,7 +81,9 @@ The advanced per-camera setting `onvif.push_renewal_profile` defaults to `standa
 
 The Gate fixture redacts its opaque segment. The hex format is a lab hypothesis. A changing value alone cannot establish ownership. All profiles require matching scheme, hostname and effective port and no reference parameters.
 
-Set `onvif.push_lease_seconds` per camera to 105 (default), 300 or 600. Subscribe and Renew request this duration. Check `push_requested_seconds` alongside `granted_seconds` in the Inspector. A shorter paired camera grant controls the next deadline. After an ambiguous reply SurvNG reserves the potentially occupied slot for at least the requested interval. Longer requests can delay recovery and keep a camera slot occupied after shutdown. The quiet threshold stays at 105 seconds. A longer request does not enable vendor renewal.
+Auto duration (`onvif.push_lease_seconds: auto`) starts each subscription at 105 seconds. After a confirmed paired renewal with callback evidence, Auto can request 600 seconds on the next renewal. An initialization callback counts as delivery for this decision. It does not prove post-renewal delivery. A shorter grant limits subsequent requests. Failed long requests step down to 300 then 105 within the bounded retry policy. An invalid extension ends retries on that lease. The Inspector separates the last request from `push_next_renew_seconds`. A reduced ceiling survives replacement leases within this listener generation. Restarting the listener resets the ceiling and re-evaluates the device.
+
+Fixed choices are 105, 300 or 600 seconds. Subscribe and Renew request the selected duration. Check `push_requested_seconds` alongside `granted_seconds` in the Inspector. A shorter paired camera grant controls the next deadline. After an ambiguous reply SurvNG reserves the potentially occupied slot for at least the requested interval. Longer requests can delay recovery and keep a camera slot occupied after shutdown. The quiet threshold stays at 105 seconds. A longer request does not enable vendor renewal.
 
 Push subscriptions share a deadline scheduler. Separate pairs of workers handle discovery and subscription, renewal, cleanup and event dispatch. The receiver places each ready camera at the back of the queue after one batch. Only one batch per camera can be in delivery at a time. Two stalled callbacks can occupy both delivery workers, but lease processing continues independently. A renewal that has not started by lease expiry is skipped. A renewal in flight still finishes before release.
 

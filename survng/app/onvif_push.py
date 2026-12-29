@@ -135,7 +135,7 @@ def _manager(client, reference, producer, hosts, binding, profile="standard") ->
     if _effective_port(target) != _effective_port(producer):
         return None, "port_mismatch"
     parameters = getattr(reference.ReferenceParameters, "_value_1", None) or []
-    if profile != "standard":
+    if profile not in {"auto", "standard"}:
         # Require an exact shape. No fallback to a broader manager policy.
         if reference.ReferenceParameters is not None or not _matches_profile(profile, producer, target):
             return None, "profile_mismatch"

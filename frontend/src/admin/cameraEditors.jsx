@@ -142,10 +142,37 @@ export function CameraOnvifEditor({ camera, onChange }) {
         <option value="push">Push</option>
       </select>
     </label>
-    {camera.onvif?.transport === "push" && <p className="settings-help">
+    {camera.onvif?.transport === "push" && <>
+      <div className="onvif-field-grid">
+        <label>Renewal strategy
+          <select value={camera.onvif.push_renewal_profile ?? "auto"} onChange={(event) => update("push_renewal_profile", event.target.value)}>
+            <option value="auto">Auto (default)</option>
+            <option value="standard">Standard</option>
+            <optgroup label="Manual · isolated testing only">
+              <option value="subscription_idx">Subscription index</option>
+              <option value="notification_idx">Notification index</option>
+              <option value="tapo_path">Tapo path</option>
+            </optgroup>
+          </select>
+        </label>
+        <label>Lease duration
+          <select value={camera.onvif.push_lease_seconds ?? "auto"} onChange={(event) => update("push_lease_seconds", event.target.value === "auto" ? "auto" : Number(event.target.value))}>
+            <option value="auto">Auto (default)</option>
+            {[105, 300, 600].map(seconds => <option key={seconds} value={seconds}>{seconds} seconds</option>)}
+          </select>
+        </label>
+      </div>
+      <p className="settings-help">
+        Auto renews only recognized subscriptions. After failed renewals it lets one lease expire before trying again.
+        Automatic duration starts at 105 seconds and requires delivery and renewal evidence before requesting longer leases.
+      </p>
+      {["subscription_idx", "notification_idx", "tapo_path"].includes(camera.onvif.push_renewal_profile) &&
+        <p role="alert">Experimental profile. Verify subscription isolation on a spare camera before use. Renewing a shared identifier could affect another subscriber.</p>}
+      <p className="settings-help">
       Push needs an HTTP callback from the camera to this server on the shared Push port (dynamic by default).
       The link stays unverified until the first valid notification arrives.
-    </p>}
+      </p>
+    </>}
     <label className="check-field">
       <input type="checkbox" checked={camera.doorbell?.enabled || false} disabled={!camera.onvif?.enabled} onChange={(event) => onChange(["doorbell", "enabled"], event.target.checked)} />
       This camera is a doorbell
