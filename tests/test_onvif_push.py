@@ -1112,3 +1112,51 @@ def test_equivalent_port_does_not_make_a_shared_path_unique():
     )
     assert manager is None and decision == "unscoped_path"
     assert len(wire.sent) == 1
+
+
+@pytest.mark.parametrize("profile,producer,target", [
+    ("subscription_idx", "/onvif/event_service", "/onvif/Subscription?Idx=27"),
+    ("notification_idx", "/onvif/event_service", "/onvif/Notification?Idx=42"),
+    ("tapo_path", "/onvif/service", "/a12b34cd56ef7890a12b34cd56ef7890"),
+])
+def test_explicit_vendor_profile_only_renews_own_reference(tmp_path, monkeypatch, profile, producer, target):
+    origin = "http://127.0.0.1:2020"
+    wire = LocalTransport(origin + target, "")
+    svc = service(wire)
+    svc.xaddr = origin + producer
+    worker = listener(tmp_path, Mock())
+    monkeypatch.setattr(worker, "_open_events", lambda *args: (None, svc))
+    worker.camera.onvif.push_renewal_profile = profile
+    with ExitStack() as stack:
+        consumer, manager = worker._connect_push(None, None, None, worker._generation, worker._stop, stack)
+        state = worker.lease_diagnostics()
+        assert state["push_manager_decision"] == "renew_only_" + profile
+        assert state["safe_renewal"] and not state["push_unsubscribe_allowed"]
+        response, stamp = worker._renew_push(
+            manager, worker._generation, worker._stop, consumer, worker._subscription_expires_monotonic,
+        )
+        worker._record_renewal(response, push=True, received_at=stamp)
+        deadline = worker._push.retry_after
+        worker._unsubscribe(worker._generation)
+        worker._release_detached_resources(manager, None)
+        assert worker._push.retry_after == deadline > time.monotonic()
+    assert [address for address, _ in wire.sent] == [svc.xaddr, origin + target]
+    assert worker.renewals == 1
+
+
+@pytest.mark.parametrize("target", [
+    "/onvif/Subscription?Idx=", "/onvif/Subscription?Idx=2&amp;Idx=3",
+    "/onvif/Subscription?Idx=2&amp;channel=1", "/onvif/Subscription?Idx=%31",
+    "/onvif/Notification?Idx=2", "/onvif/Subscription?Idx=abc",
+    "/onvif/Subscription?Idx=1&amp;SubscriptionId=7", "/subscriptions/7",
+])
+def test_profile_mismatch_never_falls_through_to_generic_manager(target):
+    wire = LocalTransport("http://127.0.0.1:2020" + target, "")
+    svc = service(wire)
+    svc.xaddr = "http://127.0.0.1:2020/onvif/event_service"
+    consumer = SimpleNamespace(url="http://127.0.0.1/fixture", camera_ip="127.0.0.1")
+    _, manager, decision = subscribe_push(
+        svc, consumer, "127.0.0.1", events.PUSH_LEASE, events.SUBSCRIPTION_MANAGER_BINDING, "subscription_idx",
+    )
+    assert manager is None and decision == "profile_mismatch"
+    assert len(wire.sent) == 1

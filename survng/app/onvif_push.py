@@ -100,7 +100,29 @@ def _effective_port(endpoint) -> int:
     return 443 if endpoint.scheme == "https" else 80
 
 
-def _manager(client, reference, producer, hosts, binding) -> tuple[Any, str]:
+class RenewOnly:
+    """Vendor selectors never authorize cancellation, including orphan cleanup."""
+
+    def __init__(self, service):
+        self.Renew = service.Renew
+
+
+def _matches_profile(profile, producer, target) -> bool:
+    if target.hostname != producer.hostname or producer.query:
+        return False
+    if profile == "tapo_path":
+        return (
+            producer.path == "/onvif/service" and not target.query
+            and re.fullmatch(r"/[a-fA-F0-9]{32}", target.path) is not None
+        )
+    paths = {"subscription_idx": "/onvif/Subscription", "notification_idx": "/onvif/Notification"}
+    return (
+        producer.path == "/onvif/event_service" and target.path == paths.get(profile)
+        and re.fullmatch(r"Idx=[0-9]{1,20}", target.query) is not None
+    )
+
+
+def _manager(client, reference, producer, hosts, binding, profile="standard") -> tuple[Any, str]:
     """A general event service or a shared manager cannot identify our lease."""
     from lxml import etree
 
@@ -119,6 +141,11 @@ def _manager(client, reference, producer, hosts, binding) -> tuple[Any, str]:
     if _effective_port(target) != _effective_port(producer):
         return None, "port_mismatch"
     parameters = getattr(reference.ReferenceParameters, "_value_1", None) or []
+    if profile != "standard":
+        # Require an exact shape. No fallback to a broader manager policy.
+        if reference.ReferenceParameters is not None or not _matches_profile(profile, producer, target):
+            return None, "profile_mismatch"
+        return RenewOnly(client.create_service(binding, address)), "renew_only_" + profile
     if any(
         not isinstance(p, etree._Element)
         or etree.QName(p).namespace in (
@@ -165,7 +192,7 @@ def _manager(client, reference, producer, hosts, binding) -> tuple[Any, str]:
 
 def subscribe_push(
     events: Any, consumer: PushConsumer, host: str, duration: str,
-    manager_binding: str,
+    manager_binding: str, profile: str = "standard",
 ) -> tuple[Any, Any, str]:
     client = events.zeep_client
     hosts = {canonical_onvif_host(host), canonical_onvif_host(consumer.camera_ip)}
@@ -191,7 +218,7 @@ def subscribe_push(
         raise RuntimeError("ONVIF Push response lacks a subscription reference")
     try:
         manager, decision = _manager(
-            client, subscription.SubscriptionReference, endpoint, hosts, manager_binding
+            client, subscription.SubscriptionReference, endpoint, hosts, manager_binding, profile
         )
     except (AttributeError, ValueError, TypeError):
         # Keep listening for the granted interval, including cameras that

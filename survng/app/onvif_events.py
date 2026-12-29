@@ -26,6 +26,7 @@ from .onvif_push import (
     PUSH_LEASE_SECONDS,
     SUBSCRIBE_ACTION,
     PushSubscribeError,
+    RenewOnly,
     push_request_rejected,
     subscribe_push,
 )
@@ -385,6 +386,10 @@ class OnvifEventListener(NotificationDecoder):
             return {
                 **lease,
                 "safe_renewal": safe,
+                "push_renewal_profile": self.camera.onvif.push_renewal_profile if push else None,
+                "push_unsubscribe_allowed": (
+                    safe and not isinstance(self._subscription_manager, RenewOnly) if live else None
+                ),
                 "push_manager_decision": self._push.manager_decision if live else None,
                 "expire_and_resubscribe": None if safe is None else not safe,
                 "granted_seconds": self._push.granted_seconds if live else None,
@@ -1001,7 +1006,8 @@ class OnvifEventListener(NotificationDecoder):
             previous = self._reserve_push_lease()
         try:
             response, manager, decision = subscribe_push(
-                events, consumer, self.camera.onvif.host, PUSH_LEASE, SUBSCRIPTION_MANAGER_BINDING
+                events, consumer, self.camera.onvif.host, PUSH_LEASE, SUBSCRIPTION_MANAGER_BINDING,
+                self.camera.onvif.push_renewal_profile,
             )
         except Exception as exc:
             self._finish_push_request(generation, previous, exc)
@@ -1667,7 +1673,7 @@ class OnvifEventListener(NotificationDecoder):
             manager.Unsubscribe()
 
     def _release_detached_resources(self, manager: Any, transport: Any) -> None:
-        if manager is not None:
+        if manager is not None and not isinstance(manager, RenewOnly):
             try:
                 self._send_unsubscribe(manager)
                 LOGGER.info("released ONVIF subscription for %s", self.camera.id)
@@ -1760,7 +1766,7 @@ class OnvifEventListener(NotificationDecoder):
             manager = self._subscription_manager
             self._subscription_manager = None
             self._subscription_generation = None
-        if manager is None:
+        if manager is None or isinstance(manager, RenewOnly):
             return
         try:
             self._send_unsubscribe(manager)
