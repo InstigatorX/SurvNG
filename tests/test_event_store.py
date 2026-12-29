@@ -1041,6 +1041,68 @@ class EventStoreTest(unittest.TestCase):
                     store.complete_detection_job(claim["id"], None, lease_owner="worker")
             self.assertEqual(store.detection_job_status("gate")["completed"], 8)
 
+    def test_newer_checkpoint_must_not_take_a_live_probe_turn(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir, patch("survng.app.event_store.jobs.time") as clock:
+            store = EventStore(Path(tmpdir))
+            for tick, payload in [(0, {}), (1, {"refined_outcome": {"event_id": 1}})]:
+                clock.time.return_value = 1_800_000_000 + tick
+                store.enqueue_detection_job(job_id=str(tick), camera_id="gate",
+                                            dedupe_key=str(tick), payload=payload)
+            claim = store.claim_detection_job("gate", event_maximum_age_seconds=60)
+            self.assertEqual(claim["id"], "0")
+
+    def test_probe_priority_uses_evidence_freshness_not_retry_time(self) -> None:
+        for action in ("defer", "retry", "later_evidence"):
+            with self.subTest(action=action), tempfile.TemporaryDirectory() as tmpdir, patch(
+                "survng.app.event_store.jobs.time",
+            ) as clock:
+                store = EventStore(Path(tmpdir))
+                start = 1_800_000_000
+                for tick, payload in [(0, {"existing_event_id": 1}), (24, {})]:
+                    clock.time.return_value = start + tick
+                    store.enqueue_detection_job(job_id=str(tick), camera_id="gate",
+                                                dedupe_key=str(tick), payload=payload)
+                clock.time.return_value = start + 39
+                probe = store.claim_detection_job("gate", lease_owner="worker", event_maximum_age_seconds=60)
+                self.assertEqual(probe["id"], "24")
+                clock.time.return_value = start + 40
+                if action == "defer":
+                    self.assertTrue(store.defer_detection_job("24", lease_owner="worker"))
+                elif action == "retry":
+                    self.assertTrue(store.retry_detection_job("24", "recording_not_ready", lease_owner="worker"))
+                else:
+                    self.assertTrue(store.reschedule_detection_job(
+                        "24", {"evidence_ready_epoch": start + 41}, available_at=start + 41, lease_owner="worker",
+                    ))
+                clock.time.return_value = start + 42
+                claim = store.claim_detection_job("gate", lease_owner="worker", event_maximum_age_seconds=60)
+                self.assertEqual(claim["id"], "0" if action == "later_evidence" else "24")
+                store.complete_detection_job(claim["id"], None, lease_owner="worker")
+                clock.time.return_value = start + 45
+                other = store.claim_detection_job("gate", event_maximum_age_seconds=60)
+                self.assertEqual(other["id"], "24" if action == "later_evidence" else "0")
+
+    def test_job_expiring_during_writer_wait_is_not_claimed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir, patch("survng.app.event_store.jobs.time") as clock:
+            store = EventStore(Path(tmpdir))
+            start = 1_800_000_000
+            clock.time.return_value = start
+            store.enqueue_detection_job(job_id="probe", camera_id="gate", dedupe_key="probe", payload={})
+            clock.time.return_value = start + 19.9
+            connect = store._connect_jobs
+
+            def after_writer_wait():
+                connection = connect()
+                connection.set_trace_callback(
+                    lambda sql: setattr(clock.time, "return_value", start + 20.1)
+                    if sql.lower() == "begin immediate" else None
+                )
+                return connection
+
+            with patch.object(store, "_connect_jobs", after_writer_wait):
+                self.assertIsNone(store.claim_detection_job("gate", event_maximum_age_seconds=60))
+            self.assertEqual(store.detection_job_status("gate")["failed"], 1)
+
     def test_checkpoint_completion_cannot_take_aging_probe_priority(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir, patch("survng.app.event_store.jobs.time") as clock:
             store = EventStore(Path(tmpdir))
