@@ -434,8 +434,9 @@ class CameraLifecycleService:
         if self.onvif.camera.onvif.transport != "push":
             return
         ingress = getattr(self.motion_runtime, "ingress", None)
-        if callable(getattr(ingress, "reset_push_history", None)):
-            ingress.reset_push_history()
+        reset = getattr(ingress, "reset_push_history", None)
+        if callable(reset):
+            reset()
 
     def stop_onvif_events(self) -> None:
         with self._operation_lock:
