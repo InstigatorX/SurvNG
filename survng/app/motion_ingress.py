@@ -52,6 +52,7 @@ class PushHistory:
     camera_id: str
     clock_deltas: tuple[float, ...]
     accepted_presses: tuple[float, ...]
+    last_timing: MotionEventTiming | None = None
 
 
 class MotionEventClock:
@@ -59,17 +60,19 @@ class MotionEventClock:
 
     def __init__(self, *, history_size: int = 32, warmup_samples: int = 3) -> None:
         self._deltas: deque[float] = deque(maxlen=max(4, history_size))
+        self._last: MotionEventTiming | None = None
         self._warmup_samples = max(2, warmup_samples)
         self._lock = threading.Lock()
 
-    def samples(self) -> tuple[float, ...]:
+    def snapshot(self) -> tuple[tuple[float, ...], MotionEventTiming | None]:
         with self._lock:
-            return tuple(self._deltas)
+            return tuple(self._deltas), self._last
 
-    def restore_samples(self, deltas: tuple[float, ...]) -> None:
+    def restore(self, deltas: tuple[float, ...], last: MotionEventTiming | None) -> None:
         with self._lock:
             self._deltas.clear()
             self._deltas.extend(deltas)
+            self._last = last
 
     def resolve(
         self,
@@ -86,16 +89,34 @@ class MotionEventClock:
         camera_at = MotionEventIngressService._utc(camera_event_at)
         delta = received_epoch - camera_at.timestamp()
         with self._lock:
+            last = self._last
+            # Sibling topics from one Notify must share both the vote and decision.
+            if last and received_at == last.received_at and camera_at == last.camera_event_at:
+                return last
+
             prior = sorted(self._deltas)
             baseline = prior[max(0, int(len(prior) * 0.1) - 1)] if prior else None
+            reason = "clock_model_warming"
             if baseline is not None and abs(delta - baseline) > 30.0:
-                self._deltas.clear()
-                baseline = None
                 reason = "camera_clock_discontinuity"
+            elif last and received_at <= last.received_at:
+                reason = "camera_time_conflict"
+            elif last and last.camera_event_at is not None:
+                if camera_at < last.camera_event_at:
+                    reason = "camera_time_reversed"
+                elif camera_at == last.camera_event_at:
+                    reason = "camera_time_repeated"
+
+            if reason != "clock_model_warming":
+                # Coarse clocks can repeat across adjacent callbacks. Ignore that
+                # vote, but require fresh evidence after a reversal or domain jump.
+                if reason != "camera_time_repeated":
+                    self._deltas.clear()
+                baseline = None
             else:
-                reason = "clock_model_warming"
-            self._deltas.append(delta)
-            if baseline is None and abs(delta) <= 5.0:
+                self._deltas.append(delta)
+
+            if last is None and abs(delta) <= 5.0:
                 sampling_at = min(camera_at, received_at)
                 estimated_offset = 0.0
                 delivery_delay = max(0.0, delta)
@@ -118,19 +139,20 @@ class MotionEventClock:
                 sampling_at = received_at
                 estimated_offset = None
                 delivery_delay = None
-        return MotionEventTiming(
-            sampling_at=sampling_at,
-            received_at=received_at,
-            camera_event_at=camera_at,
-            camera_to_receive_delta_seconds=round(delta, 3),
-            estimated_clock_offset_seconds=(
-                round(estimated_offset, 3) if estimated_offset is not None else None
-            ),
-            estimated_delivery_delay_seconds=(
-                round(delivery_delay, 3) if delivery_delay is not None else None
-            ),
-            selection_reason=reason,
-        )
+            self._last = MotionEventTiming(
+                sampling_at=sampling_at,
+                received_at=received_at,
+                camera_event_at=camera_at,
+                camera_to_receive_delta_seconds=round(delta, 3),
+                estimated_clock_offset_seconds=(
+                    round(estimated_offset, 3) if estimated_offset is not None else None
+                ),
+                estimated_delivery_delay_seconds=(
+                    round(delivery_delay, 3) if delivery_delay is not None else None
+                ),
+                selection_reason=reason,
+            )
+            return self._last
 
     def status(self) -> dict[str, float | int | None]:
         with self._lock:
@@ -175,13 +197,14 @@ class MotionEventIngressService:
         """Capture after the listener has fenced and drained the old target."""
         with self._doorbell_lock:
             accepted = tuple(self._doorbell_accepted)
-        return PushHistory(self.camera_id, self.event_clock.samples(), accepted)
+        deltas, last = self.event_clock.snapshot()
+        return PushHistory(self.camera_id, deltas, accepted, last)
 
     def restore_push_history(self, history: PushHistory) -> None:
         """Restore before replay, after the caller checks endpoint and policy."""
         if history.camera_id != self.camera_id:
             raise ValueError("ONVIF history belongs to a different camera")
-        self.event_clock.restore_samples(history.clock_deltas)
+        self.event_clock.restore(history.clock_deltas, history.last_timing)
         with self._doorbell_lock:
             self._doorbell_accepted.clear()
             self._doorbell_accepted.extend(history.accepted_presses)

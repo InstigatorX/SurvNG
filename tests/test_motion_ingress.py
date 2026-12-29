@@ -426,3 +426,75 @@ def test_push_doorbell_budget_uses_monotonic_receipt_even_if_server_time_steps()
     new.epoch_now = lambda: 1102
     assert new.handle_doorbell(None, source_topic="press", received_epoch=1040, received_monotonic=140)
     assert not new.handle_doorbell(None, source_topic="press", received_epoch=1103, received_monotonic=143)
+
+
+def test_gate_repeated_high_after_low_uses_current_receipt_across_handoff():
+    old, _ = _service()
+    high = datetime.fromisoformat("2026-12-28T00:29:30+00:00")
+    low = high + timedelta(seconds=5)
+    motion = ("tns1:RuleEngine/CellMotionDetector/Motion", "tns1:VideoSource/MotionAlarm")
+
+    def deliver(service, stamp, at, *, active):
+        received = datetime.fromisoformat("2026-12-29T" + at + "+00:00")
+        for topic in motion:
+            service.handle(topic, event_at=stamp, active=active, received_epoch=received.timestamp())
+        return received
+
+    # Inspector 1173-1178. Each pair belongs to one callback.
+    deliver(old, high, "21:31:27.857696", active=True)
+    deliver(old, low, "21:31:32.885377", active=False)
+    new, owned = _service()
+    new.restore_push_history(old.push_history())
+    received = deliver(new, high, "21:31:45.081172", active=True)
+    trigger = owned.events.enqueue.call_args.args[0]
+    assert trigger.event_at == received == trigger.event_timing.received_at
+    assert trigger.event_timing.camera_event_at == high
+    assert trigger.event_timing.selection_reason == "camera_time_reversed"
+    assert trigger.event_timing.estimated_delivery_delay_seconds is None
+    assert old.timing_status()["samples"] == 2
+    assert owned.publish_event.call_args.args[1]["timestamp"] == received.isoformat()
+
+    # 1181 and 1186 use another clock, followed by 1187-1188 and 1270-1273.
+    people = datetime.fromisoformat("2026-12-28T20:46:43+00:00")
+    conflict = new.event_clock.resolve(people, received.timestamp())
+    assert conflict.sampling_at == received
+    assert conflict.selection_reason == "camera_time_conflict"
+    new.event_clock.resolve(people + timedelta(seconds=10),
+                            datetime.fromisoformat("2026-12-29T21:31:53.136549+00:00").timestamp())
+    deliver(new, low, "21:31:55.174091", active=False)
+    later = deliver(new, high, "21:33:35.312847", active=True)
+    assert owned.publish_event.call_args.args[1]["timestamp"] == later.isoformat()
+    deliver(new, low, "21:33:38.670501", active=False)
+    assert new.timing_status()["samples"] <= 2
+
+
+def test_clock_requires_independent_advances_and_recovers_after_reversal():
+    clock = MotionEventClock()
+    base = 1_800_000_000.0
+
+    def resolve(tick, arrival):
+        return clock.resolve(datetime.fromtimestamp(base + tick, timezone.utc), base + arrival)
+
+    for _ in range(5):
+        resolve(0, 60)
+    assert clock.status()["samples"] == 1
+    resolve(1, 60)
+    resolve(2, 60)
+    assert clock.status()["samples"] <= 1
+    for tick in range(3, 7):
+        resolve(tick, tick + 60)
+    repeated = resolve(6, 75)
+    assert repeated.sampling_at == repeated.received_at
+    assert repeated.selection_reason == "camera_time_repeated"
+    reversed_time = resolve(4, 76)
+    assert reversed_time.sampling_at == reversed_time.received_at
+    assert reversed_time.selection_reason == "camera_time_reversed"
+    for tick in (5, 6, 7):
+        resolve(tick, tick + 72)
+    delayed = resolve(8, 83)
+    assert delayed.estimated_delivery_delay_seconds == 3.0
+    assert delayed.sampling_at.timestamp() == base + 80
+    assert resolve(8, 83) == delayed
+    conflict = resolve(82, 83)
+    assert conflict.sampling_at == conflict.received_at
+    assert conflict.selection_reason == "camera_clock_discontinuity"
