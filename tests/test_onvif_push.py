@@ -1594,3 +1594,116 @@ def test_live_arrival_cannot_extend_startup_replay(tmp_path):
     assert not startup.is_alive() and not live.is_alive()
     epoch = args[2].timestamp()
     assert order == [(1, startup, epoch), (2, startup, epoch), (3, live, epoch)]
+
+
+@pytest.mark.parametrize("disable", [False, True])
+def test_failed_capture_preserves_route_across_retries_until_start_or_disable(tmp_path, disable):
+    from survng.app.onvif_handoff import PushContinuity
+
+    first = _handoff_worker(tmp_path)
+    source = first.onvif
+    wire = LocalTransport(BASE, "")
+    source._open_events = lambda *args: (Mock(), service(wire))
+    first.lifecycle.start()
+    try:
+        _wait_push(lambda: source.last_connected_at)
+        url = source._push_consumer.url
+        second = _handoff_worker(tmp_path)
+        state = events.ONVIF_INSPECTOR.state_snapshot()["cameras"][source.camera.id]
+        assert state["listener_generation"] == source.listener_generation
+        with PushContinuity([second.camera]) as continuity:
+            continuity.prepare([first])
+            continuity.park(first)
+            first.lifecycle.stop()
+            continuity.adopt(second)
+        second.lifecycle.capture.start.side_effect = [False, OSError("offline"), True]
+        before = time.time()
+        for index, active in enumerate([True, False], 1):
+            assert _handoff_post(url, active) == 202
+            _wait_push(lambda: len(source.handoff.queue) == index)
+            with pytest.raises(RuntimeError):
+                second.lifecycle.start()
+            assert source.running and source.lease_diagnostics()["push_handoff_retry_pending"]
+            assert source._push_consumer.url == url
+            assert not second.handle_motion_event.called
+        after = time.time()
+        if disable:
+            second.lifecycle.set_detection_enabled(False)
+            assert not source.running and source.handoff.dropped == 2
+            assert not second.handle_motion_event.called
+        else:
+            second.lifecycle.start()
+            calls = second.handle_motion_event.call_args_list
+            assert [c.kwargs["active"] for c in calls] == [True, False]
+            assert all(before <= c.kwargs["received_epoch"] <= after for c in calls)
+            assert not source.handoff.dropped and len(wire.sent) == 1
+        assert not source.handoff.queue and not source.handoff.retry_pending
+        second.lifecycle.stop()
+    finally:
+        source.stop()
+
+
+def test_busy_preflight_releases_fleet_and_preserves_accepted_work(tmp_path, monkeypatch):
+    from survng.app import onvif_handoff as handoff
+
+    monkeypatch.setattr(handoff, "QUIESCE_SECONDS", 0.05)
+    workers = [_handoff_worker(tmp_path, name) for name in ("peer", "busy")]
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+
+    def slow(*args, active, received_epoch):
+        calls.append((active, received_epoch))
+        entered.set()
+        release.wait(3)
+
+    busy = workers[-1].onvif
+    busy.on_motion = slow
+    try:
+        for worker in workers:
+            worker.onvif._open_events = lambda *args: (Mock(), service(LocalTransport(BASE, "")))
+            worker.lifecycle.start()
+        _wait_push(lambda: all(w.onvif.last_connected_at for w in workers))
+        url = busy._push_consumer.url
+        assert _handoff_post(url, True) == 202 and entered.wait(1)
+        assert _handoff_post(url, False) == 202
+        accepted = time.time()
+        with pytest.raises(handoff.PushPreflightBusy), handoff.PushContinuity(
+            [worker.camera for worker in workers]
+        ) as continuity:
+            continuity.prepare(workers)
+        assert busy.handoff.timeouts == 1 and busy._push_consumer.url == url
+        assert all(w.onvif.running and not w.onvif.handoff.pending for w in workers)
+        release.set()
+        assert _handoff_post(workers[0].onvif._push_consumer.url, True) == 202
+        _wait_push(lambda: len(calls) == 2 and workers[0].handle_motion_event.called)
+        assert [item[0] for item in calls] == [True, False]
+        assert calls[-1][1] <= accepted
+    finally:
+        release.set()
+        for worker in workers:
+            worker.lifecycle.stop()
+
+
+def test_preflight_covers_camera_started_before_controls_quiesce(tmp_path):
+    from survng.app.onvif_handoff import PushContinuity
+
+    first, second = _handoff_worker(tmp_path), _handoff_worker(tmp_path)
+    source = first.onvif
+    source._open_events = lambda *args: (Mock(), service(LocalTransport(BASE, "")))
+    try:
+        with PushContinuity([second.camera]) as continuity:
+            continuity.prepare([first])
+            first.lifecycle.start()
+            _wait_push(lambda: source.last_connected_at)
+            assert _handoff_post(source._push_consumer.url, True) == 202
+            _wait_push(lambda: source.notifications_received == 1)
+            continuity.park(first)
+            first.lifecycle.stop()
+            continuity.adopt(second)
+            second.lifecycle.start()
+        _wait_push(lambda: second.handle_motion_event.called)
+        assert not first.handle_motion_event.called
+        second.handle_motion_event.assert_called_once()
+        second.lifecycle.stop()
+    finally:
+        source.stop()

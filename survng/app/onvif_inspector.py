@@ -100,9 +100,17 @@ class OnvifInspector:
                 return label
         return None
 
-    def register_listener(self, camera_id: str, listener: Any) -> None:
+    def register_listener(self, camera_id: str, listener: Any, *, provisional: bool = False) -> None:
+        key = str(camera_id)
+        if provisional:
+            with self._lock:
+                ref = self._listeners.get(key)
+            owner = ref() if ref else None
+            if owner is not None and owner.running:
+                return
         with self._lock:
-            self._listeners[str(camera_id)] = weakref.ref(listener)
+            if not provisional or self._listeners.get(key) is ref:
+                self._listeners[key] = weakref.ref(listener)
 
     def record(
         self,

@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from .config import AppConfig
-from .onvif_handoff import PushContinuity
+from .onvif_handoff import PushContinuity, PushPreflightBusy
 
 if TYPE_CHECKING:
     from .manager import AppManager
@@ -169,6 +169,9 @@ class ManagerGenerationLifecycle:
                 previous_manager.push_continuity = continuity
                 try:
                     preferences = previous_manager.stop_all_with_runtime_preferences()
+                except PushPreflightBusy as error:
+                    previous_stop_attempted = False
+                    raise ManagerReloadBusy() from error
                 finally:
                     previous_manager.push_continuity = None
                 previous_stopped = True

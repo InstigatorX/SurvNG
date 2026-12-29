@@ -1,7 +1,10 @@
 """Push subscription continuity across application and camera generations."""
 from __future__ import annotations
 
+import inspect
 import logging
+import time
+import weakref
 import threading
 from collections import deque
 from typing import Any
@@ -11,16 +14,56 @@ from .onvif_inspector import ONVIF_INSPECTOR
 LOGGER = logging.getLogger("uvicorn.error")
 
 
+QUIESCE_SECONDS = 3.0
+
+
+class PushHandoffBusy(RuntimeError):
+    """A compatible callback did not finish before the reload deadline."""
+
+
+class PushPreflightBusy(PushHandoffBusy):
+    """The incumbent still owns every worker and may safely retry."""
+
+
 class PushHandoff:
     """Fence dispatch to a retiring worker while continuing to receive Push."""
 
     def __init__(self) -> None:
         self._changed = threading.Condition()
         self._busy = 0
+        self._fenced = False
+        self.deadline: float | None = None
+        self._timed: dict[str, tuple[weakref.ReferenceType, set[str]]] = {}
+        self.retry_pending = False
         self._draining = False
         self.pending = False
         self.queue: deque[tuple[str, tuple, dict]] = deque()
         self.transfers = self.dropped = self.timeouts = 0
+
+    def _invoke(self, listener, kind, args, kwargs) -> None:
+        callback = getattr(listener, kind)
+        # Older integrations have a fixed signature. Inspect once per binding,
+        # never retry a callback that might already have produced side effects.
+        cached = self._timed.get(kind)
+        if cached is None or cached[0]() is not callback:
+            unsupported = {"received_epoch", "received_monotonic"}
+            try:
+                parameters = inspect.signature(callback).parameters
+                if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values()):
+                    unsupported.clear()
+                else:
+                    unsupported.difference_update(parameters)
+            except (TypeError, ValueError):
+                pass
+            try:
+                self._timed[kind] = weakref.ref(callback), unsupported
+            except TypeError:
+                pass
+        else:
+            unsupported = cached[1]
+        for key in unsupported:
+            kwargs.pop(key, None)
+        callback(*args, **kwargs)
 
     def deliver(self, listener, stop, received_at, kind: str, *args, **kwargs) -> None:
         if listener.camera.onvif.transport != "push":
@@ -29,9 +72,8 @@ class PushHandoff:
         with self._changed:
             # During the finite replay the existing receiver queue supplies
             # backpressure. Never let arrivals prolong startup indefinitely.
-            if self.pending:
-                kwargs["received_epoch"] = received_at.timestamp()
-            while self._draining and not stop.is_set():
+            kwargs["received_epoch"] = received_at.timestamp()
+            while (self._draining or self._fenced) and not stop.is_set():
                 self._changed.wait(0.05)
             if stop.is_set():
                 return
@@ -42,26 +84,35 @@ class PushHandoff:
                 else:
                     self.queue.append((kind, args, kwargs))
                 return
-            callback = getattr(listener, kind)
             self._busy += 1
         try:
-            callback(*args, **kwargs)
+            self._invoke(listener, kind, args, kwargs)
         finally:
             with self._changed:
                 self._busy -= 1
                 self._changed.notify_all()
 
     def pause(self, listener) -> bool:
+        # Fence first so a sustained arrival stream cannot starve reload.
+        deadline = self.deadline or time.monotonic() + QUIESCE_SECONDS
         with self._changed:
-            if not self._changed.wait_for(lambda: not self._busy, timeout=0.25):
+            self._fenced = True
+            if not self._changed.wait_for(
+                lambda: not self._busy and not self._draining,
+                timeout=max(0.0, deadline - time.monotonic()),
+            ):
                 self.timeouts += 1
-                LOGGER.warning("ONVIF callback still busy for %s, replacing subscription", listener.camera.id)
-                return False
-            if not listener.running or listener._stop.is_set():
-                return False
-            self.pending = True
-            self.transfers += 1
+                self.release()
+                raise PushHandoffBusy(listener.camera.id)
             return True
+
+    def release(self, *, park: bool = False) -> None:
+        with self._changed:
+            if park:
+                self.pending = True
+                self.transfers += 1
+            self._fenced = False
+            self._changed.notify_all()
 
     def resume(self, listener) -> None:
         # Called by the serialized startup path after motion admission opens.
@@ -76,7 +127,7 @@ class PushHandoff:
                         return
                     kind, args, kwargs = self.queue.popleft()
                 try:
-                    getattr(listener, kind)(*args, **kwargs)
+                    self._invoke(listener, kind, args, kwargs)
                 except Exception:
                     listener.callback_errors += 1
                     LOGGER.exception("ONVIF handoff callback failed for %s", listener.camera.id)
@@ -87,6 +138,7 @@ class PushHandoff:
         with self._changed:
             self.dropped += len(self.queue)
             self.queue.clear()
+            self.retry_pending = False
             self.pending = False
             self._draining = False
             self._changed.notify_all()
@@ -119,17 +171,22 @@ class PushContinuity:
     def __init__(self, cameras) -> None:
         self.cameras = {camera.id: camera for camera in cameras}
         self.parked: dict[str, Any] = {}
+        self._prepared: set[PushHandoff] = set()
+        self._history: dict[str, Any] = {}
 
     def __enter__(self):
         return self
 
     def __exit__(self, *exc) -> None:
+        for bridge in self._prepared:
+            bridge.release()
+        self._prepared.clear()
         tickets = [(listener, listener.request_stop()) for listener in self.parked.values()]
         for listener, ticket in tickets:
             listener.wait_stopped(1.0, ticket)
         self.parked.clear()
 
-    def park(self, worker) -> None:
+    def _eligible(self, worker):
         listener = getattr(worker, "onvif", None)
         if not isinstance(getattr(listener, "handoff", None), PushHandoff):
             return
@@ -138,19 +195,55 @@ class PushContinuity:
         if (
             desired is None or not camera.onvif.enabled or camera.onvif.transport != "push"
             or camera.onvif != desired.onvif or camera.doorbell != desired.doorbell
-            or not listener.running or camera.id in self.parked
+            or camera.id in self.parked
         ):
             return
+        return listener
+
+    def prepare(self, workers) -> None:
+        """Before any shutdown, fence the fleet under one common deadline."""
+        deadline = time.monotonic() + QUIESCE_SECONDS
+        # Include idle listeners. Startup and MQTT admission are still open
+        # until shutdown quiesces both producers.
+        for worker in workers:
+            listener = self._eligible(worker)
+            if listener is None:
+                continue
+            bridge = listener.handoff
+            bridge.deadline = deadline
+            try:
+                bridge.pause(listener)
+                self._prepared.add(bridge)
+            except PushHandoffBusy as error:
+                raise PushPreflightBusy(listener.camera.id) from error
+            finally:
+                bridge.deadline = None
+
+    def park(self, worker) -> None:
+        listener = self._eligible(worker)
+        if listener is None or not listener.running or listener._stop.is_set():
+            return
         idle = listener.idle_copy()
-        if listener.handoff.pause(listener):
-            self.parked[camera.id] = listener
-            _bind(worker, idle)
+        bridge = listener.handoff
+        if bridge not in self._prepared:
+            bridge.pause(listener)
+        self._prepared.discard(bridge)
+        bridge.release(park=True)
+        camera_id = listener.camera.id
+        self.parked[camera_id] = listener
+        ingress = getattr(getattr(worker, "motion_runtime", None), "ingress", None)
+        if callable(getattr(ingress, "push_history", None)):
+            self._history[camera_id] = ingress.push_history()
+        _bind(worker, idle)
 
     def adopt(self, worker) -> None:
         if not self.parked:
             return
         listener = self.parked.get(worker.camera.id)
         if listener is not None and _compatible(listener, worker.onvif):
+            history = self._history.pop(worker.camera.id, None)
+            if history is not None:
+                worker.motion_runtime.ingress.restore_push_history(history)
             _bind(worker, listener)
             ONVIF_INSPECTOR.register_listener(worker.camera.id, listener)
             del self.parked[worker.camera.id]

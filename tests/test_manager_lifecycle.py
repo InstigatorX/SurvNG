@@ -1727,3 +1727,42 @@ class ManagerLifecycleTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_structural_push_change_waits_for_startup_before_stopping_worker():
+    from survng.app.onvif_handoff import PushHandoffBusy
+
+    manager = manager_with_mocks()
+    camera = manager.config.cameras[0]
+    camera.onvif.transport = "push"
+    camera.onvif.enabled = True
+    manager.camera_fleet.status = Mock(return_value={"complete": False})
+    with unittest.TestCase().assertRaises(PushHandoffBusy):
+        manager.reconfigure_motion(manager.config, restart_camera_ids={"gate"}, hot_camera_ids=set())
+    manager.workers["gate"].stop.assert_not_called()
+
+
+def test_busy_rollback_keeps_live_replacement_reachable_by_shutdown():
+    from survng.app.manager import MotionReconfigurationIncompleteError
+    from survng.app.onvif_handoff import PushHandoffBusy
+
+    manager = manager_with_mocks()
+    old = manager.workers["gate"]
+    old.camera = manager.config.cameras[0]
+    replacement = Mock(camera=old.camera)
+    manager._create_camera_worker = Mock(return_value=replacement)
+    manager.motion_evidence = {"gate": object()}
+    manager.camera_fleet.status = Mock(return_value={"complete": True})
+    manager.camera_fleet.replace_worker = Mock(side_effect=[RuntimeError("publish"), None])
+    manager.camera_controls.replace_worker = Mock()
+    with (
+        patch("survng.app.manager.PushContinuity.park", side_effect=[None, PushHandoffBusy()]),
+        unittest.TestCase().assertRaises(MotionReconfigurationIncompleteError),
+    ):
+        manager.reconfigure_motion(manager.config, restart_camera_ids={"gate"}, hot_camera_ids=set())
+    assert manager.workers["gate"] is replacement
+    assert manager.camera_fleet.replace_worker.call_args.args[1] is replacement
+    manager.camera_controls.replace_worker.assert_called_once_with(old.camera, replacement)
+    old.start.assert_not_called()
+    old.close.assert_called_once_with()
+    replacement.close.assert_not_called()

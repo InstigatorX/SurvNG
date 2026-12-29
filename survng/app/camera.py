@@ -1072,6 +1072,7 @@ class CameraWorker:
         event_at: datetime | None = None,
         *,
         received_epoch: float | None = None,
+        received_monotonic: float | None = None,
     ) -> bool:
         """Queue an incident check for a doorbell press (not camera motion)."""
         doorbell = self.camera.doorbell
@@ -1082,6 +1083,7 @@ class CameraWorker:
             cooldown_seconds=doorbell.cooldown_seconds,
             max_per_5m=doorbell.max_per_5m,
             **({} if received_epoch is None else {"received_epoch": received_epoch}),
+            **({} if received_monotonic is None else {"received_monotonic": received_monotonic}),
         )
         LOGGER.info(
             "Doorbell press on %s (%s): %s",

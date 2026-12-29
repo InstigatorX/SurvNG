@@ -6,6 +6,7 @@ import socket
 import threading
 import time
 from contextlib import ExitStack
+from datetime import datetime, timezone
 from http.client import HTTPConnection
 from urllib.parse import urlsplit
 from unittest.mock import Mock
@@ -62,6 +63,26 @@ def test_push_preserves_motion_order_and_camera_times(chunked):
         assert second.simple_items == (("ismotion", "false"),)
         assert 'UtcTime="2026-12-28T00:29:32Z"' in first.message_xml
         assert consumer.receive(timeout=0) == []
+
+
+@pytest.mark.parametrize("seal", [False, True])
+def test_receipt_precedes_dispatch_and_keeps_individual_camera_times(seal):
+    payload = _notify("true", "false", "true").replace(
+        b' UtcTime="2026-12-28T00:29:32Z"', b"", 1,
+    ).replace(b"2026-12-28T00:29:32Z", b"2001-01-01T00:00:00Z", 1)
+    with PushConsumer(_PEER) as consumer:
+        before, started = datetime.now(timezone.utc), time.monotonic()
+        assert _post(consumer, payload) == 202
+        after, accepted = datetime.now(timezone.utc), time.monotonic()
+        batch = consumer.seal()[0] if seal else consumer.receive(timeout=0)
+    decoder = push.NotificationDecoder()
+    events = [decoder.normalize_event("gate", "push", 1, None, raw) for raw in batch]
+    assert [event.camera_timestamp for event in events] == [
+        None, datetime(2001, 1, 1, tzinfo=timezone.utc), datetime(2026, 12, 28, 0, 29, 32, tzinfo=timezone.utc),
+    ]
+    assert before <= events[0].received_at <= after
+    assert started <= events[0].received_monotonic <= accepted
+    assert len({(event.received_at, event.received_monotonic) for event in events}) == 1
 
 
 def test_callback_rejects_other_camera_and_retired_path_without_logging(capfd):

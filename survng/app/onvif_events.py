@@ -353,7 +353,7 @@ class OnvifEventListener(NotificationDecoder):
         # TerminationTime whose lifetime was assumed (see _record_subscription_times).
         self._assumed_lifetime_termination: datetime | None = None
         if register:
-            ONVIF_INSPECTOR.register_listener(self.camera.id, self)
+            ONVIF_INSPECTOR.register_listener(self.camera.id, self, provisional=True)
 
     def idle_copy(self) -> OnvifEventListener:
         """A stopped counterpart for the retiring worker's normal teardown."""
@@ -404,6 +404,7 @@ class OnvifEventListener(NotificationDecoder):
                 "safe_renewal": safe,
                 "push_handoff_timeouts": self.handoff.timeouts if push else None,
                 "push_handoffs": self.handoff.transfers if push else None,
+                "push_handoff_retry_pending": self.handoff.retry_pending if push else None,
                 "push_handoff_pending": self.handoff.pending if push else None,
                 "push_handoff_queued": len(self.handoff.queue) if push else None,
                 "push_handoff_dropped": self.handoff.dropped if push else None,
@@ -1305,7 +1306,8 @@ class OnvifEventListener(NotificationDecoder):
         with self._lifecycle_lock:
             if stop_event.is_set() or generation != self._generation:
                 return
-            self._push.last_delivery = time.monotonic()
+            receipt = notices[0].receipt if notices else None
+            self._push.last_delivery = receipt[1] if receipt else time.monotonic()
         self._dispatch_notifications(self._notification_inputs([], notices), generation, stop_event)
 
     def _dispatch_notifications(
@@ -1408,7 +1410,7 @@ class OnvifEventListener(NotificationDecoder):
             elif doorbell_pressed is not None:
                 if doorbell_pressed:
                     self._deliver_doorbell_press(
-                        topic, message, event_at, received_at, stop_event
+                        topic, message, event_at, received_at, stop_event, event.received_monotonic
                     )
             else:
                 self.unrecognized_notifications += 1
@@ -2221,6 +2223,7 @@ class OnvifEventListener(NotificationDecoder):
         event_at: datetime | None,
         received_at: datetime,
         stop_event: threading.Event,
+        received_monotonic: float | None = None,
     ) -> None:
         self.doorbell_presses += 1
         self.last_doorbell_press_at = received_at.isoformat()
@@ -2232,6 +2235,7 @@ class OnvifEventListener(NotificationDecoder):
                 topic[:1024],
                 message[:MAX_EVENT_MESSAGE_CHARACTERS],
                 event_at,
+                **({"received_monotonic": received_monotonic} if self.camera.onvif.transport == "push" else {}),
             )
         except Exception:
             self.callback_errors += 1

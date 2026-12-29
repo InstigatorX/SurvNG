@@ -265,6 +265,22 @@ class ManagerGenerationLifecycleTest(unittest.TestCase):
         recovery.stop_all.assert_called_once_with()
         self.assertTrue(lifecycle._stopping.is_set())
 
+    def test_only_a_preflight_timeout_leaves_the_manager_retryable(self) -> None:
+        from survng.app.onvif_handoff import PushHandoffBusy, PushPreflightBusy
+
+        for failure, retryable in ((PushPreflightBusy, True), (PushHandoffBusy, False)):
+            previous, candidate = Mock(), Mock()
+            previous.stop_all_with_runtime_preferences.side_effect = failure("gate")
+            hooks = self.hooks()
+            lifecycle = self.lifecycle(Mock(return_value=candidate), hooks)
+            with self.assertRaises(ManagerReloadBusy if retryable else RuntimeError) as caught:
+                lifecycle.reload(AppConfig(), previous, AppConfig(), persist=True)
+            self.assertEqual(isinstance(caught.exception, ManagerReloadBusy), retryable)
+            self.assertEqual(lifecycle._stopping.is_set(), not retryable)
+            hooks.save_config.assert_not_called()
+            candidate.start_all.assert_not_called()
+            candidate.stop_all.assert_called_once_with()
+
     def test_previous_shutdown_failure_keeps_previous_owner(self) -> None:
         previous = Mock()
         previous.runtime_preferences.return_value = {}

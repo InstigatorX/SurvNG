@@ -355,3 +355,74 @@ def test_buffered_doorbell_preserves_receipt_spacing_and_limits() -> None:
     ]
     owned.increment_stat.assert_any_call("doorbell_cooldown_dropped", 1)
     owned.increment_stat.assert_any_call("doorbell_rate_limited", 1)
+
+
+@pytest.mark.parametrize("cooldown,limit,reason", [
+    (30, 5, "doorbell_cooldown_dropped"),
+    (0, 1, "doorbell_rate_limited"),
+    (600, 5, "doorbell_cooldown_dropped"),
+])
+def test_push_handoff_preserves_accepted_press_budget_through_rollback(cooldown, limit, reason):
+    old, _ = _service()
+    new, replacement = _service()
+    recovered, rollback = _service()
+    now = 1_700_000_000.0
+
+    def press(ingress, age):
+        return ingress.handle_doorbell(
+            None, source_topic="onvif/press", received_epoch=now - age,
+            cooldown_seconds=cooldown, max_per_5m=limit,
+        )
+
+    assert press(old, 1000)
+    new.restore_push_history(old.push_history())
+    assert not press(new, 650 if cooldown > 300 else 990)
+    replacement.increment_stat.assert_any_call(reason, 1)
+    assert press(new, 350)
+    recovered.restore_push_history(new.push_history())
+    assert not press(recovered, 340)
+    rollback.increment_stat.assert_any_call(reason, 1)
+    assert press(recovered, 0) is (cooldown <= 300)
+
+
+def test_push_handoff_preserves_camera_clock_and_rejects_discontinuity():
+    old, _ = _service()
+    new, _ = _service()
+    base = 1_700_000_000.0
+    for i in range(3):
+        old.event_clock.resolve(datetime.fromtimestamp(base + i, timezone.utc), base + i + 120)
+    history = old.push_history()
+    new.restore_push_history(history)
+    camera_time = datetime.fromtimestamp(base + 5, timezone.utc)
+    timing = new.event_clock.resolve(camera_time, base + 126.5)
+    assert timing.selection_reason == "camera_clock_corrected"
+    assert timing.sampling_at.timestamp() == base + 125
+    assert timing.estimated_delivery_delay_seconds == 1.5
+    assert new.event_clock.resolve(camera_time, base + 500).selection_reason == "camera_clock_discontinuity"
+    assert old.push_history() == history
+
+
+def test_push_history_is_not_applied_to_another_camera_and_can_be_reset():
+    old, _ = _service()
+    other, _ = _service()
+    other.camera_id = "front"
+    old.event_clock.resolve(datetime.now(timezone.utc), 1_700_000_000.0)
+    assert old.handle_doorbell(None, source_topic="onvif/press")
+    history = old.push_history()
+    with pytest.raises(ValueError):
+        other.restore_push_history(history)
+    assert other.timing_status()["samples"] == 0
+    assert other.handle_doorbell(None, source_topic="onvif/press")
+    old.reset_push_history()
+    assert old.timing_status()["samples"] == 0
+    assert old.handle_doorbell(None, source_topic="onvif/press")
+
+
+def test_push_doorbell_budget_uses_monotonic_receipt_even_if_server_time_steps():
+    old, _ = _service()
+    new, _ = _service()
+    assert old.handle_doorbell(None, source_topic="press", received_epoch=1000, received_monotonic=100)
+    new.restore_push_history(old.push_history())
+    new.epoch_now = lambda: 1102
+    assert new.handle_doorbell(None, source_topic="press", received_epoch=1040, received_monotonic=140)
+    assert not new.handle_doorbell(None, source_topic="press", received_epoch=1103, received_monotonic=143)

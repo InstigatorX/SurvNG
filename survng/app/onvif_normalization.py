@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 from xml.etree import ElementTree
@@ -21,6 +21,8 @@ class _RawOnvifNotification:
     operation: str = ""
     source: tuple[tuple[str, str], ...] = ()
     data: tuple[tuple[str, str], ...] = ()
+    # Server arrival metadata is independent of vendor payload equality.
+    receipt: tuple[datetime, float] | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,8 +46,9 @@ class NotificationDecoder:
         if raw is None:
             topic, message = self._extract_event(parsed)
             raw = _RawOnvifNotification(topic, self._normalized_topic(topic), message, ())
+        received_at, received_monotonic = raw.receipt or (datetime.now(timezone.utc), time.monotonic())
         return CameraEvent(
-            camera_id, transport, generation, datetime.now(timezone.utc), time.monotonic(),
+            camera_id, transport, generation, received_at, received_monotonic,
             self._event_time(parsed, raw.message_xml), raw,
         )
 

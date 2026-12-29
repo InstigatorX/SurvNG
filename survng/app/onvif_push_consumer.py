@@ -12,6 +12,8 @@ import threading
 import time
 from collections import Counter, deque
 from collections.abc import Callable
+from dataclasses import replace
+from datetime import datetime, timezone
 from http import HTTPStatus
 from xml.etree import ElementTree as ET
 
@@ -475,7 +477,10 @@ class PushConsumer:
             if self._closed or time.monotonic() >= self._accept_until or len(self._pending) >= _MAX_BATCHES:
                 record_push_count("rejected_notifications", len(batch))
                 return False
-            self._pending.append(batch)
+            # Stamp one validated POST once, before either normal dispatch or
+            # the lease's final drain can delay its delivery.
+            receipt = (datetime.now(timezone.utc), time.monotonic())
+            self._pending.append([replace(notice, receipt=receipt) for notice in batch])
             self._ready.notify()
             callback = self._wakeup
         self._signal(callback)

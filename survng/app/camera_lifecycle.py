@@ -59,6 +59,7 @@ class _PendingCameraShutdown:
     errors: list[tuple[str, BaseException]]
     final_phase: CameraLifecyclePhase
     failure: str
+    preserve_push: bool
 
 
 @dataclass(slots=True)
@@ -302,11 +303,19 @@ class CameraLifecycleService:
         # Broadcast first so all independent workers consume the same later
         # wait budget instead of nesting their individual timeout budgets.
         attempt("capture", self.capture.request_stop)
-        attempt("ONVIF", self.onvif.request_stop)
+        preserve_push = (
+            final_phase is CameraLifecyclePhase.FAILED
+            and self._pending_push() and self.onvif.running
+        )
+        if preserve_push:
+            self.onvif.handoff.retry_pending = True
+        else:
+            attempt("ONVIF", self.onvif.request_stop)
         attempt("motion runtime", self.motion_runtime.request_stop)
         self._pending_shutdown = _PendingCameraShutdown(
             ticket=ticket,
             errors=shutdown_errors,
+            preserve_push=preserve_push,
             final_phase=final_phase,
             failure=failure,
         )
@@ -367,7 +376,7 @@ class CameraLifecycleService:
         alive = sorted(alive_threads)
         self._log_alive_capture_threads(alive_threads)
 
-        onvif_stopped = attempt(
+        onvif_stopped = pending.preserve_push or attempt(
             "ONVIF wait",
             lambda: self.onvif.wait_stopped(remaining()),
         ) is True
@@ -377,9 +386,9 @@ class CameraLifecycleService:
             shutdown_failures.append(f"capture sources: {', '.join(alive)}")
         if not motion_workers_stopped:
             shutdown_failures.append("motion workers")
-        if not onvif_stopped or attempt(
-            "ONVIF status", lambda: self.onvif.running
-        ) is not False:
+        if not onvif_stopped or (
+            not pending.preserve_push and attempt("ONVIF status", lambda: self.onvif.running) is not False
+        ):
             shutdown_failures.append("ONVIF worker")
         shutdown_failures.extend(
             f"{label} cleanup"
@@ -415,7 +424,18 @@ class CameraLifecycleService:
                 failure=pending.failure,
             )
             self._pending_shutdown = None
+        if not pending.preserve_push:
+            self._reset_push_history()
         return True
+
+    def _reset_push_history(self) -> None:
+        if getattr(getattr(self.onvif, "camera", None), "onvif", None) is None:
+            return
+        if self.onvif.camera.onvif.transport != "push":
+            return
+        ingress = getattr(self.motion_runtime, "ingress", None)
+        if callable(getattr(ingress, "reset_push_history", None)):
+            ingress.reset_push_history()
 
     def stop_onvif_events(self) -> None:
         with self._operation_lock:
@@ -597,6 +617,7 @@ class CameraLifecycleService:
                             reap_after_exit=phase is CameraLifecyclePhase.RUNNING,
                         )
                     if not desired:
+                        self._reset_push_history()
                         if phase is CameraLifecyclePhase.RUNNING:
                             self._start_disabled_drain()
                         self._detection_recovery_required = False

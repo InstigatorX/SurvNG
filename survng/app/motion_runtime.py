@@ -515,6 +515,7 @@ class MotionRuntimeService:
         cooldown_seconds: float = 30.0,
         max_per_5m: int = 5,
         received_epoch: float | None = None,
+        received_monotonic: float | None = None,
     ) -> bool:
         return self.ingress.handle_doorbell(
             event_at,
@@ -523,6 +524,7 @@ class MotionRuntimeService:
             cooldown_seconds=cooldown_seconds,
             max_per_5m=max_per_5m,
             **({} if received_epoch is None else {"received_epoch": received_epoch}),
+            **({} if received_monotonic is None else {"received_monotonic": received_monotonic}),
         )
 
     def submit_frame(

@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 import threading
 from collections import deque
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Callable, Mapping, Protocol
 
@@ -44,6 +45,15 @@ class MotionIngressState(Protocol):
     def lifecycle_generation(self) -> int: ...
 
 
+@dataclass(frozen=True, slots=True)
+class PushHistory:
+    """Process-local observations only. Never retain a worker or its queues."""
+
+    camera_id: str
+    clock_deltas: tuple[float, ...]
+    accepted_presses: tuple[float, ...]
+
+
 class MotionEventClock:
     """Estimate camera clock offset separately from notification delivery delay."""
 
@@ -51,6 +61,15 @@ class MotionEventClock:
         self._deltas: deque[float] = deque(maxlen=max(4, history_size))
         self._warmup_samples = max(2, warmup_samples)
         self._lock = threading.Lock()
+
+    def samples(self) -> tuple[float, ...]:
+        with self._lock:
+            return tuple(self._deltas)
+
+    def restore_samples(self, deltas: tuple[float, ...]) -> None:
+        with self._lock:
+            self._deltas.clear()
+            self._deltas.extend(deltas)
 
     def resolve(
         self,
@@ -151,6 +170,24 @@ class MotionEventIngressService:
         self.event_clock = MotionEventClock()
         self._doorbell_lock = threading.Lock()
         self._doorbell_accepted: deque[float] = deque()
+
+    def push_history(self) -> PushHistory:
+        """Capture after the listener has fenced and drained the old target."""
+        with self._doorbell_lock:
+            accepted = tuple(self._doorbell_accepted)
+        return PushHistory(self.camera_id, self.event_clock.samples(), accepted)
+
+    def restore_push_history(self, history: PushHistory) -> None:
+        """Restore before replay, after the caller checks endpoint and policy."""
+        if history.camera_id != self.camera_id:
+            raise ValueError("ONVIF history belongs to a different camera")
+        self.event_clock.restore_samples(history.clock_deltas)
+        with self._doorbell_lock:
+            self._doorbell_accepted.clear()
+            self._doorbell_accepted.extend(history.accepted_presses)
+
+    def reset_push_history(self) -> None:
+        self.restore_push_history(PushHistory(self.camera_id, (), ()))
 
     def handle(
         self,
@@ -322,6 +359,7 @@ class MotionEventIngressService:
         cooldown_seconds: float = 30.0,
         max_per_5m: int = 5,
         received_epoch: float | None = None,
+        received_monotonic: float | None = None,
     ) -> bool:
         """Queue an incident check for a recognized doorbell press.
 
@@ -341,14 +379,17 @@ class MotionEventIngressService:
             received_at = now if received_epoch is None else received_epoch
             # Replay can drain several presses together. Preserve their receipt
             # spacing without changing the monotonic clock used by live presses.
-            monotonic_now = time.monotonic() - max(0.0, now - received_at)
+            monotonic_now = received_monotonic
+            if monotonic_now is None:
+                monotonic_now = time.monotonic() - max(0.0, now - received_at)
             with self._doorbell_lock:
                 accepted = self._doorbell_accepted
-                while accepted and monotonic_now - accepted[0] > 300.0:
-                    accepted.popleft()
+                # The configured cooldown can exceed the five-minute budget.
                 if accepted and monotonic_now - accepted[-1] < max(0.0, cooldown_seconds):
                     self.state.increment_stat("doorbell_cooldown_dropped", 1)
                     return False
+                while accepted and monotonic_now - accepted[0] > 300.0:
+                    accepted.popleft()
                 if len(accepted) >= max(1, int(max_per_5m)):
                     self.state.increment_stat("doorbell_rate_limited", 1)
                     return False
