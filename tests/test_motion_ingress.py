@@ -465,6 +465,46 @@ def test_push_history_is_not_applied_to_another_camera_and_can_be_reset():
     assert old.handle_doorbell(None, source_topic="onvif/press")
 
 
+@pytest.mark.parametrize("overlap", [False, True])
+@pytest.mark.parametrize("raises", [False, True])
+def test_failed_doorbell_enqueue_refunds_only_its_own_press_before_handoff(overlap, raises):
+    old, owned = _service()
+    new, replacement = _service()
+    limit = 2 if overlap else 1
+
+    def press(ingress, tick):
+        return ingress.handle_doorbell(
+            None, source_topic="onvif/press", received_epoch=1_700_000_000 + tick,
+            received_monotonic=tick, cooldown_seconds=0 if overlap else 30, max_per_5m=limit,
+        )
+
+    def enqueue(_trigger, **_kwargs):
+        if owned.events.enqueue.call_count == 1:
+            if overlap:
+                assert press(old, 101)
+            if raises:
+                raise RuntimeError("queue unavailable")
+            return False
+        return True
+
+    owned.events.enqueue.side_effect = enqueue
+    if raises:
+        with pytest.raises(RuntimeError, match="queue unavailable"):
+            press(old, 100)
+    else:
+        assert not press(old, 100)
+    assert owned.state.end_ingress.call_count == owned.state.begin_ingress.call_count
+    history = old.push_history()
+    assert history.accepted_presses == ((101,) if overlap else ())
+    new.restore_push_history(history)
+    assert press(new, 102)
+    assert not press(new, 103)
+    assert replacement.events.enqueue.call_count == 1
+    replacement.increment_stat.assert_any_call(
+        "doorbell_rate_limited" if overlap else "doorbell_cooldown_dropped", 1,
+    )
+
+
 def test_push_doorbell_budget_uses_monotonic_receipt_even_if_server_time_steps():
     old, _ = _service()
     new, _ = _service()

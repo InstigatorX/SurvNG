@@ -364,6 +364,8 @@ class MotionEventIngressService:
         generation = self.state.begin_ingress()
         if generation is None:
             return False
+        reserved_at: float | None = None
+        queued = False
         try:
             now = self.epoch_now()
             received_at = now if received_epoch is None else received_epoch
@@ -384,6 +386,7 @@ class MotionEventIngressService:
                     self.state.increment_stat("doorbell_rate_limited", 1)
                     return False
                 accepted.append(monotonic_now)
+                reserved_at = monotonic_now
             event_timing = self.event_clock.resolve(event_at, received_at)
             queued = self.enqueue(MotionTrigger(
                 topic=DOORBELL_TOPIC,
@@ -393,13 +396,14 @@ class MotionEventIngressService:
                 event_timing=event_timing,
                 source_topic=str(source_topic or "")[:1024],
             ), evict_oldest=False)
-            if not queued:
-                # Nothing was queued, so this press must not consume budget.
-                with self._doorbell_lock:
-                    if self._doorbell_accepted and self._doorbell_accepted[-1] == monotonic_now:
-                        self._doorbell_accepted.pop()
             return queued
         finally:
+            if reserved_at is not None and not queued:
+                # Enqueue may raise or finish after another press. Refund
+                # only this reservation if the window has not pruned it.
+                with self._doorbell_lock:
+                    if reserved_at in self._doorbell_accepted:
+                        self._doorbell_accepted.remove(reserved_at)
             self.state.end_ingress(generation)
 
     def wait_idle(self, timeout: float) -> bool:
