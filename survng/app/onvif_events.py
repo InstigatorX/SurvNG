@@ -402,6 +402,7 @@ class OnvifEventListener(NotificationDecoder):
             return {
                 **lease,
                 "safe_renewal": safe,
+                "push_flow": self.handoff.flow.snapshot() if push else None,
                 "push_handoff_timeouts": self.handoff.timeouts if push else None,
                 "push_handoffs": self.handoff.transfers if push else None,
                 "push_handoff_retry_pending": self.handoff.retry_pending if push else None,
@@ -519,6 +520,7 @@ class OnvifEventListener(NotificationDecoder):
             self._stop = stop_event
             thread: threading.Thread | PushJob
             if self.camera.onvif.transport == "push":
+                self.handoff.stop_reason = "listener_stop"
                 thread = PushJob(lambda scheduler, stopped: self._run_push(
                     scheduler, stopped, generation, stop_event
                 ))
@@ -625,6 +627,11 @@ class OnvifEventListener(NotificationDecoder):
                 self._pending_stop = None
         if stopped and self.handoff.pending:
             self.handoff.discard()
+        if stopped and thread is not None and self.camera.onvif.transport == "push":
+            ONVIF_INSPECTOR.record_retirement(
+                self.camera.id, self.handoff.stop_reason,
+                {**self.handoff.flow.snapshot(), "abandoned": abandoned},
+            )
         if stopped and not abandoned:
             self._close_transport(generation)
         return stopped
@@ -1068,7 +1075,9 @@ class OnvifEventListener(NotificationDecoder):
         peer = events.zeep_client.transport.session.pinned_peer
         if peer is None:
             raise RuntimeError("ONVIF Push discovery did not select a peer")
-        consumer = resources.enter_context(PushConsumer(peer))
+        route = PushConsumer(peer)
+        route.flow = self.handoff.flow
+        consumer = resources.enter_context(route)
         with self._lifecycle_lock:
             if generation != self._generation or stop_event.is_set():
                 return None
@@ -1303,12 +1312,21 @@ class OnvifEventListener(NotificationDecoder):
     def _deliver_push_batch(
         self, notices: list[_RawOnvifNotification], generation: int, stop_event: threading.Event,
     ) -> None:
-        with self._lifecycle_lock:
-            if stop_event.is_set() or generation != self._generation:
-                return
-            receipt = notices[0].receipt if notices else None
-            self._push.last_delivery = receipt[1] if receipt else time.monotonic()
-        self._dispatch_notifications(self._notification_inputs([], notices), generation, stop_event)
+        outcome = "discarded_stopped"
+        try:
+            with self._lifecycle_lock:
+                if stop_event.is_set() or generation != self._generation:
+                    return
+                receipt = notices[0].receipt if notices else None
+                self._push.last_delivery = receipt[1] if receipt else time.monotonic()
+            outcome = "discarded_error"
+            self._dispatch_notifications(self._notification_inputs([], notices), generation, stop_event)
+            outcome = "discarded_stopped" if stop_event.is_set() else "filtered"
+        finally:
+            # Only unclaimed notices remain here. Parked callbacks retain
+            # their reservations through replay, expiry and worker changes.
+            for notice in notices:
+                self.handoff.flow.finish(notice.admission, outcome, unclaimed=True)
 
     def _dispatch_notifications(
         self,
@@ -1328,6 +1346,7 @@ class OnvifEventListener(NotificationDecoder):
             event_at = event.camera_timestamp
             if self._is_repeated_notification(topic, message, notification):
                 self.duplicate_notifications += 1
+                self.handoff.flow.finish(event.notice.admission, "filtered")
                 continue
             delivered += 1
             received_at = event.received_at
@@ -1383,7 +1402,7 @@ class OnvifEventListener(NotificationDecoder):
                         topic[:1024],
                         message[:MAX_EVENT_MESSAGE_CHARACTERS],
                         event_at,
-                        active=True,
+                        active=True, admission=event.notice.admission,
                     )
                 except Exception:
                     self.callback_errors += 1
@@ -1399,7 +1418,7 @@ class OnvifEventListener(NotificationDecoder):
                         topic[:1024],
                         message[:MAX_EVENT_MESSAGE_CHARACTERS],
                         event_at,
-                        active=False,
+                        active=False, admission=event.notice.admission,
                     )
                 except Exception:
                     self.callback_errors += 1
@@ -1408,11 +1427,15 @@ class OnvifEventListener(NotificationDecoder):
                         self.camera.id,
                     )
             elif doorbell_pressed is not None:
+                if not doorbell_pressed or self.on_doorbell is None:
+                    self.handoff.flow.finish(event.notice.admission, "filtered")
                 if doorbell_pressed:
                     self._deliver_doorbell_press(
-                        topic, message, event_at, received_at, stop_event, event.received_monotonic
+                        topic, message, event_at, received_at, stop_event, event.received_monotonic,
+                        event.notice.admission,
                     )
             else:
+                self.handoff.flow.finish(event.notice.admission, "filtered")
                 self.unrecognized_notifications += 1
                 self._record_unknown_notification(
                     topic,
@@ -2224,6 +2247,7 @@ class OnvifEventListener(NotificationDecoder):
         received_at: datetime,
         stop_event: threading.Event,
         received_monotonic: float | None = None,
+        admission: int | None = None,
     ) -> None:
         self.doorbell_presses += 1
         self.last_doorbell_press_at = received_at.isoformat()
@@ -2235,6 +2259,7 @@ class OnvifEventListener(NotificationDecoder):
                 topic[:1024],
                 message[:MAX_EVENT_MESSAGE_CHARACTERS],
                 event_at,
+                admission=admission,
                 **({"received_monotonic": received_monotonic} if self.camera.onvif.transport == "push" else {}),
             )
         except Exception:

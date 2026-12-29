@@ -40,7 +40,8 @@ class PushLease:
 
 
 # A manager reload replaces the listener objects. A camera ID distinguishes
-# channels on a shared NVR; a different endpoint must not inherit its delay.
+# channels on a shared NVR. Two ports on the same host may share one grant
+# budget. Share only exclusion and delay, never authority to cancel a lease.
 PushKey = tuple[str, str, int]
 
 
@@ -53,21 +54,23 @@ class PushAdmissions:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._owners: dict[PushKey, object] = {}
-        self._deadlines: dict[PushKey, float] = {}
+        self._owners: dict[tuple[str, str], object] = {}
+        self._deadlines: dict[tuple[str, str], float] = {}
 
     def claim(self, key: PushKey, token: object, now: float) -> float | None:
         with self._lock:
-            if key in self._owners:
+            device = key[:2]
+            if device in self._owners:
                 return None
             for stale in [k for k, end in self._deadlines.items() if end <= now]:
                 del self._deadlines[stale]
-            self._owners[key] = token
-            return self._deadlines.pop(key, 0.0)
+            self._owners[device] = token
+            return self._deadlines.pop(device, 0.0)
 
     def release(self, key: PushKey, token: object, deadline: float, now: float) -> None:
         with self._lock:
-            if self._owners.get(key) is token:
-                del self._owners[key]
+            device = key[:2]
+            if self._owners.get(device) is token:
+                del self._owners[device]
                 if deadline > now:
-                    self._deadlines[key] = deadline
+                    self._deadlines[device] = deadline

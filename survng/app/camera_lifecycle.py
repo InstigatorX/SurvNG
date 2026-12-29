@@ -135,6 +135,10 @@ class CameraLifecycleService:
         self._disabled_cutoff: float | None = None
         self._pending_detection_join: tuple[int, int] | None = None
 
+    def _uses_push(self) -> bool:
+        settings = getattr(getattr(self.onvif, "camera", None), "onvif", None)
+        return settings is not None and settings.transport == "push"
+
     def _pending_push(self) -> bool:
         return getattr(self.onvif, "handoff", None) is not None and self.onvif.handoff.pending is True
 
@@ -302,7 +306,6 @@ class CameraLifecycleService:
 
         # Broadcast first so all independent workers consume the same later
         # wait budget instead of nesting their individual timeout budgets.
-        attempt("capture", self.capture.request_stop)
         preserve_push = (
             final_phase is CameraLifecyclePhase.FAILED
             and self._pending_push() and self.onvif.running
@@ -311,6 +314,7 @@ class CameraLifecycleService:
             self.onvif.handoff.retry_pending = True
         else:
             attempt("ONVIF", self.onvif.request_stop)
+        attempt("capture", self.capture.request_stop)
         attempt("motion runtime", self.motion_runtime.request_stop)
         self._pending_shutdown = _PendingCameraShutdown(
             ticket=ticket,
@@ -429,9 +433,7 @@ class CameraLifecycleService:
         return True
 
     def _reset_push_history(self) -> None:
-        if getattr(getattr(self.onvif, "camera", None), "onvif", None) is None:
-            return
-        if self.onvif.camera.onvif.transport != "push":
+        if not self._uses_push():
             return
         ingress = getattr(self.motion_runtime, "ingress", None)
         reset = getattr(ingress, "reset_push_history", None)
@@ -604,7 +606,13 @@ class CameraLifecycleService:
                 self.state.detection_generation += 1
             motion_changed = False
             try:
-                if not desired and self._pending_push():
+                push_disabled = (
+                    not desired and (phase is CameraLifecyclePhase.RUNNING or self._pending_push())
+                    and self._uses_push()
+                )
+                if push_disabled:
+                    # Revoke delivery even if unrelated frame work cannot drain.
+                    self.onvif.handoff.stop_reason = "detection_disabled"
                     self.onvif.stop()
                 if not desired or self._detection_recovery_required:
                     # Whether retrying OFF or requesting ON after a timeout,
@@ -613,7 +621,8 @@ class CameraLifecycleService:
                     if not self.state.wait_detection_idle(MOTION_THREAD_STOP_TIMEOUT_SECONDS):
                         raise RuntimeError(f"detection frame work did not stop for {self.camera_id}")
                     if phase is CameraLifecyclePhase.RUNNING or self._detection_recovery_required:
-                        self.onvif.stop()
+                        if not push_disabled:
+                            self.onvif.stop()
                         self._stop_detection_runtime(
                             reap_after_exit=phase is CameraLifecyclePhase.RUNNING,
                         )

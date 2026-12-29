@@ -165,6 +165,7 @@ class ManagerGenerationLifecycle:
                 # Fail a read error before shutdown becomes irreversible. MQTT
                 # can still change preferences until command admission closes.
                 previous_manager.runtime_preferences()
+                continuity.target(effective_config.cameras, candidate)
                 previous_stop_attempted = True
                 previous_manager.push_continuity = continuity
                 try:
@@ -176,6 +177,9 @@ class ManagerGenerationLifecycle:
                     previous_manager.push_continuity = None
                 previous_stopped = True
                 continuity.adopt_all(candidate, preferences)
+                # Startup may invoke its own shutdown before control returns
+                # here. It must compare active routes with the recovery target.
+                continuity.target(previous_config.cameras, previous_manager)
                 candidate.push_continuity = continuity
                 # Transfer once before startup. Reapplying after MQTT starts can
                 # overwrite commands accepted by the replacement generation.

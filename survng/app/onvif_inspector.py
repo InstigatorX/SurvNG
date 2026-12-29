@@ -70,6 +70,7 @@ class OnvifInspector:
         self._topic_states: dict[tuple[str, str], bool] = {}
         self._class_states: dict[tuple[str, str], tuple[bool, str]] = {}
         self._listeners: dict[str, weakref.ReferenceType[Any]] = {}
+        self._retired: dict[str, dict[str, Any]] = {}
         self._seq = 0
         self._lock = threading.RLock()
 
@@ -111,6 +112,14 @@ class OnvifInspector:
         with self._lock:
             if not provisional or self._listeners.get(key) is ref:
                 self._listeners[key] = weakref.ref(listener)
+
+    def record_retirement(self, camera_id: str, reason: str, counts: dict) -> None:
+        # Keep only counters. Never retain the listener, endpoint or credentials.
+        with self._lock:
+            self._retired.pop(camera_id, None)
+            self._retired[camera_id] = {"reason": reason, **counts}
+            if len(self._retired) > 256:
+                del self._retired[next(iter(self._retired))]
 
     def record(
         self,
@@ -225,6 +234,7 @@ class OnvifInspector:
     def state_snapshot(self) -> dict[str, Any]:
         with self._lock:
             listener_refs = dict(self._listeners)
+            retired = dict(self._retired)
             class_states = dict(self._class_states)
             topic_states = dict(self._topic_states)
             seq = self._seq
@@ -323,6 +333,8 @@ class OnvifInspector:
                     generation if generation == getattr(instance, "listener_generation", None) else None
                 )
 
+            if camera_id in retired:
+                listener_state["last_retired_push_flow"] = retired[camera_id].copy()
             cameras[camera_id] = {
                 **listener_state,
                 "classes": classes,
@@ -340,6 +352,7 @@ class OnvifInspector:
         with self._lock:
             count = len(self._events)
             self._events.clear()
+            self._retired.clear()
             self._topic_states.clear()
             self._class_states.clear()
             return {"cleared": count, "next": self._seq}

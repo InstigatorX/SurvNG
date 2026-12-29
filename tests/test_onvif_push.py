@@ -1707,3 +1707,114 @@ def test_preflight_covers_camera_started_before_controls_quiesce(tmp_path):
         second.lifecycle.stop()
     finally:
         source.stop()
+
+
+def test_stalled_routes_borrow_bounded_workers_and_release_them_when_idle(monkeypatch):
+    from survng.app.onvif_push_consumer import PushConsumer
+
+    async def exercise():
+        scheduler = events.PushScheduler()
+        pool = scheduler.dispatch
+        pool.spare_idle_seconds = 0.1
+        consumers = [
+            PushConsumer((socket.AF_INET, (address, 2020)))
+            for address in ["127.0.0.1"] * 3 + ["127.0.0.2", "127.0.0.3"]
+        ]
+        entered = [threading.Event() for _ in consumers]
+        release = [threading.Event() for _ in consumers]
+        seen = [[] for _ in consumers]
+
+        def enqueue(i, value):
+            assert consumers[i].enqueue([events._RawOnvifNotification("Motion", "motion", value, ())])
+
+        def callback(batch, i, _stop):
+            seen[i].append(batch[0].message_xml)
+            if batch[0].message_xml == "hold":
+                entered[i].set()
+                release[i].wait(5)
+
+        deliveries = [
+            events.OrderedDelivery(c, pool, callback, i, threading.Event(), asyncio.Event())
+            for i, c in enumerate(consumers)
+        ]
+
+        async def until(predicate):
+            async with asyncio.timeout(1):
+                while not predicate():
+                    await asyncio.sleep(0.002)
+
+        try:
+            for delivery in deliveries:
+                delivery.start()
+            assert len(pool.threads) == 2
+            for i in range(2):
+                enqueue(i, "hold")
+                await until(entered[i].is_set)
+            # Queue both peers before the scheduler can process its first
+            # timer. Progress must not depend on another arrival.
+            enqueue(2, "hold")
+            enqueue(3, "hold")
+            await until(lambda: entered[2].is_set() and entered[3].is_set())
+            for i in range(4):
+                enqueue(i, "after")
+            # Both a same-source and an unrelated peer acquired a turn while
+            # both original workers were still stalled. No fifth thread.
+            assert len(pool.threads) == 4
+            wait = Mock()
+            monkeypatch.setattr(consumers[4].flow, "worker_wait", wait)
+            enqueue(4, "healthy")
+            await asyncio.sleep(0.04)
+            assert len(pool.threads) == 4 and not seen[4]
+            assert seen[:4] == [["hold"]] * 4
+            release[2].set()
+            await until(lambda: seen[4] and len(seen[2]) == 2)
+            wait.assert_called_once_with()
+            assert seen[4] == ["healthy"]
+            for gate in release:
+                gate.set()
+            await until(lambda: len(pool.threads) == 2)
+            assert seen[:4] == [["hold", "after"]] * 4
+        finally:
+            for gate in release:
+                gate.set()
+            await asyncio.gather(*(delivery.finish() for delivery in deliveries))
+            scheduler.close()
+            for consumer in consumers:
+                consumer.close()
+
+    asyncio.run(exercise())
+
+
+def test_port_edit_inherits_only_same_camera_host_lease_exclusion():
+    registry = events.PushAdmissions()
+    old, new = ("gate", "camera", 80), ("gate", "camera", 8000)
+    owner = object()
+    assert registry.claim(old, owner, 1) == 0
+    assert registry.claim(new, object(), 2) is None
+    assert registry.claim(("peer", "camera", 80), object(), 2) == 0
+    assert registry.claim(("gate", "other", 80), object(), 2) == 0
+    registry.release(old, owner, 600, 2)
+    assert registry.claim(new, object(), 3) == 600
+
+
+def test_push_revocation_precedes_stalled_frame_cleanup(tmp_path, monkeypatch):
+    from survng.app import camera_lifecycle
+
+    worker = _handoff_worker(tmp_path)
+    source = worker.onvif
+    source._open_events = lambda *args: (Mock(), service(LocalTransport(BASE, "")))
+    monkeypatch.setattr(camera_lifecycle, "MOTION_THREAD_STOP_TIMEOUT_SECONDS", 0.01)
+    worker.lifecycle.start()
+    try:
+        _wait_push(lambda: source.last_connected_at)
+        route = source._push_consumer
+        with worker.lifecycle.state.detection_work() as admitted:
+            assert admitted
+            with pytest.raises(camera_lifecycle.DetectionShutdownIncomplete):
+                worker.lifecycle.set_detection_enabled(False)
+            assert route.closed and not source.running
+            assert not worker.handle_motion_event.called
+        state = events.ONVIF_INSPECTOR.state_snapshot()["cameras"][source.camera.id]
+        assert state["last_retired_push_flow"]["reason"] == "detection_disabled"
+    finally:
+        worker.lifecycle.stop()

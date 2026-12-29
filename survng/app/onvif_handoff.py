@@ -10,6 +10,7 @@ from collections import deque
 from typing import Any
 
 from .onvif_inspector import ONVIF_INSPECTOR
+from .onvif_push_consumer import PushFlow
 
 LOGGER = logging.getLogger("uvicorn.error")
 
@@ -29,6 +30,8 @@ class PushHandoff:
     """Fence dispatch to a retiring worker while continuing to receive Push."""
 
     def __init__(self) -> None:
+        self.flow = PushFlow()
+        self.stop_reason = "listener_stop"
         self._changed = threading.Condition()
         self._busy = 0
         self._fenced = False
@@ -41,6 +44,15 @@ class PushHandoff:
         self.transfers = self.dropped = self.timeouts = 0
 
     def _invoke(self, listener, kind, args, kwargs) -> None:
+        ticket = kwargs.pop("_admission", None)
+        try:
+            result = self._call(listener, kind, args, kwargs)
+        except BaseException:
+            self.flow.finish(ticket, "discarded_error")
+            raise
+        self.flow.finish(ticket, "filtered" if result is False else "delivered")
+
+    def _call(self, listener, kind, args, kwargs):
         callback = getattr(listener, kind)
         # Older integrations have a fixed signature. Inspect once per binding,
         # never retry a callback that might already have produced side effects.
@@ -63,9 +75,9 @@ class PushHandoff:
             unsupported = cached[1]
         for key in unsupported:
             kwargs.pop(key, None)
-        callback(*args, **kwargs)
+        return callback(*args, **kwargs)
 
-    def deliver(self, listener, stop, received_at, kind: str, *args, **kwargs) -> None:
+    def deliver(self, listener, stop, received_at, kind: str, *args, admission=None, **kwargs) -> None:
         if listener.camera.onvif.transport != "push":
             getattr(listener, kind)(*args, **kwargs)
             return
@@ -76,12 +88,16 @@ class PushHandoff:
             while (self._draining or self._fenced) and not stop.is_set():
                 self._changed.wait(0.05)
             if stop.is_set():
+                self.flow.finish(admission, "discarded_stopped")
                 return
+            kwargs["_admission"] = admission
             if self.pending:
                 # Only normalized transitions and presses need buffering.
-                if len(self.queue) >= 128:
+                if len(self.queue) >= self.flow.capacity:
                     self.dropped += 1
+                    self.flow.finish(admission, "discarded_parked")
                 else:
+                    self.flow.park(admission)
                     self.queue.append((kind, args, kwargs))
                 return
             self._busy += 1
@@ -137,6 +153,8 @@ class PushHandoff:
     def discard(self) -> None:
         with self._changed:
             self.dropped += len(self.queue)
+            for _, _, kwargs in self.queue:
+                self.flow.finish(kwargs.get("_admission"), "discarded_parked")
             self.queue.clear()
             self.retry_pending = False
             self.pending = False
@@ -170,14 +188,31 @@ class PushContinuity:
 
     def __init__(self, cameras) -> None:
         self.cameras = {camera.id: camera for camera in cameras}
+        self._caches: dict[str, Any] = {}
         self.parked: dict[str, Any] = {}
         self._prepared: set[PushHandoff] = set()
+        self._retiring: set[PushFlow] = set()
         self._history: dict[str, Any] = {}
+
+    def target(self, cameras, manager) -> None:
+        """A rollback must compare the candidate against the recovery config."""
+        self.cameras = {camera.id: camera for camera in cameras}
+        workers = getattr(manager, "workers", None)
+        if isinstance(workers, dict):
+            self._caches = {
+                key: worker.onvif._cache_dir for key, worker in workers.items()
+                if isinstance(getattr(getattr(worker, "onvif", None), "handoff", None), PushHandoff)
+            }
+        else:
+            self._caches = {}
 
     def __enter__(self):
         return self
 
     def __exit__(self, *exc) -> None:
+        for flow in self._retiring:
+            flow.reopen()
+        self._retiring.clear()
         for bridge in self._prepared:
             bridge.release()
         self._prepared.clear()
@@ -195,14 +230,41 @@ class PushContinuity:
         if (
             desired is None or not camera.onvif.enabled or camera.onvif.transport != "push"
             or camera.onvif != desired.onvif or camera.doorbell != desired.doorbell
+            or self._caches.get(camera.id, listener._cache_dir) != listener._cache_dir
             or camera.id in self.parked
         ):
             return
         return listener
 
+    def _drain_replacement(self, worker, deadline: float) -> None:
+        listener = getattr(worker, "onvif", None)
+        if not isinstance(getattr(listener, "handoff", None), PushHandoff):
+            return
+        camera = listener.camera
+        target = self.cameras.get(camera.id)
+        # Removal and explicit disable revoke admission immediately. Only
+        # planned edits with a continuing camera can drain to the old target.
+        if (
+            camera.onvif.transport != "push" or not camera.onvif.enabled
+            or target is None or not target.onvif.enabled
+            or camera.id in self.parked
+        ):
+            return
+        flow = listener.handoff.flow
+        if flow not in self._retiring:
+            if not flow.retire(deadline):
+                raise PushPreflightBusy(camera.id)
+            self._retiring.add(flow)
+
     def prepare(self, workers) -> None:
         """Before any shutdown, fence the fleet under one common deadline."""
         deadline = time.monotonic() + QUIESCE_SECONDS
+        # Drain before fencing compatible sources so their waiting turns
+        # cannot consume the workers needed for retirement.
+        workers = tuple(workers)
+        for worker in workers:
+            if self._eligible(worker) is None:
+                self._drain_replacement(worker, deadline)
         # Include idle listeners. Startup and MQTT admission are still open
         # until shutdown quiesces both producers.
         for worker in workers:
@@ -221,7 +283,15 @@ class PushContinuity:
 
     def park(self, worker) -> None:
         listener = self._eligible(worker)
-        if listener is None or not listener.running or listener._stop.is_set():
+        if listener is None:
+            self._drain_replacement(worker, time.monotonic() + QUIESCE_SECONDS)
+            original = getattr(worker, "onvif", None)
+            if isinstance(getattr(original, "handoff", None), PushHandoff):
+                original.handoff.stop_reason = (
+                    "planned_edit" if original.handoff.flow in self._retiring else "removed_or_disabled"
+                )
+            return
+        if not listener.running or listener._stop.is_set():
             return
         idle = listener.idle_copy()
         bridge = listener.handoff

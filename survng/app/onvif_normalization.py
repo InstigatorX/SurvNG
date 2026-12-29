@@ -22,6 +22,7 @@ class _RawOnvifNotification:
     source: tuple[tuple[str, str], ...] = ()
     data: tuple[tuple[str, str], ...] = ()
     # Server arrival metadata is independent of vendor payload equality.
+    admission: int | None = field(default=None, compare=False, repr=False)
     receipt: tuple[datetime, float] | None = field(default=None, compare=False, repr=False)
 
 

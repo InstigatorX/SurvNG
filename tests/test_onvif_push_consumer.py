@@ -595,3 +595,112 @@ def test_shared_source_overflow_slots_are_bounded_and_recovered(monkeypatch):
             time.sleep(0.001)
         assert not a._receiver.classifying
         assert _post(b, _notify("true")) == 202
+
+
+def test_atomic_notice_budget_includes_parked_and_queued_work(tmp_path):
+    from survng.app.onvif_handoff import PushContinuity
+    from tests.test_onvif_push import LocalTransport, BASE, _handoff_worker, _wait_push, service
+
+    first, second = _handoff_worker(tmp_path), _handoff_worker(tmp_path)
+    source = first.onvif
+    source._open_events = lambda *args: (Mock(), service(LocalTransport(BASE, "")))
+    first.lifecycle.start()
+    try:
+        _wait_push(lambda: source.last_connected_at)
+        route = source._push_consumer
+        with PushContinuity([second.camera]) as transfer:
+            transfer.park(first)
+            first.lifecycle.stop()
+            values = ["true", "false"] * 32
+            assert _post(route, _notify(*values)) == 202
+            assert _post(route, _notify(*values[:-1])) == 202
+            _wait_push(lambda: len(source.handoff.queue) == 127)
+            assert _post(route, _notify("false", "true")) == 503
+            assert _post(route, _notify("false")) == 202
+            assert _post(route, _notify("true")) == 503
+            transfer.adopt(second)
+            second.lifecycle.start()
+        _wait_push(lambda: second.handle_motion_event.call_count == 128)
+        assert _post(route, _notify("true")) == 202
+        _wait_push(lambda: second.handle_motion_event.call_count == 129)
+        state = source.lease_diagnostics()["push_flow"]
+        assert state["accepted"] == state["delivered"] == 129
+        assert state["high_water"] == 128
+        assert state["rejected_handoff_full"] == 2
+        assert state["discarded"] == state["pending"] == 0
+        assert [c.kwargs["active"] for c in second.handle_motion_event.call_args_list] == [True, False] * 64 + [True]
+        second.lifecycle.stop()
+    finally:
+        source.stop()
+
+
+@pytest.mark.parametrize("timeout", [False, True])
+def test_planned_retirement_fences_new_posts_and_drains_or_refuses(tmp_path, monkeypatch, timeout):
+    from survng.app import onvif_handoff as handoff
+    from tests.test_onvif_push import LocalTransport, BASE, _handoff_worker, _wait_push, service
+
+    old, new = (_handoff_worker(tmp_path, f"retire-{timeout}") for _ in range(2))
+    new.camera.onvif.port += 1
+    source = old.onvif
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+
+    def slow(*args, active, **kwargs):
+        calls.append(active)
+        entered.set()
+        release.wait(3)
+
+    source.on_motion = slow
+    source._open_events = lambda *args: (Mock(), service(LocalTransport(BASE, "")))
+    old.lifecycle.start()
+    try:
+        _wait_push(lambda: source.last_connected_at)
+        route = source._push_consumer
+        assert _post(route, _notify("true")) == 202 and entered.wait(1)
+        assert _post(route, _notify("false")) == 202
+        if timeout:
+            monkeypatch.setattr(handoff, "QUIESCE_SECONDS", 0.05)
+            with pytest.raises(handoff.PushPreflightBusy), handoff.PushContinuity([new.camera]) as transfer:
+                transfer.prepare([old])
+            assert source.running and _post(route, _notify("true")) == 202
+            release.set()
+            _wait_push(lambda: len(calls) == 3)
+        else:
+            with handoff.PushContinuity([new.camera]) as transfer:
+                thread = threading.Thread(target=transfer.prepare, args=([old],))
+                thread.start()
+                _wait_push(lambda: route.flow.snapshot()["retiring"])
+                assert _post(route, _notify("true")) == 503
+                release.set()
+                thread.join(2)
+                assert not thread.is_alive() and calls == [True, False]
+                assert route.flow.snapshot()["drained"] == 2
+                old.lifecycle.stop()
+        assert not new.handle_motion_event.called
+    finally:
+        release.set()
+        old.lifecycle.stop()
+
+
+def test_stop_mid_batch_preserves_prior_duplicate_disposition(tmp_path):
+    from tests.test_onvif_push import listener
+
+    stop = threading.Event()
+    worker = listener(tmp_path, lambda *args, active: None if active else stop.set())
+    route = PushConsumer(_PEER)
+    route.flow = worker.handoff.flow
+    assert route.enqueue(push._parse_notify(_notify("true", "true", "false", "true")))
+    worker._deliver_push_batch(route.receive(0), worker._generation, stop)
+    counts = route.flow.snapshot()
+    assert counts["accepted"] == 4
+    assert counts["filtered"] == counts["discarded_stopped"] == 1
+    assert counts["delivered"] == 2 and counts["pending"] == 0
+
+
+def test_standalone_consumption_releases_notice_budget():
+    with PushConsumer(_PEER) as route:
+        batch = push._parse_notify(_notify(*(["true"] * 64)))
+        for _ in range(3):
+            assert route.enqueue(batch)
+            assert len(route.receive(0)) == 64
+        assert route.flow.snapshot()["pending"] == 0

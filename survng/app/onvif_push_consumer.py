@@ -166,7 +166,10 @@ _counts = dict.fromkeys((
     "rejected_connections", "rejected_requests", "rejected_notifications",
     "rejected_no_route", "rejected_global_limit", "rejected_source_limit",
     "rejected_route_limit", "rejected_route_lookup",
-    "dropped_notifications", "wakeup_errors", "dispatch_errors",
+    "rejected_queue_full", "rejected_handoff_full", "rejected_retiring", "rejected_lease_closed",
+    "accepted_notices", "delivered_notices", "filtered_notices", "discarded_receiver",
+    "discarded_parked", "discarded_stopped", "discarded_error", "worker_waits",
+    "dispatch_spawn_errors", "dropped_notifications", "wakeup_errors", "dispatch_errors",
 ), 0)
 
 
@@ -324,7 +327,7 @@ class _Receiver:
             return HTTPStatus.NOT_FOUND
         # Include incomplete headers and requests queued on the serial lock.
         if len(lease.inflight) >= limit:
-            record_push_count("rejected_route_limit")
+            lease.flow.reject("route_limit")
             return HTTPStatus.SERVICE_UNAVAILABLE
         # Serialize same-lease POSTs in request line order. A stalled body
         # only occupies its own camera's budget and cannot stall other leases.
@@ -411,6 +414,111 @@ def _attach(lease: PushConsumer) -> _Receiver:
             raise OSError("previous ONVIF Push receiver is still closing")
 
 
+class PushFlow:
+    """One bounded notice budget per listener across all its leases and workers.
+
+    Reserve the worst case (every notice is a transition). A dequeue is not
+    completion. Only a terminal disposition frees the slot. Never invoke
+    worker code or acquire a receiver or lifecycle lock under this condition.
+    """
+
+    capacity = 128
+
+    def __init__(self) -> None:
+        self._changed = threading.Condition()
+        self._pending: dict[int, float] = {}
+        self._parked: set[int] = set()
+        self._retiring = False
+        self._counts = dict.fromkeys((
+            "accepted", "delivered", "filtered", "discarded", "discarded_receiver",
+            "discarded_parked", "discarded_stopped", "discarded_error", "drained",
+            "replayed", "high_water", "worker_waits", "drain_timeouts",
+            "rejected_route_limit", "rejected_queue_full", "rejected_lease_closed",
+            "rejected_handoff_full", "rejected_retiring",
+        ), 0)
+        self._blocked_since: float | None = None
+        self._resume_ms: float | None = None
+
+    def worker_wait(self) -> None:
+        with self._changed:
+            self._counts["worker_waits"] += 1
+        record_push_count("worker_waits")
+
+    def reject(self, reason: str) -> None:
+        with self._changed:
+            self._counts["rejected_" + reason] += 1
+            if reason in ("queue_full", "handoff_full", "retiring") and self._blocked_since is None:
+                self._blocked_since = time.monotonic()
+        record_push_count("rejected_" + reason)
+
+    def reserve(self, batch, receipt):
+        with self._changed:
+            if self._retiring:
+                self.reject("retiring")
+                return None
+            if len(self._pending) + len(batch) > self.capacity:
+                self.reject("handoff_full")
+                return None
+            first = self._counts["accepted"] + 1
+            stamped = [replace(raw, receipt=receipt, admission=first + i) for i, raw in enumerate(batch)]
+            self._pending.update(dict.fromkeys(range(first, first + len(batch)), receipt[1]))
+            self._counts["accepted"] += len(batch)
+            self._counts["high_water"] = max(self._counts["high_water"], len(self._pending))
+            if self._blocked_since is not None:
+                self._resume_ms = (receipt[1] - self._blocked_since) * 1000
+                self._blocked_since = None
+            record_push_count("accepted_notices", len(batch))
+            return stamped
+
+    def park(self, ticket: int | None) -> None:
+        with self._changed:
+            if ticket is not None and ticket in self._pending:
+                self._parked.add(ticket)
+
+    def finish(self, ticket: int | None, outcome: str, *, unclaimed: bool = False) -> None:
+        if ticket is None:
+            return
+        with self._changed:
+            if ticket not in self._pending or (unclaimed and ticket in self._parked):
+                return
+            del self._pending[ticket]
+            if outcome == "delivered" and ticket in self._parked:
+                self._counts["replayed"] += 1
+            self._parked.discard(ticket)
+            self._counts[outcome] += 1
+            if outcome.startswith("discarded_"):
+                self._counts["discarded"] += 1
+                record_push_count(outcome)
+            else:
+                record_push_count(outcome + "_notices")
+                if self._retiring:
+                    self._counts["drained"] += 1
+            if not self._pending:
+                self._changed.notify_all()
+
+    def retire(self, deadline: float) -> bool:
+        with self._changed:
+            self._retiring = True
+            if self._changed.wait_for(lambda: not self._pending, max(0, deadline - time.monotonic())):
+                return True
+            self._counts["drain_timeouts"] += 1
+            self._retiring = False
+            return False
+
+    def reopen(self) -> None:
+        with self._changed:
+            self._retiring = False
+
+    def snapshot(self) -> dict:
+        with self._changed:
+            now = time.monotonic()
+            return {
+                **self._counts, "retiring": self._retiring, "pending": len(self._pending),
+                "capacity": self.capacity, "last_resume_ms": self._resume_ms,
+                "oldest_ms": max(0.0, now - next(iter(self._pending.values()), now)) * 1000,
+            }
+
+
 class PushConsumer:
     """One camera's route, deadline and bounded handoff on a shared listener."""
 
@@ -422,6 +530,9 @@ class PushConsumer:
         self.path = "/" + secrets.token_urlsafe(32)
         self.serial = asyncio.Lock()
         self.inflight: set[asyncio.Task] = set()
+        # The listener replaces this flow before attachment. Standalone
+        # consumers transfer ownership to the caller at receive/seal.
+        self.flow = self._local_flow = PushFlow()
         self._ready = threading.Condition()
         self._closed = False
         self._accept_until = float("inf")
@@ -474,13 +585,17 @@ class PushConsumer:
 
     def enqueue(self, batch: list[_RawOnvifNotification]) -> bool:
         with self._ready:
-            if self._closed or time.monotonic() >= self._accept_until or len(self._pending) >= _MAX_BATCHES:
+            stamped = None
+            if self._closed or time.monotonic() >= self._accept_until:
+                self.flow.reject("lease_closed")
+            elif len(self._pending) >= _MAX_BATCHES:
+                self.flow.reject("queue_full")
+            else:
+                stamped = self.flow.reserve(batch, (datetime.now(timezone.utc), time.monotonic()))
+            if stamped is None:
                 record_push_count("rejected_notifications", len(batch))
                 return False
-            # Stamp one validated POST once, before either normal dispatch or
-            # the lease's final drain can delay its delivery.
-            receipt = (datetime.now(timezone.utc), time.monotonic())
-            self._pending.append([replace(notice, receipt=receipt) for notice in batch])
+            self._pending.append(stamped)
             self._ready.notify()
             callback = self._wakeup
         self._signal(callback)
@@ -490,11 +605,18 @@ class PushConsumer:
         with self._ready:
             self._accept_until = deadline
 
+    def _take(self, batch: list[_RawOnvifNotification]) -> list[_RawOnvifNotification]:
+        if self.flow is self._local_flow:
+            for notice in batch:
+                self.flow.finish(notice.admission, "delivered")
+            return [replace(notice, admission=None) for notice in batch]
+        return batch
+
     def seal(self) -> list[list[_RawOnvifNotification]]:
         """Stop accepting callbacks and hand already accepted batches to the owner."""
         with self._ready:
             self._accept_until = float("-inf")
-            pending = list(self._pending)
+            pending = [self._take(batch) for batch in self._pending]
             self._pending.clear()
             return pending
 
@@ -511,7 +633,7 @@ class PushConsumer:
         with self._ready:
             self._ready.wait_for(lambda: self._pending or self._closed, timeout)
             if self._pending:
-                return self._pending.popleft()
+                return self._take(self._pending.popleft())
             if self._closed:
                 raise OSError("ONVIF Push consumer stopped")
             return []
@@ -527,10 +649,13 @@ class PushConsumer:
     def request_close(self) -> None:
         """Cancel delivery without joining the listener or affecting peer leases."""
         with self._ready:
-            if self._closed:
+            if self._closed and not self._pending:
                 return
             self._closed = True
             if self._pending:
+                for batch in self._pending:
+                    for notice in batch:
+                        self.flow.finish(notice.admission, "discarded_receiver")
                 record_push_count("dropped_notifications", sum(map(len, self._pending)))
             self._pending.clear()
             self._ready.notify_all()

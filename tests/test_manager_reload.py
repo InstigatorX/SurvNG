@@ -281,6 +281,27 @@ class ManagerGenerationLifecycleTest(unittest.TestCase):
             candidate.start_all.assert_not_called()
             candidate.stop_all.assert_called_once_with()
 
+    def test_partial_candidate_start_knows_rollback_identity_before_internal_shutdown(self) -> None:
+        from survng.app.config import CameraConfig
+
+        camera = CameraConfig(id="gate", name="Gate", stream_url="rtsp://fixture/main")
+        before = AppConfig(cameras=[camera])
+        after = before.model_copy(deep=True)
+        after.cameras[0].onvif.port += 1
+        previous, candidate, recovery = Mock(), Mock(), Mock()
+        previous.stop_all_with_runtime_preferences.return_value = {}
+        seen = []
+
+        def fail_during_start():
+            seen.append(candidate.push_continuity.cameras["gate"].onvif.port)
+            raise RuntimeError("auxiliary startup failed")
+
+        candidate.start_all.side_effect = fail_during_start
+        lifecycle = self.lifecycle(Mock(side_effect=[candidate, recovery]), self.hooks())
+        with self.assertRaisesRegex(RuntimeError, "previous configuration was restored"):
+            lifecycle.reload(before, previous, after, persist=True)
+        self.assertEqual(seen, [camera.onvif.port])
+
     def test_previous_shutdown_failure_keeps_previous_owner(self) -> None:
         previous = Mock()
         previous.runtime_preferences.return_value = {}
