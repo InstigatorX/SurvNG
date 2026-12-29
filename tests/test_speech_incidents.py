@@ -20,6 +20,7 @@ from survng.app.ema_v2 import (
 from survng.app.incident_presenter import _event_row
 from survng.app.motion import MotionQualificationResult
 from survng.app.motion_decisions import MotionDecisionOrchestrator
+from survng.app.motion_events import MotionTrigger, MotionTriggerBatch
 from survng.app.motion_ingress import MotionEventIngressService
 from survng.app.motion_topics import SPEECH_TOPIC, is_speech_topic, semantic_motion_kind
 from survng.app.scene_zone_admission import evaluate_scene_establishment
@@ -112,6 +113,218 @@ def test_speech_merges_into_a_running_check_and_keeps_the_camera_notice() -> Non
     assert intent.camera_notice is not None and intent.camera_notice.topic == "onvif/motion"
     assert intent.speech_notice is not None
     assert {MotionSource.CAMERA, MotionSource.SPEECH} <= set(intent.sources)
+
+
+@pytest.mark.parametrize("first", ["speech", "camera"])
+@pytest.mark.parametrize("raises", [False, True])
+@pytest.mark.parametrize("accept_replacement", [False, True])
+def test_failed_admission_settles_merged_camera_or_speech(first, raises, accept_replacement):
+    service, owned = _service()
+    controller = service.events.episode_controller
+    received = SPOKEN_AT.timestamp() + 0.375
+    attempts = []
+
+    def camera():
+        service.handle("RuleEngine/VehicleDetect", "camera", SPOKEN_AT, received_epoch=received)
+
+    def speech():
+        return service.handle_speech(SPOKEN_AT, message="speech")
+
+    def enqueue(trigger, **kwargs):
+        attempts.append(trigger)
+        if len(attempts) == 1:
+            (camera if first == "speech" else speech)()
+            if raises:
+                raise RuntimeError("store busy")
+            return False
+        return accept_replacement
+
+    owned.events.enqueue.side_effect = enqueue
+    primary = speech if first == "speech" else camera
+    if raises:
+        with pytest.raises(RuntimeError, match="store busy"):
+            primary()
+    else:
+        assert not primary()
+
+    assert controller.snapshot()["request_status"] == ("admitted" if accept_replacement else "aborted")
+    assert len(attempts) == 2
+    retained = MotionTrigger.from_durable_payload(json.loads(json.dumps(attempts[1].durable_payload())), "restored")
+    assert retained.detection_intent_id != attempts[0].detection_intent_id
+    assert retained.event_at == SPOKEN_AT
+    assert retained.event_timing.sampling_at == SPOKEN_AT
+    assert retained.received_at == retained.event_timing.received_at.timestamp()
+    if first == "speech":
+        assert retained.topic == "RuleEngine/VehicleDetect"
+        assert retained.received_at == received
+        assert retained.event_timing.camera_event_at == SPOKEN_AT
+        assert retained.camera_semantics["reports"][0]["category"] == "vehicle"
+    else:
+        assert retained.topic == SPEECH_TOPIC
+        assert retained.received_at == SPOKEN_AT.timestamp() + 2
+        assert retained.event_timing.selection_reason == "speech_time"
+        assert retained.camera_semantics is None
+    if not accept_replacement:
+        assert controller.snapshot()["intent_id"] is None
+        owned.events.enqueue.side_effect = None
+        service.handle("onvif/motion", active=False)
+        camera()
+        assert controller.snapshot()["request_status"] == "admitted"
+
+
+@pytest.mark.parametrize(("primary", "merged", "expected"), [
+    ("speech", ("camera", "manual"), ("speech", "manual", "camera")),
+    ("speech", ("manual", "camera"), ("speech", "camera", "manual")),
+    ("manual", ("camera", "manual"), ("manual", "camera")),
+    ("camera", ("manual", "camera"), ("camera", "manual")),
+])
+def test_failed_handoff_retains_each_pending_notice(primary, merged, expected):
+    service, owned = _service()
+    controller = service.events.episode_controller
+    attempts = []
+    topics = {"manual": "manual", "camera": "RuleEngine/VehicleDetect"}
+
+    def send(source, delta):
+        service.handle(topics[source], source, SPOKEN_AT, received_epoch=SPOKEN_AT.timestamp() + delta)
+
+    def enqueue(trigger, **kwargs):
+        attempts.append(trigger)
+        if len(attempts) == 1:
+            for index, source in enumerate(merged, 1):
+                send(source, index)
+        return len(attempts) == len(expected)
+
+    owned.events.enqueue.side_effect = enqueue
+    if primary == "speech":
+        assert not service.handle_speech(SPOKEN_AT, message=primary)
+    else:
+        send(primary, 0)
+    assert tuple(trigger.message for trigger in attempts) == expected
+    last = attempts[-1]
+    assert last.received_at == SPOKEN_AT.timestamp() + 1
+    assert last.event_timing.received_at.timestamp() == last.received_at
+    assert bool(last.camera_semantics) == (expected[-1] == "camera")
+    intent = controller.intent(last.detection_intent_id)
+    assert intent.primary_source.value == expected[-1]
+    assert intent.camera_notice.message == expected[-1]
+    assert controller.snapshot()["request_status"] == "admitted"
+
+
+@pytest.mark.parametrize("previously_admitted", [False, True])
+def test_failed_vehicle_notice_does_not_grant_speech_camera_priority(previously_admitted):
+    service, owned = _service()
+    controller = service.events.episode_controller
+    if previously_admitted:
+        service.handle("onvif/motion", "earlier", SPOKEN_AT)
+        earlier = owned.events.enqueue.call_args.args[0]
+        controller.complete(earlier.detection_intent_id, occurred_monotonic=time.monotonic())
+
+    def enqueue(trigger, **kwargs):
+        if trigger.topic == "RuleEngine/VehicleDetect":
+            assert not service.handle_speech(SPOKEN_AT)
+            return False
+        return True
+
+    owned.events.enqueue.side_effect = enqueue
+    service.handle("RuleEngine/VehicleDetect", "refused", SPOKEN_AT)
+    speech = owned.events.enqueue.call_args.args[0]
+    assert speech.topic == SPEECH_TOPIC
+    # A subsequent merge rebuilds the intent from episode state.
+    assert not service.handle_speech(SPOKEN_AT)
+    intent = controller.intent(speech.detection_intent_id)
+    owner = SimpleNamespace(_events=owned.events, _model_labels=lambda: ["car"])
+    live = MotionDecisionOrchestrator._classify_batch(owner, MotionTriggerBatch((speech,)))
+    assert live.priority is False
+    assert live.semantic_reports == []
+    if previously_admitted:
+        assert intent.camera_notice.message == "earlier"
+        assert not live.speech_only
+    else:
+        assert intent.camera_notice is None
+        replayed = MotionTrigger.from_durable_payload(speech.durable_payload(), "restored")
+        owner._events = SimpleNamespace(episode_controller=MotionEpisodeController("gate"))
+        replay = MotionDecisionOrchestrator._classify_batch(owner, MotionTriggerBatch((replayed,)))
+        assert live.speech_only and replay.speech_only
+        assert live.priority == replay.priority
+        assert live.camera_notice_policy == replay.camera_notice_policy
+
+
+@pytest.mark.parametrize("raises", [False, True])
+def test_failed_camera_handoff_to_speech_ignores_previous_ema(raises):
+    service, owned = _service(mode="camera_rescue")
+    controller = service.events.episode_controller
+    prior = controller.observe_ema(_ema(), generation=1)
+    controller.acknowledge_admission(
+        prior.intent.intent_id, admitted=True, occurred_monotonic=time.monotonic(),
+    )
+    controller.complete(prior.intent.intent_id, occurred_monotonic=time.monotonic())
+    attempts = []
+
+    def enqueue(trigger, **kwargs):
+        attempts.append(trigger)
+        if len(attempts) == 1:
+            assert not service.handle_speech(SPOKEN_AT)
+            return False
+        if raises:
+            raise RuntimeError("replacement refused")
+        return True
+
+    owned.events.enqueue.side_effect = enqueue
+    if raises:
+        with pytest.raises(RuntimeError, match="replacement refused"):
+            service.handle("onvif/motion")
+    else:
+        service.handle("onvif/motion")
+    assert [trigger.topic for trigger in attempts] == ["onvif/motion", SPEECH_TOPIC]
+    assert attempts[1].prequalified is None
+    assert controller.snapshot()["request_status"] == ("aborted" if raises else "admitted")
+
+
+def test_fallback_chain_never_retries_a_source_replenished_while_reserved():
+    service, owned = _service(mode="camera_rescue")
+    controller = service.events.episode_controller
+    topics = []
+
+    def enqueue(trigger, **kwargs):
+        topics.append(trigger.topic)
+        if len(topics) == 1:
+            service.handle("onvif/motion", "camera", SPOKEN_AT)
+            controller.observe_ema(_ema(), generation=1)
+        elif len(topics) == 2:
+            service.handle_speech(SPOKEN_AT)
+        # Guard against a regression cycling through replenished sources.
+        return len(topics) > 3
+
+    owned.events.enqueue.side_effect = enqueue
+    assert not service.handle_speech(SPOKEN_AT)
+    assert topics == [SPEECH_TOPIC, "adaptive/visual_backup", "onvif/motion"]
+    assert controller.snapshot()["request_status"] == "aborted"
+    assert controller.snapshot()["request_count"] == 0
+    owned.events.enqueue.side_effect = None
+    assert service.handle_speech(SPOKEN_AT)
+
+
+def test_failed_ema_fallback_preparation_admits_remaining_camera_and_raises():
+    service, owned = _service(mode="camera_rescue")
+    controller = service.events.episode_controller
+    topics = []
+
+    def enqueue(trigger, **kwargs):
+        topics.append(trigger.topic)
+        if len(topics) == 1:
+            service.handle("onvif/motion", "camera", SPOKEN_AT)
+            controller.observe_ema(_ema(), generation=1)
+            owned.qualification.settings.side_effect = RuntimeError("unavailable settings")
+            return False
+        return True
+
+    owned.events.enqueue.side_effect = enqueue
+    with pytest.raises(RuntimeError, match="unavailable settings"):
+        service.handle_speech(SPOKEN_AT)
+    assert controller.snapshot()["request_status"] == "admitted"
+    assert topics == [SPEECH_TOPIC, "onvif/motion"]
+    replacement = owned.events.enqueue.call_args.args[0]
+    assert controller.intent(replacement.detection_intent_id).ema is None
 
 
 def test_failed_ema_admission_falls_back_to_pending_speech() -> None:

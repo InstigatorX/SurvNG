@@ -222,6 +222,24 @@ def test_camera_and_ema_merge_only_after_request_is_admitted() -> None:
     assert controller.intent(ema.intent.intent_id) == camera.intent
 
 
+def test_fast_worker_commits_authority_and_ema_budget_before_episode_retirement() -> None:
+    controller = MotionEpisodeController("gate", maximum_ema_requests_5m=1)
+    first = controller.observe_ema(_qualified(), generation=0)
+    assert first.intent is not None
+    controller.mark_running(first.intent.intent_id, occurred_monotonic=1011.1)
+    merged = controller.observe_camera(CameraNotice("gate", 11.2, 1011.2, "motion"), generation=0)
+    assert set(merged.intent.sources) == {"ema", "camera"}
+    controller.complete(first.intent.intent_id, occurred_monotonic=1011.3)
+    controller.note_motion_inactive(observed_monotonic=1011.4, generation=0)
+
+    later = controller.observe_ema(
+        _qualified_region(track_id=2, region=(0.70, 0.1, 0.9, 0.5), started_at=14.0),
+        generation=0,
+    )
+    assert later.reason is EpisodeDecisionReason.EMA_RATE_LIMITED
+    assert controller.snapshot()["decision_counts"]["request_admitted"] == 1
+
+
 def test_late_admission_acknowledgement_cannot_revive_completed_request() -> None:
     controller = MotionEpisodeController("gate", incarnation_id="race")
     first = controller.observe_camera(

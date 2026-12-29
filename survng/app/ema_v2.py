@@ -20,9 +20,13 @@ import uuid
 from collections import deque
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Iterable
+from typing import TYPE_CHECKING, Iterable
 
 from .motion import MotionQualificationResult
+
+if TYPE_CHECKING:
+    from .motion_events import MotionEventTiming
+
 VISUAL_BACKUP_EXCLUDED_REASONS = frozenset({
     "global_illumination_change",
     "illumination_change",
@@ -305,6 +309,9 @@ class CameraNotice:
     topic: str
     message: str = ""
     manual: bool = False
+    received_epoch: float | None = None
+    event_timing: MotionEventTiming | None = None
+    model_labels: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -349,6 +356,8 @@ class _Episode:
     admitted_sources: set[MotionSource] = field(default_factory=set)
     failed_admission_sources: set[MotionSource] = field(default_factory=set)
     pending_sources: set[MotionSource] = field(default_factory=set)
+    admitted_intent: DetectionIntent | None = None
+    pending_camera_notices: dict[MotionSource, CameraNotice] = field(default_factory=dict)
     ema: EmaQualified | None = None
     camera_notice: CameraNotice | None = None
     speech_notice: CameraNotice | None = None
@@ -506,10 +515,6 @@ class MotionEpisodeController:
                 )
             episode = self._episode_for(observed_monotonic)
             episode.sources.add(source)
-            # A fresh observation may retry a source whose earlier queue
-            # admission failed.  Retain failures only long enough to prevent
-            # an automatic cross-source handoff from cycling indefinitely.
-            episode.failed_admission_sources.discard(source)
             episode.updated_monotonic = max(
                 episode.updated_monotonic, observed_monotonic
             )
@@ -531,6 +536,11 @@ class MotionEpisodeController:
                 if episode.intent is not None:
                     if episode.status is DetectionRequestStatus.RESERVED:
                         episode.pending_sources.add(source)
+                        if camera_notice is not None:
+                            # Keep the newest notice for each of CAMERA and MANUAL.
+                            # Preserve last-observed priority across the two sources.
+                            episode.pending_camera_notices.pop(source, None)
+                            episode.pending_camera_notices[source] = camera_notice
                         request_sources = set(episode.intent.sources) | {source}
                     else:
                         episode.admitted_sources.add(source)
@@ -552,6 +562,8 @@ class MotionEpisodeController:
                         speech_notice=episode.speech_notice,
                         live_probe=episode.intent.live_probe,
                     )
+                    if episode.status is not DetectionRequestStatus.RESERVED:
+                        episode.admitted_intent = episode.intent
                 return self._decision(
                     EpisodeDecisionReason.MERGED_WITH_REQUEST,
                     source,
@@ -650,8 +662,20 @@ class MotionEpisodeController:
         *,
         admitted: bool,
         occurred_monotonic: float,
+        expected_episode_id: str | None = None,
     ) -> EpisodeDecision:
         with self._lock:
+            # A worker may have finished and an inactive edge, a new episode
+            # or generation retirement may have removed the producer's owner.
+            # Its enqueue result still stands. Never settle the new episode.
+            if expected_episode_id is not None and (
+                self._episode is None or self._episode.episode_id != expected_episode_id
+            ):
+                return EpisodeDecision(
+                    EpisodeDecisionReason.REQUEST_ADMITTED if admitted
+                    else EpisodeDecisionReason.REQUEST_ABORTED,
+                    expected_episode_id,
+                )
             settled = self._settled_admission(intent_id)
             if settled is not None:
                 return settled
@@ -670,6 +694,8 @@ class MotionEpisodeController:
                 episode.intent = self._refresh_intent_sources(
                     intent, episode.admitted_sources
                 )
+                episode.admitted_intent = episode.intent
+                episode.pending_camera_notices.clear()
                 if first_admission:
                     if source is MotionSource.EMA and not intent.live_probe:
                         self._record_ema_admission(occurred_monotonic)
@@ -696,6 +722,7 @@ class MotionEpisodeController:
                 fallback_sources = (
                     episode.pending_sources - episode.failed_admission_sources
                 )
+                self._restore_fallback_evidence(episode, fallback_sources)
                 aborted = self._decision(
                     EpisodeDecisionReason.REQUEST_ABORTED,
                     source,
@@ -727,6 +754,12 @@ class MotionEpisodeController:
         sources: Iterable[MotionSource] | None = None,
         live_probe: bool = False,
     ) -> EpisodeDecision:
+        # A merged observation can refresh the evidence but must not rearm
+        # a source already tried in this chain of automatic replacements.
+        # Only a new independent reservation starts a fresh set of attempts.
+        if sources is None:
+            episode.failed_admission_sources.clear()
+            episode.pending_camera_notices.clear()
         episode.request_count += 1
         episode.intent_sequence += 1
         followup = live_probe or episode.request_count > 1
@@ -794,6 +827,22 @@ class MotionEpisodeController:
             generation=generation,
             live_probe=True,
         )
+
+    @staticmethod
+    def _restore_fallback_evidence(episode: _Episode, sources: set[MotionSource]) -> None:
+        # A failed observation must neither supply authority to another
+        # source nor overwrite an earlier admitted observation. Restore the
+        # episode itself so later merges cannot revive rejected evidence.
+        prior = episode.admitted_intent
+        episode.camera_notice = next(
+            (notice for source, notice in reversed(episode.pending_camera_notices.items())
+             if source in sources),
+            prior.camera_notice if prior else None,
+        )
+        if MotionSource.EMA not in sources:
+            episode.ema = prior.ema if prior else None
+        if MotionSource.SPEECH not in sources:
+            episode.speech_notice = prior.speech_notice if prior else None
 
     def _fallback_reservation(
         self,
@@ -915,6 +964,12 @@ class MotionEpisodeController:
     ) -> EpisodeDecision:
         with self._lock:
             episode = self._require_intent(intent_id)
+            if episode.status is DetectionRequestStatus.RESERVED:
+                # Dequeue proves admission. Commit its sources and EMA budget
+                # before another observation can merge or retire this request.
+                self.acknowledge_admission(
+                    intent_id, admitted=True, occurred_monotonic=occurred_monotonic
+                )
             self._transition_request_status(
                 episode,
                 DetectionRequestStatus.RUNNING,

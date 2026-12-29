@@ -13,7 +13,10 @@ from .motion import MotionQualificationResult
 from .camera_semantics import camera_semantic_reports
 from .motion_events import MotionEventCoordinator, MotionEventTiming, MotionTrigger
 from .domain_events import MotionObserved
-from .ema_v2 import CameraNotice, EpisodeDecision, EpisodeDecisionReason
+from .ema_v2 import (
+    CameraNotice, DetectionIntent, EpisodeDecision, EpisodeDecisionReason,
+    MotionEpisodeController, MotionSource,
+)
 from .motion_topics import (
     ADAPTIVE_MOTION_TOPIC,
     ADAPTIVE_VISUAL_BACKUP_TOPIC,
@@ -290,43 +293,13 @@ class MotionEventIngressService:
                     topic=topic,
                     message=message,
                     manual=manual,
+                    received_epoch=received_at,
+                    event_timing=event_timing,
+                    model_labels=tuple(self.model_labels()) if not manual else (),
                 ),
                 generation=generation,
             )
-            if episode.reason not in {
-                EpisodeDecisionReason.REQUEST_RESERVED,
-                EpisodeDecisionReason.FOLLOWUP_RESERVED,
-            }:
-                return
-            intent = episode.intent
-            if intent is None:
-                return
-            queued = False
-            try:
-                semantic_reports = camera_semantic_reports(
-                    topic, message, self.model_labels()
-                )
-                queued = self.enqueue(MotionTrigger(
-                    topic=topic,
-                    message=message,
-                    event_at=normalized_event_at,
-                    received_at=received_at,
-                    event_timing=event_timing,
-                    episode_id=intent.episode_id,
-                    detection_intent_id=intent.intent_id,
-                    lifecycle_generation=intent.generation,
-                    camera_semantics=(
-                        {"reports": semantic_reports} if semantic_reports else None
-                    ),
-                ), evict_oldest=False)
-            finally:
-                admission = self.events.episode_controller.acknowledge_admission(
-                    intent.intent_id,
-                    admitted=queued,
-                    occurred_monotonic=time.monotonic(),
-                )
-                if not queued:
-                    self._enqueue_ema_fallback(admission)
+            self._submit_reservation(episode)
         finally:
             self.state.end_ingress(generation)
 
@@ -358,38 +331,12 @@ class MotionEventIngressService:
                     observed_monotonic=time.monotonic(),
                     topic=SPEECH_TOPIC,
                     message=message,
+                    received_epoch=received_at,
+                    event_timing=event_timing,
                 ),
                 generation=generation,
             )
-            if episode.reason not in {
-                EpisodeDecisionReason.REQUEST_RESERVED,
-                EpisodeDecisionReason.FOLLOWUP_RESERVED,
-            }:
-                return False
-            intent = episode.intent
-            if intent is None:
-                return False
-            queued = False
-            try:
-                queued = self.enqueue(MotionTrigger(
-                    topic=SPEECH_TOPIC,
-                    message=message,
-                    event_at=event_at,
-                    received_at=received_at,
-                    event_timing=event_timing,
-                    episode_id=intent.episode_id,
-                    detection_intent_id=intent.intent_id,
-                    lifecycle_generation=intent.generation,
-                ), evict_oldest=False)
-            finally:
-                admission = self.events.episode_controller.acknowledge_admission(
-                    intent.intent_id,
-                    admitted=queued,
-                    occurred_monotonic=time.monotonic(),
-                )
-                if not queued:
-                    self._enqueue_ema_fallback(admission)
-            return queued
+            return self._submit_reservation(episode)
         finally:
             self.state.end_ingress(generation)
 
@@ -478,85 +425,136 @@ class MotionEventIngressService:
             on_drop=lambda name: self.state.increment_stat(name, 1),
         )
 
-    def _enqueue_ema_fallback(self, admission: EpisodeDecision) -> None:
-        """Deliver EMA evidence retained behind a failed camera reservation."""
-        if admission.reason not in {
-            EpisodeDecisionReason.REQUEST_RESERVED,
-            EpisodeDecisionReason.FOLLOWUP_RESERVED,
-        }:
-            return
-        intent = admission.intent
-        if intent is None or intent.ema is None:
-            return
-        qualified = intent.ema
-        result = qualified.result
-        mode = self.qualification.settings()[0]
-        fallback_result = MotionQualificationResult(
-            accepted=True,
-            score=result.score,
-            threshold=result.threshold,
-            reason=(
-                result.reason
-                if result.reason == "illumination_verification_probe"
-                else "ema_v2_qualified"
-            ),
-            frame_count=result.frame_count,
-            features={
-                **result.features,
-                "visual_backup": mode == "camera_rescue",
-                "active_event_followup": False,
-                "ema_v2": True,
-                "motion_episode_id": intent.episode_id,
-                "visual_backup_required_score": round(
-                    qualified.required_score, 4
-                ),
-                "visual_backup_consecutive": qualified.qualifying_samples,
-                "visual_backup_window_samples": qualified.window_samples,
-                "visual_backup_grace_seconds": max(
-                    0.0, qualified.captured_at - qualified.candidate_started_at
-                ),
-            },
-            telemetry=dict(result.telemetry),
+    def _submit_reservation(self, decision: EpisodeDecision) -> bool:
+        return submit_episode_reservation(
+            decision, self.events.episode_controller,
+            lambda trigger: self.enqueue(trigger, evict_oldest=False),
+            self.qualification.settings,
         )
-        queued = False
-        try:
-            queued = self.enqueue(
-                MotionTrigger(
-                    topic=(
-                        ADAPTIVE_VISUAL_BACKUP_TOPIC
-                        if mode == "camera_rescue"
-                        else ADAPTIVE_MOTION_TOPIC
-                    ),
-                    message="EMA fallback after camera admission failure",
-                    event_at=datetime.fromtimestamp(
-                        qualified.captured_at, timezone.utc
-                    ),
-                    received_at=qualified.captured_at,
-                    prequalified=fallback_result,
-                    episode_id=intent.episode_id,
-                    detection_intent_id=intent.intent_id,
-                    lifecycle_generation=intent.generation,
-                    evidence_frame_at_epoch=(
-                        qualified.evidence_frame_at_epoch
-                        if qualified.evidence_frame_at_epoch is not None
-                        else qualified.captured_at
-                    ),
-                    evidence_frame_sequence=qualified.evidence_frame_sequence,
-                    evidence_capture_generation=(
-                        qualified.evidence_capture_generation
-                    ),
-                ),
-                evict_oldest=False,
-            )
-        finally:
-            self.events.episode_controller.acknowledge_admission(
-                intent.intent_id,
-                admitted=queued,
-                occurred_monotonic=time.monotonic(),
-            )
 
     @staticmethod
     def _utc(value: datetime) -> datetime:
         if value.tzinfo is None:
             return value.replace(tzinfo=timezone.utc)
         return value.astimezone(timezone.utc)
+
+
+def submit_episode_reservation(
+    decision: EpisodeDecision,
+    controller: MotionEpisodeController,
+    enqueue: Callable[[MotionTrigger], bool],
+    settings: Callable[[], tuple[str, str, int]],
+) -> bool:
+    """Submit the selected source and settle every reservation, even on errors.
+
+    Return only this source's result. A merged replacement owns its own intent
+    and may still be admitted when this caller's queue write failed.
+    """
+    if decision.reason not in {
+        EpisodeDecisionReason.REQUEST_RESERVED,
+        EpisodeDecisionReason.FOLLOWUP_RESERVED,
+    } or decision.intent is None:
+        return False
+    intent = decision.intent
+    queued = False
+    try:
+        if intent.primary_source is MotionSource.EMA:
+            trigger = _ema_fallback_trigger(intent, settings()[0])
+        else:
+            trigger = _notice_trigger(intent)
+        queued = enqueue(trigger)
+        return queued
+    finally:
+        replacement = controller.acknowledge_admission(
+            intent.intent_id,
+            admitted=queued,
+            occurred_monotonic=time.monotonic(),
+            expected_episode_id=intent.episode_id,
+        )
+        if not queued:
+            # The controller excludes failed sources until this chain ends.
+            submit_episode_reservation(replacement, controller, enqueue, settings)
+
+
+def _notice_trigger(intent: DetectionIntent) -> MotionTrigger:
+    notice = intent.speech_notice if intent.primary_source is MotionSource.SPEECH else intent.camera_notice
+    if notice is None:
+        raise ValueError("reserved motion source has no notice")
+    timing = notice.event_timing
+    received = notice.received_epoch
+    if received is None:
+        received = timing.received_at.timestamp() if timing else time.time()
+    reports = (
+        camera_semantic_reports(notice.topic, notice.message, notice.model_labels)
+        if intent.primary_source is MotionSource.CAMERA else []
+    )
+    return MotionTrigger(
+        topic=notice.topic,
+        message=notice.message,
+        event_at=timing.sampling_at if timing else datetime.fromtimestamp(notice.event_at, timezone.utc),
+        received_at=received,
+        event_timing=timing,
+        episode_id=intent.episode_id,
+        detection_intent_id=intent.intent_id,
+        lifecycle_generation=intent.generation,
+        camera_semantics={"reports": reports} if reports else None,
+    )
+
+
+def _ema_fallback_trigger(intent: DetectionIntent, mode: str) -> MotionTrigger:
+    qualified = intent.ema
+    if qualified is None:
+        raise ValueError("reserved EMA source has no evidence")
+    result = qualified.result
+    fallback_result = MotionQualificationResult(
+        accepted=True,
+        score=result.score,
+        threshold=result.threshold,
+        reason=(
+            result.reason
+            if result.reason == "illumination_verification_probe"
+            else "ema_v2_qualified"
+        ),
+        frame_count=result.frame_count,
+        features={
+            **result.features,
+            "visual_backup": mode == "camera_rescue",
+            "active_event_followup": False,
+            "ema_v2": True,
+            "motion_episode_id": intent.episode_id,
+            "visual_backup_required_score": round(
+                qualified.required_score, 4
+            ),
+            "visual_backup_consecutive": qualified.qualifying_samples,
+            "visual_backup_window_samples": qualified.window_samples,
+            "visual_backup_grace_seconds": max(
+                0.0, qualified.captured_at - qualified.candidate_started_at
+            ),
+        },
+        telemetry=dict(result.telemetry),
+    )
+    return MotionTrigger(
+        topic=(
+            ADAPTIVE_VISUAL_BACKUP_TOPIC
+            if mode == "camera_rescue"
+            else ADAPTIVE_MOTION_TOPIC
+        ),
+        message="EMA fallback after camera admission failure",
+        event_at=datetime.fromtimestamp(
+            qualified.captured_at, timezone.utc
+        ),
+        received_at=qualified.captured_at,
+        prequalified=fallback_result,
+        episode_id=intent.episode_id,
+        detection_intent_id=intent.intent_id,
+        lifecycle_generation=intent.generation,
+        evidence_frame_at_epoch=(
+            qualified.evidence_frame_at_epoch
+            if qualified.evidence_frame_at_epoch is not None
+            else qualified.captured_at
+        ),
+        evidence_frame_sequence=qualified.evidence_frame_sequence,
+        evidence_capture_generation=(
+            qualified.evidence_capture_generation
+        ),
+    )
