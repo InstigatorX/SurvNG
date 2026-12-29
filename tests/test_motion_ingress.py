@@ -498,3 +498,25 @@ def test_clock_requires_independent_advances_and_recovers_after_reversal():
     conflict = resolve(82, 83)
     assert conflict.sampling_at == conflict.received_at
     assert conflict.selection_reason == "camera_clock_discontinuity"
+
+
+@pytest.mark.parametrize("handoff", [False, True])
+def test_interleaved_siblings_share_the_original_decision(handoff: bool) -> None:
+    service, _ = _service()
+    base = datetime(2026, 12, 29, tzinfo=timezone.utc)
+    for tick in range(3):
+        service.event_clock.resolve(base + timedelta(seconds=tick), base.timestamp() + 60 + tick)
+    receipt = base.timestamp() + 66
+    motion = base + timedelta(seconds=3)
+    first = service.event_clock.resolve(motion, receipt)
+    assert first.estimated_delivery_delay_seconds == 3
+    conflict = service.event_clock.resolve(base + timedelta(seconds=4), receipt)
+    assert conflict.sampling_at == conflict.received_at
+    if handoff:
+        replacement, _ = _service()
+        replacement.restore_push_history(service.push_history())
+        service = replacement
+    assert service.event_clock.resolve(motion, receipt) == first
+    assert service.timing_status()["samples"] == 0
+    later = service.event_clock.resolve(motion, receipt + 1)
+    assert later.sampling_at == later.received_at
