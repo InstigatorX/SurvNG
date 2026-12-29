@@ -95,6 +95,53 @@ def test_camera_semantics_are_attached_without_changing_admission() -> None:
     assert owned.events.enqueue.call_count == 1
 
 
+@pytest.mark.parametrize("turnover", ["inactive", "next", "generation"])
+def test_fast_worker_can_finish_and_retire_before_camera_enqueue_returns(turnover) -> None:
+    service, owned = _service()
+    controller = owned.events.episode_controller
+
+    def enqueue(trigger, **_kwargs):
+        if owned.events.enqueue.call_count == 1:
+            intent_id = trigger.detection_intent_id
+            controller.mark_running(intent_id, occurred_monotonic=time.monotonic())
+            controller.complete(intent_id, occurred_monotonic=time.monotonic())
+            if turnover == "generation":
+                controller.start_generation(2)
+            else:
+                service.handle("onvif/motion", "low", active=False)
+                if turnover == "next":
+                    service.handle("onvif/motion", "high")
+        return True
+
+    owned.events.enqueue.side_effect = enqueue
+    service.handle("onvif/motion", "high")
+    state = controller.snapshot()
+    next_request = turnover == "next"
+    assert owned.events.enqueue.call_count == 1 + next_request
+    assert state["request_status"] == ("admitted" if next_request else None)
+    assert state["decision_counts"]["request_admitted"] == 1 + next_request
+    assert state["decision_counts"]["request_completed"] == 1
+    if next_request:
+        assert state["intent_id"] == owned.events.enqueue.call_args.args[0].detection_intent_id
+    assert owned.state.end_ingress.call_count == owned.state.begin_ingress.call_count
+
+
+def test_camera_enqueue_error_survives_generation_retirement() -> None:
+    service, owned = _service()
+    controller = owned.events.episode_controller
+
+    def retire(*_args, **_kwargs):
+        controller.start_generation(2)
+        raise RuntimeError("queue unavailable")
+
+    owned.events.enqueue.side_effect = retire
+    with pytest.raises(RuntimeError, match="queue unavailable"):
+        service.handle("onvif/motion", "high")
+    owned.events.enqueue.assert_called_once()
+    assert controller.snapshot()["request_status"] is None
+    owned.state.end_ingress.assert_called_once_with(1)
+
+
 def test_camera_enqueue_exception_aborts_episode_reservation() -> None:
     service, owned = _service()
     owned.events.enqueue.side_effect = RuntimeError("queue unavailable")

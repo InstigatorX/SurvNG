@@ -4,6 +4,7 @@ import queue
 import threading
 import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -29,6 +30,8 @@ from survng.app.ema_v2 import (
     MotionSource,
 )
 from survng.app.motion_events import MotionEventCoordinator
+from survng.app.motion_ingress import MotionEventIngressService
+from survng.app.motion_topics import SPEECH_TOPIC
 from survng.app.motion_pipeline import (
     MotionContext,
     MotionDebugSnapshotStore,
@@ -1206,11 +1209,66 @@ def test_aborted_ema_reservation_admits_retained_camera_notice(reason) -> None:
     assert trigger.lifecycle_generation == intent.generation
     controller.acknowledge_admission.assert_called_once_with(
         intent.intent_id,
+        expected_episode_id=intent.episode_id,
         admitted=True,
         occurred_monotonic=controller.acknowledge_admission.call_args.kwargs[
             "occurred_monotonic"
         ],
     )
+
+
+@pytest.mark.parametrize("source", ["camera", "manual", "speech"])
+def test_failed_ema_handoff_preserves_selected_notice_on_durable_replay(tmp_path, source):
+    hooks = _hooks()
+    hooks.state.begin_ingress.return_value = 0
+    service = _service(hooks)
+    service.events.durable_store = EventStore(tmp_path)
+    controller = service.events.episode_controller
+    ingress = MotionEventIngressService(
+        camera_id="gate", events=service.events, qualification=hooks.qualification,
+        state=hooks.state, epoch_now=lambda: 100.75, model_labels=lambda: ["car"],
+    )
+    stamped = datetime.fromtimestamp(100, timezone.utc)
+    enqueue = service.events.enqueue
+    if source == "speech":
+        # A stale camera notice remains in this episode but is not pending.
+        ingress.handle("onvif/motion", "earlier", stamped)
+        prior = service.events.next_trigger(0.1)
+        controller.complete(prior.detection_intent_id, occurred_monotonic=time.monotonic())
+        controller.minimum_followup_interval_seconds = 0
+
+    def overlap(trigger, **kwargs):
+        if trigger.prequalified is not None:
+            if source == "speech":
+                assert not ingress.handle_speech(stamped, message="speech")
+            else:
+                ingress.handle("manual" if source == "manual" else "RuleEngine/VehicleDetect",
+                               source, stamped, received_epoch=100.375)
+            return False
+        return enqueue(trigger, **kwargs)
+
+    service.events.enqueue = overlap
+    accepted = MotionQualificationResult(
+        True, 0.8, 0.48, "qualified", 3, {"motion_regions": [[0.1, 0.1, 0.4, 0.4]]},
+    )
+    # Force the rescue conditioner's qualified edge, retaining its actual
+    # admission, overlap, failure and fallback paths.
+    service._rescue_signal_decision = lambda result, at, now, watch: service._adaptive_signal_decision(result, at, now)
+    assert not service.consider_visual_backup(accepted, [], 100.0)
+    service.events.clear()
+    restored = service.events.next_trigger(0.1)
+    assert restored is not None
+    assert restored.message == source
+    assert restored.received_at == (100.75 if source == "speech" else 100.375)
+    assert restored.event_timing.received_at.timestamp() == restored.received_at
+    assert restored.event_at == restored.event_timing.sampling_at == stamped
+    if source == "camera":
+        assert restored.event_timing.camera_event_at == stamped
+        assert restored.camera_semantics["reports"][0]["candidate_model_classes"] == ["car"]
+    else:
+        assert restored.topic == (SPEECH_TOPIC if source == "speech" else "manual")
+        assert restored.event_timing.selection_reason == source + "_time"
+        assert restored.camera_semantics is None
 
 
 def test_small_motion_reaches_scene_aware_pipeline() -> None:

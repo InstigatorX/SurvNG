@@ -38,6 +38,7 @@ from .motion_decisions import (
     should_verify_suppression,
 )
 from .motion_events import MotionEventCoordinator, MotionTrigger
+from .motion_ingress import submit_episode_reservation
 from .motion_pipeline import MotionDebugSnapshotStore, MotionEvidenceRepository
 from .motion_topics import (
     ADAPTIVE_ACTIVE_FOLLOWUP_TOPIC,
@@ -1590,16 +1591,14 @@ class MotionAnalysisService:
             return True
         finally:
             if not standalone_route:
-                try:
-                    replacement = self.events.episode_controller.acknowledge_admission(
-                        intent.intent_id,
-                        admitted=trigger_enqueued,
-                        occurred_monotonic=time.monotonic(),
-                    )
-                    if not trigger_enqueued:
-                        self._enqueue_replacement_camera_notice(replacement)
-                except ValueError:
-                    pass
+                replacement = self.events.episode_controller.acknowledge_admission(
+                    intent.intent_id,
+                    admitted=trigger_enqueued,
+                    occurred_monotonic=time.monotonic(),
+                    expected_episode_id=intent.episode_id,
+                )
+                if not trigger_enqueued:
+                    self._enqueue_replacement_camera_notice(replacement)
 
     def _qualified_ema_trigger(
         self,
@@ -2012,37 +2011,11 @@ class MotionAnalysisService:
         )
 
     def _enqueue_replacement_camera_notice(self, decision: EpisodeDecision) -> bool:
-        """Admit a retained camera notice after a merged EMA request aborts."""
-        if decision.reason not in {
-            EpisodeDecisionReason.REQUEST_RESERVED,
-            EpisodeDecisionReason.FOLLOWUP_RESERVED,
-        }:
-            return False
-        intent = decision.intent
-        if intent is None:
-            return False
-        # A retained camera notice wins; otherwise replay confirmed speech.
-        notice = intent.camera_notice or intent.speech_notice
-        if notice is None:
-            return False
-        admitted = False
-        try:
-            admitted = self._enqueue_trigger(MotionTrigger(
-                topic=notice.topic,
-                message=notice.message,
-                event_at=datetime.fromtimestamp(notice.event_at, timezone.utc),
-                received_at=time.time(),
-                episode_id=intent.episode_id,
-                detection_intent_id=intent.intent_id,
-                lifecycle_generation=intent.generation,
-            ))
-            return admitted
-        finally:
-            self.events.episode_controller.acknowledge_admission(
-                intent.intent_id,
-                admitted=admitted,
-                occurred_monotonic=time.monotonic(),
-            )
+        """Submit the controller's selected fallback after EMA admission fails."""
+        return submit_episode_reservation(
+            decision, self.events.episode_controller, self._enqueue_trigger,
+            self.qualification.settings,
+        )
 
     def record_visual_backup_readiness_audit(
         self,
