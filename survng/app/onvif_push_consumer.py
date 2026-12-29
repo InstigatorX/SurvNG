@@ -36,6 +36,7 @@ _BURST_SLOTS = 8
 _CLASSIFY_SLOTS = 32
 _CLASSIFY_SECONDS = 0.25
 _LOG = logging.getLogger(__name__)
+_BAD_REQUEST_ERRORS = (asyncio.IncompleteReadError, asyncio.LimitOverrunError, ValueError, LookupError, ET.ParseError)
 
 
 class _NotifyTree(ET.TreeBuilder):
@@ -113,8 +114,8 @@ def _route(family: int, peer: tuple) -> tuple:
     return (address[0], port, *address[2:])
 
 
-async def _payload(reader: asyncio.StreamReader, headers: list[bytes]) -> bytes:
-    # Exactly one request per connection. Validate framing before reading a body.
+def _body_length(headers: list[bytes]) -> int | None:
+    """Validate framing before the body read. None means chunked."""
     lengths = []
     encodings = []
     for line in headers:
@@ -128,6 +129,17 @@ async def _payload(reader: asyncio.StreamReader, headers: list[bytes]) -> bytes:
     if encodings:
         if lengths or encodings != [b"chunked"]:
             raise ValueError("ambiguous request body")
+        return None
+    if len(lengths) != 1 or not lengths[0].isdigit():
+        raise ValueError("expected one content length")
+    length = int(lengths[0])
+    if not 0 < length <= _MAX_BYTES:
+        raise ValueError("notification size")
+    return length
+
+
+async def _payload(reader: asyncio.StreamReader, length: int | None) -> bytes:
+    if length is None:
         data = bytearray()
         for _ in range(256):
             line = await reader.readuntil(b"\r\n")
@@ -145,11 +157,6 @@ async def _payload(reader: asyncio.StreamReader, headers: list[bytes]) -> bytes:
             if await reader.readexactly(2) != b"\r\n":
                 break
         raise ValueError("invalid chunk framing")
-    if len(lengths) != 1 or not lengths[0].isdigit():
-        raise ValueError("expected one content length")
-    length = int(lengths[0])
-    if not 0 < length <= _MAX_BYTES:
-        raise ValueError("notification size")
     return await reader.readexactly(length)
 
 
@@ -164,6 +171,8 @@ _counter_lock = threading.Lock()
 _counts = dict.fromkeys((
     "routes_registered", "routes_removed", "receiver_errors", "request_errors",
     "rejected_connections", "rejected_requests", "rejected_notifications",
+    "rejected_400_empty_line_eof", "rejected_400_partial_line_eof", "rejected_400_request_line",
+    "rejected_400_headers", "rejected_400_payload", "rejected_400_notify",
     "rejected_no_route", "rejected_global_limit", "rejected_source_limit",
     "rejected_route_limit", "rejected_route_lookup",
     "rejected_queue_full", "rejected_handoff_full", "rejected_retiring", "rejected_lease_closed",
@@ -182,6 +191,14 @@ def _connection_rejection(reason: str) -> None:
     with _counter_lock:
         _counts["rejected_connections"] += 1
         _counts[reason] += 1
+
+
+def _bad_request(reason: str) -> HTTPStatus:
+    # Count the decision before the response write, even if the peer has gone.
+    with _counter_lock:
+        _counts["rejected_requests"] += 1
+        _counts[reason] += 1
+    return HTTPStatus.BAD_REQUEST
 
 
 def receiver_snapshot() -> dict[str, int | bool]:
@@ -313,7 +330,7 @@ class _Receiver:
             request = await reader.readuntil(b"\r\n")
         method, path, version = request[:-2].split(b" ")
         if method != b"POST" or version not in (b"HTTP/1.0", b"HTTP/1.1"):
-            return HTTPStatus.BAD_REQUEST
+            return _bad_request("rejected_400_request_line")
         with _registry_lock:
             lease = self.routes.get(path.decode("ascii"))
             # Only a dedicated source may spend burst slots on one route.
@@ -332,6 +349,7 @@ class _Receiver:
         # Serialize same-lease POSTs in request line order. A stalled body
         # only occupies its own camera's budget and cannot stall other leases.
         lease.inflight.add(task)
+        reason = "rejected_400_headers"
         try:
             async with lease.serial:
                 fields = []
@@ -344,8 +362,14 @@ class _Receiver:
                     if line == b"\r\n":
                         break
                     fields.append(line[:-2])
-                messages = _parse_notify(await _payload(reader, fields))
+                length = _body_length(fields)
+                reason = "rejected_400_payload"
+                payload = await _payload(reader, length)
+                reason = "rejected_400_notify"
+                messages = _parse_notify(payload)
                 return HTTPStatus.ACCEPTED if lease.enqueue(messages) else HTTPStatus.SERVICE_UNAVAILABLE
+        except _BAD_REQUEST_ERRORS:
+            return _bad_request(reason)
         finally:
             lease.inflight.discard(task)
 
@@ -354,9 +378,13 @@ class _Receiver:
             async with asyncio.timeout(_REQUEST_SECONDS):
                 try:
                     status = await self._post(reader, peer)
-                except (asyncio.IncompleteReadError, asyncio.LimitOverrunError, ValueError, LookupError, ET.ParseError):
-                    status = HTTPStatus.BAD_REQUEST
-                if status != HTTPStatus.ACCEPTED:
+                except asyncio.IncompleteReadError as exc:
+                    status = _bad_request(
+                        "rejected_400_partial_line_eof" if exc.partial else "rejected_400_empty_line_eof"
+                    )
+                except _BAD_REQUEST_ERRORS:
+                    status = _bad_request("rejected_400_request_line")
+                if status not in (HTTPStatus.ACCEPTED, HTTPStatus.BAD_REQUEST):
                     record_push_count("rejected_requests")
                 writer.write(
                     f"HTTP/1.0 {status.value} {status.phrase}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".encode()
