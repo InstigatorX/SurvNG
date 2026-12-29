@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any, Callable
 
 from .main_database import database_metrics_snapshot
 from .perf_samples import ACQUISITION_PROFILE_FIELDS
+from .refinement_activity import RefinementActivity
 from .runtime_metrics import EventLoopLagMonitor
 from .security import redact_secret_text
 from .runtime_directory import SERVICE_RUNTIME_DIRECTORY, prepare_private_directory
@@ -40,6 +41,7 @@ MAX_RECENT_LOG_ROWS = 100
 MAX_RECENT_LOG_BYTES = 32 * 1024
 MAX_RECENT_LOG_MESSAGE_CHARACTERS = 500
 MAX_MOTION_STAGES = 64
+MAX_REFINEMENT_ROWS = 384
 MAX_HISTOGRAM_BUCKETS = 32
 MAX_DATABASE_DOMAINS = 16
 _LOG_URL_RE = re.compile(
@@ -179,6 +181,10 @@ def _motion_snapshot(raw: object, incidents: dict[str, Any]) -> dict[str, Any] |
             **_numeric_fields(incidents, (
                 "refinement_queue_depth", "refinement_pending_episodes", "oldest_refinement_age_ms",
                 "refinements_completed", "refinements_resumed", "refinement_failures",
+            )),
+            "refinement_worker_alive": _optional_bool(incidents.get("refinement_worker_alive")),
+            **_numeric_fields(incidents.get("refinement_jobs"), (
+                "stale_event_unclaimed", "stale_event_released",
             )),
             "worker_stage_ms": _numeric_table(
                 incidents.get("worker_stage_ms"), ("samples", "p50_ms", "p95_ms", "p99_ms"),
@@ -962,6 +968,29 @@ def _database_retention_snapshot(service: Any) -> dict[str, Any]:
     return snapshot
 
 
+def _refinement_activity(manager: Any, cameras: list[dict[str, Any]]) -> dict[str, Any]:
+    """Copy bounded, typed worker history only here, never on ordinary status calls."""
+    workers = getattr(manager, "workers", None)
+    result: dict[str, Any] = {}
+    if not isinstance(workers, Mapping) or not cameras:
+        return result
+    limit = MAX_REFINEMENT_ROWS // len(cameras)
+    for camera in cameras:
+        if not isinstance(camera, dict):
+            continue
+        camera_id = camera.get("id")
+        incidents = camera.get("incidents")
+        if not isinstance(camera_id, str) or not isinstance(incidents, dict):
+            continue
+        service = getattr(workers.get(camera_id), "motion_incidents", None)
+        activity = getattr(service, "refinement_activity", None)
+        # A replacement can win the race with manager.statuses(). Never
+        # attribute the replacement's history to its predecessor's counters.
+        if isinstance(activity, RefinementActivity) and activity.instance == incidents.get("refinement_instance"):
+            result[camera_id] = activity.snapshot(limit)
+    return result
+
+
 def build_runtime_status(
     config: AppConfig,
     manager: Any,
@@ -1027,6 +1056,7 @@ def build_runtime_status(
         databases = {}
 
     retention_timing = _retention_timing_snapshot(manager)
+    activity = _refinement_activity(manager, raw_cameras)
     return {
         "schema_version": PROTOCOL_VERSION,
         "generated_at": datetime.now(timezone.utc).isoformat(),
@@ -1049,6 +1079,7 @@ def build_runtime_status(
         "speech": _speech_snapshot(raw_speech),
         "databases": databases,
         "cameras": cameras,
+        **({"refinement_activity": activity} if activity else {}),
         "recent_logs": _recent_log_snapshot(log_rows),
     }
 
@@ -1063,11 +1094,12 @@ def _encode_response(response: dict[str, Any]) -> bytes:
     status = response.get("status")
     if not isinstance(status, dict):
         return encoded
-    if "retention_timing" in status:
-        # Drop only the optional timing first, without changing the shared snapshot.
-        reduced = status.copy()
-        del reduced["retention_timing"]
-        return _encode_response({**response, "status": reduced})
+    for key in ("refinement_activity", "retention_timing"):
+        if key in status:
+            # Drop optional detail first, without changing the shared snapshot.
+            reduced = status.copy()
+            del reduced[key]
+            return _encode_response({**response, "status": reduced})
     databases = status.get("databases")
     key = "subsecond_transactions"
     if not isinstance(databases, dict) or key not in databases:

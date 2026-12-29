@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-import json
 import errno
+import hashlib
+import json
 import sqlite3
 import tempfile
 import threading
@@ -14,6 +15,7 @@ from unittest.mock import Mock, patch
 import pytest
 
 from survng.app.events import EventStore
+from survng.app.evidence_work import EvidenceWorkPreempted, report_evidence_stage
 from survng.app.event_store.jobs import (
     DETECTION_COMPLETION_JOB_MAXIMUM_AGE_SECONDS,
     DETECTION_EVENT_JOB_MAXIMUM_AGE_SECONDS,
@@ -115,6 +117,56 @@ def test_external_store_write_recovers_without_in_memory_signal(tmp_path) -> Non
         assert service.wait_stopped(1.0)
 
 
+def test_released_and_untouched_expirations_have_distinct_worker_evidence(tmp_path) -> None:
+    store = EventStore(tmp_path)
+    service, decision = _service(MotionDecisionOutcome(
+        event_id=7, snapshot_path="", object_detected=True, refinement_pending=True,
+    ), refinement_store=store)
+    captured = []
+    stop = threading.Event()
+
+    def interrupted(*args, **kwargs):
+        report_evidence_stage("inference")
+        stop.set()
+        captured.append(service.refinement_activity.snapshot())
+        raise EvidenceWorkPreempted
+
+    decision.refine.side_effect = interrupted
+    start = time.time()
+    with patch("survng.app.event_store.jobs.time", wraps=time) as clock:
+        clock.time.return_value = start
+        service.process("motion", "secret-payload", datetime.now(timezone.utc), {})
+        with store._connect_jobs() as conn:
+            job_id = conn.execute("select id from detection_jobs").fetchone()[0]
+        tag = hashlib.sha256(job_id.encode()).hexdigest()[:16]
+        service._refinement_stop = stop
+        service._run_refinements_until_error()
+        decision.handle.return_value = replace(decision.handle.return_value, event_id=8)
+        service.process("motion", "secret-payload", datetime.now(timezone.utc), {})
+        clock.time.return_value += 61
+        stop.clear()
+        with patch.object(service, "_run_scene_candidate", side_effect=lambda: stop.set() or True):
+            service._run_refinements_until_error()
+
+    status = service.status()
+    assert status["refinement_jobs"]["stale_event_unclaimed"] == 1
+    assert status["refinement_jobs"]["stale_event_released"] == 1
+    assert captured, "no job-scoped worker history at inference"
+    assert captured[0]["active"]["stage"] == "inference"
+    assert captured[0]["active"]["job"] == tag
+    trace = service.refinement_activity.snapshot()
+    rows = trace["recent"]
+    assert [r["action"] for r in rows if r.get("job") == tag] == ["claim", "defer"]
+    assert rows[0]["attempt"] == 1
+    assert rows[0]["kind"] == "event"
+    assert rows[0]["lease_until"] == start + 60
+    assert next(r for r in rows if r["action"] == "expire")["count"] == 2
+    assert rows[-1]["action"] == "verification"
+    assert "secret-payload" not in json.dumps(trace)
+    assert job_id not in json.dumps(trace)
+    assert "recent" not in status
+
+
 def test_refinement_is_scheduled_for_predicted_evidence_readiness() -> None:
     outcome = MotionDecisionOutcome(
         event_id=None, snapshot_path="", object_detected=False, refinement_pending=True,
@@ -183,6 +235,11 @@ def test_paused_refinement_resumes_later_without_spending_an_attempt() -> None:
     assert stages["reschedule"]["samples"] == 1
     assert stages["complete"]["samples"] == 1
     assert stages["discovery"]["samples"] == 0
+    rows = service.refinement_activity.snapshot()["recent"]
+    assert [row["action"] for row in rows] == ["claim", "reschedule", "claim", "complete"]
+    assert rows[0]["attempt"] == rows[2]["attempt"] == 1
+    assert rows[0]["job"] == rows[1]["job"] == rows[2]["job"] == rows[3]["job"]
+    assert "checkpoint" in rows[3]["stage_ms"]
 
 
 def test_discarding_queued_work_drops_unstarted_refinement_and_discovery() -> None:
@@ -975,6 +1032,11 @@ def test_transient_checkpoint_failure_reuses_inference(audited) -> None:
         completion.assert_called_once_with(refined, context)
         assert checkpoint_calls == 2
         assert retry_calls == 1
+        trace = service.refinement_activity.snapshot()
+        assert trace["active"]["stage"] == "stopped"
+        assert [r["action"] for r in trace["recent"]] == [
+            "claim", "retry_write_failed", "reclaim", "complete",
+        ]
         assert service.status()["refinement_callback_failures"] == 1
         assert store.detection_job_status("gate")["completed"] == 1
 

@@ -1,0 +1,142 @@
+"""Recent turns of one camera's synchronous refinement worker, for the local socket."""
+
+from __future__ import annotations
+
+import hashlib
+import math
+import threading
+import time
+import uuid
+from collections import deque
+from itertools import islice
+from typing import Any
+
+# The jobs ledger owns durable identity, readiness, releases and terminal state.
+# This short window explains which work occupied the worker between ledger writes.
+MAX_ACTIVITY_ROWS = 24
+_OPTIONAL_STAGES = frozenset({"verification", "cover", "discovery", "best_cover"})
+_PHASES = _OPTIONAL_STAGES | {"stopped", "maintenance", "claim", "idle"}
+_ACTIONS = _OPTIONAL_STAGES | {
+    "expire", "invalid_payload", "lease_lost", "defer", "reschedule", "retry",
+    "failed", "superseded", "complete", "retry_write_failed", "worker_error", "store_retry",
+}
+_EVIDENCE_STAGES = frozenset({
+    "recording_lookup", "decode_memory_wait", "decode_process_wait", "frame_decode",
+    "inference", "recorded_refinement", "checkpoint", "completion", "complete", "release",
+})
+
+
+def _epoch(value: object) -> float | None:
+    if isinstance(value, int) and 0 <= value < 2**63:
+        return float(value)
+    return value if isinstance(value, float) and math.isfinite(value) else None
+
+
+class RefinementActivity:
+    """Only the worker writes. Never hold the snapshot lock across a work call.
+
+    at is the wall clock at return. Durations are monotonic occupancy between
+    stage reports, including waits, not pure detector or decoder service time.
+    Periodic expiration counts are supplemental. The ledger also expires
+    rows during claim, including when no work survives that claim.
+    """
+
+    def __init__(self) -> None:
+        self.instance = uuid.uuid4().hex
+        self._lock = threading.Lock()
+        self._recent: deque[dict[str, Any]] = deque(maxlen=MAX_ACTIVITY_ROWS)
+        self._sequence = 0
+        self._job: str | None = None
+        self._stage = "stopped"
+        self._started = self._stage_started = time.monotonic()
+        self._stage_ms: dict[str, float] = {}
+
+    def _append(self, action: str, **fields: Any) -> None:
+        self._sequence += 1
+        self._recent.append({
+            "seq": self._sequence, "at": time.time(), "action": action, **fields,
+        })
+
+    def begin(self, stage: str) -> None:
+        """Enter a worker phase. Idle polling must not evict substantive history."""
+        with self._lock:
+            self._started = self._stage_started = time.monotonic()
+            self._stage = stage if stage in _PHASES else "other"
+            self._job = None
+            self._stage_ms = {}
+
+    def claimed(self, row: dict[str, Any]) -> None:
+        # A stable offline join even for older ledgers with non-digest job IDs.
+        tag = hashlib.sha256(str(row["id"]).encode()).hexdigest()[:16]
+        payload = row["payload"] if isinstance(row.get("payload"), dict) else {}
+        qualification = payload.get("qualification")
+        if isinstance(payload.get("refined_outcome"), dict):
+            kind = "checkpoint"
+        elif isinstance(qualification, dict) and qualification.get("scene_discovery"):
+            kind = "discovery"
+        elif payload.get("existing_event_id") is not None:
+            kind = "event"
+        elif row.get("route_watch_id") is not None:
+            kind = "route"
+        else:
+            kind = "probe"
+        with self._lock:
+            now = time.monotonic()
+            self._append(
+                "reclaim" if row.get("reclaimed") else "claim",
+                job=tag, kind=kind, attempt=int(row["attempts"]), reserved=row.get("reserved") is True,
+                lease_until=_epoch(row.get("lease_until")), available_at=_epoch(row.get("available_at")),
+                ready=_epoch(payload.get("evidence_ready_epoch")),
+                elapsed_ms=round((now - self._started) * 1000, 3),
+            )
+            self._started = self._stage_started = now
+            self._stage = "recorded_refinement"
+            self._job = tag
+
+    def _account(self, now: float) -> None:
+        elapsed = (now - self._stage_started) * 1000
+        self._stage_ms[self._stage] = self._stage_ms.get(self._stage, 0.0) + elapsed
+        self._stage_started = now
+
+    def evidence_stage(self, stage: str) -> None:
+        # Downstream reporters cannot introduce arbitrary fields or free text.
+        if stage in _EVIDENCE_STAGES:
+            with self._lock:
+                self._account(time.monotonic())
+                self._stage = stage
+
+    def finish(self, action: str, *, count: int | None = None) -> None:
+        with self._lock:
+            now = time.monotonic()
+            fields: dict[str, Any] = {"elapsed_ms": round((now - self._started) * 1000, 3)}
+            if count is not None:
+                fields["count"] = int(count)
+            if self._job:
+                self._account(now)
+                fields["job"] = self._job
+                fields["stage_ms"] = {key: round(ms, 3) for key, ms in self._stage_ms.items()}
+            self._append(action if action in _ACTIONS else "other", **fields)
+            self._job = None
+            self._stage = "between_turns"
+            self._started = self._stage_started = now
+
+    def retry(self, retrying: bool | None) -> None:
+        self.finish("lease_lost" if retrying is None else "retry" if retrying else "failed")
+
+    def snapshot(self, limit: int = MAX_ACTIVITY_ROWS) -> dict[str, Any]:
+        with self._lock:
+            now = time.monotonic()
+            keep = min(len(self._recent), max(0, limit))
+            return {
+                "instance": self.instance,
+                "active": {
+                    "job": self._job, "stage": self._stage,
+                    "elapsed_ms": round((now - self._started) * 1000, 3),
+                    "stage_ms": round((now - self._stage_started) * 1000, 3),
+                },
+                "evicted": self._sequence - keep,
+                "recent": [
+                    {**row, "stage_ms": dict(row["stage_ms"])} if "stage_ms" in row else dict(row)
+                    for row in islice(self._recent, len(self._recent) - keep, None)
+                ],
+            }

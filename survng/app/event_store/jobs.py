@@ -966,6 +966,11 @@ class EventStoreJobsMixin:
                     ),
                 )
                 result = dict(row)
+                # Report the scheduler's decision, not a guess from the net
+                # attempt count or the pre-update lease in the selected row.
+                result["reserved"] = reserved
+                result["reclaimed"] = row["state"] == "running"
+                result["lease_until"] = now + max(1.0, lease_seconds)
                 result["attempts"] = int(row["attempts"]) + 1
                 result["payload"] = json.loads(str(row["payload_json"]))
                 watch = row["route_watch_id"]

@@ -291,6 +291,60 @@ def test_motion_projection_excludes_payloads_and_preserves_unavailable_values() 
     assert build_runtime_status(AppConfig(), manager, instance_id="one", uptime_seconds=10, stopping=False)["cameras"][0]["motion"] is None
 
 
+def test_owner_refinement_activity_is_bounded_allowlisted_and_generation_scoped(monkeypatch) -> None:
+    from survng.app import local_observability as module
+    from survng.app.refinement_activity import MAX_ACTIVITY_ROWS, RefinementActivity
+
+    manager = _manager()
+    raw = manager.statuses.return_value[0]
+    activity = RefinementActivity()
+    manager.workers = {"gate": SimpleNamespace(motion_incidents=SimpleNamespace(refinement_activity=activity))}
+    raw["incidents"]["refinement_instance"] = activity.instance
+    raw["incidents"]["refinement_jobs"] = {"stale_event_unclaimed": 3, "stale_event_released": 2}
+    raw["incidents"]["refinement_worker_alive"] = True
+    raw["motion_qualification"] = {"mode": "camera_rescue"}
+
+    for _ in range(MAX_ACTIVITY_ROWS):
+        activity.begin("claim")
+        activity.claimed({
+            "id": "secret-payload", "reclaimed": True, "attempts": 2,
+            "payload": {"message": "secret-payload", "evidence_ready_epoch": float("inf")},
+            "lease_owner": "secret-payload", "available_at": "secret-payload",
+        })
+        activity.evidence_stage("secret-payload")
+        activity.retry(True)
+    activity.begin("secret-payload")
+
+    def snapshot():
+        return build_runtime_status(AppConfig(), manager, instance_id="one", uptime_seconds=1, stopping=False)
+
+    status = snapshot()
+    assert "secret-payload" not in json.dumps(status, allow_nan=False)
+    refinement = status["cameras"][0]["motion"]["refinement"]
+    assert refinement["refinement_worker_alive"] is True
+    assert refinement["stale_event_unclaimed"] == 3
+    assert refinement["stale_event_released"] == 2
+    detail = status["refinement_activity"]["gate"]
+    assert len(detail["recent"]) == detail["evicted"] == MAX_ACTIVITY_ROWS
+    assert detail["recent"][-2]["action"] == "reclaim"
+    assert detail["recent"][-1]["action"] == "retry"
+    detail["recent"][-1]["stage_ms"]["inference"] = 5
+    monkeypatch.setattr(module, "MAX_REFINEMENT_ROWS", 1)
+    latest = snapshot()["refinement_activity"]["gate"]
+    assert len(latest["recent"]) == 1
+    assert latest["recent"][0]["seq"] == MAX_ACTIVITY_ROWS * 2
+    assert "inference" not in latest["recent"][0]["stage_ms"]
+
+    # If optional detail alone exceeds the wire limit, keep the rest intact.
+    original = {"cameras": status["cameras"]}
+    response = {"status": {**original, "refinement_activity": status["refinement_activity"]}}
+    monkeypatch.setattr(module, "MAX_RESPONSE_BYTES", len(module._encode_response({"status": original})))
+    assert json.loads(module._encode_response(response))["status"] == original
+    assert "refinement_activity" in response["status"]
+    raw["incidents"]["refinement_instance"] = "previous"
+    assert "refinement_activity" not in snapshot()
+
+
 def test_refinement_worker_timing_is_numeric_and_allowlisted() -> None:
     manager = _manager()
     raw = manager.statuses.return_value[0]

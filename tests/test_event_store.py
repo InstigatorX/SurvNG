@@ -1017,6 +1017,9 @@ class EventStoreTest(unittest.TestCase):
                     lease_owner=str(tick), lease_seconds=1,
                 )
                 order.append(claim["id"])
+                self.assertEqual(claim["reserved"], tick == 42)
+                self.assertEqual(claim["reclaimed"], tick == 44)
+                self.assertEqual(claim["lease_until"], start + tick + 1)
                 if tick != 42:
                     store.complete_detection_job(claim["id"], None, lease_owner=str(tick))
             self.assertEqual(order, ["0", "0", "42"])

@@ -28,6 +28,7 @@ from .motion_audits import RECORDED_MISSES
 from .motion_pipeline.decision_handler import MotionDecisionOutcome
 from .motion_pipeline.recorded_evidence import SamplingFailure
 from .perf_samples import RollingLatencySamples
+from .refinement_activity import RefinementActivity
 from .security import redact_secret_text
 
 
@@ -280,6 +281,7 @@ class MotionIncidentService:
         self.evidence_ready_at = evidence_ready_at
         self.sampled_look_current = sampled_look_current
         self.refinement_store = refinement_store
+        self.refinement_activity = RefinementActivity()
         self._status_lock = threading.Lock()
         self._refinement_queue: queue.Queue[bool] = queue.Queue(maxsize=1)
         self._lease_owner = uuid.uuid4().hex
@@ -356,6 +358,7 @@ class MotionIncidentService:
                 "refinement_durable": True,
                 "refinement_jobs": durable,
                 "oldest_refinement_age_ms": float(durable.get("oldest_age_ms", 0.0)),
+                "refinement_instance": self.refinement_activity.instance,
                 "refinement_worker_alive": bool(
                     self._refinement_thread and self._refinement_thread.is_alive()
                 ),
@@ -470,6 +473,7 @@ class MotionIncidentService:
         return timeout
 
     def _set_refinement_stage(self, stage: str) -> None:
+        self.refinement_activity.evidence_stage(stage)
         with self._status_lock:
             if self._active_refinement is not None:
                 self._active_refinement["stage"] = stage
@@ -701,6 +705,7 @@ class MotionIncidentService:
                     return
                 except Exception as error:
                     retryable = self._retryable_store_error(error)
+                    self.refinement_activity.finish("store_retry" if retryable else "worker_error")
                     with self._status_lock:
                         self._refinement_failures += 1
                         self._last_refinement_failure = {
@@ -719,6 +724,7 @@ class MotionIncidentService:
                     if not retryable or stop.wait(REFINEMENT_STORE_RETRY_SECONDS):
                         return
         finally:
+            self.refinement_activity.begin("stopped")
             with self._status_lock:
                 self._refinement_accepting = False
                 self._drain_deadline = None
@@ -952,6 +958,7 @@ class MotionIncidentService:
     def _run_refinements_until_error(self) -> None:
         last_prune = 0.0
         last_stale_expiry = 0.0
+        activity = self.refinement_activity
         while True:
             stop = self._refinement_stop
             if stop is None or stop.is_set():
@@ -962,6 +969,7 @@ class MotionIncidentService:
             if drain_deadline is not None and time.monotonic() >= drain_deadline:
                 self._drain_finished()
                 return
+            activity.begin("maintenance")
             prune = getattr(self.refinement_store, "prune_detection_jobs", None)
             now = time.monotonic()
             if callable(prune) and now - last_prune >= 60.0:
@@ -991,6 +999,7 @@ class MotionIncidentService:
                         ))
                         self._forget_terminal_refinements()
                         if expired:
+                            activity.finish("expire", count=expired)
                             LOGGER.info(
                                 "expired %d stale motion refinement job(s) for %s",
                                 expired,
@@ -1009,6 +1018,7 @@ class MotionIncidentService:
             with self._status_lock:
                 self._security_work_pending.clear()
             started = time.monotonic()
+            activity.begin("claim")
             claimed = self.refinement_store.claim_detection_job(
                 self.camera_id,
                 lease_owner=self._lease_owner,
@@ -1019,25 +1029,34 @@ class MotionIncidentService:
             )
             if claimed is None:
                 started = time.monotonic()
+                activity.begin("verification")
                 if self._run_scene_candidate():
+                    activity.finish("verification")
                     self._record_worker_stage("verification", started)
                     continue
                 # The event owns cover completion independently of terminal
                 # security jobs. Poll its durable requirements only after
                 # ordinary refinement has had first access to this worker.
                 started = time.monotonic()
+                activity.begin("cover")
                 if self._run_cover_requirement():
+                    activity.finish("cover")
                     self._record_worker_stage("cover", started)
                     continue
                 started = time.monotonic()
+                activity.begin("discovery")
                 if not draining and self._run_scene_discovery():
+                    activity.finish("discovery")
                     self._record_worker_stage("discovery", started)
                     continue
                 # Presentation only, after every security and acquisition stage.
                 started = time.monotonic()
+                activity.begin("best_cover")
                 if not draining and self._run_best_cover():
+                    activity.finish("best_cover")
                     self._record_worker_stage("best_cover", started)
                     continue
+                activity.begin("idle")
                 if draining and self._drain_finished():
                     return
                 try:
@@ -1045,6 +1064,7 @@ class MotionIncidentService:
                 except queue.Empty:
                     pass
                 continue
+            activity.claimed(claimed)
             self._record_worker_stage("claim", started)
             job_id = str(claimed["id"])
             with self._status_lock:
@@ -1057,12 +1077,13 @@ class MotionIncidentService:
             except (KeyError, TypeError, ValueError, OverflowError) as error:
                 # This claimed occurrence cannot be processed. Quarantine it
                 # under our lease so later valid work can proceed immediately.
-                self.refinement_store.retry_detection_job(
+                retrying = self.refinement_store.retry_detection_job(
                     job_id,
                     f"invalid_refinement_payload: {redact_secret_text(error)[:500]}",
                     maximum_attempts=1,
                     lease_owner=self._lease_owner,
                 )
+                activity.finish("lease_lost" if retrying is None else "invalid_payload")
                 with self._status_lock:
                     self._refinement_callbacks.pop(job_id, None)
                     self._refinement_progress.pop(job_id, None)
@@ -1154,11 +1175,10 @@ class MotionIncidentService:
                             )
                         self._record_worker_stage("refine", started)
                 except EvidenceWorkPreempted:
-                    self.refinement_store.defer_detection_job(
-                        job_id, lease_owner=self._lease_owner,
-                    )
+                    self._defer_refinement(job_id)
                     return
                 except Exception as error:
+                    self._set_refinement_stage("release")
                     failure = {
                         "timestamp": datetime.now(timezone.utc).isoformat(),
                         "error": redact_secret_text(error)[:500],
@@ -1176,6 +1196,7 @@ class MotionIncidentService:
                         failure["error"],
                         lease_owner=self._lease_owner,
                     )
+                    activity.retry(retrying)
                     LOGGER.exception(
                         "motion refinement failed for %s (%s): %s: %s",
                         self.camera_id,
@@ -1195,6 +1216,7 @@ class MotionIncidentService:
                     continue
 
                 if outcome.refinement_resume_at is not None and callable(reschedule):
+                    self._set_refinement_stage("release")
                     # The recording it needs next is not indexed yet: free the
                     # worker instead of sleeping on it.
                     resumed = replace(
@@ -1223,6 +1245,7 @@ class MotionIncidentService:
                         available_at=outcome.refinement_resume_at,
                         lease_owner=self._lease_owner,
                     )
+                    activity.finish("reschedule" if rescheduled else "lease_lost")
                     self._record_worker_stage("reschedule", started)
                     if rescheduled:
                         with self._status_lock:
@@ -1234,10 +1257,9 @@ class MotionIncidentService:
                         )
                     continue
 
-                with self._status_lock:
-                    self._active_refinement["stage"] = "completion"
+                self._set_refinement_stage("completion")
                 if stop.is_set():
-                    self.refinement_store.defer_detection_job(job_id, lease_owner=self._lease_owner)
+                    self._defer_refinement(job_id)
                     return
                 reused_checkpoint = job.refined_outcome is not None
                 if not reused_checkpoint:
@@ -1254,12 +1276,14 @@ class MotionIncidentService:
                          or int(claimed["attempts"]) >= REFINEMENT_MAXIMUM_ATTEMPTS)
                 )
                 if outcome.object_detected is None and not terminal_unknown and not reused_checkpoint:
+                    self._set_refinement_stage("release")
                     retrying = self.refinement_store.retry_detection_job(
                         job_id,
                         outcome.rejection_reason or "refinement returned no terminal evidence",
                         maximum_attempts=REFINEMENT_MAXIMUM_ATTEMPTS,
                         lease_owner=self._lease_owner,
                     )
+                    activity.retry(retrying)
                     if retrying:
                         try:
                             self._refinement_queue.put_nowait(True)
@@ -1285,6 +1309,7 @@ class MotionIncidentService:
                     and not self._checkpoint_refinement_progress(job_id, job)
                 ):
                     continue
+                self._set_refinement_stage("completion")
                 durable_completion = job.completion_context is not None
                 if durable_completion:
                     try:
@@ -1317,6 +1342,7 @@ class MotionIncidentService:
                             redact_secret_text(error)[:500],
                         )
                 try:
+                    self._set_refinement_stage("complete")
                     complete_started = time.monotonic()
                     transitioned = self.refinement_store.complete_detection_job(
                         job_id,
@@ -1326,6 +1352,7 @@ class MotionIncidentService:
                     self._record_worker_stage("complete", complete_started)
                     if transitioned is False:
                         if outcome.rejection_reason == "route_target_already_admitted":
+                            activity.finish("superseded")
                             LOGGER.debug("Superseded route skip relinquished completion for %s", job_id)
                             continue
                         raise RuntimeError("refinement completion lost its owner lease")
@@ -1333,6 +1360,7 @@ class MotionIncidentService:
                     self._record_refinement_completion_failure(job, error)
                     self._retry_refinement_completion(job_id, error)
                     continue
+                activity.finish("complete")
                 completed = True
                 with self._status_lock:
                     self._refinements_completed += 1
@@ -1343,6 +1371,11 @@ class MotionIncidentService:
                         self._refinement_callbacks.pop(job_id, None)
                         self._refinement_progress.pop(job_id, None)
 
+    def _defer_refinement(self, job_id: str) -> None:
+        self._set_refinement_stage("release")
+        released = self.refinement_store.defer_detection_job(job_id, lease_owner=self._lease_owner)
+        self.refinement_activity.finish("defer" if released else "lease_lost")
+
     def _checkpoint_refinement_progress(
         self,
         job_id: str,
@@ -1350,6 +1383,7 @@ class MotionIncidentService:
     ) -> bool:
         try:
             started = time.monotonic()
+            self._set_refinement_stage("checkpoint")
             checkpointed = self.refinement_store.checkpoint_detection_job(
                 job_id,
                 job.payload(),
@@ -1366,8 +1400,10 @@ class MotionIncidentService:
         if checkpointed:
             return True
         if job.refined_outcome and job.refined_outcome.rejection_reason == "route_target_already_admitted":
+            self.refinement_activity.finish("superseded")
             LOGGER.debug("Superseded route skip relinquished its checkpoint for %s", job_id)
             return False
+        self.refinement_activity.finish("lease_lost")
         error = RuntimeError("refinement result checkpoint lost its lease")
         self._record_refinement_completion_failure(job, error)
         with self._status_lock:
@@ -1400,6 +1436,7 @@ class MotionIncidentService:
         job_id: str,
         error: Exception,
     ) -> bool:
+        self._set_refinement_stage("release")
         try:
             retrying = self.refinement_store.retry_detection_job(
                 job_id,
@@ -1413,6 +1450,7 @@ class MotionIncidentService:
                 raise
             # Keep the successful result in memory. The same owner can reclaim
             # its running lease and retry the checkpoint without inference.
+            self.refinement_activity.finish("retry_write_failed")
             LOGGER.exception(
                 "motion refinement retry write failed for %s",
                 self.camera_id,
@@ -1421,6 +1459,7 @@ class MotionIncidentService:
             if stop is not None:
                 stop.wait(REFINEMENT_COMPLETION_RETRY_SECONDS)
             return True
+        self.refinement_activity.retry(retrying)
         LOGGER.exception(
             "motion refinement completion failed for %s (%s): %s: %s",
             self.camera_id,
