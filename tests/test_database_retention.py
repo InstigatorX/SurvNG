@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -1273,3 +1275,72 @@ def test_unlinked_rows_delete_in_small_first_batches_without_a_disk_sync(tmp_pat
     retention._write(step, lambda conn: conn.execute(
         "insert into media_deletion_claims values('snapshots/a.jpg','snapshot','now')").rowcount)
     assert batches == [(2, 1)]
+
+
+def test_retention_waits_for_checkpoint_without_either_lock_and_stop_interrupts(tmp_path, monkeypatch):
+    store = EventStore(tmp_path)
+    requested, done = threading.Event(), threading.Event()
+
+    def request():
+        requested.set()
+        return done
+
+    monkeypatch.setattr(database_retention, "CHECKPOINT_CHANGES", 4)
+    monkeypatch.setattr(database_retention, "FIRST_BATCH_ROWS", 1)
+    monkeypatch.setattr(database_retention, "SAMPLE_BATCH_ROWS", 1)
+    monkeypatch.setattr(database_retention, "CHECKPOINT_WAIT_SECONDS", 10)
+    with store._connect() as conn:
+        for i in range(3):
+            conn.execute("insert into acquired_samples values (?,'gate',1,'live_discovery','complete','{}','','',1)", (i,))
+            conn.execute("insert into scene_activity_measurements values (?,?,'{}',1)", (i, i))
+    retention = DatabaseRetention(store, DatabaseRetentionConfig, pause_seconds=0, request_checkpoint=request)
+    with ThreadPoolExecutor(1) as pool:
+        run = pool.submit(retention.run_once, dry_run=False)
+        try:
+            assert requested.wait(5)
+            assert store._lock.acquire(False)
+            try:
+                assert store._database_write_lock.acquire(False)
+                try:
+                    with store._connect() as conn:
+                        conn.execute("begin immediate")
+                        # Two committed batches, including each sample's measurement.
+                        assert conn.execute("select count(*) from acquired_samples").fetchone()[0] == 1
+                finally:
+                    store._database_write_lock.release()
+            finally:
+                store._lock.release()
+            retention.stop()
+            result = run.result(timeout=2)
+            assert result["interrupted"]
+            assert result["steps"]["acquired_samples"]["deleted"] == 2
+        finally:
+            done.set()
+
+
+def test_retention_retries_declined_request_and_bounds_stalled_checkpoint(tmp_path, monkeypatch):
+    store = EventStore(tmp_path)
+    done = threading.Event()
+    requests = []
+
+    def request():
+        requests.append(True)
+        return None if len(requests) == 1 else done
+
+    monkeypatch.setattr(database_retention, "CHECKPOINT_CHANGES", 2)
+    monkeypatch.setattr(database_retention, "BATCH_ROWS", 1)
+    monkeypatch.setattr(database_retention, "CHECKPOINT_WAIT_SECONDS", 0.05)
+    with store._connect() as conn:
+        conn.executemany(
+            "insert into scene_activity_decisions values (?,'gate','[]','unsupported',null,'r','1','{}',1)",
+            [('a',), ('b',), ('c',)],
+        )
+    retention = DatabaseRetention(store, DatabaseRetentionConfig, pause_seconds=0, request_checkpoint=request)
+    with ThreadPoolExecutor(1) as pool:
+        run = pool.submit(retention.run_once, dry_run=False)
+        try:
+            result = run.result(timeout=5)
+            assert result["steps"]["activity_decisions"]["deleted"] == 3
+            assert len(requests) == 2
+        finally:
+            done.set()

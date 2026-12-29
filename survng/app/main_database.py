@@ -875,6 +875,7 @@ def connect_database(
 # That commit then copies every logged page to its place in the database file
 # and waits for two more disk syncs, all while holding the shared writer.
 CHECKPOINT_INTERVAL_SECONDS = 30.0
+CHECKPOINT_BACKOFF_SECONDS = 2.0
 # Commits still checkpoint a log this long (32 MB of 4 KB pages), so it stays
 # bounded if the background pass is held up.
 BACKSTOP_CHECKPOINT_PAGES = 8192
@@ -893,6 +894,19 @@ class MainDatabaseCheckpointer:
         self._interval = interval
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._condition = threading.Condition()
+        self._pending: threading.Event | None = None
+        self._accept_after = float("inf")  # unavailable until the initial pass succeeds
+
+    def request_checkpoint(self) -> threading.Event | None:
+        """Wake the worker. The event signals the end of an attempt, even on failure."""
+        with self._condition:
+            if self._stop.is_set() or time.monotonic() < self._accept_after:
+                return None
+            if self._pending is None:
+                self._pending = threading.Event()
+                self._condition.notify()
+            return self._pending
 
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
@@ -903,6 +917,8 @@ class MainDatabaseCheckpointer:
 
     def stop(self) -> None:
         self._stop.set()
+        with self._condition:
+            self._condition.notify()
         thread = self._thread
         if thread is not None:
             thread.join(timeout=30.0)
@@ -925,14 +941,33 @@ class MainDatabaseCheckpointer:
         with closing(sqlite3.connect(
             self._path.absolute().as_uri() + "?mode=rw", uri=True, timeout=10.0, isolation_level=None,
         )) as connection:
+            done = None
             try:
                 while not self._stop.is_set():
-                    self.checkpoint(connection)
-                    # Repeated, because a settings reload can overlap two owners.
-                    _CHECKPOINTED.add(str(self._path))
-                    self._stop.wait(self._interval)
+                    logged, copied = self.checkpoint(connection)
+                    with self._condition:
+                        # Back off if a reader pins the log or another checkpoint is busy.
+                        self._accept_after = time.monotonic()
+                        if copied < logged or logged < 0:
+                            self._accept_after += CHECKPOINT_BACKOFF_SECONDS
+                        # Repeated, because a settings reload can overlap two owners.
+                        _CHECKPOINTED.add(str(self._path))
+                        if done is not None:
+                            done.set()
+                        self._condition.wait_for(
+                            lambda: self._pending is not None or self._stop.is_set(), self._interval,
+                        )
+                        # Requests during a pass need a new pass covering their commits.
+                        done, self._pending = self._pending, None
             finally:
-                _CHECKPOINTED.discard(str(self._path))
+                with self._condition:
+                    _CHECKPOINTED.discard(str(self._path))
+                    self._accept_after = float("inf")
+                    if done is not None:
+                        done.set()
+                    if self._pending is not None:
+                        self._pending.set()
+                        self._pending = None
 
     @staticmethod
     def checkpoint(connection: sqlite3.Connection) -> tuple[int, int]:

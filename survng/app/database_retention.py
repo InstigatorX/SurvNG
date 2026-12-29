@@ -80,6 +80,10 @@ FIRST_BATCH_ROWS = 50
 # The yield is capped: a hold dominated by a slow commit or by waiting for
 # another writer says little about how long the next batch will hold.
 MAX_YIELD_SECONDS = 0.5
+# Count dependent rows too. This is a pacing estimate, not a WAL frame
+# count: leave room for several index pages per change before 8192 frames.
+CHECKPOINT_CHANGES = 2048
+CHECKPOINT_WAIT_SECONDS = 2.0
 STEPS = (
     "candidate_jobs",
     "activity_decisions",
@@ -215,11 +219,14 @@ class DatabaseRetention:
         pause_seconds: float = BATCH_PAUSE_SECONDS,
         startup_delay_seconds: float = STARTUP_DELAY_SECONDS,
         tz: tzinfo | None = None,
+        request_checkpoint: Callable[[], threading.Event | None] | None = None,
     ) -> None:
         self._events = events
         self._config = config
         self._clock = clock
         self._pause_seconds = pause_seconds
+        self._request_checkpoint = request_checkpoint
+        self._changes_since_request = 0
         # Rows per deleting batch, by stage; adapts to how long batches hold the writer.
         self._batch_rows: dict[str, int] = {}
         self._startup_delay_seconds = startup_delay_seconds
@@ -372,6 +379,7 @@ class DatabaseRetention:
         config = self._config()
         dry = bool(config.dry_run if dry_run is None else dry_run)
         self._honor_config = honor_config
+        self._changes_since_request = 0
         now = self._clock()
         cutoffs = {
             "empty": now - float(config.empty_discovery_hours) * 3600.0,
@@ -996,9 +1004,9 @@ class DatabaseRetention:
     ) -> float:
         """Run one deleting transaction; returns how long it held the writer.
 
-        One that is not ``durable`` commits without waiting for the disk. A
-        power cut can only bring its rows back, and the next run deletes them
-        again. Rows that decide whether a file is deleted must stay durable.
+        NORMAL avoids the usual commit sync but can still checkpoint. A power
+        cut can bring deleted rows back for the next run. Rows that decide
+        whether a file is deleted must stay durable.
         """
         self._check_stop()
         held = 0.0
@@ -1010,19 +1018,42 @@ class DatabaseRetention:
                         if not durable:
                             conn.execute("pragma synchronous=normal")
                         conn.execute("begin immediate")
-                        step["deleted"] += max(0, int(operation(conn) or 0))
+                        deleted = max(0, int(operation(conn) or 0))
+                        changes = conn.total_changes
                 finally:
                     held = time.monotonic() - started
         except sqlite3.IntegrityError:
             # A row gained a foreign-key reference after it was selected;
             # skip this batch, the next run reconsiders it.
             step["skipped_batches"] = int(step.get("skipped_batches", 0)) + 1
+        else:
+            step["deleted"] += deleted
+            self._changes_since_request += changes
         # Yield the writer as long as it was held (capped), so live work
         # waiting behind the job gets its turn.
         pause = max(self._pause_seconds, min(held, MAX_YIELD_SECONDS)) if self._pause_seconds else 0.0
         if pause:
             self._stop.wait(pause)
+        if self._changes_since_request >= CHECKPOINT_CHANGES:
+            self._checkpoint_between_batches()
         return held
+
+    def _checkpoint_between_batches(self) -> None:
+        """Let the worker catch up outside both locks and the batch sizing timer."""
+        if self._request_checkpoint is None:
+            return
+        self._check_stop()
+        done = self._request_checkpoint()
+        if done is None:
+            return  # Worker unavailable or backing off. Retry after the next batch.
+        self._changes_since_request = 0
+        deadline = time.monotonic() + CHECKPOINT_WAIT_SECONDS
+        while not done.is_set():
+            self._check_stop()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            done.wait(min(remaining, 0.1))
 
     def _check_stop(self) -> None:
         if self._stop.is_set():
