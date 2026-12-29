@@ -97,3 +97,105 @@ def test_commits_checkpoint_again_once_the_checkpointer_stops_or_fails(path: Pat
         checkpointer.stop()
     assert _autocheckpoint(path) == default
     assert not any(thread.name == "survng-database-checkpoint" for thread in threading.enumerate())
+
+
+def test_requested_pass_runs_on_worker_and_failure_releases_waiter(path: Path, monkeypatch) -> None:
+    worker = MainDatabaseCheckpointer(path, interval=60)
+    assert worker.request_checkpoint() is None
+    worker.start()
+    try:
+        _wait(lambda: _autocheckpoint(path) == main_database.BACKSTOP_CHECKPOINT_PAGES)
+        before = path.stat().st_size
+        _write(path, 3)
+        assert path.stat().st_size == before
+        done = worker.request_checkpoint()
+        assert done is not None and done.wait(5)
+        assert path.stat().st_size > before
+
+        def fail(_connection):
+            raise sqlite3.OperationalError("disk I/O error")
+
+        monkeypatch.setattr(worker, "checkpoint", fail)
+        done = worker.request_checkpoint()
+        assert done is not None and done.wait(5)
+        _wait(lambda: _autocheckpoint(path) != main_database.BACKSTOP_CHECKPOINT_PAGES)
+        assert worker.request_checkpoint() is None
+    finally:
+        worker.stop()
+    assert worker.request_checkpoint() is None
+
+
+def test_requests_during_pass_share_the_next_attempt(path: Path, monkeypatch) -> None:
+    worker = MainDatabaseCheckpointer(path, interval=60)
+    entered, release = threading.Event(), threading.Event()
+    worker.start()
+    try:
+        _wait(lambda: _autocheckpoint(path) == main_database.BACKSTOP_CHECKPOINT_PAGES)
+        calls = []
+
+        def checkpoint(connection):
+            calls.append(threading.current_thread())
+            entered.set()
+            release.wait(5)
+            return MainDatabaseCheckpointer.checkpoint(connection)
+
+        monkeypatch.setattr(worker, "checkpoint", checkpoint)
+        first = worker.request_checkpoint()
+        assert first is not None and entered.wait(5)
+        second = worker.request_checkpoint()
+        assert second is not None and second is not first
+        assert worker.request_checkpoint() is second
+        assert not first.is_set() and not second.is_set()
+        release.set()
+        assert second.wait(5) and first.is_set()
+        assert calls == [worker._thread, worker._thread]
+    finally:
+        release.set()
+        worker.stop()
+
+
+def test_requested_checkpoint_backs_off_when_reader_pins_wal(path: Path) -> None:
+    worker = MainDatabaseCheckpointer(path, interval=60)
+    worker.start()
+    try:
+        _wait(lambda: _autocheckpoint(path) == main_database.BACKSTOP_CHECKPOINT_PAGES)
+        with closing(sqlite3.connect(path)) as reader:
+            reader.execute("begin")
+            reader.execute("select * from t").fetchall()
+            _write(path, 1)
+            done = worker.request_checkpoint()
+            assert done is not None and done.wait(5)
+            assert worker.request_checkpoint() is None
+            assert not reader.execute("select * from t").fetchall()
+        _wait(lambda: worker.request_checkpoint() is not None)
+    finally:
+        worker.stop()
+
+
+def test_stop_releases_active_and_pending_requests_before_restart(path: Path, monkeypatch) -> None:
+    worker = MainDatabaseCheckpointer(path, interval=60)
+    entered = threading.Event()
+
+    def wait_for_stop(_connection):
+        entered.set()
+        worker._stop.wait(5)
+        return 0, 0
+
+    worker.start()
+    try:
+        _wait(lambda: _autocheckpoint(path) == main_database.BACKSTOP_CHECKPOINT_PAGES)
+        with monkeypatch.context() as patch:
+            patch.setattr(worker, "checkpoint", wait_for_stop)
+            active = worker.request_checkpoint()
+            assert active is not None and entered.wait(5)
+            pending = worker.request_checkpoint()
+            assert pending is not None and not pending.is_set()
+            worker.stop()
+            assert active.is_set() and pending.is_set()
+
+        worker.start()
+        _wait(lambda: _autocheckpoint(path) == main_database.BACKSTOP_CHECKPOINT_PAGES)
+        fresh = worker.request_checkpoint()
+        assert fresh is not None and fresh is not pending and fresh.wait(5)
+    finally:
+        worker.stop()
