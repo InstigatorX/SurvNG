@@ -99,6 +99,52 @@ def test_callback_rejects_other_camera_and_retired_path_without_logging(capfd):
         assert urlsplit(current.url).path not in out + err
 
 
+def test_bad_request_reasons_are_fixed_and_exclusive(capfd):
+    from survng.app.onvif_scheduler import shared_snapshot
+
+    with PushConsumer(_PEER) as consumer:
+        post = f"POST {consumer.path} HTTP/1.1\r\n".encode()
+        cases = (
+            (b"", "empty_line_eof"),
+            (b"POST /partial", "partial_line_eof"),
+            (b"\r\n", "request_line"),
+            (b"GET / HTTP/1.1\r\n", "request_line"),
+            (b"POST /\xff HTTP/1.1\r\n", "request_line"),
+            (post, "headers"),
+            (post + b"invalid\r\n\r\n", "headers"),
+            (post + b"Content-Length: 1\r\nContent-Length: 1\r\n\r\n", "headers"),
+            (post + b"Content-Length: 2\r\n\r\nx", "payload"),
+            (post + b"Transfer-Encoding: chunked\r\n\r\nwrong\r\n", "payload"),
+            (post + b"Content-Length: 1\r\n\r\n<", "notify"),
+            (post + b"Content-Length: 4\r\n\r\n<x/>", "notify"),
+        )
+        keys = {"rejected_400_" + reason for _, reason in cases}
+        before = shared_snapshot()
+        for data, reason in cases:
+            with socket.create_connection(consumer.server_address, timeout=2) as client:
+                client.sendall(data)
+                client.shutdown(socket.SHUT_WR)
+                assert client.recv(128).startswith(b"HTTP/1.0 400 ")
+            after = shared_snapshot()
+            assert after["rejected_requests"] == before["rejected_requests"] + 1
+            assert {k for k in after if k.startswith("rejected_400_")} == keys
+            for key in keys:
+                assert after[key] - before[key] == int(key == "rejected_400_" + reason)
+            before = after
+        assert consumer.receive(0) == []
+        assert _post(consumer, _notify("true"), target="/unknown") == 404
+        assert _post(consumer, _notify("true")) == 202
+        consumer.set_deadline(time.monotonic())
+        assert _post(consumer, _notify("true")) == 503
+        after = shared_snapshot()
+        assert after["rejected_requests"] == before["rejected_requests"] + 2
+        assert after["rejected_route_lookup"] == before["rejected_route_lookup"] + 1
+        assert after["rejected_lease_closed"] == before["rejected_lease_closed"] + 1
+        assert all(after[key] == before[key] for key in keys)
+        out, err = capfd.readouterr()
+        assert consumer.path not in out + err + str(after)
+
+
 def test_expired_lease_rejects_new_posts_and_seals_accepted_batch():
     with PushConsumer(_PEER) as consumer:
         assert _post(consumer, _notify("true")) == 202
@@ -211,9 +257,9 @@ def test_close_interrupts_both_pending_receive_and_partial_body(monkeypatch):
     reading = threading.Event()
     original = push._payload
 
-    async def read(reader, headers):
+    async def read(reader, length):
         reading.set()
-        return await original(reader, headers)
+        return await original(reader, length)
 
     monkeypatch.setattr(push, "_payload", read)
     stopped = threading.Event()
@@ -297,9 +343,9 @@ def test_slow_post_serializes_only_its_own_route(monkeypatch):
     reading = threading.Event()
     original = push._payload
 
-    async def read(reader, headers):
+    async def read(reader, length):
         reading.set()
-        return await original(reader, headers)
+        return await original(reader, length)
 
     monkeypatch.setattr(push, "_payload", read)
     with PushConsumer(_PEER) as a, PushConsumer(_PEER) as b:
@@ -346,9 +392,9 @@ def test_retiring_one_route_cancels_its_stalled_body_only(monkeypatch):
     reading = threading.Event()
     original = push._payload
 
-    async def read(reader, headers):
+    async def read(reader, length):
         reading.set()
-        return await original(reader, headers)
+        return await original(reader, length)
 
     monkeypatch.setattr(push, "_payload", read)
     with PushConsumer(_PEER) as a, PushConsumer(_PEER) as b:
