@@ -145,15 +145,50 @@ async def _payload(reader: asyncio.StreamReader, headers: list[bytes]) -> bytes:
     return await reader.readexactly(length)
 
 
-# Only publication and retirement of leases use this lock. Never join the
-# receiver, invoke a wakeup, or wait on a socket while holding it.
+# Never join the receiver, invoke a wakeup, wait on a socket or acquire
+# a lease condition while holding the registry lock.
 _registry_lock = threading.Lock()
 _receivers: dict[tuple, _Receiver] = {}
+
+# Process counters survive replacement of the last route and its receiver.
+# Keep these separate from the address-keyed connection quotas.
+_counter_lock = threading.Lock()
+_counts = dict.fromkeys((
+    "routes_registered", "routes_removed", "receiver_errors", "request_errors",
+    "rejected_connections", "rejected_requests", "rejected_notifications",
+    "dropped_notifications", "wakeup_errors", "dispatch_errors",
+), 0)
+
+
+def record_push_count(key: str, count: int = 1) -> None:
+    with _counter_lock:
+        _counts[key] += count
+
+
+def receiver_snapshot() -> dict[str, int | bool]:
+    """Only aggregate queue occupancy and health, never bindings or routes."""
+    with _registry_lock:
+        receivers = [r for r in _receivers.values() if r.routes]
+        leases = [lease for receiver in receivers for lease in receiver.routes.values()]
+        running = bool(receivers) and all(r.serving and r.thread.is_alive() for r in receivers)
+        with _counter_lock:
+            totals = _counts.copy()
+    # An entering consumer already owns its condition when it registers.
+    queued = 0
+    for lease in leases:
+        with lease._ready:
+            queued += len(lease._pending)
+    return {
+        **totals, "receivers": len(receivers), "receiver_running": running,
+        "routes": len(leases), "queued_batches": queued,
+        "queue_capacity_batches": len(leases) * _MAX_BATCHES,
+    }
 
 
 class _Receiver:
     def __init__(self, family: int, binding: tuple) -> None:
         self.binding = binding
+        self.serving = False
         self.routes: dict[str, PushConsumer] = {}
         self.sources: Counter[str] = Counter()
         self.thread = threading.Thread(target=self._run, name="onvif-push-rx", daemon=True)
@@ -170,8 +205,11 @@ class _Receiver:
         try:
             asyncio.run(self._listen())
         except asyncio.CancelledError:
-            pass  # The last lease detached.
+            with _registry_lock:
+                if self.routes:  # Expected only after the last lease detached.
+                    record_push_count("receiver_errors")
         except Exception:
+            record_push_count("receiver_errors")
             _LOG.exception("ONVIF Push receiver stopped")
         finally:
             self.sock.close()
@@ -180,6 +218,7 @@ class _Receiver:
                     del _receivers[self.binding]
                 leases = list(self.routes.values())
                 self.routes.clear()
+                record_push_count("routes_removed", len(leases))
             for lease in leases:
                 lease._failed()
 
@@ -192,9 +231,11 @@ class _Receiver:
         server = await asyncio.start_server(
             self._accept, sock=self.sock, limit=_MAX_HEADERS, backlog=_MAX_CLIENTS,
         )
+        self.serving = True
         try:
             await asyncio.Future()  # Cancelled by the last lease.
         finally:
+            self.serving = False
             server.close()
             for task, (_, writer) in self.clients.items():
                 writer.close()
@@ -210,6 +251,7 @@ class _Receiver:
             # the same NVR. Each identified route has its own stricter quota.
             limit = _CLIENTS_PER_CAMERA * routes + (4 if routes > 1 else 0)
         if len(self.clients) >= _MAX_CLIENTS or self.counts[host] >= limit:
+            record_push_count("rejected_connections")
             writer.close()
             return
         task = asyncio.create_task(self._request(reader, writer, peer))
@@ -266,13 +308,16 @@ class _Receiver:
                     status = await self._post(reader, peer)
                 except (asyncio.IncompleteReadError, asyncio.LimitOverrunError, ValueError, LookupError, ET.ParseError):
                     status = HTTPStatus.BAD_REQUEST
+                if status != HTTPStatus.ACCEPTED:
+                    record_push_count("rejected_requests")
                 writer.write(
                     f"HTTP/1.0 {status.value} {status.phrase}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".encode()
                 )
                 await writer.drain()
         except OSError:
-            pass  # Request timed out or camera disconnected.
+            record_push_count("request_errors")  # Timeout or disconnect, possibly after enqueue.
         except Exception as exc:
+            record_push_count("request_errors")
             # Never log a notification body or callback URL.
             _LOG.warning("ONVIF Push request failed (%s)", type(exc).__name__)
         finally:
@@ -282,6 +327,7 @@ class _Receiver:
         with _registry_lock:
             if self.routes.pop(lease.path, None) is None:
                 return
+            record_push_count("routes_removed")
             self.sources[lease.camera_ip] -= 1
             if not self.sources[lease.camera_ip]:
                 del self.sources[lease.camera_ip]
@@ -313,6 +359,7 @@ def _attach(lease: PushConsumer) -> _Receiver:
             if receiver is not None:
                 receiver.routes[lease.path] = lease
                 receiver.sources[lease.camera_ip] += 1
+                record_push_count("routes_registered")
                 return receiver
         retiring.join(timeout=0.4)
         if retiring.is_alive():
@@ -369,6 +416,7 @@ class PushConsumer:
             except Exception as exc:
                 # An owner can retire its loop concurrently with a callback.
                 # Its wakeup must never abort cleanup of the remaining routes.
+                record_push_count("wakeup_errors")
                 _LOG.warning("ONVIF Push wakeup failed (%s)", type(exc).__name__)
 
     def set_wakeup(self, callback: Callable[[], None] | None) -> None:
@@ -382,6 +430,7 @@ class PushConsumer:
     def enqueue(self, batch: list[_RawOnvifNotification]) -> bool:
         with self._ready:
             if self._closed or time.monotonic() >= self._accept_until or len(self._pending) >= _MAX_BATCHES:
+                record_push_count("rejected_notifications", len(batch))
                 return False
             self._pending.append(batch)
             self._ready.notify()
@@ -433,6 +482,8 @@ class PushConsumer:
             if self._closed:
                 return
             self._closed = True
+            if self._pending:
+                record_push_count("dropped_notifications", sum(map(len, self._pending)))
             self._pending.clear()
             self._ready.notify_all()
             callback = self._wakeup

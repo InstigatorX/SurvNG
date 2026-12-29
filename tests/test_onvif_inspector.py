@@ -26,6 +26,22 @@ def test_snapshot_reports_each_listener_transport_without_credentials():
     assert "camera-secret" not in str(cameras)
 
 
+def test_snapshot_cannot_identify_a_listener_restarted_during_counter_collection():
+    class RestartingListener:
+        listener_generation = "previous"
+
+        @property
+        def notifications_received(self):
+            self.listener_generation = "next"
+            return 2
+
+    inspector = OnvifInspector()
+    listener = RestartingListener()
+    inspector.register_listener("gate", listener)
+    assert inspector.state_snapshot()["cameras"]["gate"]["listener_generation"] is None
+    assert inspector.state_snapshot()["cameras"]["gate"]["listener_generation"] == "next"
+
+
 def test_classifies_reolink_topics():
     inspector = OnvifInspector()
     assert inspector.classify_topic(
@@ -76,6 +92,8 @@ def test_records_state_transitions():
     assert activated.changed is True
 
     state = inspector.state_snapshot()
+    assert isinstance(state["shared"]["receiver_running"], bool)
+    assert isinstance(state["shared"]["routes"], int)
     assert state["cameras"]["gate"]["classes"]["vehicle"]["active"] is True
 
 

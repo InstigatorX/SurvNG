@@ -215,6 +215,7 @@ def test_close_interrupts_both_pending_receive_and_partial_body(monkeypatch):
 
 
 def test_listener_failure_wakes_all_owners_and_preserves_accepted_data():
+    before = push.receiver_snapshot()
     with PushConsumer(_PEER) as a, PushConsumer(_PEER) as b:
         assert a._receiver is b._receiver
         assert _post(a, _notify("true")) == 202
@@ -223,6 +224,9 @@ def test_listener_failure_wakes_all_owners_and_preserves_accepted_data():
         shared = a._receiver
         shared.loop.call_soon_threadsafe(shared.owner.cancel)
         assert wake.wait(1)
+        after = push.receiver_snapshot()
+        assert after["receiver_errors"] - before["receiver_errors"] == 1
+        assert after["routes_removed"] - before["routes_removed"] == 2
         assert a.receive(0)[0].topic == _TOPIC
         for consumer in (a, b):
             with pytest.raises(OSError, match="consumer stopped"):
@@ -369,3 +373,84 @@ def test_refuses_unspecified_multicast_and_public_hosts(host):
     address = (host, 2020, 0, 0) if family == socket.AF_INET6 else (host, 2020)
     with pytest.raises(OSError, match="LAN peer"):
         PushConsumer((family, address))
+
+
+def test_shared_snapshot_preserves_counters_across_receiver_replacement(monkeypatch):
+    from survng.app.onvif_scheduler import shared_snapshot
+
+    monkeypatch.setattr(push, "_MAX_BATCHES", 1)
+    baseline = shared_snapshot()
+    assert not baseline["receiver_running"] and not baseline["scheduler_running"]
+    assert baseline["routes"] == 0 and not push._receivers
+    with PushConsumer(_PEER) as a, PushConsumer(_PEER) as b:
+        assert _post(a, _notify("true", "false")) == 202
+        assert _post(a, _notify("true", "false", "true")) == 503
+        assert _post(b, b"invalid") == 400
+        active = shared_snapshot()
+        assert active["receiver_running"] and active["receivers"] == 1
+        assert active["routes"] == active["queue_capacity_batches"] == 2
+        assert active["queued_batches"] == 1
+        assert active["rejected_requests"] - baseline["rejected_requests"] == 2
+        assert active["rejected_notifications"] - baseline["rejected_notifications"] == 3
+        assert active["dropped_notifications"] == baseline["dropped_notifications"]
+        assert all(v is None or type(v) in (bool, int, float) for v in active.values())
+    with PushConsumer(_PEER):
+        after = shared_snapshot()
+        assert after["routes"] == 1 and after["queued_batches"] == 0
+        assert after["routes_registered"] - baseline["routes_registered"] == 3
+        assert after["routes_removed"] - baseline["routes_removed"] == 2
+        assert after["rejected_requests"] == active["rejected_requests"]
+        assert after["dropped_notifications"] - baseline["dropped_notifications"] == 2
+
+
+def test_shared_snapshot_does_not_wait_for_busy_workers():
+    import asyncio
+
+    from survng.app.onvif_dispatch import OrderedDelivery
+    from survng.app.onvif_scheduler import PushJob, shared_snapshot
+
+    dispatching = threading.Event()
+    renewing = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+
+    def deliver(*args):
+        dispatching.set()
+        release.wait(3)
+        raise ValueError("private details")
+
+    def renew():
+        renewing.set()
+        release.wait(3)
+
+    async def exercise(scheduler, stopped):
+        delivery = OrderedDelivery(consumer, scheduler.dispatch, deliver, 1, threading.Event(), stopped)
+        delivery.start()
+        await scheduler.renew.run(renew)
+        with pytest.raises(ValueError, match="private details"):
+            await delivery.finish()
+        await asyncio.sleep(0)  # Let the cancelled stop watcher retire before the last job exits.
+        finished.set()
+
+    baseline = shared_snapshot()
+    with PushConsumer(_PEER) as consumer:
+        assert _post(consumer, _notify("true")) == 202
+        job = PushJob(exercise)
+        job.start()
+        try:
+            assert dispatching.wait(1) and renewing.wait(1)
+            active = shared_snapshot()
+            assert active["scheduler_running"] and active["scheduler_owners"] == 1
+            assert active["dispatch_busy"] == active["renew_busy"] == 1
+            assert active["dispatch_capacity"] == active["renew_capacity"] == 2
+            assert active["dispatch_wait_max_ms"] >= 0 and active["renew_wait_max_ms"] >= 0
+            assert active["ready_cameras"] == active["queued_batches"] == 0
+        finally:
+            release.set()
+            job.join(2)
+        assert finished.is_set()
+        retired = shared_snapshot()
+        assert not retired["scheduler_running"]
+        assert retired["dispatch_wait_max_ms"] is retired["renew_wait_max_ms"] is None
+        assert retired["dispatch_errors"] - baseline["dispatch_errors"] == 1
+        assert "private details" not in str(retired)

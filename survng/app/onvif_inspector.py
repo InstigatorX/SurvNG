@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from .camera_semantics import reported_notice_category, reported_notice_state
+from .onvif_scheduler import shared_snapshot
 from .security import redact_secret_text
 
 MAX_EVENTS = 1000
@@ -248,6 +249,7 @@ class OnvifInspector:
                 "connected": False,
             }
             if instance is not None:
+                generation = getattr(instance, "listener_generation", None)
                 onvif = getattr(getattr(instance, "camera", None), "onvif", None)
                 if getattr(onvif, "transport", None) == "push":
                     listener_state["push_delivery_state"] = getattr(instance, "push_delivery_state", "down")
@@ -305,6 +307,14 @@ class OnvifInspector:
                     }
                 )
 
+                diagnostics = getattr(instance, "lease_diagnostics", None)
+                if diagnostics is not None:
+                    listener_state.update(diagnostics())
+                # A sample straddling a restart must not anchor a counter delta.
+                listener_state["listener_generation"] = (
+                    generation if generation == getattr(instance, "listener_generation", None) else None
+                )
+
             cameras[camera_id] = {
                 **listener_state,
                 "classes": classes,
@@ -315,6 +325,7 @@ class OnvifInspector:
             "seq": seq,
             "generated_at": datetime.now(timezone.utc).isoformat(),
             "cameras": cameras,
+            "shared": shared_snapshot(),
         }
 
     def clear(self) -> dict[str, int]:

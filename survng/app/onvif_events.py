@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from .config import CameraConfig
 from .onvif_normalization import NotificationDecoder, _RawOnvifNotification
@@ -261,6 +262,12 @@ class OnvifEventListener(NotificationDecoder):
         self._thread: threading.Thread | PushJob | None = None
         self._lifecycle_lock = threading.Lock()
         self._generation = 0
+        self._listener_id = uuid4().hex
+        self._last_connected_generation: int | None = None
+        self.last_resubscription_reason: str | None = None
+        self.last_renewal_error_at: str | None = None
+        self.last_renewal_error_reason: str | None = None
+        self.renewal_not_started = 0
         self._pending_stop: OnvifStopTicket | None = None
         self._transport: Any = None
         self._transport_generation: int | None = None
@@ -341,6 +348,65 @@ class OnvifEventListener(NotificationDecoder):
         # TerminationTime whose lifetime was assumed (see _record_subscription_times).
         self._assumed_lifetime_termination: datetime | None = None
         ONVIF_INSPECTOR.register_listener(self.camera.id, self)
+
+    @property
+    def listener_generation(self) -> str:
+        # A new listener can start with the same generation number as its predecessor.
+        key = f"{self._listener_id}:{self._generation}"
+        return hashlib.sha256(key.encode()).hexdigest()[:32]
+
+    def lease_diagnostics(self) -> dict[str, Any]:
+        """Only fixed classifications, timestamps and counters. Never expose an EPR."""
+        with self._lifecycle_lock:
+            push = self.camera.onvif.transport == "push"
+            # Renewal and replacement can change all these values without a
+            # generation change. Override the Inspector's generic reads together.
+            lease: dict[str, Any] = {}
+            live = False
+            if push:
+                now = time.monotonic()
+                expires = self._subscription_expires_monotonic
+                state = self._push.delivery_state(now, expires, self._push_consumer is not None)
+                live = state in {"subscribed", "verified", "quiet"}
+                lease = {
+                    "push_delivery_state": state,
+                    "connected": self._push.last_delivery is not None and expires is not None and now < expires,
+                    "subscription_termination_time": self.subscription_termination_time,
+                    "subscription_lifetime_seconds": max(0.0, expires - now) if expires is not None else None,
+                    "renewal_attempts": self.renewal_attempts,
+                    "renewals": self.renewals,
+                    "renewal_errors": self.renewal_errors,
+                    "resubscriptions": self.resubscriptions,
+                }
+            safe = (self._subscription_manager is not None) if live else None
+            current = self.subscription_current_time or None
+            if push and (not live or self._push.granted_seconds is None):
+                current = None
+            return {
+                **lease,
+                "safe_renewal": safe,
+                "expire_and_resubscribe": None if safe is None else not safe,
+                "granted_seconds": self._push.granted_seconds if live else None,
+                "renewal_not_started": self.renewal_not_started if push else None,
+                "last_renewal_error_at": self.last_renewal_error_at,
+                "last_renewal_error_reason": self.last_renewal_error_reason,
+                "last_resubscription_at": self.last_connected_at if self.resubscriptions else None,
+                "last_resubscription_reason": self.last_resubscription_reason,
+                "last_connected_at": self.last_connected_at or None,
+                "last_renewed_at": self.last_renewed_at or None,
+                "subscription_current_time": current,
+                "poll_connection_drops": None if push else self.poll_connection_drops,
+                "callback_errors": self.callback_errors,
+                "duplicate_notifications": self.duplicate_notifications,
+            }
+
+    def _record_connection(self, generation: int, reason: str = "unknown") -> None:
+        if self.last_connected_at:
+            self.last_resubscription_reason = (
+                reason if self._last_connected_generation == generation else "listener_restart"
+            )
+        self._last_connected_generation = generation
+        self.last_connected_at = datetime.now(timezone.utc).isoformat()
 
     @property
     def subscription_lifetime_seconds(self) -> float | None:
@@ -646,7 +712,7 @@ class OnvifEventListener(NotificationDecoder):
                 self._last_delivered = {}
                 retry_delay = RETRY_INITIAL_SECONDS
                 self.retry_attempts = 0
-                self.last_connected_at = datetime.now(timezone.utc).isoformat()
+                self._record_connection(generation)
                 self.last_error = ""
                 self.unreachable = False
             except Exception as exc:
@@ -962,7 +1028,8 @@ class OnvifEventListener(NotificationDecoder):
                 raise RuntimeError("Unusable Push lifetime")
             if self.last_connected_at:
                 self.resubscriptions += 1
-            self.last_connected_at = datetime.now(timezone.utc).isoformat()
+            self._record_connection(generation, self._push.replacement_reason)
+            self._push.replacement_reason = "unknown"
             self.retry_attempts = 0
             self.unreachable = False
             self.last_error = ""
@@ -1060,6 +1127,7 @@ class OnvifEventListener(NotificationDecoder):
         scheduler: PushScheduler, finished: asyncio.Event,
     ) -> None:
         attempts = 0
+        reason = "unknown"
         expires = self._subscription_expires_monotonic
         consumer.set_deadline(self._push.retry_after)
         while not stop_event.is_set() and self._generation_matches(generation):
@@ -1069,11 +1137,14 @@ class OnvifEventListener(NotificationDecoder):
             if expires is None or now >= expires or attempts >= SUBSCRIPTION_RENEW_RETRY_ATTEMPTS:
                 if self._push.retry_after > now:
                     self._push.uncertain = True
-                    await wait_until_signal(finished, self._push.retry_after - now)
-                return
+                    if await wait_until_signal(finished, self._push.retry_after - now):
+                        return
+                break
             if manager is None:
-                await wait_until_signal(finished, expires - now)
-                return
+                if await wait_until_signal(finished, expires - now):
+                    return
+                reason = "lease_expired_no_manager"
+                break
             if not self._subscription_renewal_due():
                 delay = expires - time.monotonic() - self._renew_margin()
                 if await wait_until_signal(finished, delay):
@@ -1094,6 +1165,10 @@ class OnvifEventListener(NotificationDecoder):
                 )
             except NotStarted:
                 # No Renew was sent. Keep only a previous ambiguous lease.
+                with self._lifecycle_lock:
+                    if generation == self._generation and not stop_event.is_set() and not finished.is_set():
+                        self.renewal_not_started += 1
+                        reason = "renewal_not_started"
                 attempts = SUBSCRIPTION_RENEW_RETRY_ATTEMPTS
                 continue
             except Exception as exc:
@@ -1110,12 +1185,20 @@ class OnvifEventListener(NotificationDecoder):
                 except Exception as exc:
                     if error is None:
                         self._subscription_expires_monotonic = expires
+                        self._push.granted_seconds = None
                         attempts = SUBSCRIPTION_RENEW_RETRY_ATTEMPTS
-                    self._report_renewal_failure(exc)
+                    self._report_renewal_failure(exc, invalid_response=error is None)
+                    reason = "renewal_failed"
                 else:
+                    reason = "unknown"
                     expires = self._subscription_expires_monotonic
                     attempts = 0
                 consumer.set_deadline(self._push.retry_after)
+        # A failed attempt followed by a successful retry or an interrupted wait
+        # does not explain a later replacement.
+        with self._lifecycle_lock:
+            if generation == self._generation and not stop_event.is_set() and not finished.is_set():
+                self._push.replacement_reason = reason
 
     def _deliver_push_batch(
         self, notices: list[_RawOnvifNotification], generation: int, stop_event: threading.Event,
@@ -1348,6 +1431,12 @@ class OnvifEventListener(NotificationDecoder):
         current = self._parse_event_time(getattr(response, "CurrentTime", None))
         termination = self._parse_event_time(getattr(response, "TerminationTime", None))
         now, monotonic_now = received_at or (datetime.now(timezone.utc), time.monotonic())
+        if self.camera.onvif.transport == "push":
+            # A fallback deadline is not a camera-reported grant.
+            self._push.granted_seconds = (
+                (termination - current).total_seconds()
+                if current is not None and termination is not None and termination > current else None
+            )
         if current is not None:
             self.subscription_current_time = current.isoformat()
             self._camera_clock_offset_seconds = (current - now).total_seconds()
@@ -1491,7 +1580,21 @@ class OnvifEventListener(NotificationDecoder):
         self.last_renewed_at = datetime.now(timezone.utc).isoformat()
         self.last_error = ""
 
-    def _report_renewal_failure(self, exc: Exception) -> None:
+    def _report_renewal_failure(self, exc: Exception, *, invalid_response: bool = False) -> None:
+        # Never copy SOAP faults, callback addresses or camera-provided text.
+        names = {cls.__name__ for cls in type(exc).__mro__}
+        if invalid_response:
+            reason = "invalid_response"
+        elif "Fault" in names:
+            reason = "soap_fault"
+        elif names & {"Timeout", "TimeoutError"}:
+            reason = "timeout"
+        elif "ConnectionError" in names:
+            reason = "connection"
+        else:
+            reason = "renew_failed"
+        self.last_renewal_error_at = datetime.now(timezone.utc).isoformat()
+        self.last_renewal_error_reason = reason
         self.renewal_errors += 1
         self.last_error = f"renewal failed; re-subscribing: {self._error_text(exc)[:200]}"
         LOGGER.warning(
@@ -1628,7 +1731,7 @@ class OnvifEventListener(NotificationDecoder):
         self._release_replaced(generation, old_manager, old_transport)
         if stop_event.is_set() or not self._generation_matches(generation):
             return None
-        self.last_connected_at = datetime.now(timezone.utc).isoformat()
+        self._record_connection(generation, "pull_overlap")
         self.last_error = ""
         self.resubscriptions += 1
         return pullpoint

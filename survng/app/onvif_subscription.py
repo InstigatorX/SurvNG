@@ -10,6 +10,9 @@ class PushLease:
     retry_after: float = 0.0
     last_delivery: float | None = None
     uncertain: bool = False
+    # Diagnostic facts only. Neither field controls admission or lease timing.
+    granted_seconds: float | None = None
+    replacement_reason: str = "unknown"
 
     def reset_delivery(self) -> None:
         self.last_delivery = None
