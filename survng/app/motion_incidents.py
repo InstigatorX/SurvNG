@@ -1028,6 +1028,7 @@ class MotionIncidentService:
                 ),
             )
             if claimed is None:
+                activity.empty_claim()
                 started = time.monotonic()
                 activity.begin("verification")
                 if self._run_scene_candidate():
@@ -1135,6 +1136,8 @@ class MotionIncidentService:
             try:
                 try:
                     if job.refined_outcome is not None:
+                        if durable_job.refined_outcome is None:
+                            activity.reuse_local_result()
                         outcome = job.refined_outcome
                         if (outcome.object_detected is False and outcome.rejection_reason in RECORDED_MISSES
                                 and (self.sampled_look_current is None or not self.sampled_look_current(

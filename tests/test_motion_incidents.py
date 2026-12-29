@@ -167,6 +167,43 @@ def test_released_and_untouched_expirations_have_distinct_worker_evidence(tmp_pa
     assert "recent" not in status
 
 
+@pytest.mark.parametrize("seconds", [0.005, 0.125])
+def test_claim_that_expires_the_only_due_event_reports_only_slow_empty_turns(tmp_path, seconds) -> None:
+    store = EventStore(tmp_path)
+    service, _ = _service(MotionDecisionOutcome(
+        event_id=7, snapshot_path="", object_detected=True, refinement_pending=True,
+    ), refinement_store=store)
+    stop = threading.Event()
+    service._refinement_stop = stop
+    claim = store.claim_detection_job
+    with (
+        patch("survng.app.event_store.jobs.time", wraps=time) as ledger,
+        patch("survng.app.refinement_activity.time", wraps=time) as worker,
+        patch.object(service, "_run_scene_candidate", side_effect=lambda: stop.set() or True),
+    ):
+        ledger.time.return_value = time.time()
+        worker.monotonic.return_value = 100.0
+        service.process("motion", "", datetime.now(timezone.utc), {})
+
+        def expire_on_claim(*args, **kwargs):
+            # Cross the deadline after maintenance, during the claim pass.
+            ledger.time.return_value += 61
+            worker.monotonic.return_value += seconds
+            return claim(*args, **kwargs)
+
+        with patch.object(store, "claim_detection_job", side_effect=expire_on_claim):
+            service._run_refinements_until_error()
+    assert service.status()["refinement_jobs"]["stale_event_unclaimed"] == 1
+    rows = service.refinement_activity.snapshot()["recent"]
+    assert rows[-1]["action"] == "verification"
+    if seconds < 0.1:
+        assert len(rows) == 1
+    else:
+        assert [row["action"] for row in rows] == ["slow_empty_claim", "verification"]
+        assert rows[0]["elapsed_ms"] == 125
+        assert "job" not in rows[0]
+
+
 def test_refinement_is_scheduled_for_predicted_evidence_readiness() -> None:
     outcome = MotionDecisionOutcome(
         event_id=None, snapshot_path="", object_detected=False, refinement_pending=True,
@@ -1034,9 +1071,12 @@ def test_transient_checkpoint_failure_reuses_inference(audited) -> None:
         assert retry_calls == 1
         trace = service.refinement_activity.snapshot()
         assert trace["active"]["stage"] == "stopped"
-        assert [r["action"] for r in trace["recent"]] == [
-            "claim", "retry_write_failed", "reclaim", "complete",
+        turns = [r for r in trace["recent"] if r.get("job")]
+        assert [r["action"] for r in turns] == [
+            "claim", "retry_write_failed", "reclaim", "reuse_local_result", "complete",
         ]
+        assert turns[2]["kind"] == "probe"
+        assert turns[2]["job"] == turns[3]["job"] == turns[4]["job"]
         assert service.status()["refinement_callback_failures"] == 1
         assert store.detection_job_status("gate")["completed"] == 1
 
@@ -1398,6 +1438,28 @@ def _run_recovery_to_completion(store, *, before_start=None):
         service.request_stop()
         assert service.wait_stopped(1.0)
     return service, decision, completion
+
+
+def test_claim_error_after_commit_preserves_interrupted_stage_and_reclaim(tmp_path):
+    store = EventStore(tmp_path)
+    stale = _enqueue_recovery(store, _recovery_job("stale"))
+    _age_recovery_job(store, stale, 70)
+    fresh = _enqueue_recovery(store, _recovery_job("fresh"))
+    # Leave expiration to the inline claim. Its audit runs after the lease commits.
+    with (
+        patch.object(store, "expire_stale_detection_jobs", return_value=0),
+        patch.object(store, "reconcile_motion_audits", side_effect=sqlite3.OperationalError("database is locked")),
+    ):
+        service, decision, _ = _run_recovery_to_completion(store)
+    decision.refine.assert_called_once()
+    assert _recovery_row(store, stale)["state"] == "failed"
+    assert _recovery_row(store, fresh)["state"] == "completed"
+    rows = service.refinement_activity.snapshot()["recent"]
+    assert rows[0]["action"] == "store_retry"
+    assert rows[0]["stage"] == "claim"
+    assert "job" not in rows[0]
+    assert rows[1]["action"] == "reclaim"
+    assert rows[1]["attempt"] == 2
 
 
 @pytest.mark.parametrize("error", [

@@ -14,6 +14,7 @@ from typing import Any
 # The jobs ledger owns durable identity, readiness, releases and terminal state.
 # This short window explains which work occupied the worker between ledger writes.
 MAX_ACTIVITY_ROWS = 24
+SLOW_EMPTY_CLAIM_SECONDS = 0.1
 _OPTIONAL_STAGES = frozenset({"verification", "cover", "discovery", "best_cover"})
 _PHASES = _OPTIONAL_STAGES | {"stopped", "maintenance", "claim", "idle"}
 _ACTIONS = _OPTIONAL_STAGES | {
@@ -38,7 +39,9 @@ class RefinementActivity:
     at is the wall clock at return. Durations are monotonic occupancy between
     stage reports, including waits, not pure detector or decoder service time.
     Periodic expiration counts are supplemental. The ledger also expires
-    rows during claim, including when no work survives that claim.
+    rows during claim, including when no work survives that claim. A slow
+    empty claim measures occupancy only. A claim error can occur after commit
+    during audit reconciliation, before a job identity reaches this worker.
     """
 
     def __init__(self) -> None:
@@ -64,6 +67,17 @@ class RefinementActivity:
             self._stage = stage if stage in _PHASES else "other"
             self._job = None
             self._stage_ms = {}
+
+    def empty_claim(self) -> None:
+        with self._lock:
+            elapsed = time.monotonic() - self._started
+            if elapsed >= SLOW_EMPTY_CLAIM_SECONDS:
+                self._append("slow_empty_claim", elapsed_ms=round(elapsed * 1000, 3))
+
+    def reuse_local_result(self) -> None:
+        # The durable row still reflects the original scheduling class.
+        with self._lock:
+            self._append("reuse_local_result", job=self._job)
 
     def claimed(self, row: dict[str, Any]) -> None:
         # A stable offline join even for older ledgers with non-digest job IDs.
@@ -111,6 +125,8 @@ class RefinementActivity:
             fields: dict[str, Any] = {"elapsed_ms": round((now - self._started) * 1000, 3)}
             if count is not None:
                 fields["count"] = int(count)
+            if action in ("store_retry", "worker_error"):
+                fields["stage"] = self._stage
             if self._job:
                 self._account(now)
                 fields["job"] = self._job
