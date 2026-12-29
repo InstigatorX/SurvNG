@@ -724,3 +724,44 @@ def test_database_retention_failure_reasons_match_the_retention_module() -> None
         local_observability._RETENTION_FILE_FAILURE_REASONS
         == database_retention.MOTION_FILE_FAILURE_REASONS
     )
+
+
+def test_owner_ingress_rows_are_fenced_bounded_and_optional(monkeypatch) -> None:
+    from survng.app import local_observability as local
+    from survng.app.ema_v2 import MotionEpisodeController
+    from survng.app.motion_ingress import MotionEventIngressService
+
+    manager = _manager()
+    raw = manager.statuses.return_value[0]
+    controller = MotionEpisodeController("gate")
+    controller.start_generation(1)
+    service = MotionEventIngressService(
+        camera_id="gate", events=SimpleNamespace(episode_controller=controller),
+        qualification=Mock(), state=Mock(),
+    )
+    service.state.begin_ingress.return_value = 1
+    manager.workers = {"gate": SimpleNamespace(motion_ingress=service)}
+    for _ in range(4):
+        service.handle("private-topic", "private-message", active=False)
+
+    def status():
+        return build_runtime_status(AppConfig(), manager, instance_id="one", uptime_seconds=1, stopping=False)
+
+    assert "ingress_activity" not in status()
+    episode = {"incarnation_id": "other"}
+    raw["motion_qualification"] = {"event_runtime": {"episode": episode}}
+    assert "ingress_activity" not in status()
+    episode["incarnation_id"] = controller.incarnation_id
+    monkeypatch.setattr(local, "MAX_INGRESS_ROWS", 3)
+    manager.statuses.return_value.append({"id": "other"})
+    snapshot = status()
+    gate = snapshot["ingress_activity"]["gate"]
+    assert gate["sequence"] == 4 and gate["truncated"]
+    assert [row["sequence"] for row in gate["rows"]] == [4]
+    assert "private-" not in json.dumps(snapshot)
+    assert controller.incarnation_id not in json.dumps(snapshot)
+    assert "ingress_activity" not in snapshot["cameras"][0]
+    core = {k: v for k, v in snapshot.items() if k != "ingress_activity"}
+    monkeypatch.setattr(local, "MAX_RESPONSE_BYTES", len(local._encode_response({"status": core})))
+    assert json.loads(local._encode_response({"status": snapshot})) == {"status": core}
+    assert "ingress_activity" in snapshot

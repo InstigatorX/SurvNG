@@ -42,6 +42,7 @@ MAX_RECENT_LOG_BYTES = 32 * 1024
 MAX_RECENT_LOG_MESSAGE_CHARACTERS = 500
 MAX_MOTION_STAGES = 64
 MAX_REFINEMENT_ROWS = 384
+MAX_INGRESS_ROWS = 256
 MAX_HISTOGRAM_BUCKETS = 32
 MAX_DATABASE_DOMAINS = 16
 _LOG_URL_RE = re.compile(
@@ -991,6 +992,34 @@ def _refinement_activity(manager: Any, cameras: list[dict[str, Any]]) -> dict[st
     return result
 
 
+def _ingress_activity(manager: Any, cameras: list[dict[str, Any]]) -> dict[str, Any]:
+    """Fence concurrent worker replacement against the already captured status."""
+    workers = getattr(manager, "workers", None)
+    if not isinstance(workers, Mapping) or not cameras:
+        return {}
+    # Keep the motion pipeline out of the status client's imports.
+    from .motion_ingress import MotionEventIngressService
+
+    limit = MAX_INGRESS_ROWS // len(cameras)
+    result = {}
+    for raw in cameras:
+        if not isinstance(raw, dict) or not isinstance(camera_id := raw.get("id"), str):
+            continue
+        motion = raw.get("motion_qualification")
+        runtime = motion.get("event_runtime") if isinstance(motion, dict) else None
+        episode = runtime.get("episode") if isinstance(runtime, dict) else None
+        if not isinstance(episode, dict):
+            continue
+        ingress = getattr(workers.get(camera_id), "motion_ingress", None)
+        if (
+            isinstance(ingress, MotionEventIngressService)
+            and ingress.camera_id == camera_id
+            and ingress.events.episode_controller.incarnation_id == episode.get("incarnation_id")
+        ):
+            result[camera_id] = ingress.ingress_activity(limit)
+    return result
+
+
 def build_runtime_status(
     config: AppConfig,
     manager: Any,
@@ -1057,6 +1086,7 @@ def build_runtime_status(
 
     retention_timing = _retention_timing_snapshot(manager)
     activity = _refinement_activity(manager, raw_cameras)
+    ingress = _ingress_activity(manager, raw_cameras)
     return {
         "schema_version": PROTOCOL_VERSION,
         "generated_at": datetime.now(timezone.utc).isoformat(),
@@ -1080,6 +1110,7 @@ def build_runtime_status(
         "databases": databases,
         "cameras": cameras,
         **({"refinement_activity": activity} if activity else {}),
+        **({"ingress_activity": ingress} if ingress else {}),
         "recent_logs": _recent_log_snapshot(log_rows),
     }
 
@@ -1094,7 +1125,7 @@ def _encode_response(response: dict[str, Any]) -> bytes:
     status = response.get("status")
     if not isinstance(status, dict):
         return encoded
-    for key in ("refinement_activity", "retention_timing"):
+    for key in ("ingress_activity", "refinement_activity", "retention_timing"):
         if key in status:
             # Drop optional detail first, without changing the shared snapshot.
             reduced = status.copy()

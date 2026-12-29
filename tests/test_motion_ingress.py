@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -213,6 +215,10 @@ def test_camera_admission_failure_enqueues_merged_ema_fallback(followup) -> None
     assert owned.events.enqueue.call_count == 2
     fallback = owned.events.enqueue.call_args.args[0]
     assert fallback.topic == "adaptive/visual_backup"
+    primary = owned.events.enqueue.call_args_list[0].args[0]
+    row = service.ingress_activity()["rows"][-1]
+    assert row["outcome"] == "rejected"
+    assert row["intent_tag"] == hashlib.sha256(primary.detection_intent_id.encode()).hexdigest()[:16]
     assert fallback.prequalified is not None
     assert fallback.prequalified.features["ema_v2"] is True
     assert fallback.evidence_frame_at_epoch == ema.evidence_frame_at_epoch
@@ -345,6 +351,8 @@ def test_failed_qualification_always_releases_ingress_admission() -> None:
         service.handle("onvif/motion", "motion")
 
     owned.state.end_ingress.assert_called_once_with(1)
+    row = service.ingress_activity()["rows"][0]
+    assert row["outcome"] == "failed" and row["intent_tag"] is None
 
 
 def test_enqueue_reports_trigger_and_drop_stats_through_injected_counter() -> None:
@@ -539,6 +547,10 @@ def test_gate_repeated_high_after_low_uses_current_receipt_across_handoff():
     assert trigger.event_timing.selection_reason == "camera_time_reversed"
     assert trigger.event_timing.estimated_delivery_delay_seconds is None
     assert old.timing_status()["samples"] == 2
+    reversal = new.ingress_activity()["rows"][0]
+    assert reversal["clock_samples"] == 0
+    assert reversal["clock_vote"] is reversal["sibling_reused"] is False
+    assert reversal["selection_reason"] == "camera_time_reversed"
     assert owned.publish_event.call_args.args[1]["timestamp"] == received.isoformat()
 
     # 1181 and 1186 use another clock, followed by 1187-1188 and 1270-1273.
@@ -607,3 +619,154 @@ def test_interleaved_siblings_share_the_original_decision(handoff: bool) -> None
     assert service.timing_status()["samples"] == 0
     later = service.event_clock.resolve(motion, receipt + 1)
     assert later.sampling_at == later.received_at
+
+
+def test_ingress_activity_correlates_siblings_and_intent_at_resolution() -> None:
+    service, owned = _service()
+    topic = "ns:Motion//."
+    receipt = 1_700_000_000.0
+    camera = datetime.fromtimestamp(receipt - 0.5, timezone.utc)
+    service.handle(topic, "private message", camera)
+    intent = owned.events.enqueue.call_args.args[0].detection_intent_id
+    # The model can advance again during qualification, before we return.
+    owned.observe_event.side_effect = lambda *_: service.event_clock.resolve(
+        camera + timedelta(seconds=1), receipt + 1,
+    )
+    service.handle("ns:Other", "private message", camera)
+    assert service.timing_status()["samples"] == 2
+    queued, merged = service.ingress_activity()["rows"]
+    assert (queued["outcome"], merged["outcome"]) == ("queued", "merged")
+    assert (queued["episode_reason"], merged["episode_reason"]) == (
+        "request_reserved", "merged_with_request",
+    )
+    assert queued["intent_tag"] == merged["intent_tag"] == hashlib.sha256(intent.encode()).hexdigest()[:16]
+    assert queued["topic_tag"] == hashlib.sha256(topic.encode()).hexdigest()[:16]
+    assert queued["topic_tag"] != merged["topic_tag"]
+    assert queued["generation"] == merged["generation"] == 1
+    assert queued["kind"] == "camera" and queued["active"] is True
+    assert (queued["clock_samples"], merged["clock_samples"]) == (1, 1)
+    assert (queued["sibling_reused"], merged["sibling_reused"]) == (False, True)
+    assert (queued["clock_vote"], merged["clock_vote"]) == (True, False)
+    assert queued["sampling_at"] == merged["camera_event_at"] == camera.isoformat()
+    assert queued["received_at"] == datetime.fromtimestamp(receipt, timezone.utc).isoformat()
+    assert queued["estimated_clock_offset_seconds"] == 0
+    assert queued["estimated_delivery_delay_seconds"] == 0.5
+    assert queued["selection_reason"] == merged["selection_reason"] == "plausible_camera_time"
+    assert "clock_samples" not in owned.publish_event.call_args.args[1]["event_timing"]
+    assert "rows" not in service.timing_status()
+    for private in (topic, "private message", intent):
+        assert private not in json.dumps(service.ingress_activity())
+
+
+def test_ingress_activity_distinguishes_non_admission_and_failures() -> None:
+    service, owned = _service(mode="adaptive")
+    service.handle("camera")
+    service.handle("camera", active=False)
+    owned.events.enqueue.return_value = False
+    service.handle("manual")
+    owned.events.enqueue.side_effect = RuntimeError("secret")
+    with pytest.raises(RuntimeError, match="secret"):
+        service.handle_speech(datetime.now(timezone.utc))
+    owned.state.begin_ingress.return_value = 2
+    service.handle("manual")
+    owned.state.begin_ingress.return_value = None
+    service.handle("camera")
+    rows = service.ingress_activity()["rows"]
+    assert [row["outcome"] for row in rows] == [
+        "policy_only", "inactive", "rejected", "failed", "stale_generation", "not_accepting",
+    ]
+    assert rows[0]["selection_reason"] == "camera_time_missing"
+    assert rows[0]["clock_samples"] == 0 and rows[0]["clock_vote"] is False
+    assert rows[1]["active"] is False and rows[1]["intent_tag"] is None
+    assert rows[2]["kind"] == "manual" and rows[2]["clock_samples"] is None
+    assert rows[3]["kind"] == "speech" and rows[3]["intent_tag"]
+    assert rows[4]["generation"] == 2 and rows[4]["intent_tag"] is None
+    assert rows[5]["selection_reason"] is rows[5]["generation"] is None
+    assert "secret" not in json.dumps(rows)
+
+
+def test_ingress_activity_doorbell_suppression_precedes_clock() -> None:
+    service, owned = _service()
+    start = 1_700_000_000
+    for delay in (0, 1, 40, 310):
+        owned.events.enqueue.return_value = delay != 310
+        service.handle_doorbell(
+            datetime.fromtimestamp(start + delay, timezone.utc), source_topic="ns:Press",
+            received_epoch=start + delay, received_monotonic=delay, max_per_5m=1,
+        )
+    rows = service.ingress_activity()["rows"]
+    assert [row["outcome"] for row in rows] == ["queued", "cooldown", "rate_limited", "rejected"]
+    assert rows[0]["topic_tag"] == hashlib.sha256(b"ns:Press").hexdigest()[:16]
+    assert all(row["kind"] == "doorbell" and row["intent_tag"] is None for row in rows)
+    for row in rows[1:3]:
+        assert row["camera_event_at"] == row["received_at"]
+        assert row["sampling_at"] is row["selection_reason"] is row["clock_samples"] is None
+        assert row["sibling_reused"] is row["clock_vote"] is None
+    assert rows[3]["clock_samples"] == 2
+
+
+def test_ingress_activity_is_bounded_detached_and_not_handed_off() -> None:
+    service, _ = _service()
+    for i in range(40):
+        service.handle("motion", active=False, received_epoch=1000 + i)
+    activity = service.ingress_activity()
+    assert activity["sequence"] == 40 and activity["evicted"] == 8
+    assert [row["sequence"] for row in activity["rows"]] == list(range(9, 41))
+    activity["rows"][-1]["outcome"] = "changed"
+    limited = service.ingress_activity(1)
+    assert limited["truncated"] and limited["rows"][0]["outcome"] == "inactive"
+    assert service.ingress_activity(0)["rows"] == []
+    other, _ = _service()
+    other.restore_push_history(service.push_history())
+    assert other.ingress_activity()["instance"] != activity["instance"]
+    assert other.ingress_activity()["rows"] == []
+
+
+def test_intent_tag_failure_preserves_dispatch_and_settles_reservation(monkeypatch) -> None:
+    from survng.app import motion_ingress
+
+    service, owned = _service()
+    tag = motion_ingress._tag
+
+    def failed_intent_tag(value):
+        if value == motion_ingress.SPEECH_TOPIC:
+            return tag(value)
+        raise RuntimeError("private failure")
+
+    def admit(_trigger, **kwargs):
+        kwargs["on_trigger"]("triggers")
+        return True
+
+    owned.events.enqueue.side_effect = admit
+    monkeypatch.setattr(motion_ingress, "_tag", failed_intent_tag)
+    assert service.handle_speech(datetime.now(timezone.utc), message="private message")
+    owned.events.enqueue.assert_called_once()
+    owned.increment_stat.assert_called_once_with("triggers", 1)
+    owned.state.end_ingress.assert_called_once_with(1)
+    episode = owned.events.episode_controller.snapshot()
+    assert episode["request_status"] == "admitted"
+    assert episode["intent_id"] == owned.events.enqueue.call_args.args[0].detection_intent_id
+    activity = service.ingress_activity()
+    assert activity["projection_failures"] == 1
+    assert activity["rows"] == [] and activity["sequence"] == activity["evicted"] == 0
+    assert episode["intent_id"] not in json.dumps(activity)
+    assert "private" not in json.dumps(activity)
+
+
+def test_record_failure_preserves_enqueue_error_and_releases_reservation(monkeypatch) -> None:
+    service, owned = _service()
+    original = RuntimeError("queue unavailable")
+    owned.events.enqueue.side_effect = original
+    monkeypatch.setattr(service, "_record", Mock(side_effect=ValueError("private error")))
+
+    with pytest.raises(RuntimeError) as result:
+        service.handle("private topic", "private message")
+    assert result.value is original
+    owned.state.end_ingress.assert_called_once_with(1)
+    episode = owned.events.episode_controller.snapshot()
+    assert episode["request_status"] == "aborted" and episode["intent_id"] is None
+    assert episode["decision_counts"]["request_aborted"] == 1
+    activity = service.ingress_activity()
+    assert activity["projection_failures"] == 1 and activity["rows"] == []
+    assert "private" not in json.dumps(activity)
+    assert "queue unavailable" not in json.dumps(activity)
