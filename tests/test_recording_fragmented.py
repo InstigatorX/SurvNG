@@ -1,6 +1,7 @@
 """Fragmented recording segments: written by the recorder, read like plain ones."""
 from __future__ import annotations
 
+import math
 import os
 import shutil
 import sqlite3
@@ -2069,6 +2070,307 @@ def test_clock_tracks_sustained_rate_error_in_both_directions(seconds_per_cut, s
         observed = offset / speed
         shift = clock.observe(offset, observed)
         assert abs(offset + shift - observed) < 2.0
+
+
+def test_isolated_late_cuts_across_a_gap_do_not_confirm_a_delay():
+    clock = SegmentClock()
+    for offset in range(10, 650, 10):
+        clock.observe(offset, offset + (9 if offset >= 600 else 0))
+    assert clock.held == 0
+    clock.observe(1500, 1509)
+    assert clock.held == 0
+
+
+@pytest.mark.parametrize("remaining", [0, 9])
+def test_confirmed_delay_is_rechecked_after_an_observation_gap(remaining):
+    clock = SegmentClock()
+    for offset in range(10, 1500, 10):
+        clock.observe(offset, offset + (9 if offset >= 600 else 0))
+    assert clock.held == 9
+    clock.observe(2400, 2400 + remaining)
+    assert clock.held == remaining
+
+
+def test_drift_that_stops_at_a_delay_is_not_extrapolated():
+    clock = SegmentClock()
+    for offset in range(10, 21600, 10):
+        # Delivery slowed for an hour, then settled at a fixed backlog.
+        lag = min(offset, 3600) * 0.0005 + (9 if offset >= 3600 else 0)
+        shift = clock.observe(offset, offset + lag)
+    assert 0 <= shift <= 2
+    assert clock.held == pytest.approx(9, abs=0.5)
+
+
+def _late_labels(delay, *, hours=3.0, speed=1.0, seconds=10, noise=0.02):
+    """Label errors (label minus true time) at each cut, for video delivered ``delay(t)`` s late."""
+    import random
+
+    rng = random.Random(3)
+    clock = SegmentClock()
+    errors = []
+    for cut in range(1, int(hours * 3600 / seconds)):
+        offset = cut * seconds
+        true = offset / speed
+        shift = clock.observe(offset, true + delay(true) + rng.uniform(0, noise))
+        errors.append((true, offset + shift - true))
+    return clock, errors
+
+
+@pytest.mark.parametrize("noise", [0.02, 0.5])
+@pytest.mark.parametrize("late", [3.0, 9.0])
+def test_a_sudden_delivery_delay_is_held_and_never_followed(late, noise):
+    clock, errors = _late_labels(lambda t: late if t >= 3600 else 0.0, noise=noise)
+    # Two hours later the labels are still on the media clock, and the clock says how late delivery is.
+    assert max(abs(error) for _, error in errors) < 0.6
+    assert clock.held == pytest.approx(late, abs=0.6)
+
+
+def test_a_delay_that_clears_by_itself_leaves_the_labels_where_they_were():
+    clock, errors = _late_labels(lambda t: 9.0 if 3600 <= t < 5400 else 0.0)
+    assert max(abs(error) for _, error in errors) < 0.1
+    assert clock.held == 0
+
+
+def test_a_backlog_that_drains_slowly_does_not_pull_the_labels_early():
+    # Delivery catches up over ten minutes: that is not a fast camera clock.
+    clock, errors = _late_labels(lambda t: max(0.0, 9.0 - max(0.0, t - 5400) / 66) if t >= 3600 else 0.0)
+    assert max(abs(error) for _, error in errors) < 0.6
+    assert clock.held == 0
+
+
+@pytest.mark.parametrize("speed", [0.9995, 1.0005])
+@pytest.mark.parametrize("start", [600, 3600])
+def test_local_drift_is_bounded_during_a_delay_and_recovers_after_catchup(start, speed):
+    duration = 7200
+    end = start + duration
+    clock, errors = _late_labels(lambda t: 9.0 if start <= t < end else 0.0, hours=7, speed=speed)
+    # A fast clock looks like a draining queue. Without packets, allow the
+    # unmeasured drift during the hold, never the nine seconds of backlog.
+    drift = max(0.0, speed - 1) * duration
+    assert max(abs(error) for _, error in errors) < max(1.6, drift + 0.1)
+    assert clock.held == 0
+    assert max(abs(error) for t, error in errors if t >= end + 3 * 3600) < 1.6
+
+
+@pytest.mark.parametrize("drift", [0.0002, 0.0005])
+@pytest.mark.parametrize("drain", [0, 600, 3600, 10800])
+def test_early_delay_with_polled_cuts_does_not_freeze_drift_correction(drift, drain):
+    # The publisher wakes just before a cut, then polls every half second.
+    # A short run of these readings can hide a camera's drift completely.
+    clock = SegmentClock()
+    now = 0.0
+    errors = []
+    for offset in range(10, 86400, 10):
+        true = offset * (1 + drift)
+        late = 9 if 600 <= offset < 7800 else 0
+        if 7800 <= offset < 7800 + drain:
+            late = 9 * (1 - (offset - 7800) / drain)
+        arrival = true + late
+        now += min(10, max(0.5, offset + clock.shift - now - 0.25))
+        while now < arrival:
+            now += 0.5
+        errors.append(abs(offset + clock.observe(offset, now) - true))
+        if offset == 7200:
+            assert clock.held == pytest.approx(9, abs=1)
+    assert clock.held == 0
+    # While the queue drains its arrival rate hides the drift. Once it
+    # empties the labels must converge again.
+    assert max(errors[:780]) < 2
+    assert max(errors[-360:]) < 2
+
+
+@pytest.mark.parametrize("late", [3.0, 9.0])
+def test_a_delay_is_held_while_a_late_start_is_still_being_corrected(late):
+    # FFmpeg probes a stream for seconds before it opens the first file, so
+    # labels start late by that much and are walked back over minutes.
+    clock = SegmentClock()
+    held = []
+    for cut in range(1, 720):
+        shift = clock.observe(cut * 10, cut * 10 - 5.0 + (late if cut >= 12 else 0.0))
+        held.append(clock.held)
+    assert min(held[20:]) == pytest.approx(late, abs=0.3)
+    assert shift == pytest.approx(-5.0, abs=0.6)
+
+
+def test_a_long_delay_of_a_slow_camera_is_released_when_it_clears():
+    clock, errors = _late_labels(lambda t: 9.0 if 7200 <= t < 25200 else 0.0, hours=10, speed=0.9995, seconds=60)
+    assert clock.held == 0
+    assert max(abs(error) for t, error in errors if t > 3600) < 2.0
+
+
+def _day_of_labels(delay, sigma=0.05, drift=12e-6, *, clock=None):
+    """Label errors over a day of 10 s cuts, for a camera clock that drifts a second a day."""
+    import random
+
+    rng = random.Random(5)
+    clock = clock or SegmentClock()
+    errors = []
+    for cut in range(1, 8640):
+        true = cut * 10 * (1 + drift)
+        shift = clock.observe(cut * 10, true + delay(true) + abs(rng.gauss(0, sigma)))
+        errors.append((true, cut * 10 + shift - true))
+    return clock, errors
+
+
+@pytest.mark.parametrize("sigma", [0.05, 0.3, 0.5])
+@pytest.mark.parametrize("held, drained", [(0, 0.5), (0, 3), (5, 1), (5, 0.01), (30, 1)])
+def test_a_delay_is_let_go_however_slowly_it_drains(held, drained, sigma):
+    begin, end = 4 * 3600, (4 + held) * 3600
+    clock, errors = _day_of_labels(
+        lambda t: 0.0 if t < begin else 9.0 * min(1.0, max(0.0, 1 - (t - end) / (drained * 3600))), sigma)
+    assert max(abs(error) for _, error in errors) < 1.2 + 2 * sigma
+    if held < 20:
+        assert clock.held == 0
+        # This clock leaves up to a second of lag alone, delay or not.
+        assert abs(errors[-1][1]) < 1.1 + sigma
+
+
+@pytest.mark.parametrize("sigma", [0.05, 0.3, 0.5])
+@pytest.mark.parametrize("period", [600, 3600, 4 * 3600])
+@pytest.mark.parametrize("drift", [0, 12e-6])
+def test_a_delay_that_wobbles_is_never_held_as_more_than_it_was(period, sigma, drift):
+    clock = SegmentClock()
+    held = []
+
+    def delay(t):
+        held.append(clock.held)
+        return 0.0 if t < 4 * 3600 else 8.0 + 2.0 * math.sin(t * 2 * math.pi / period)
+
+    _, errors = _day_of_labels(delay, sigma, drift, clock=clock)
+    assert max(abs(error) for _, error in errors) < 1.1 + 2 * sigma
+    assert max(held) < 10.5 + sigma
+
+
+@pytest.mark.parametrize("late_start", [0.0, 3.0])
+@pytest.mark.parametrize("hours, steps", [
+    # The delays of the gate's sub-stream on 23 and 25 Dec: steps of one cut that add up and never go.
+    (20, [(52064, 1.1), (52409, 2.7), (52632, 3.8)]),
+    (22, [(1717, 2.9), (5702, 1.9), (8093, 3.3), (8154, 1.1)]),
+])
+def test_a_delay_that_arrives_in_steps_is_held_to_the_end(hours, steps, late_start):
+    import random
+
+    def labels(delayed):
+        rng = random.Random(5)
+        clock = SegmentClock()
+        shifts = []
+        for cut in range(1, hours * 360):
+            true = cut * 10 * (1 + 12e-6)
+            late = sum(size for at, size in steps if delayed and true >= at)
+            shifts.append(clock.observe(cut * 10, true - late_start + late + abs(rng.gauss(0, 0.05))))
+        return clock, shifts
+
+    prompt, expected = labels(False)
+    clock, shifts = labels(True)
+    assert prompt.held == 0
+    # A first step of about 1 s can still pass for jitter, and drift is unknown to a clock that is late
+    # within its first half hour (a second a day here). The rest of the delay never reaches the labels.
+    assert clock.held == pytest.approx(sum(size for _at, size in steps), abs=1.3)
+    assert max(abs(a - b) for a, b in zip(shifts, expected)) < 1.3
+
+
+@pytest.mark.parametrize("seed", range(6))
+@pytest.mark.parametrize("minutes", [10, 28, 40])
+def test_a_delay_soon_after_a_start_does_not_follow_jitter_as_drift(minutes, seed):
+    import random
+
+    # Half an hour of jittery deliveries can look like seconds of drift a day, or many more. A delay that
+    # begins then must neither move the labels by that nor outlast the late deliveries.
+    rng = random.Random(seed)
+    clock = SegmentClock()
+    errors = []
+    for cut in range(1, 8640):
+        true = cut * 10 * (1 + 12e-6)
+        late = 9.0 if minutes * 60 < true < 20 * 3600 else 0.0
+        errors.append(cut * 10 + clock.observe(cut * 10, true + late + abs(rng.gauss(0, 0.3))) - true)
+        if cut == 6000:
+            assert clock.held == pytest.approx(9.0, abs=1.2)
+    assert max(abs(error) for error in errors) < 1.3
+    assert clock.held == 0
+
+
+@pytest.mark.parametrize("minutes, seed", [(10, 132), (10, 179), (40, 121), (40, 125)])
+def test_the_end_of_a_delay_is_not_taken_for_a_new_one(minutes, seed):
+    import random
+
+    # The camera drifted a second during the delay, unmeasured, and half a second of jitter remains.
+    rng = random.Random(seed)
+    clock = SegmentClock()
+    changes = []
+    for cut in range(1, 7500):
+        true = cut * 10 * (1 + 12e-6)
+        late = 9.0 if minutes * 60 < true < 20 * 3600 else 0.0
+        clock.observe(cut * 10, true + late + abs(rng.gauss(0, 0.5)))
+        if bool(clock.held) != bool(len(changes) % 2):
+            changes.append(true)
+    assert len(changes) == 2
+    assert changes[1] == pytest.approx(20 * 3600, abs=120)
+
+
+def test_a_small_step_back_down_is_removed_from_the_backlog():
+    clock, _ = _late_labels(
+        lambda t: 0 if t < 600 or t >= 10800 else 5 if t < 3600 else 3.5, hours=6, speed=0.9995,
+    )
+    assert clock.held == 0
+
+
+def test_partial_drain_does_not_count_measured_drift_twice():
+    clock, errors = _late_labels(
+        lambda t: 0 if t < 3600 else 9 if t < 14400 else 3, hours=10, speed=0.9995,
+    )
+    assert clock.held == pytest.approx(3, abs=0.5)
+    assert max(abs(error) for _, error in errors) < 2
+
+
+def test_a_second_delay_adds_to_the_first():
+    clock, errors = _late_labels(lambda t: 0.0 if t < 3600 else 4.0 if t < 7200 else 9.0)
+    assert max(abs(error) for _, error in errors) < 0.2
+    assert clock.held == pytest.approx(9.0, abs=0.2)
+
+
+def test_the_publisher_sees_a_delay_clear_however_late_it_expected_the_cut(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from survng.app.recording_process import segments
+
+    publisher = segments.SegmentPublisher.start(tmp_path)
+    now = [1000.0]
+    held = []
+    reports = []
+    publisher.delayed = reports.append
+
+    def arrives(cut):
+        return 1000.0 + cut * 10 + (9.0 if 60 <= cut < 120 else 0.0)
+
+    class Wake:
+        opened = 0
+
+        def clear(self):
+            pass
+
+        def wait(self, delay):
+            now[0] += delay
+            while arrives(self.opened) <= now[0]:
+                cut = self.opened
+                if cut:
+                    with publisher.journal.open("a") as journal:
+                        journal.write(f"{cut - 1:09d}.mp4,{(cut - 1) * 10}.0,{cut * 10}.0\n")
+                (publisher.directory / f"{cut:09d}.mp4").touch()
+                self.opened += 1
+            held.append((now[0] - 1000, publisher.clock.held))
+
+    publisher.wake = Wake()
+    stop = SimpleNamespace(is_set=lambda: now[0] >= 1000 + 1800)
+
+    monkeypatch.setattr(segments, "time", SimpleNamespace(monotonic=lambda: now[0], time=lambda: now[0]))
+    process = Mock(pid=1)
+    process.poll.return_value = None
+    publisher.run(process, stop, 10, lambda paths: None, lambda: None)
+    assert max(late for at, late in held if at < 600) == 0
+    assert min(late for at, late in held if 700 < at < 1190) == pytest.approx(9.0, abs=0.6)
+    assert max(late for at, late in held if at > 1300) == 0
+    # Reported once a cut while it lasts, and once that it is over.
+    assert min(reports[:-1]) > 0 and reports[-1] == 0 and 50 <= len(reports) <= 65
 
 
 @pytest.mark.parametrize("speed", [0.9995, 0.9998, 1.0, 1.0002, 1.0005])

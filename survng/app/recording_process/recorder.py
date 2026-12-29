@@ -114,6 +114,7 @@ class Recorder(RecordingIndexMixin):
         self._timestamp_rollover_history: dict[RecorderKey, deque[float]] = {}
         self._clock_health: dict[RecorderKey, dict[str, str]] = {}
         self._timestamp_health: dict[RecorderKey, dict[str, object]] = {}
+        self._delivery_delays: dict[RecorderKey, dict[str, float]] = {}
         # Keep generations distinct across a rapid disable/re-enable cycle.
         self._final_index_pending: dict[threading.Thread, tuple[RecorderKey, float, ProcessItem]] = {}
         self._index_stop = threading.Event()
@@ -244,6 +245,7 @@ class Recorder(RecordingIndexMixin):
                 return
             if existing is not None:
                 self.processes.pop(key, None)
+                self._end_delivery_delay_locked(key, "the recorder exited")
             self._starting.add(key)
 
         if existing is not None:
@@ -318,6 +320,8 @@ class Recorder(RecordingIndexMixin):
                 pass_fds=(publisher.fd, *(report.write_fds if report is not None else ())),
                 start_new_session=True,
             )
+            pid = process.pid
+            publisher.delayed = lambda seconds: self._note_delivery_delay(key, pid, seconds)
             if report is not None:
                 def rollback(offset: float) -> None:
                     publisher.invalidate_clock(offset)
@@ -580,6 +584,57 @@ class Recorder(RecordingIndexMixin):
             return "invalid_pts"
         return None
 
+    def _timestamp_health_entry(self, key: RecorderKey) -> dict[str, Any]:
+        """This recorder's health, made on first use. Call with the lock held."""
+        return self._timestamp_health.setdefault(
+            key,
+            {
+                "discontinuities": 0,
+                "epoch_rollovers": 0,
+                "rollover_failures": 0,
+                "rate_limited": 0,
+                "last_discontinuity_at": None,
+                "last_rollover_at": None,
+                "last_reason": "",
+                "delivery_delay_seconds": 0.0,
+                "delivery_delayed_since": None,
+                "delivery_delays": 0,
+            },
+        )
+
+    def _note_delivery_delay(self, key: RecorderKey, pid: int, seconds: float) -> None:
+        """Show how late one stream's video arrives, and log when that starts and ends."""
+        with self._lock:
+            item = self.processes.get(key)
+            if item is None or item[0].pid != pid:
+                return
+            if not seconds:
+                self._end_delivery_delay_locked(key, "deliveries caught up")
+                return
+            health = self._timestamp_health_entry(key)
+            health["delivery_delay_seconds"] = round(seconds, 2)
+            episode = self._delivery_delays.get(key)
+            if episode is not None:
+                episode["most"] = max(episode["most"], seconds)
+                return
+            self._delivery_delays[key] = {"since": time.monotonic(), "most": seconds}
+            health["delivery_delays"] = int(health["delivery_delays"]) + 1
+            health["delivery_delayed_since"] = datetime.now(timezone.utc).isoformat()
+        LOGGER.warning("Recorder %s/%s video is arriving %.1f s late", key[0], key[1], seconds)
+
+    def _end_delivery_delay_locked(self, key: RecorderKey, how: str) -> None:
+        # Clear the episode while detaching its owner, before a replacement can start.
+        episode = self._delivery_delays.pop(key, None)
+        if episode is None:
+            return
+        health = self._timestamp_health[key]
+        health["delivery_delay_seconds"] = 0.0
+        health["delivery_delayed_since"] = None
+        LOGGER.warning(
+            "Recorder %s/%s delivery delay ended after %.0f s, at most %.1f s late (%s)",
+            key[0], key[1], time.monotonic() - episode["since"], episode["most"], how,
+        )
+
     def _rollover_limited_locked(self, key: RecorderKey) -> bool:
         history = self._timestamp_rollover_history.setdefault(key, deque())
         now = time.monotonic()
@@ -602,18 +657,7 @@ class Recorder(RecordingIndexMixin):
             existing = self._timestamp_rollover_pending.get(key)
             if existing is not None and existing[0] == process_pid:
                 return True
-            health = self._timestamp_health.setdefault(
-                key,
-                {
-                    "discontinuities": 0,
-                    "epoch_rollovers": 0,
-                    "rollover_failures": 0,
-                    "rate_limited": 0,
-                    "last_discontinuity_at": None,
-                    "last_rollover_at": None,
-                    "last_reason": "",
-                },
-            )
+            health = self._timestamp_health_entry(key)
             health["discontinuities"] = int(health["discontinuities"]) + 1
             health["last_discontinuity_at"] = now_iso
             health["last_reason"] = reason
@@ -685,6 +729,7 @@ class Recorder(RecordingIndexMixin):
             stopped_keys.add(key)
             with self._lock:
                 item = self.processes.pop(key, None)
+                self._end_delivery_delay_locked(key, "the recorder stopped")
                 self._timestamp_rollover_pending.pop(key, None)
                 self._starting.discard(key)
             if item is not None:
@@ -737,6 +782,7 @@ class Recorder(RecordingIndexMixin):
             ]
             for key in stopped:
                 item = self.processes.pop(key, None)
+                self._end_delivery_delay_locked(key, "the recorder stopped")
                 self._timestamp_rollover_pending.pop(key, None)
                 if item is not None:
                     stopped_items.append((key, item))
@@ -777,6 +823,8 @@ class Recorder(RecordingIndexMixin):
         with self._lock:
             stopped_keys = set(self.processes)
             items = dict(self.processes)
+            for key in stopped_keys:
+                self._end_delivery_delay_locked(key, "the recorder stopped")
             self.processes.clear()
             self._starting.clear()
         shutdowns = [

@@ -21,7 +21,7 @@ from datetime import datetime
 from itertools import islice
 from pathlib import Path
 
-from ..packet_report import CUT_GAP_SECONDS, PacketReport, delivery_delay
+from ..packet_report import CLOCK_DELAY_JUMP_SECONDS, CLOCK_LAG_SECONDS, CUT_GAP_SECONDS, PacketReport, delivery_delay
 from ..recording_names import segment_name, write_clock_fault
 
 LOGGER = logging.getLogger("survng.app.recorder")
@@ -46,13 +46,17 @@ class SegmentClock:
     """Keep cut names on this host's clock, never on remote file times.
 
     ``follow`` uses the packets' measured arrival. Without it, ``observe``
-    bounds drift by the earliest deliveries, to about a second.
+    uses the earliest local deliveries, which can only estimate drift.
     """
 
     def __init__(self) -> None:
         self.shift = 0.0
         self.samples: deque[tuple[float, float]] = deque()
         self.changed = 0.0
+        self._recent: deque[float] = deque(maxlen=6)
+        self._before_delay = self._full_delay = (0.0, 0.0)
+        self._jump = 0.0
+        self.held = 0.0
         self.followed = 0.0
         self.delay = 0.0
 
@@ -76,6 +80,39 @@ class SegmentClock:
             self.changed = elapsed
         return self.shift
 
+    def _local_error(self, elapsed: float, error: float) -> float:
+        # The minimum rises only after six independent late cuts. A single
+        # prompt cut can lower it, so require a larger step on the way down.
+        previous = min(self._recent, default=error)
+        self._recent.append(error)
+        best = min(self._recent)
+        change = best - previous
+        if not self.held:
+            if change <= CLOCK_DELAY_JUMP_SECONDS:
+                return error
+            self._before_delay = self._full_delay = elapsed, previous
+            self._jump = change
+        elif change > 1.0 or change < -CLOCK_DELAY_JUMP_SECONDS:
+            self._jump += change
+
+        # Let the normal clock correction follow any slow rise beyond the
+        # jump. Keep that correction while the queue drains.
+        at, level = self._full_delay
+        level = max(level, best - self._jump)
+        if error >= level + self._jump - CLOCK_LAG_SECONDS:
+            at = elapsed
+        self._full_delay = at, level
+        self.held = best - level
+
+        # A long drain can hide further drift. Allow for it when deciding
+        # when to release the hold, but never project it into a file name.
+        start, baseline = self._before_delay
+        rate = min(1 / 1200, (level - baseline) / (at - start)) if at > start else 0.0
+        if self._jump <= CLOCK_DELAY_JUMP_SECONDS or self.held <= 1.0 + rate * (elapsed - at):
+            self.held = 0.0
+            return error
+        return level
+
     def observe(self, offset: float, elapsed: float) -> float:
         # A burst drained by a single poll is one clock observation. Delayed
         # publication can only move the observation later. Require multiple
@@ -85,7 +122,8 @@ class SegmentClock:
             return self.shift
         if self.samples and elapsed - self.samples[-1][0] > 600:
             self.samples.clear()
-        self.samples.append((elapsed, elapsed - offset))
+            self._recent.clear()
+        self.samples.append((elapsed, self._local_error(elapsed, elapsed - offset)))
         while len(self.samples) > 6 and self.samples[0][0] < elapsed - 600:
             self.samples.popleft()
         if elapsed - self.changed >= 59 and len(self.samples) >= 6:
@@ -96,7 +134,7 @@ class SegmentClock:
                 self.shift -= min(step, -errors[2])
                 self.changed = elapsed
             elif span >= 480 and errors[0] > 1.0:
-                # A slow media clock and delayed delivery look alike. Only
+                # A slow media clock and a small delay look alike. Only
                 # follow a persistent lag, leaving room for publisher jitter.
                 self.shift += step
                 self.changed = elapsed
@@ -132,6 +170,10 @@ class SegmentPublisher:
         self.checkpoint = directory / "tail-queued"
         self.last_closed: tuple[int, float, float, float] | None = None
         self.clock = SegmentClock()
+        # Called with the delay held, once per cut while there is one, and with
+        # 0 when it is over. Runs on the publisher thread.
+        self.delayed: Callable[[float], None] | None = None
+        self.delay_reported = 0.0
         # Monotonic time at which the stream's own clock read zero.
         self.started: float | None = None
         # When each packet arrived.
@@ -561,11 +603,20 @@ class SegmentPublisher:
         override = 0.0
         if measured is None:
             shift = self.clock.observe(offset, elapsed)
+            delay = self.clock.held
         else:
             zero, keyframe, discontinuity = measured
             if keyframe != offset:
                 override = keyframe
             shift = self.clock.follow(zero - self.started, elapsed, discontinuity=discontinuity)
+            # Packet timing has already removed its share of the backlog.
+            # Only add it back for health, never for naming a cut.
+            delay = self.report.cut_delay + self.clock.delay if self.delayed is not None else 0.0
+            if delay <= CLOCK_LAG_SECONDS:
+                delay = 0.0
+        if self.delayed is not None and (delay or self.delay_reported):
+            self.delayed(delay)
+            self.delay_reported = delay
         if not override and shift == (self.adjustments[-1][1] if self.adjustments else 0.0):
             self.calibrated = self.sequence
             return

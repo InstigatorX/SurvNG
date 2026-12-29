@@ -131,6 +131,49 @@ def test_sustained_delivery_delay_does_not_move_recording_labels(speed):
         assert abs(clock.follow(drift + delay, second / speed + delay) - drift) < 1.0
 
 
+@pytest.mark.parametrize("speed", [1.0, 0.9995])
+def test_measured_delay_reaches_publisher_health_without_shifting_labels(tmp_path, speed):
+    publisher = SegmentPublisher.start(tmp_path)
+    publisher.report = report = _report()
+    publisher.started = 1000.0
+    publisher.start_measured = True
+    delays = []
+    publisher.delayed = delays.append
+    _feed(report, HEADER, 1000.0)
+    try:
+        arrival = 1000.0
+        for second in range(8001):
+            delay = 9 if 3600 <= second < 7200 else 0
+            arrival = max(arrival, 1000 + second / speed + delay)
+            report._note(b"0, %d, %d, 90000, 100, 0x1" % (second * 90000, second * 90000), arrival)
+            if second and second % 10 == 0:
+                publisher.sequence = second // 10
+                with patch("time.monotonic", return_value=arrival):
+                    publisher._calibrate(second)
+                assert abs(second + publisher.clock.shift - second / speed) < 1
+                if second == 3800:
+                    assert delays and delays[-1] == pytest.approx(9, abs=0.3)
+        assert delays[-1] == 0 and delays.count(0) == 1
+    finally:
+        publisher.close()
+
+
+def test_small_slip_after_delivery_catches_up_is_still_followed():
+    clock = SegmentClock()
+    for cut in range(1, 400):
+        late = 0 if cut < 10 else 9 if cut < 20 else 0.1 if cut < 30 else 1.17
+        clock.follow(late, cut * 10)
+    assert abs(clock.shift - 1.17) < 0.25
+
+
+def test_packet_delay_held_across_smaller_steps():
+    clock = ArrivalClock()
+    for second in range(3600):
+        delay = sum(size for at, size in ((100, 2.9), (500, 1.9), (900, 3.3), (1000, 1.1)) if second >= at)
+        clock.observe(second + delay, second * 1_000_000)
+        assert abs(clock.zero) < 1
+
+
 @pytest.mark.parametrize(("onset", "speed", "drain"), [(10, 1.0, 1.0), (600, 0.9995, 1.0), (60, 1.0, 0.02)])
 def test_late_live_frames_still_match_the_recorded_cut(onset, speed, drain):
     live, recording = PacketReport("live"), _report()

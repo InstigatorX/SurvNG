@@ -208,7 +208,9 @@ def delivery_delay(lag: float, held: float) -> float:
     Hold only the step. As queued packets drain, release
     the corresponding delay without moving the origin into the past.
     """
-    if lag - held > CLOCK_DELAY_JUMP_SECONDS or (held and lag - held < -CLOCK_LAG_SECONDS):
+    # Once a backlog is established, smaller additional steps are common.
+    jump = 1.0 if held > CLOCK_LAG_SECONDS else CLOCK_DELAY_JUMP_SECONDS
+    if lag - held > jump or (held and lag - held < -CLOCK_LAG_SECONDS):
         return max(0.0, lag)
     return held
 
@@ -347,6 +349,7 @@ class PacketReport:
         self._recording_since = recording_since
         self.on_rollback: Callable[[float], None] | None = None
         self.uncertain_start = False
+        self.cut_delay = 0.0
         self._gaps: deque[_PacketGap] = deque(maxlen=64)
         self._next_dts: int | None = None
         self._decode_shift = 0
@@ -520,6 +523,8 @@ class PacketReport:
             zero = self.clock.zero
             if zero is None or self.last_micros is None or micros - self.last_micros > UNLISTED_SECONDS * 1e6:
                 return None
+            # Snapshot the delay with the origin under the reader lock.
+            self.cut_delay = self.clock._delay
             shift = self._csv_shift / 1e6
             for gap in reversed(self._gaps):
                 if gap.previous >= micros:
