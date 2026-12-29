@@ -2072,6 +2072,35 @@ def test_clock_tracks_sustained_rate_error_in_both_directions(seconds_per_cut, s
         assert abs(offset + shift - observed) < 2.0
 
 
+def test_isolated_late_cuts_across_a_gap_do_not_confirm_a_delay():
+    clock = SegmentClock()
+    for offset in range(10, 650, 10):
+        clock.observe(offset, offset + (9 if offset >= 600 else 0))
+    assert clock.held == 0
+    clock.observe(1500, 1509)
+    assert clock.held == 0
+
+
+@pytest.mark.parametrize("remaining", [0, 9])
+def test_confirmed_delay_is_rechecked_after_an_observation_gap(remaining):
+    clock = SegmentClock()
+    for offset in range(10, 1500, 10):
+        clock.observe(offset, offset + (9 if offset >= 600 else 0))
+    assert clock.held == 9
+    clock.observe(2400, 2400 + remaining)
+    assert clock.held == remaining
+
+
+def test_drift_that_stops_at_a_delay_is_not_extrapolated():
+    clock = SegmentClock()
+    for offset in range(10, 21600, 10):
+        # Delivery slowed for an hour, then settled at a fixed backlog.
+        lag = min(offset, 3600) * 0.0005 + (9 if offset >= 3600 else 0)
+        shift = clock.observe(offset, offset + lag)
+    assert 0 <= shift <= 2
+    assert clock.held == pytest.approx(9, abs=0.5)
+
+
 def _late_labels(delay, *, hours=3.0, speed=1.0, seconds=10, noise=0.02):
     """Label errors (label minus true time) at each cut, for video delivered ``delay(t)`` s late."""
     import random
@@ -2110,17 +2139,17 @@ def test_a_backlog_that_drains_slowly_does_not_pull_the_labels_early():
 
 
 @pytest.mark.parametrize("speed", [0.9995, 1.0005])
-def test_drift_is_still_corrected_both_ways_during_and_after_a_delay(speed):
-    _clock, errors = _late_labels(lambda t: 9.0 if 3600 <= t < 10800 else 0.0, hours=6, speed=speed)
-    # The delay itself is never followed; the drift (1.8 s an hour) is.
-    assert max(abs(error) for _, error in errors) < 1.6
-
-
-@pytest.mark.parametrize("speed", [0.9995, 1.0005])
-def test_early_delay_with_fast_drift_clears_after_catchup(speed):
-    clock, errors = _late_labels(lambda t: 9.0 if 600 <= t < 7800 else 0.0, speed=speed)
+@pytest.mark.parametrize("start", [600, 3600])
+def test_local_drift_is_bounded_during_a_delay_and_recovers_after_catchup(start, speed):
+    duration = 7200
+    end = start + duration
+    clock, errors = _late_labels(lambda t: 9.0 if start <= t < end else 0.0, hours=7, speed=speed)
+    # A fast clock looks like a draining queue. Without packets, allow the
+    # unmeasured drift during the hold, never the nine seconds of backlog.
+    drift = max(0.0, speed - 1) * duration
+    assert max(abs(error) for _, error in errors) < max(1.6, drift + 0.1)
     assert clock.held == 0
-    assert max(abs(error) for _, error in errors) < 2.0
+    assert max(abs(error) for t, error in errors if t >= end + 3 * 3600) < 1.6
 
 
 @pytest.mark.parametrize("drift", [0.0002, 0.0005])
@@ -2276,6 +2305,13 @@ def test_the_end_of_a_delay_is_not_taken_for_a_new_one(minutes, seed):
             changes.append(true)
     assert len(changes) == 2
     assert changes[1] == pytest.approx(20 * 3600, abs=120)
+
+
+def test_a_small_step_back_down_is_removed_from_the_backlog():
+    clock, _ = _late_labels(
+        lambda t: 0 if t < 600 or t >= 10800 else 5 if t < 3600 else 3.5, hours=6, speed=0.9995,
+    )
+    assert clock.held == 0
 
 
 def test_partial_drain_does_not_count_measured_drift_twice():

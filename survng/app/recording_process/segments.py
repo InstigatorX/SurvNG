@@ -10,7 +10,6 @@ import os
 import re
 import stat
 import sqlite3
-import statistics
 import struct
 import subprocess
 import threading
@@ -22,7 +21,7 @@ from datetime import datetime
 from itertools import islice
 from pathlib import Path
 
-from ..packet_report import CLOCK_LAG_SECONDS, CUT_GAP_SECONDS, PacketReport, delivery_delay
+from ..packet_report import CLOCK_DELAY_JUMP_SECONDS, CLOCK_LAG_SECONDS, CUT_GAP_SECONDS, PacketReport, delivery_delay
 from ..recording_names import segment_name, write_clock_fault
 
 LOGGER = logging.getLogger("survng.app.recorder")
@@ -43,48 +42,21 @@ _ADJUSTMENT = struct.Struct(">Qdd")
 _TIMING = struct.Struct(">Qddd")
 
 
-# Deliveries that jump later than the cuts before by more than this, beyond the
-# most a camera clock can drift meanwhile, and stay there for DELAY_CUTS, are
-# delayed: that is no clock.
-DELAY_JUMP_SECONDS = 1.0
-DELAY_MAX_DRIFT = 0.002
-DELAY_CUTS = 6
-# While one is held, cuts are expected at the drift measured before it. It is
-# over when a cut arrives within DELAY_OVER_SECONDS of that, plus what the
-# measurement can be wrong by after so long: a wrong hold cannot last.
-DELAY_OVER_SECONDS = 1.0  # the clock follows no less
-DELAY_DRIFT_ERROR = 0.00005
-DELAY_DRIFT_ERROR_SECONDS = 1.5
-DELAY_HISTORY_SECONDS = 300.0  # one point of the drift history per this long
-DELAY_HISTORY_LEAST = 1800.0  # use individual cuts for shorter histories
-# Jitter alone fits some slope to any history, so the measured drift is reduced
-# by this many of its standard errors, and by more when few points say how large
-# those are. More than DELAY_LIKELY_DRIFT, which no camera crystal has, must
-# also add up to more than DELAY_JUMP_SECONDS.
-DELAY_DRIFT_DOUBT = 1.0
-DELAY_DRIFT_DOUBT_FEW = 15.0
-DELAY_LIKELY_DRIFT = 0.00005
-
-
 class SegmentClock:
     """Keep cut names on this host's clock, never on remote file times.
 
     ``follow`` uses the packets' measured arrival. Without it, ``observe``
-    bounds drift by the earliest deliveries, to about a second.
+    uses the earliest local deliveries, which can only estimate drift.
     """
 
     def __init__(self) -> None:
         self.shift = 0.0
         self.samples: deque[tuple[float, float]] = deque()
         self.changed = 0.0
-        self.held = 0.0  # how late deliveries are now, beyond the clock
-        self.step = 0.0  # cumulative abrupt increases in delivery time
-        self.floor = 0.0
-        self.floor_at = 0.0
-        self.level: tuple[float, float] | None = None  # (elapsed, error) of the earliest recent cut
-        self.late: deque[float] = deque(maxlen=DELAY_CUTS)  # errors since a jump, then while held
-        self.history: deque[tuple[float, float]] = deque(maxlen=72)  # levels without a delay
-        self.drift = 0.0  # the drift a second measured before the delay
+        self._recent: deque[float] = deque(maxlen=6)
+        self._before_delay = self._full_delay = (0.0, 0.0)
+        self._jump = 0.0
+        self.held = 0.0
         self.followed = 0.0
         self.delay = 0.0
 
@@ -108,83 +80,38 @@ class SegmentClock:
             self.changed = elapsed
         return self.shift
 
-    def _measured_drift(self) -> float:
-        """The drift the history shows beyond its jitter; none if it is short or unclear."""
-        points = list(self.history)
-        early = len(points) < 3 or points[-1][0] - points[0][0] < DELAY_HISTORY_LEAST
-        if early:
-            # Only trust a short trend when the drift is clear even in the
-            # individual cuts. Exclude the five late cuts already sampled.
-            points = list(self.samples)[:1 - DELAY_CUTS]
-            if len(points) < 12 or points[-1][0] - points[0][0] < DELAY_HISTORY_SECONDS:
-                return 0.0
-        count = len(points)
-        span = points[-1][0] - points[0][0]
-        times = [at for at, _error in points]
-        slope, start = statistics.linear_regression(times, [error for _at, error in points])
-        scatter = math.sqrt(sum((error - start - slope * at) ** 2 for at, error in points) / (count - 2))
-        if early:
-            if abs(slope) <= DELAY_MAX_DRIFT and abs(slope) * span > max(0.1, 8 * scatter):
-                return slope
-            return 0.0
-        doubt = (DELAY_DRIFT_DOUBT + DELAY_DRIFT_DOUBT_FEW / (count - 2)) * scatter / (
-            statistics.pstdev(times) * math.sqrt(count))
-        most = DELAY_MAX_DRIFT if abs(slope) * span > DELAY_JUMP_SECONDS else DELAY_LIKELY_DRIFT
-        return math.copysign(min(most, max(0.0, abs(slope) - doubt)), slope)
-
-    def _undelayed(self, elapsed: float, error: float) -> float:
-        """This cut's error without the delay, which it may first start or end."""
-        if self.level is None:
-            return error
-        since = elapsed - self.level[0]
+    def _local_error(self, elapsed: float, error: float) -> float:
+        # The minimum rises only after six independent late cuts. A single
+        # prompt cut can lower it, so require a larger step on the way down.
+        previous = min(self._recent, default=error)
+        self._recent.append(error)
+        best = min(self._recent)
+        change = best - previous
         if not self.held:
-            if error - self.level[1] <= DELAY_JUMP_SECONDS + DELAY_MAX_DRIFT * since:
-                self.late.clear()
+            if change <= CLOCK_DELAY_JUMP_SECONDS:
                 return error
-            self.late.append(error)
-            if len(self.late) < DELAY_CUTS:
-                return error
-            self.drift = self._measured_drift()
-            self.floor_at, self.floor = self.level
-            self.step = min(self.late) - self.floor
-            # The cuts since the jump were late by it too.
-            for index in range(1, min(DELAY_CUTS, len(self.samples) + 1)):
-                at, _error = self.samples[-index]
-                self.samples[-index] = (at, self.level[1] + self.drift * (at - self.level[0]))
-        else:
-            previous = min(self.late)
-            self.late.append(error)
-            # Hold only abrupt increases. A slow camera can accumulate
-            # seconds of drift even if startup polling hid its rate.
-            increase = min(self.late) - previous
-            if increase > DELAY_JUMP_SECONDS:
-                self.step += increase
-        # A draining queue cannot undo the gradual drift already observed.
-        # Keep following a measured fast clock in the other direction.
-        expected = self.level[1] + self.drift * since
-        if self.drift >= 0:
-            if min(self.late) - self.step > self.floor:
-                self.floor_at, self.floor = elapsed, min(self.late) - self.step
-            expected = max(expected, self.floor)
-        doubt = min(DELAY_DRIFT_ERROR_SECONDS, DELAY_DRIFT_ERROR * since)
-        # When polling hid the initial drift, allow for it while a queue
-        # drains. Count only a continuous decline so recurring fluctuations
-        # cannot build up enough tolerance to release a real backlog.
-        rise = self.floor - self.level[1]
-        if error >= self.floor + self.step - CLOCK_LAG_SECONDS:
-            self.floor_at = elapsed
-        elif not self.drift and rise > DELAY_OVER_SECONDS:
-            rate = min(DELAY_MAX_DRIFT, rise / (self.floor_at - self.level[0]))
-            doubt = max(doubt, rate * (elapsed - self.floor_at))
-        if error <= expected + DELAY_OVER_SECONDS + doubt:
+            self._before_delay = self._full_delay = elapsed, previous
+            self._jump = change
+        elif change > 1.0 or change < -CLOCK_DELAY_JUMP_SECONDS:
+            self._jump += change
+
+        # Let the normal clock correction follow any slow rise beyond the
+        # jump. Keep that correction while the queue drains.
+        at, level = self._full_delay
+        level = max(level, best - self._jump)
+        if error >= level + self._jump - CLOCK_LAG_SECONDS:
+            at = elapsed
+        self._full_delay = at, level
+        self.held = best - level
+
+        # A long drain can hide further drift. Allow for it when deciding
+        # when to release the hold, but never project it into a file name.
+        start, baseline = self._before_delay
+        rate = min(1 / 1200, (level - baseline) / (at - start)) if at > start else 0.0
+        if self._jump <= CLOCK_DELAY_JUMP_SECONDS or self.held <= 1.0 + rate * (elapsed - at):
             self.held = 0.0
-            self.late.clear()
-            # The next cuts are compared with this one, not with expectations.
-            for index in range(1, min(DELAY_CUTS, len(self.samples) + 1)):
-                self.samples[-index] = (self.samples[-index][0], error)
             return error
-        self.held = min(self.late) - expected
-        return expected
+        return level
 
     def observe(self, offset: float, elapsed: float) -> float:
         # A burst drained by a single poll is one clock observation. Delayed
@@ -195,13 +122,10 @@ class SegmentClock:
             return self.shift
         if self.samples and elapsed - self.samples[-1][0] > 600:
             self.samples.clear()
-        self.samples.append((elapsed, self._undelayed(elapsed, elapsed - offset)))
+            self._recent.clear()
+        self.samples.append((elapsed, self._local_error(elapsed, elapsed - offset)))
         while len(self.samples) > 6 and self.samples[0][0] < elapsed - 600:
             self.samples.popleft()
-        if not self.late:
-            self.level = min(list(self.samples)[-DELAY_CUTS:], key=lambda sample: sample[1])
-            if not self.history or elapsed - self.history[-1][0] >= DELAY_HISTORY_SECONDS:
-                self.history.append(self.level)
         if elapsed - self.changed >= 59 and len(self.samples) >= 6:
             errors = sorted(error - self.shift for _, error in self.samples)
             span = elapsed - self.samples[0][0]
