@@ -135,6 +135,18 @@ def _manager(client, reference, producer, hosts, binding, profile="standard") ->
     if _effective_port(target) != _effective_port(producer):
         return None, "port_mismatch"
     parameters = getattr(reference.ReferenceParameters, "_value_1", None) or []
+    if profile == "auto" and reference.ReferenceParameters is None:
+        # Structural observations only. A changing selector can still refer
+        # to shared state. These matches never produce a manager proxy.
+        for candidate in ("subscription_idx", "notification_idx"):
+            if _matches_profile(candidate, producer, target):
+                return None, "auto_unproven_" + candidate
+        if (
+            producer.path == "/onvif/service" and target.hostname == producer.hostname
+            and not producer.query and not target.query
+            and re.fullmatch(r"/[a-zA-Z0-9_-]{12}", target.path)
+        ):
+            return None, "auto_unproven_opaque12"
     if profile not in {"auto", "standard"}:
         # Require an exact shape. No fallback to a broader manager policy.
         if reference.ReferenceParameters is not None or not _matches_profile(profile, producer, target):

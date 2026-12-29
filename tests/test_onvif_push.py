@@ -1311,3 +1311,21 @@ def test_auto_recovers_from_failed_long_request(tmp_path, monkeypatch, invalid):
                 assert worker._push.next_request == 105 and worker.renewals == 2
     finally:
         scheduler.close()
+
+
+@pytest.mark.parametrize("path,route,classification", [
+    ("/onvif/service", "/ab-_cd012345", "auto_unproven_opaque12"),
+    ("/onvif/event_service", "/onvif/Subscription?Idx=42", "auto_unproven_subscription_idx"),
+    ("/onvif/event_service", "/onvif/Notification?Idx=27", "auto_unproven_notification_idx"),
+])
+def test_auto_recognizes_observed_shapes_without_granting_ownership(path, route, classification):
+    origin = "http://127.0.0.1:2020"
+    wire = LocalTransport(origin + route, "")
+    svc = service(wire)
+    svc.xaddr = origin + path
+    consumer = SimpleNamespace(url=origin + "/fixture", camera_ip="127.0.0.1")
+    _, manager, decision = subscribe_push(
+        svc, consumer, "127.0.0.1", "PT105S", events.SUBSCRIPTION_MANAGER_BINDING, "auto",
+    )
+    assert manager is None and decision == classification
+    assert len(wire.sent) == 1

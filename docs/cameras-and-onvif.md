@@ -79,7 +79,7 @@ Only select a manual profile after a spare device on matching firmware proves su
 | `notification_idx` | `/onvif/event_service` | `/onvif/Notification` with only a decimal `Idx` |
 | `tapo_path` | `/onvif/service` | One 32-hex-character path segment without a query |
 
-The Gate fixture redacts its opaque segment. The hex format is a lab hypothesis. A changing value alone cannot establish ownership. All profiles require matching scheme, hostname and effective port and no reference parameters.
+The later Gate hardware sample returned a 12-character path segment, not the original 32-hex lab hypothesis. The manual lab rule remains unchanged. Auto records `auto_unproven_opaque12`, `auto_unproven_subscription_idx` or `auto_unproven_notification_idx` for the observed shapes. These classifications never permit Renew or Unsubscribe. A changing value alone cannot establish ownership. All profiles require matching scheme, hostname and effective port and no reference parameters.
 
 Auto duration (`onvif.push_lease_seconds: auto`) starts each subscription at 105 seconds. After a confirmed paired renewal with callback evidence, Auto can request 600 seconds on the next renewal. An initialization callback counts as delivery for this decision. It does not prove post-renewal delivery. A shorter grant limits subsequent requests. Failed long requests step down to 300 then 105 within the bounded retry policy. An invalid extension ends retries on that lease. The Inspector separates the last request from `push_next_renew_seconds`. A reduced ceiling survives replacement leases within this listener generation. Restarting the listener resets the ceiling and re-evaluates the device.
 
