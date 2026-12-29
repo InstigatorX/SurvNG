@@ -5,11 +5,13 @@ import asyncio
 import logging
 import queue
 import threading
+import time
 from collections.abc import Awaitable, Callable
 from concurrent.futures import Future
 from typing import Any
 
 from .onvif_dispatch import DispatchPool
+from .onvif_push_consumer import receiver_snapshot
 
 _LOG = logging.getLogger("uvicorn.error")
 
@@ -31,17 +33,25 @@ class _Workers:
         self._name = name
         self._capacity = capacity
         self._threads: list[threading.Thread] = []
+        self._stats_lock = threading.Lock()
+        self._busy = 0
+        self._wait_max_ms: float | None = None
 
     def _work(self) -> None:
         while (job := self._queue.get()) is not None:
-            future, fn, args = job
+            future, fn, args, requested_at = job
             if not future.set_running_or_notify_cancel():
                 continue
+            with self._stats_lock:
+                self._busy += 1
+                self._wait_max_ms = max(self._wait_max_ms or 0, (time.monotonic() - requested_at) * 1000)
             try:
                 future.set_result(fn(*args))
             except BaseException as exc:
                 future.set_exception(exc)
             finally:
+                with self._stats_lock:
+                    self._busy -= 1
                 # Do not keep a retired listener alive while waiting for work.
                 del job, future, fn, args
 
@@ -70,6 +80,7 @@ class _Workers:
         self, fn: Callable, *args: Any, cancel: asyncio.Event | None = None,
         timeout: float | None = None,
     ) -> Any:
+        requested_at = time.monotonic()
         await self._admit(cancel, timeout)
         try:
             if len(self._threads) < self._capacity:
@@ -77,7 +88,7 @@ class _Workers:
                 thread.start()
                 self._threads.append(thread)
             future: Future = Future()
-            self._queue.put_nowait((future, fn, args))
+            self._queue.put_nowait((future, fn, args, requested_at))
             return await asyncio.wrap_future(future)
         finally:
             self._slots.release()
@@ -85,6 +96,10 @@ class _Workers:
     def close(self) -> None:
         for _ in self._threads:
             self._queue.put(None)
+
+    def utilization(self) -> tuple[int, int, float | None]:
+        with self._stats_lock:
+            return self._busy, self._capacity, self._wait_max_ms
 
 
 class PushScheduler:
@@ -104,6 +119,33 @@ class PushScheduler:
 
 _lock = threading.Lock()
 _shared: _Coordinator | None = None
+
+
+def shared_snapshot() -> dict[str, int | float | bool | None]:
+    """Read existing resources only. Wait maxima cover started work on this scheduler."""
+    snapshot = receiver_snapshot()
+    with _lock:
+        owner = _shared
+        owners = owner.owners if owner else 0
+    stats: dict[str, int | float | bool | None] = {
+        **snapshot,
+        "scheduler_running": bool(owner and owner.thread.is_alive() and owner.loop.is_running()),
+        "scheduler_owners": owners,
+        "ready_cameras": 0, "dispatch_busy": 0, "dispatch_capacity": 0, "dispatch_wait_max_ms": None,
+    }
+    if owner:
+        pool = owner.dispatch
+        with pool.lock:
+            stats.update(
+                ready_cameras=len(pool.ready), dispatch_busy=pool.busy,
+                dispatch_capacity=pool.capacity, dispatch_wait_max_ms=pool.wait_max_ms,
+            )
+    for lane in ("control", "renew", "release"):
+        busy, capacity, wait = getattr(owner, lane).utilization() if owner else (0, 0, None)
+        stats[f"{lane}_busy"] = busy
+        stats[f"{lane}_capacity"] = capacity
+        stats[f"{lane}_wait_max_ms"] = wait
+    return stats
 
 
 class _Coordinator(PushScheduler):

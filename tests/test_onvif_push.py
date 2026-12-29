@@ -3,13 +3,13 @@ import asyncio
 import socket
 import threading
 import time
-from contextlib import closing
+from contextlib import ExitStack, closing
 from datetime import datetime, timedelta, timezone
 from http.client import BadStatusLine, HTTPConnection
 from pathlib import Path
 from urllib.parse import urlsplit
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import onvif
 import pytest
@@ -310,9 +310,19 @@ def test_worker_accepts_gate_notify_during_subscribe_and_retires_callback(monkey
     wire = Loopback(BASE, "")
     factory = Mock()
     monkeypatch.setattr(worker, "_open_events", lambda *args: (factory, service(wire)))
+
+    def snapshot():
+        return events.ONVIF_INSPECTOR.state_snapshot()["cameras"]["test"]
+
+    initial = snapshot()["listener_generation"]
     worker.start()
     try:
         assert received.wait(4), worker.last_error
+        state = snapshot()
+        assert state["listener_generation"] != initial
+        assert state["safe_renewal"] is (None if reply_lost else False)
+        assert state["expire_and_resubscribe"] is (None if reply_lost else True)
+        assert state["last_resubscription_at"] is None
         assert worker.connected is not reply_lost
         assert wire.status == 202
         assert callback.call_args.kwargs["active"]
@@ -321,6 +331,9 @@ def test_worker_accepts_gate_notify_during_subscribe_and_retires_callback(monkey
         worker.stop()
     assert not worker.connected and not worker.running
     assert worker._push_consumer is None
+    assert snapshot()["safe_renewal"] is None
+    assert snapshot()["expire_and_resubscribe"] is None
+    assert listener(tmp_path, Mock()).listener_generation != state["listener_generation"]
     if reply_lost:
         assert not wire.sent
     else:
@@ -537,6 +550,10 @@ def test_push_delivers_motion_while_renewal_is_blocked_and_honors_grant(tmp_path
     worker.start()
     try:
         assert active.wait(3)
+        state = events.ONVIF_INSPECTOR.state_snapshot()["cameras"]["test"]
+        assert state["safe_renewal"] is True
+        assert state["expire_and_resubscribe"] is False
+        assert state["granted_seconds"] == 60
         consumer = worker._push_consumer
         endpoint = urlsplit(consumer.url)
         payload = f"""<s:Envelope xmlns:s="{SOAP}" xmlns:n="{WSN}"
@@ -563,6 +580,10 @@ def test_push_delivers_motion_while_renewal_is_blocked_and_honors_grant(tmp_path
                 assert client.getresponse().status == 202
             assert delivered.wait(2) and motion.call_args.kwargs["active"] is False
             assert worker.renewal_errors == events.SUBSCRIPTION_RENEW_RETRY_ATTEMPTS
+            state = events.ONVIF_INSPECTOR.state_snapshot()["cameras"]["test"]
+            assert state["last_renewal_error_reason"] == "timeout"
+            assert datetime.fromisoformat(state["last_renewal_error_at"]).tzinfo == timezone.utc
+            assert "lost answer" not in str(state)
         else:
             deadline = time.monotonic() + 2
             while not worker.renewals and time.monotonic() < deadline:
@@ -624,6 +645,11 @@ def test_pullpoint_duration_is_unchanged(tmp_path):
     assert worker._renew_subscription()
     manager.Renew.assert_called_once_with(TerminationTime="PT10M")
     assert worker.subscription_lifetime_seconds == 600
+    state = events.ONVIF_INSPECTOR.state_snapshot()["cameras"][worker.camera.id]
+    assert state["safe_renewal"] is state["expire_and_resubscribe"] is None
+    assert state["renewal_not_started"] is None
+    assert state["poll_connection_drops"] == 0
+    assert state["last_renewed_at"] == worker.last_renewed_at
 
 
 def _advance_receiver(monkeypatch, worker, clock, observed):
@@ -709,6 +735,93 @@ def test_renewals_do_not_refresh_push_delivery_evidence(tmp_path, monkeypatch):
     assert worker.push_delivery_state == "verified"
     clock[0] += 106
     assert not worker.connected and worker.push_delivery_state == "down"
+
+
+def test_inspector_samples_push_lease_atomically_during_same_generation_change(tmp_path, monkeypatch):
+    worker = listener(tmp_path, Mock())
+    worker._push_consumer = Mock()
+    worker._push.retry_after = 120
+    now = datetime.now(timezone.utc)
+    grant = SimpleNamespace(CurrentTime=now, TerminationTime=now + timedelta(seconds=105))
+    diagnostics = worker.lease_diagnostics
+    clock = Mock(return_value=100)
+    monkeypatch.setattr(events, "time", SimpleNamespace(monotonic=clock))
+
+    def finish_renewal_before_snapshot():
+        # Reproduce a lease update between the generic Inspector reads and
+        # acquisition of the listener's diagnostics lock.
+        with worker._lifecycle_lock:
+            worker._push.last_delivery = 99
+            worker._subscription_manager = Mock()
+            worker.renewal_attempts = 3
+            worker.renewal_errors = 2
+            worker.resubscriptions = 4
+            worker._record_renewal(grant, push=True, received_at=(now, 95))
+        clock.reset_mock()
+        result = diagnostics()
+        clock.assert_called_once_with()
+        return result
+
+    monkeypatch.setattr(worker, "lease_diagnostics", finish_renewal_before_snapshot)
+    state = events.ONVIF_INSPECTOR.state_snapshot()["cameras"]["test"]
+    assert state["push_delivery_state"] == "verified" and state["connected"]
+    assert state["subscription_termination_time"] == grant.TerminationTime.isoformat()
+    assert state["subscription_lifetime_seconds"] == 100
+    assert state["renewal_attempts"] == 3 and state["renewal_errors"] == 2
+    assert state["renewals"] == 1 and state["resubscriptions"] == 4
+    assert state["poll_connection_drops"] is None
+
+
+def test_inspector_tracks_expiry_replacement_separately_from_listener_restart(tmp_path, monkeypatch):
+    worker = listener(tmp_path, Mock())
+    monkeypatch.setattr(worker, "_open_events", lambda *args: (None, service(LocalTransport(BASE, ""))))
+    monkeypatch.setattr(events, "PushConsumer", MagicMock())
+    now = datetime.now(timezone.utc)
+    grant = SimpleNamespace(CurrentTime=now, TerminationTime=now + timedelta(seconds=105))
+    monkeypatch.setattr(events, "subscribe_push", lambda *args: (grant, None))
+
+    async def expired(signal, delay):
+        assert 100 < delay <= 105
+        return False
+
+    monkeypatch.setattr(events, "wait_until_signal", expired)
+    with ExitStack() as resources:
+        def connect():
+            return worker._connect_push(None, None, None, worker._generation, worker._stop, resources)
+
+        consumer, manager = connect()
+        generation = worker.listener_generation
+        worker._deliver_push_batch([], worker._generation, worker._stop)
+        assert worker.push_delivery_state == "verified"
+        asyncio.run(worker._manage_push_lease(
+            consumer, manager, worker._generation, worker._stop, Mock(), asyncio.Event()
+        ))
+        connect()
+        state = events.ONVIF_INSPECTOR.state_snapshot()["cameras"]["test"]
+        assert state["listener_generation"] == generation
+        assert state["push_delivery_state"] == "subscribed"
+        assert state["resubscriptions"] == 1
+        assert state["last_resubscription_at"] == state["last_connected_at"]
+        assert state["last_resubscription_reason"] == "lease_expired_no_manager"
+        assert state["renewal_attempts"] == state["renewal_not_started"] == 0
+
+        worker._generation += 1
+        grant.CurrentTime = None
+        connect()
+        state = events.ONVIF_INSPECTOR.state_snapshot()["cameras"]["test"]
+        assert state["listener_generation"] != generation
+        assert state["last_resubscription_reason"] == "listener_restart"
+        assert state["granted_seconds"] is None
+        assert state["subscription_current_time"] is None
+
+
+def test_renewal_fault_classification_never_echoes_camera_fields(tmp_path):
+    worker = listener(tmp_path, Mock())
+    worker._report_renewal_failure(Fault("private-address", code="private-reference"))
+    state = events.ONVIF_INSPECTOR.state_snapshot()["cameras"]["test"]
+    assert state["last_renewal_error_reason"] == "soap_fault"
+    assert "private-" not in str(state)
+    assert state["last_resubscription_reason"] is None
 
 
 def test_transport_neutral_event_preserves_raw_camera_fields(tmp_path):
@@ -800,6 +913,9 @@ def test_renewal_queue_expires_without_sending_or_reserving_a_lease(tmp_path):
             )
             assert expires <= time.monotonic() < expires + 0.8
             assert worker._push.retry_after == expires and worker.renewal_attempts == 0
+            state = events.ONVIF_INSPECTOR.state_snapshot()["cameras"]["test"]
+            assert state["renewal_not_started"] == 1
+            assert state["last_renewal_error_at"] is None
             with pytest.raises(events.NotStarted):
                 worker._renew_push(manager, worker._generation, worker._stop, Mock(), expires)
         finally:

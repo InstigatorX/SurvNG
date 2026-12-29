@@ -3,24 +3,29 @@ from __future__ import annotations
 
 import asyncio
 import threading
+import time
 from collections import OrderedDict
 from collections.abc import Callable
 
-from .onvif_push_consumer import PushConsumer
+from .onvif_push_consumer import PushConsumer, record_push_count
 
 
 class DispatchPool:
     """The ready list contains cameras, never their events. One turn per batch."""
 
+    capacity = 2
+
     def __init__(self) -> None:
         self.lock = threading.Condition()
-        self.ready: OrderedDict[OrderedDelivery, None] = OrderedDict()
+        self.ready: OrderedDict[OrderedDelivery, float] = OrderedDict()
+        self.busy = 0
+        self.wait_max_ms: float | None = None
         self.closing = False
         self.threads: list[threading.Thread] = []
 
     def start(self) -> None:
         # Started by the coordinator before routing callbacks.
-        while len(self.threads) < 2:
+        while len(self.threads) < self.capacity:
             thread = threading.Thread(target=self._run, name="onvif-dispatch", daemon=True)
             thread.start()
             self.threads.append(thread)
@@ -31,7 +36,9 @@ class DispatchPool:
                 self.lock.wait_for(lambda: self.ready or self.closing)
                 if not self.ready:
                     return
-                owner, _ = self.ready.popitem(last=False)
+                owner, ready_at = self.ready.popitem(last=False)
+                self.busy += 1
+                self.wait_max_ms = max(self.wait_max_ms or 0, (time.monotonic() - ready_at) * 1000)
                 owner.running = True
             owner.turn()
             del owner
@@ -84,7 +91,7 @@ class OrderedDelivery:
             if self.stop.is_set():
                 self._complete()
             else:
-                self.pool.ready[self] = None
+                self.pool.ready.setdefault(self, time.monotonic())
                 self.pool.lock.notify()
 
     def turn(self) -> None:
@@ -95,15 +102,17 @@ class OrderedDelivery:
                     self.deliver(batch, self.generation, self.stop)
         except Exception as exc:
             self.error = exc
+            record_push_count("dispatch_errors")
         finally:
             # A concurrent arrival during the turn has already entered the
             # bounded consumer queue. Recheck it under the same lock as wake.
             with self.pool.lock:
+                self.pool.busy -= 1
                 self.running = False
                 if self.stop.is_set():
                     self._complete()
                 elif self.consumer.has_pending():
-                    self.pool.ready[self] = None
+                    self.pool.ready[self] = time.monotonic()
                     self.pool.lock.notify()
                 elif self.closing or self.error is not None or self.consumer.closed:
                     self._complete()
