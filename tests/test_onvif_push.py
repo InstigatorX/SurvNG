@@ -78,7 +78,7 @@ def service(transport):
 def subscribe(transport):
     consumer = SimpleNamespace(url="http://127.0.0.1:9876/fixture", camera_ip="127.0.0.1")
     return subscribe_push(
-        service(transport), consumer, "127.0.0.1", events.PUSH_LEASE, events.SUBSCRIPTION_MANAGER_BINDING
+        service(transport), consumer, "127.0.0.1", "PT105S", events.SUBSCRIPTION_MANAGER_BINDING
     )
 
 
@@ -89,7 +89,7 @@ def test_soap_consumer_address_lease_and_manager_epr():
     response, manager, decision = subscribe(transport)
     assert decision == "scoped_header"
     assert response.TerminationTime > response.CurrentTime
-    renewed = manager.Renew(TerminationTime=events.PUSH_LEASE)
+    renewed = manager.Renew(TerminationTime="PT105S")
     assert renewed.TerminationTime - renewed.CurrentTime == timedelta(seconds=90)
     manager.Unsubscribe()
     assert len(transport.sent) == 3
@@ -131,7 +131,7 @@ def test_push_endpoint_uses_the_same_host_normalization_as_peer_pinning(host):
     event_service.xaddr = producer
     consumer = SimpleNamespace(url="http://127.0.0.1:9876/fixture", camera_ip="127.0.0.1")
     _, manager, _ = subscribe_push(
-        event_service, consumer, host, events.PUSH_LEASE, events.SUBSCRIPTION_MANAGER_BINDING,
+        event_service, consumer, host, "PT105S", events.SUBSCRIPTION_MANAGER_BINDING,
     )
     assert manager is not None
     assert wire.sent[0][0] == producer
@@ -145,7 +145,7 @@ def test_push_endpoint_accepts_expanded_spelling_of_pinned_ipv6_peer():
     event_service.xaddr = producer
     consumer = SimpleNamespace(url="http://[::1]:9876/fixture", camera_ip="::1")
     _, manager, _ = subscribe_push(
-        event_service, consumer, "camera.test", events.PUSH_LEASE, events.SUBSCRIPTION_MANAGER_BINDING,
+        event_service, consumer, "camera.test", "PT105S", events.SUBSCRIPTION_MANAGER_BINDING,
     )
     assert manager is not None
     assert wire.sent[0][0] == producer
@@ -510,7 +510,7 @@ def test_retry_warning_includes_ambiguous_lease_delay(monkeypatch, tmp_path, cap
     deadlines = []
 
     def fail(*_args):
-        worker._push.retry_after = events.time.monotonic() + events.PUSH_LEASE_SECONDS
+        worker._push.retry_after = events.time.monotonic() + 105
         raise ConnectionError("private callback")
 
     async def wait(signal, seconds):
@@ -1067,10 +1067,10 @@ def test_default_port_spelling_keeps_scoped_manager(scheme, port, explicit_manag
     event_service.xaddr = producer
     consumer = SimpleNamespace(url="http://127.0.0.1:9876/fixture", camera_ip="127.0.0.1")
     _, manager, decision = subscribe_push(
-        event_service, consumer, "127.0.0.1", events.PUSH_LEASE, events.SUBSCRIPTION_MANAGER_BINDING,
+        event_service, consumer, "127.0.0.1", "PT105S", events.SUBSCRIPTION_MANAGER_BINDING,
     )
     assert manager is not None
-    renewed = manager.Renew(TerminationTime=events.PUSH_LEASE)
+    renewed = manager.Renew(TerminationTime="PT105S")
     assert renewed.TerminationTime - renewed.CurrentTime == timedelta(seconds=90)
     manager.Unsubscribe()
     assert [address for address, _ in wire.sent] == [producer, target, target]
@@ -1108,7 +1108,7 @@ def test_equivalent_port_does_not_make_a_shared_path_unique():
     event_service.xaddr = "http://127.0.0.1/subscriptions/27/"
     consumer = SimpleNamespace(url="http://127.0.0.1:9876/fixture", camera_ip="127.0.0.1")
     _, manager, decision = subscribe_push(
-        event_service, consumer, "127.0.0.1", events.PUSH_LEASE, events.SUBSCRIPTION_MANAGER_BINDING,
+        event_service, consumer, "127.0.0.1", "PT105S", events.SUBSCRIPTION_MANAGER_BINDING,
     )
     assert manager is None and decision == "unscoped_path"
     assert len(wire.sent) == 1
@@ -1156,7 +1156,46 @@ def test_profile_mismatch_never_falls_through_to_generic_manager(target):
     svc.xaddr = "http://127.0.0.1:2020/onvif/event_service"
     consumer = SimpleNamespace(url="http://127.0.0.1/fixture", camera_ip="127.0.0.1")
     _, manager, decision = subscribe_push(
-        svc, consumer, "127.0.0.1", events.PUSH_LEASE, events.SUBSCRIPTION_MANAGER_BINDING, "subscription_idx",
+        svc, consumer, "127.0.0.1", "PT105S", events.SUBSCRIPTION_MANAGER_BINDING, "subscription_idx",
     )
     assert manager is None and decision == "profile_mismatch"
     assert len(wire.sent) == 1
+
+
+@pytest.mark.parametrize("seconds", [105, 300, 600])
+def test_push_request_grant_and_quiet_threshold_are_independent(tmp_path, monkeypatch, seconds):
+    worker = listener(tmp_path, Mock())
+    worker.camera.onvif.push_lease_seconds = seconds
+    wire = LocalTransport(BASE + "/subscriptions/27", "")
+    monkeypatch.setattr(worker, "_open_events", lambda *args: (None, service(wire)))
+    with ExitStack() as stack:
+        consumer, manager = worker._connect_push(None, None, None, worker._generation, worker._stop, stack)
+        assert worker.lease_diagnostics()["push_requested_seconds"] == seconds
+        assert worker._renew_margin() == 18  # Camera grants 90 seconds.
+        response, stamp = worker._renew_push(
+            manager, worker._generation, worker._stop, consumer, worker._subscription_expires_monotonic,
+        )
+        worker._record_renewal(response, push=True, received_at=stamp)
+        assert worker.lease_diagnostics()["granted_seconds"] == 90
+        assert worker._push.retry_after == stamp[1] + 90
+        assert wire.sent[0][1].findtext(".//{*}InitialTerminationTime") == f"PT{seconds}S"
+        assert wire.sent[1][1].findtext(".//{*}TerminationTime") == f"PT{seconds}S"
+        worker._unsubscribe(worker._generation)
+    worker._push.last_delivery = 0
+    assert worker._push.delivery_state(105, 600, True) == "quiet"
+    monkeypatch.setattr(events, "time", SimpleNamespace(monotonic=lambda: 100.0))
+    previous = worker._reserve_push_lease()
+    assert worker._push.retry_after >= 100 + seconds
+    worker._finish_push_request(worker._generation, previous, TimeoutError())
+    assert worker._push.retry_after == 100 + seconds
+
+
+def test_invalid_push_policy_rejected():
+    from pydantic import ValidationError
+    from survng.app.config import OnvifConfig
+
+    assert OnvifConfig().push_lease_seconds == 105
+    assert OnvifConfig().push_renewal_profile == "standard"
+    for values in ({"push_lease_seconds": 0}, {"push_lease_seconds": 601}, {"push_renewal_profile": "any"}):
+        with pytest.raises(ValidationError):
+            OnvifConfig.model_validate(values)

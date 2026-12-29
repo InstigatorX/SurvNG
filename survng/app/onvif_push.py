@@ -15,12 +15,6 @@ WSA = "http://www.w3.org/2005/08/addressing"
 WSN = "http://docs.oasis-open.org/wsn/b-2"
 
 
-# Use the bounded, seconds-form lease exercised with Gate. A lost Subscribe
-# reply may leave a live slot even though the HTTP client reported failure.
-PUSH_LEASE_SECONDS = 105
-PUSH_LEASE = f"PT{PUSH_LEASE_SECONDS}S"
-
-
 class PushSubscribeError(RuntimeError):
     """Only constant stage and class names are safe for reporting."""
 

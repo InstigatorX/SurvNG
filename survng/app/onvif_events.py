@@ -22,8 +22,6 @@ from .onvif_subscription import PushLease
 from .onvif_dispatch import OrderedDelivery
 from .onvif_scheduler import NotStarted, PushJob, PushScheduler, wait_until_signal
 from .onvif_push import (
-    PUSH_LEASE,
-    PUSH_LEASE_SECONDS,
     SUBSCRIBE_ACTION,
     PushSubscribeError,
     RenewOnly,
@@ -386,6 +384,7 @@ class OnvifEventListener(NotificationDecoder):
             return {
                 **lease,
                 "safe_renewal": safe,
+                "push_requested_seconds": self.camera.onvif.push_lease_seconds if push else None,
                 "push_renewal_profile": self.camera.onvif.push_renewal_profile if push else None,
                 "push_unsubscribe_allowed": (
                     safe and not isinstance(self._subscription_manager, RenewOnly) if live else None
@@ -1006,7 +1005,8 @@ class OnvifEventListener(NotificationDecoder):
             previous = self._reserve_push_lease()
         try:
             response, manager, decision = subscribe_push(
-                events, consumer, self.camera.onvif.host, PUSH_LEASE, SUBSCRIPTION_MANAGER_BINDING,
+                events, consumer, self.camera.onvif.host,
+                f"PT{self.camera.onvif.push_lease_seconds}S", SUBSCRIPTION_MANAGER_BINDING,
                 self.camera.onvif.push_renewal_profile,
             )
         except Exception as exc:
@@ -1030,7 +1030,7 @@ class OnvifEventListener(NotificationDecoder):
             self._record_subscription_times(response)
             if self._subscription_expires_monotonic is None:
                 self._subscription_expires_monotonic = self._push.retry_after
-                self._subscription_granted_lifetime_seconds = PUSH_LEASE_SECONDS
+                self._subscription_granted_lifetime_seconds = self.camera.onvif.push_lease_seconds
             self._push.retry_after = self._subscription_expires_monotonic
             if (self._subscription_granted_lifetime_seconds or 0) < 2:
                 raise RuntimeError("Unusable Push lifetime")
@@ -1091,7 +1091,8 @@ class OnvifEventListener(NotificationDecoder):
 
     def _reserve_push_lease(self) -> float:
         return self._push.reserve(
-            time.monotonic(), TRANSPORT_CONNECT_TIMEOUT_SECONDS + TRANSPORT_READ_TIMEOUT_SECONDS
+            time.monotonic(), TRANSPORT_CONNECT_TIMEOUT_SECONDS + TRANSPORT_READ_TIMEOUT_SECONDS,
+            self.camera.onvif.push_lease_seconds,
         )
 
     def _finish_push_request(
@@ -1099,7 +1100,9 @@ class OnvifEventListener(NotificationDecoder):
     ) -> None:
         with self._lifecycle_lock:
             if generation == self._generation:
-                self._push.finish(time.monotonic(), previous, push_request_rejected(error))
+                self._push.finish(
+                    time.monotonic(), previous, push_request_rejected(error), self.camera.onvif.push_lease_seconds,
+                )
 
     def _renew_push(
         self, manager: Any, generation: int, stop_event: threading.Event,
@@ -1111,7 +1114,7 @@ class OnvifEventListener(NotificationDecoder):
             self._reserve_push_lease()
             consumer.set_deadline(self._push.retry_after)
             self.renewal_attempts += 1
-        response = manager.Renew(TerminationTime=PUSH_LEASE)
+        response = manager.Renew(TerminationTime=f"PT{self.camera.onvif.push_lease_seconds}S")
         return response, (datetime.now(timezone.utc), time.monotonic())
 
     async def _serve_push(
@@ -1465,7 +1468,7 @@ class OnvifEventListener(NotificationDecoder):
                 camera_now = now + timedelta(seconds=self._camera_clock_offset_seconds or 0.0)
                 lifetime = (termination - camera_now).total_seconds()
                 requested = (
-                    PUSH_LEASE_SECONDS if self.camera.onvif.transport == "push"
+                    self.camera.onvif.push_lease_seconds if self.camera.onvif.transport == "push"
                     else SUBSCRIPTION_DURATION_SECONDS
                 )
                 if not 0.0 < lifetime <= requested:

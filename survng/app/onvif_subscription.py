@@ -1,7 +1,7 @@
 """Per-camera admission and delivery state, owned by the listener generation."""
 from dataclasses import dataclass
 
-from .onvif_push import PUSH_LEASE_SECONDS
+PUSH_QUIET_SECONDS = 105
 
 
 @dataclass(slots=True)
@@ -19,13 +19,13 @@ class PushLease:
         self.last_delivery = None
         self.uncertain = False
 
-    def reserve(self, now: float, request_budget: float) -> float:
+    def reserve(self, now: float, request_budget: float, requested: int) -> float:
         previous = self.retry_after
-        self.retry_after = max(previous, now + request_budget + PUSH_LEASE_SECONDS)
+        self.retry_after = max(previous, now + request_budget + requested)
         return previous
 
-    def finish(self, now: float, previous: float, rejected: bool) -> None:
-        self.retry_after = previous if rejected else max(previous, now + PUSH_LEASE_SECONDS)
+    def finish(self, now: float, previous: float, rejected: bool, requested: int) -> None:
+        self.retry_after = previous if rejected else max(previous, now + requested)
 
     def delivery_state(self, now: float, expires: float | None, listening: bool) -> str:
         if not listening:
@@ -35,4 +35,4 @@ class PushLease:
         last = self.last_delivery
         if last is None:
             return "subscribed"
-        return "quiet" if now - last >= PUSH_LEASE_SECONDS else "verified"
+        return "quiet" if now - last >= PUSH_QUIET_SECONDS else "verified"

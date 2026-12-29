@@ -55,7 +55,7 @@ To try **Push** on one camera, enable ONVIF in its camera settings, select **Pus
 
 Push uses WS-BaseNotification. The camera must be able to POST directly to the SurvNG host's LAN address on a shared TCP port. Cameras using the same local LAN address share one receiver. Each subscription has its own callback path, source check and 32-batch queue. A full queue returns HTTP 503. Set `SURVNG_ONVIF_PUSH_PORT` in the service environment to a free TCP port for a fixed firewall rule. The default, `0`, assigns a port when the first route opens. The last route releases it. A successful subscription can stay disconnected in status until the first valid notification arrives. Check the ONVIF Inspector for delivery. SurvNG keeps the selected transport on retries. Select **PullPoint** and save to switch back.
 
-Push requests a 105-second lease (`PT105S`) and follows the lifetime the camera grants. If a subscription or renewal request loses its reply, the camera may still hold a slot. While waiting for a possible lease to expire, the worker continues accepting callbacks at the existing URL. A pending renewal extends the callback window without extending the confirmed lease.
+By default Push requests a 105-second lease (`PT105S`) and follows the lifetime the camera grants. If a subscription or renewal request loses its reply, the camera may still hold a slot. While waiting for a possible lease to expire, the worker continues accepting callbacks at the existing URL. A pending renewal extends the callback window without extending the confirmed lease.
 
 The Inspector shows **subscribed** before the first callback, **verified** after delivery and **quiet** after 105 seconds without another callback. A successful renewal alone cannot refresh that evidence. Quiet periods do not trigger reconnection. **Uncertain** means the listener is retaining a callback route during lease recovery. **Down** means there is no active confirmed lease or recovery window.
 
@@ -76,6 +76,8 @@ The advanced per-camera setting `onvif.push_renewal_profile` defaults to `standa
 | `tapo_path` | `/onvif/service` | One 32-hex-character path segment without a query |
 
 The Gate fixture redacts its opaque segment. The hex format is a lab hypothesis. A changing value alone cannot establish ownership. All profiles require matching scheme, hostname and effective port and no reference parameters.
+
+Set `onvif.push_lease_seconds` per camera to 105 (default), 300 or 600. Subscribe and Renew request this duration. Check `push_requested_seconds` alongside `granted_seconds` in the Inspector. A shorter paired camera grant controls the next deadline. After an ambiguous reply SurvNG reserves the potentially occupied slot for at least the requested interval. Longer requests can delay recovery and keep a camera slot occupied after shutdown. The quiet threshold stays at 105 seconds. A longer request does not enable vendor renewal.
 
 Push subscriptions share a deadline scheduler. Separate pairs of workers handle discovery and subscription, renewal, cleanup and event dispatch. The receiver places each ready camera at the back of the queue after one batch. Only one batch per camera can be in delivery at a time. Two stalled callbacks can occupy both delivery workers, but lease processing continues independently. A renewal that has not started by lease expiry is skipped. A renewal in flight still finishes before release.
 
