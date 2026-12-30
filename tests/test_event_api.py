@@ -718,6 +718,38 @@ class EventApiSerializationTest(unittest.TestCase):
         self.assertTrue(context["decision_outcome"]["object_detection_completed"])
         self.assertFalse(context["decision_outcome"]["filtered_before_object_detection"])
 
+    def test_stale_refinement_preserves_live_detection_without_claiming_eligibility(self) -> None:
+        config = AppConfig(cameras=[CameraConfig(
+            id="gate", name="Gate", stream_url="rtsp://camera.invalid/main",
+        )])
+        for reason, recorded, category, eligible in (
+            ("stale_refinement", None, "stale_refinement", None),
+            ("qualified", True, "eligible_object_found", True),
+        ):
+            with self.subTest(reason=reason):
+                audit = {
+                    "camera_id": "gate", "event_id": 7, "reason": reason, "object_detected": 1,
+                    "features_json": json.dumps({
+                        "live_object_detected": True, "recorded_object_detected": recorded,
+                    }),
+                }
+                event = {"objects_json": json.dumps([{"label": "car", "incident_eligible": bool(eligible)}])}
+                events = SimpleNamespace(get=Mock(return_value=event), motion_audits=lambda **_: ([], 0))
+                row = _motion_audit_row(audit, Path("."))
+                context = main._intelligence_route_bundle.service._audit_ai_context(
+                    audit, config, SimpleNamespace(events=events),
+                )
+                outcome = context["decision_outcome"]
+                self.assertIs(row["object_detected"], True)
+                self.assertIs(row["features"]["live_object_detected"], True)
+                self.assertIs(row["features"]["recorded_object_detected"], recorded)
+                self.assertEqual(row["interpretation"]["category"], category)
+                self.assertFalse(row["interpretation"]["object_detection_miss"])
+                self.assertEqual(outcome["interpretation"], row["interpretation"])
+                self.assertIs(outcome["object_detected"], True)
+                self.assertIs(outcome["object_detection_completed"], True)
+                self.assertIs(outcome["eligible_object_found"], eligible)
+
     def test_motion_audit_ai_context_preserves_temporal_object_evidence(self) -> None:
         config = AppConfig.model_validate({
             "detector": {

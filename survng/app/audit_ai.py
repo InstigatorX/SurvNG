@@ -213,8 +213,10 @@ object_detection_completed is false, detection was attempted but did not complet
 means the frame contained no real subject. Likewise, no detected object is not definitive visual ground truth.
 Check related_prior_event before claiming an incident was missed. Never claim object detection used
 the motion frame width: frame_width describes the adaptive motion-analysis copy, not detector input.
-Event object labels use spatially associated temporal consensus over available high-resolution
-recording samples. temporal_observations is the winning label vote count,
+When decision_outcome.interpretation.category is stale_refinement, the live frame supplied the
+detection. The recorded check expired. Leave incident eligibility and temporal confirmation unknown.
+For completed recorded checks, event object labels use spatially associated temporal consensus over
+available high-resolution recording samples. temporal_observations is the winning label vote count,
 temporal_track_observations includes alternate labels for the same physical object,
 temporal_incident_observations counts winning-label frames admitted by full-frame or zone policy, and event
 confidence is the median winning-label confidence rather than the single highest score. Compare
@@ -305,6 +307,13 @@ def motion_audit_interpretation(
             "label": "Object detection incomplete",
             "object_detection_miss": False,
             "explanation": "Object detection was attempted but did not complete successfully.",
+        }
+    if normalized_reason == "stale_refinement" and object_detected:
+        return {
+            "category": "stale_refinement",
+            "label": "Object seen live · recorded check expired",
+            "object_detection_miss": False,
+            "explanation": "The live frame showed an object. The recorded check expired without a verdict on incident eligibility.",
         }
     if bool(object_detected):
         return {
