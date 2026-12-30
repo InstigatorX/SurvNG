@@ -997,6 +997,46 @@ def test_slow_camera_dispatch_preserves_peer_progress_and_lease_renewal(tmp_path
         second.stop()
 
 
+@pytest.mark.parametrize("case", ["stop", "retire", "press", "release"])
+def test_interrupted_doorbell_press_disposition(tmp_path, monkeypatch, case):
+    worker = listener(tmp_path, Mock())
+    worker.camera.doorbell.enabled = True
+    worker.on_doorbell = Mock()
+    flow = worker.handoff.flow
+    value = "false" if case == "release" else "true"
+    raw = worker._raw_pullmessages_notifications(f"""
+        <Notify><NotificationMessage><Topic>tns1:RuleEngine/MyRuleDetector/Visitor</Topic>
+        <Message><Message PropertyOperation="Changed">
+        <Data><SimpleItem Name="State" Value="{value}"/></Data>
+        </Message></Message></NotificationMessage></Notify>""")
+    # A generation-only retirement must also settle the unprocessed tail.
+    count = 2 if case == "retire" else 1
+    batch = flow.reserve(raw * count, (datetime.now(timezone.utc), time.monotonic()))
+    assert batch is not None and flow.snapshot()["pending"] == count
+    classify = events.reported_notice_state
+
+    def interrupt(message, items):
+        state = classify(message, items)
+        if case == "stop":
+            worker._stop.set()
+        elif case == "retire":
+            with worker._lifecycle_lock:
+                worker._generation += 1
+        return state
+
+    observer = Mock()
+    monkeypatch.setattr(events.ONVIF_INSPECTOR, "record", observer)
+    monkeypatch.setattr(events, "reported_notice_state", interrupt)
+    worker._deliver_push_batch(batch, worker._generation, worker._stop)
+
+    counts = flow.snapshot()
+    assert counts["pending"] == 0
+    assert counts["discarded_stopped"] == counts["discarded"] == (count if case in ("stop", "retire") else 0)
+    assert counts["filtered"] == int(case == "release")
+    assert counts["delivered"] == worker.on_doorbell.call_count == int(case == "press")
+    assert observer.call_count == int(case in ("press", "release"))
+
+
 def test_queued_doorbell_press_and_release_drain_once_on_expiry(tmp_path):
     from survng.app.onvif_push_consumer import PushConsumer
 
