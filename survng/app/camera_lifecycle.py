@@ -12,10 +12,12 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import StrEnum
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
-from .camera_capture import CameraCaptureService
-from .motion_runtime import MotionRuntimeService
+if TYPE_CHECKING:
+    from .camera_capture import CameraCaptureService
+    from .motion_runtime import MotionRuntimeService
+
 from .onvif_events import OnvifEventListener, OnvifStopTicket
 from .security import redact_secret_text
 
@@ -57,6 +59,7 @@ class _PendingCameraShutdown:
     errors: list[tuple[str, BaseException]]
     final_phase: CameraLifecyclePhase
     failure: str
+    preserve_push: bool
 
 
 @dataclass(slots=True)
@@ -132,6 +135,13 @@ class CameraLifecycleService:
         self._disabled_cutoff: float | None = None
         self._pending_detection_join: tuple[int, int] | None = None
 
+    def _uses_push(self) -> bool:
+        settings = getattr(getattr(self.onvif, "camera", None), "onvif", None)
+        return settings is not None and settings.transport == "push"
+
+    def _pending_push(self) -> bool:
+        return getattr(self.onvif, "handoff", None) is not None and self.onvif.handoff.pending is True
+
     def start(self) -> None:
         with self._operation_lock:
             with self.state.lock:
@@ -147,7 +157,7 @@ class CameraLifecycleService:
                         f"cannot start camera {self.camera_id} while lifecycle "
                         f"phase is {self.state.phase.value}"
                     )
-            residual_workers = self._residual_workers()
+            residual_workers = self._residual_workers(starting=True)
             if residual_workers:
                 message = (
                     f"cannot start camera {self.camera_id} while stale workers remain: "
@@ -179,6 +189,10 @@ class CameraLifecycleService:
                 # a camera subscription that cannot produce useful work.
                 if detection_enabled:
                     self.onvif.start()
+                    if self._pending_push():
+                        self.onvif.handoff.resume(self.onvif)
+                elif self._pending_push():
+                    self.onvif.stop()
             except BaseException as startup_error:
                 try:
                     self._stop_runtime(
@@ -292,12 +306,25 @@ class CameraLifecycleService:
 
         # Broadcast first so all independent workers consume the same later
         # wait budget instead of nesting their individual timeout budgets.
+        preserve_push = (
+            final_phase is CameraLifecyclePhase.FAILED
+            and self._pending_push() and self.onvif.running
+        )
+        # Revoke the Push route first. PullPoint keeps its existing
+        # capture-first cancellation order.
+        push = self._uses_push()
+        if preserve_push:
+            self.onvif.handoff.retry_pending = True
+        elif push:
+            attempt("ONVIF", self.onvif.request_stop)
         attempt("capture", self.capture.request_stop)
-        attempt("ONVIF", self.onvif.request_stop)
+        if not push and not preserve_push:
+            attempt("ONVIF", self.onvif.request_stop)
         attempt("motion runtime", self.motion_runtime.request_stop)
         self._pending_shutdown = _PendingCameraShutdown(
             ticket=ticket,
             errors=shutdown_errors,
+            preserve_push=preserve_push,
             final_phase=final_phase,
             failure=failure,
         )
@@ -358,7 +385,7 @@ class CameraLifecycleService:
         alive = sorted(alive_threads)
         self._log_alive_capture_threads(alive_threads)
 
-        onvif_stopped = attempt(
+        onvif_stopped = pending.preserve_push or attempt(
             "ONVIF wait",
             lambda: self.onvif.wait_stopped(remaining()),
         ) is True
@@ -368,9 +395,9 @@ class CameraLifecycleService:
             shutdown_failures.append(f"capture sources: {', '.join(alive)}")
         if not motion_workers_stopped:
             shutdown_failures.append("motion workers")
-        if not onvif_stopped or attempt(
-            "ONVIF status", lambda: self.onvif.running
-        ) is not False:
+        if not onvif_stopped or (
+            not pending.preserve_push and attempt("ONVIF status", lambda: self.onvif.running) is not False
+        ):
             shutdown_failures.append("ONVIF worker")
         shutdown_failures.extend(
             f"{label} cleanup"
@@ -406,7 +433,17 @@ class CameraLifecycleService:
                 failure=pending.failure,
             )
             self._pending_shutdown = None
+        if not pending.preserve_push:
+            self._reset_push_history()
         return True
+
+    def _reset_push_history(self) -> None:
+        if not self._uses_push():
+            return
+        ingress = getattr(self.motion_runtime, "ingress", None)
+        reset = getattr(ingress, "reset_push_history", None)
+        if callable(reset):
+            reset()
 
     def stop_onvif_events(self) -> None:
         with self._operation_lock:
@@ -574,6 +611,14 @@ class CameraLifecycleService:
                 self.state.detection_generation += 1
             motion_changed = False
             try:
+                push_disabled = (
+                    not desired and (phase is CameraLifecyclePhase.RUNNING or self._pending_push())
+                    and self._uses_push()
+                )
+                if push_disabled:
+                    # Revoke delivery even if unrelated frame work cannot drain.
+                    self.onvif.handoff.stop_reason = "detection_disabled"
+                    self.onvif.stop()
                 if not desired or self._detection_recovery_required:
                     # Whether retrying OFF or requesting ON after a timeout,
                     # finish the old generation with admission still closed.
@@ -581,11 +626,13 @@ class CameraLifecycleService:
                     if not self.state.wait_detection_idle(MOTION_THREAD_STOP_TIMEOUT_SECONDS):
                         raise RuntimeError(f"detection frame work did not stop for {self.camera_id}")
                     if phase is CameraLifecyclePhase.RUNNING or self._detection_recovery_required:
-                        self.onvif.stop()
+                        if not push_disabled:
+                            self.onvif.stop()
                         self._stop_detection_runtime(
                             reap_after_exit=phase is CameraLifecyclePhase.RUNNING,
                         )
                     if not desired:
+                        self._reset_push_history()
                         if phase is CameraLifecyclePhase.RUNNING:
                             self._start_disabled_drain()
                         self._detection_recovery_required = False
@@ -757,7 +804,7 @@ class CameraLifecycleService:
         }:
             self.state.last_failure = ""
 
-    def _residual_workers(self) -> list[str]:
+    def _residual_workers(self, *, starting: bool = False) -> list[str]:
         workers = list(self.motion_runtime.active_workers())
         workers.extend(
             label
@@ -769,7 +816,7 @@ class CameraLifecycleService:
                         for thread in self.capture.threads().values()
                     ),
                 ),
-                ("ONVIF", self.onvif.running),
+                ("ONVIF", self.onvif.running and not (starting and self._pending_push())),
             )
             if running
         )

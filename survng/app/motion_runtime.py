@@ -496,8 +496,12 @@ class MotionRuntimeService:
         event_at: datetime | None = None,
         *,
         active: bool = True,
+        received_epoch: float | None = None,
     ) -> None:
-        self.ingress.handle(topic, message, event_at, active=active)
+        if received_epoch is None:
+            self.ingress.handle(topic, message, event_at, active=active)
+        else:
+            self.ingress.handle(topic, message, event_at, active=active, received_epoch=received_epoch)
 
     def handle_speech(self, started_at: datetime) -> bool:
         return self.ingress.handle_speech(started_at)
@@ -510,6 +514,8 @@ class MotionRuntimeService:
         message: str = "",
         cooldown_seconds: float = 30.0,
         max_per_5m: int = 5,
+        received_epoch: float | None = None,
+        received_monotonic: float | None = None,
     ) -> bool:
         return self.ingress.handle_doorbell(
             event_at,
@@ -517,6 +523,8 @@ class MotionRuntimeService:
             message=message,
             cooldown_seconds=cooldown_seconds,
             max_per_5m=max_per_5m,
+            **({} if received_epoch is None else {"received_epoch": received_epoch}),
+            **({} if received_monotonic is None else {"received_monotonic": received_monotonic}),
         )
 
     def submit_frame(

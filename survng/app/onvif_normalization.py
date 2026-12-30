@@ -3,12 +3,12 @@ from __future__ import annotations
 
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 from xml.etree import ElementTree
 
-from .motion_topics import normalize_motion_topic
+from .motion_topics import FIELD_DETECTOR_TOPIC, normalize_motion_topic
 
 
 @dataclass(frozen=True, slots=True)
@@ -21,6 +21,10 @@ class _RawOnvifNotification:
     operation: str = ""
     source: tuple[tuple[str, str], ...] = ()
     data: tuple[tuple[str, str], ...] = ()
+    key: tuple[tuple[str, str], ...] = ()
+    # Server arrival metadata is independent of vendor payload equality.
+    admission: int | None = field(default=None, compare=False, repr=False)
+    receipt: tuple[datetime, float] | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,10 +46,13 @@ class NotificationDecoder:
         parsed: Any, raw: _RawOnvifNotification | None,
     ) -> CameraEvent:
         if raw is None:
+            raw = self._parsed_field_notification(parsed)
+        if raw is None:
             topic, message = self._extract_event(parsed)
             raw = _RawOnvifNotification(topic, self._normalized_topic(topic), message, ())
+        received_at, received_monotonic = raw.receipt or (datetime.now(timezone.utc), time.monotonic())
         return CameraEvent(
-            camera_id, transport, generation, datetime.now(timezone.utc), time.monotonic(),
+            camera_id, transport, generation, received_at, received_monotonic,
             self._event_time(parsed, raw.message_xml), raw,
         )
 
@@ -146,6 +153,39 @@ class NotificationDecoder:
             None,
         )
         topic = str(topic_element.text or "").strip() if topic_element is not None else ""
+        dialect = topic_element.get("Dialect", "") if topic_element is not None else ""
+        return cls._message_notification(topic, message_element, dialect)
+
+    @classmethod
+    def _parsed_field_notification(cls, parsed: Any) -> _RawOnvifNotification | None:
+        # When PullMessages capture is unavailable Zeep can lose the mixed
+        # text of Topic, but its xsd:any element still belongs to the original
+        # NotificationMessage. Use that sibling Topic and the same XML decoder.
+        message = getattr(parsed, "Message", None)
+        element = getattr(message, "_value_1", message)
+        if hasattr(element, "getparent"):
+            wrapper = element.getparent()
+            holder = wrapper.getparent() if wrapper is not None else None
+            if holder is not None and cls._xml_local_name(holder.tag) == "NotificationMessage":
+                notice = cls._raw_notification(holder)
+                return notice if notice.normalized_topic == FIELD_DETECTOR_TOPIC else None
+
+        topic = str(getattr(parsed, "Topic", ""))
+        if cls._normalized_topic(topic) != FIELD_DETECTOR_TOPIC:
+            return None
+        if isinstance(element, str):
+            try:
+                element = ElementTree.fromstring(element)
+            except ElementTree.ParseError:
+                return None
+        if not ElementTree.iselement(element):
+            return None
+        return cls._message_notification(topic, element)
+
+    @classmethod
+    def _message_notification(
+        cls, topic: str, message_element: Any, dialect: str = "",
+    ) -> _RawOnvifNotification:
         message_xml = (
             cls._stringify_xml_static(message_element)
             if message_element is not None
@@ -172,12 +212,13 @@ class NotificationDecoder:
             )
 
         return _RawOnvifNotification(
-            dialect=topic_element.get("Dialect", "") if topic_element is not None else "",
+            dialect=dialect,
             operation=next((
                 element.get("PropertyOperation", "") for element in message_element.iter()
                 if "PropertyOperation" in element.attrib
             ), "") if message_element is not None else "",
             source=fields("Source"),
+            key=fields("Key"),
             data=fields("Data"),
             topic=topic,
             normalized_topic=cls._normalized_topic(topic),

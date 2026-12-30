@@ -8,6 +8,8 @@ from datetime import datetime, timezone
 from typing import Any
 
 from .camera_semantics import reported_notice_category, reported_notice_state
+from .motion_topics import FIELD_DETECTOR_TOPIC
+from .onvif_field import FieldUpdate
 from .onvif_scheduler import shared_snapshot
 from .security import redact_secret_text
 
@@ -17,6 +19,7 @@ MAX_XML_CHARACTERS = 16_384
 # Object classes come from the shared camera taxonomy (motion_topics and
 # camera_semantics), so this page names notices the way SurvNG decides them.
 _OBJECT_CLASSES = frozenset({"person", "vehicle", "animal", "face"})
+_RULE_CLASSES = frozenset({"person", "vehicle", "animal"})
 
 # Display-only names for well-known ONVIF events that are not object classes.
 # They label the inspector; nothing in motion or incident admission reads them.
@@ -56,6 +59,7 @@ class OnvifInspectorEvent:
     changed: bool
     simple_items: tuple[tuple[str, str], ...]
     message_xml: str
+    rule_class: str | None = None
 
 
 class OnvifInspector:
@@ -68,8 +72,12 @@ class OnvifInspector:
     def __init__(self, max_events: int = MAX_EVENTS) -> None:
         self._events: deque[OnvifInspectorEvent] = deque(maxlen=max(1, max_events))
         self._topic_states: dict[tuple[str, str], bool] = {}
-        self._class_states: dict[tuple[str, str], tuple[bool, str]] = {}
+        # Remember which topic owns each displayed class. A field exit must
+        # not clear a newer explicit report from a different detector.
+        self._class_states: dict[tuple[str, str], tuple[bool, str, str]] = {}
+        self._rule_states: dict[tuple[str, str], tuple[bool, str]] = {}
         self._listeners: dict[str, weakref.ReferenceType[Any]] = {}
+        self._retired: dict[str, dict[str, Any]] = {}
         self._seq = 0
         self._lock = threading.RLock()
 
@@ -84,7 +92,7 @@ class OnvifInspector:
         if category in _OBJECT_CLASSES:
             return category
         terminal = topic.rsplit("/", 1)[-1] if topic else ""
-        if "motion" in terminal:
+        if "motion" in terminal or topic == FIELD_DETECTOR_TOPIC:
             return "motion"
         return None
 
@@ -100,9 +108,25 @@ class OnvifInspector:
                 return label
         return None
 
-    def register_listener(self, camera_id: str, listener: Any) -> None:
+    def register_listener(self, camera_id: str, listener: Any, *, provisional: bool = False) -> None:
+        key = str(camera_id)
+        if provisional:
+            with self._lock:
+                ref = self._listeners.get(key)
+            owner = ref() if ref else None
+            if owner is not None and owner.running:
+                return
         with self._lock:
-            self._listeners[str(camera_id)] = weakref.ref(listener)
+            if not provisional or self._listeners.get(key) is ref:
+                self._listeners[key] = weakref.ref(listener)
+
+    def record_retirement(self, camera_id: str, reason: str, counts: dict) -> None:
+        # Keep only counters. Never retain the listener, endpoint or credentials.
+        with self._lock:
+            self._retired.pop(camera_id, None)
+            self._retired[camera_id] = {"reason": reason, **counts}
+            if len(self._retired) > 256:
+                del self._retired[next(iter(self._retired))]
 
     def record(
         self,
@@ -116,12 +140,19 @@ class OnvifInspector:
         received_at: datetime | None = None,
         event_at: datetime | None = None,
         doorbell_press: bool | None = None,
+        field: FieldUpdate | None = None,
     ) -> OnvifInspectorEvent:
         camera_id = str(camera_id)
         topic = redact_secret_text(str(topic or ""))[:1024]
         normalized_topic = str(normalized_topic or "").strip().lower()[:1024]
         raw_items = tuple((str(name), str(value)) for name, value in simple_items)
-        classification = self.classify_topic(normalized_topic, str(message_xml or ""), raw_items)
+        rule_class = None
+        if field is None:
+            classification = self.classify_topic(normalized_topic, str(message_xml or ""), raw_items)
+        else:
+            classification = field.category or "motion"
+            if field.category is None and field.rule in _RULE_CLASSES:
+                rule_class = field.rule
         reported_state = reported_notice_state(str(message_xml or ""), raw_items)
         event_type = None if classification else self.event_type(normalized_topic)
         received = received_at or datetime.now(timezone.utc)
@@ -145,21 +176,42 @@ class OnvifInspector:
         safe_xml = redact_secret_text(str(message_xml or ""))[:MAX_XML_CHARACTERS]
 
         key = (camera_id, normalized_topic)
+        stamp = received.isoformat()
         with self._lock:
             previous = self._topic_states.get(key)
-            changed = (active is not None and previous != active) or doorbell_press is True
-            if active is not None:
-                self._topic_states[key] = bool(active)
-                if classification is not None:
-                    self._class_states[(camera_id, classification)] = (
-                        bool(active),
-                        received.isoformat(),
-                    )
+            # The event describes one object. Camera state spans all occupants.
+            current = field.occupied if field else active
+            changed = (current is not None and previous != current) or doorbell_press is True
+            if current is not None:
+                self._topic_states[key] = current
+            if field is not None:
+                changed = changed or field.changed
+                self._class_states[(camera_id, "motion")] = (field.occupied, stamp, normalized_topic)
+                for category in _OBJECT_CLASSES:
+                    class_key = (camera_id, category)
+                    prior = self._class_states.get(class_key)
+                    occupied = category in field.active_classes
+                    # The field can become empty even if a new subscription
+                    # no longer knows the ObjectType of the departing ID.
+                    reported = category == field.category and (active or prior is None)
+                    field_changed = prior and prior[2] == normalized_topic and prior[0] != occupied
+                    if reported or field_changed:
+                        self._class_states[class_key] = (occupied, stamp, normalized_topic)
+                        changed = changed or prior is None or prior[0] != occupied
+                for rule in _RULE_CLASSES:
+                    rule_key = (camera_id, rule)
+                    last = self._rule_states.get(rule_key)
+                    occupied = rule in field.active_rules
+                    if (last is None and rule == rule_class) or (last and last[0] != occupied):
+                        self._rule_states[rule_key] = (occupied, stamp)
+                        changed = True
+            elif classification is not None and active is not None:
+                self._class_states[(camera_id, classification)] = (active, stamp, normalized_topic)
 
             self._seq += 1
             event = OnvifInspectorEvent(
                 seq=self._seq,
-                received_at=received.isoformat(),
+                received_at=stamp,
                 event_at=event_time,
                 camera_id=camera_id,
                 topic=topic,
@@ -173,6 +225,7 @@ class OnvifInspector:
                 changed=changed,
                 simple_items=items,
                 message_xml=safe_xml,
+                rule_class=rule_class,
             )
             self._events.append(event)
             return event
@@ -217,7 +270,9 @@ class OnvifInspector:
     def state_snapshot(self) -> dict[str, Any]:
         with self._lock:
             listener_refs = dict(self._listeners)
+            retired = dict(self._retired)
             class_states = dict(self._class_states)
+            rule_states = dict(self._rule_states)
             topic_states = dict(self._topic_states)
             seq = self._seq
 
@@ -231,7 +286,7 @@ class OnvifInspector:
             instance = listener() if listener is not None else None
 
             classes = {}
-            for (candidate_camera, classification), (active, changed_at) in class_states.items():
+            for (candidate_camera, classification), (active, changed_at, _) in class_states.items():
                 if candidate_camera == camera_id:
                     classes[classification] = {
                         "active": active,
@@ -315,9 +370,16 @@ class OnvifInspector:
                     generation if generation == getattr(instance, "listener_generation", None) else None
                 )
 
+            if camera_id in retired:
+                listener_state["last_retired_push_flow"] = retired[camera_id].copy()
             cameras[camera_id] = {
                 **listener_state,
                 "classes": classes,
+                "rules": {
+                    rule: {"active": active, "changed_at": changed_at}
+                    for (camera, rule), (active, changed_at) in rule_states.items()
+                    if camera == camera_id
+                },
                 "topics": topics,
             }
 
@@ -332,8 +394,10 @@ class OnvifInspector:
         with self._lock:
             count = len(self._events)
             self._events.clear()
+            self._retired.clear()
             self._topic_states.clear()
             self._class_states.clear()
+            self._rule_states.clear()
             return {"cleared": count, "next": self._seq}
 
 

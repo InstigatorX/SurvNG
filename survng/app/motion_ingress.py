@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 import threading
 from collections import deque
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Callable, Mapping, Protocol
 
@@ -44,13 +45,34 @@ class MotionIngressState(Protocol):
     def lifecycle_generation(self) -> int: ...
 
 
+@dataclass(frozen=True, slots=True)
+class PushHistory:
+    """Process-local observations only. Never retain a worker or its queues."""
+
+    camera_id: str
+    clock_deltas: tuple[float, ...]
+    accepted_presses: tuple[float, ...]
+    last_timing: MotionEventTiming | None = None
+
+
 class MotionEventClock:
     """Estimate camera clock offset separately from notification delivery delay."""
 
     def __init__(self, *, history_size: int = 32, warmup_samples: int = 3) -> None:
         self._deltas: deque[float] = deque(maxlen=max(4, history_size))
+        self._last: MotionEventTiming | None = None
         self._warmup_samples = max(2, warmup_samples)
         self._lock = threading.Lock()
+
+    def snapshot(self) -> tuple[tuple[float, ...], MotionEventTiming | None]:
+        with self._lock:
+            return tuple(self._deltas), self._last
+
+    def restore(self, deltas: tuple[float, ...], last: MotionEventTiming | None) -> None:
+        with self._lock:
+            self._deltas.clear()
+            self._deltas.extend(deltas)
+            self._last = last
 
     def resolve(
         self,
@@ -67,16 +89,34 @@ class MotionEventClock:
         camera_at = MotionEventIngressService._utc(camera_event_at)
         delta = received_epoch - camera_at.timestamp()
         with self._lock:
+            last = self._last
+            # Sibling topics from one Notify must share both the vote and decision.
+            if last and received_at == last.received_at and camera_at == last.camera_event_at:
+                return last
+
             prior = sorted(self._deltas)
             baseline = prior[max(0, int(len(prior) * 0.1) - 1)] if prior else None
+            reason = "clock_model_warming"
             if baseline is not None and abs(delta - baseline) > 30.0:
-                self._deltas.clear()
-                baseline = None
                 reason = "camera_clock_discontinuity"
+            elif last and received_at <= last.received_at:
+                reason = "camera_time_conflict"
+            elif last and last.camera_event_at is not None:
+                if camera_at < last.camera_event_at:
+                    reason = "camera_time_reversed"
+                elif camera_at == last.camera_event_at:
+                    reason = "camera_time_repeated"
+
+            if reason != "clock_model_warming":
+                # Coarse clocks can repeat across adjacent callbacks. Ignore that
+                # vote, but require fresh evidence after a reversal or domain jump.
+                if reason != "camera_time_repeated":
+                    self._deltas.clear()
+                baseline = None
             else:
-                reason = "clock_model_warming"
-            self._deltas.append(delta)
-            if baseline is None and abs(delta) <= 5.0:
+                self._deltas.append(delta)
+
+            if last is None and abs(delta) <= 5.0:
                 sampling_at = min(camera_at, received_at)
                 estimated_offset = 0.0
                 delivery_delay = max(0.0, delta)
@@ -99,19 +139,20 @@ class MotionEventClock:
                 sampling_at = received_at
                 estimated_offset = None
                 delivery_delay = None
-        return MotionEventTiming(
-            sampling_at=sampling_at,
-            received_at=received_at,
-            camera_event_at=camera_at,
-            camera_to_receive_delta_seconds=round(delta, 3),
-            estimated_clock_offset_seconds=(
-                round(estimated_offset, 3) if estimated_offset is not None else None
-            ),
-            estimated_delivery_delay_seconds=(
-                round(delivery_delay, 3) if delivery_delay is not None else None
-            ),
-            selection_reason=reason,
-        )
+            self._last = MotionEventTiming(
+                sampling_at=sampling_at,
+                received_at=received_at,
+                camera_event_at=camera_at,
+                camera_to_receive_delta_seconds=round(delta, 3),
+                estimated_clock_offset_seconds=(
+                    round(estimated_offset, 3) if estimated_offset is not None else None
+                ),
+                estimated_delivery_delay_seconds=(
+                    round(delivery_delay, 3) if delivery_delay is not None else None
+                ),
+                selection_reason=reason,
+            )
+            return self._last
 
     def status(self) -> dict[str, float | int | None]:
         with self._lock:
@@ -152,6 +193,25 @@ class MotionEventIngressService:
         self._doorbell_lock = threading.Lock()
         self._doorbell_accepted: deque[float] = deque()
 
+    def push_history(self) -> PushHistory:
+        """Capture after the listener has fenced and drained the old target."""
+        with self._doorbell_lock:
+            accepted = tuple(self._doorbell_accepted)
+        deltas, last = self.event_clock.snapshot()
+        return PushHistory(self.camera_id, deltas, accepted, last)
+
+    def restore_push_history(self, history: PushHistory) -> None:
+        """Restore before replay, after the caller checks endpoint and policy."""
+        if history.camera_id != self.camera_id:
+            raise ValueError("ONVIF history belongs to a different camera")
+        self.event_clock.restore(history.clock_deltas, history.last_timing)
+        with self._doorbell_lock:
+            self._doorbell_accepted.clear()
+            self._doorbell_accepted.extend(history.accepted_presses)
+
+    def reset_push_history(self) -> None:
+        self.restore_push_history(PushHistory(self.camera_id, (), ()))
+
     def handle(
         self,
         topic: str = "manual",
@@ -159,12 +219,13 @@ class MotionEventIngressService:
         event_at: datetime | None = None,
         *,
         active: bool = True,
+        received_epoch: float | None = None,
     ) -> None:
         generation = self.state.begin_ingress()
         if generation is None:
             return
         try:
-            received_at = self.epoch_now()
+            received_at = self.epoch_now() if received_epoch is None else received_epoch
             receipt_time = datetime.fromtimestamp(received_at, timezone.utc)
             self.state.set_last_motion_at(receipt_time.isoformat())
             manual = is_manual_topic(topic)
@@ -320,6 +381,8 @@ class MotionEventIngressService:
         message: str = "",
         cooldown_seconds: float = 30.0,
         max_per_5m: int = 5,
+        received_epoch: float | None = None,
+        received_monotonic: float | None = None,
     ) -> bool:
         """Queue an incident check for a recognized doorbell press.
 
@@ -335,15 +398,21 @@ class MotionEventIngressService:
         if generation is None:
             return False
         try:
-            received_at = self.epoch_now()
-            monotonic_now = time.monotonic()
+            now = self.epoch_now()
+            received_at = now if received_epoch is None else received_epoch
+            # Replay can drain several presses together. Preserve their receipt
+            # spacing without changing the monotonic clock used by live presses.
+            monotonic_now = received_monotonic
+            if monotonic_now is None:
+                monotonic_now = time.monotonic() - max(0.0, now - received_at)
             with self._doorbell_lock:
                 accepted = self._doorbell_accepted
-                while accepted and monotonic_now - accepted[0] > 300.0:
-                    accepted.popleft()
+                # The configured cooldown can exceed the five-minute budget.
                 if accepted and monotonic_now - accepted[-1] < max(0.0, cooldown_seconds):
                     self.state.increment_stat("doorbell_cooldown_dropped", 1)
                     return False
+                while accepted and monotonic_now - accepted[0] > 300.0:
+                    accepted.popleft()
                 if len(accepted) >= max(1, int(max_per_5m)):
                     self.state.increment_stat("doorbell_rate_limited", 1)
                     return False

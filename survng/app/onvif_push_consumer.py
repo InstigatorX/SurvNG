@@ -12,6 +12,8 @@ import threading
 import time
 from collections import Counter, deque
 from collections.abc import Callable
+from dataclasses import replace
+from datetime import datetime, timezone
 from http import HTTPStatus
 from xml.etree import ElementTree as ET
 
@@ -27,7 +29,14 @@ _MAX_BATCHES = 32
 _MAX_HEADERS = 16 * 1024
 _MAX_CLIENTS = 256
 _CLIENTS_PER_CAMERA = 4
+# Allow for initialization bursts while keeping the receiver bounded.
+_BURST_SLOTS = 8
+# Within the global connection limit, let shared sources identify overflow
+# requests before a busy route can crowd out siblings in the same TCP burst.
+_CLASSIFY_SLOTS = 32
+_CLASSIFY_SECONDS = 0.25
 _LOG = logging.getLogger(__name__)
+_BAD_REQUEST_ERRORS = (asyncio.IncompleteReadError, asyncio.LimitOverrunError, ValueError, LookupError, ET.ParseError)
 
 
 class _NotifyTree(ET.TreeBuilder):
@@ -105,8 +114,8 @@ def _route(family: int, peer: tuple) -> tuple:
     return (address[0], port, *address[2:])
 
 
-async def _payload(reader: asyncio.StreamReader, headers: list[bytes]) -> bytes:
-    # Exactly one request per connection. Validate framing before reading a body.
+def _body_length(headers: list[bytes]) -> int | None:
+    """Validate framing before the body read. None means chunked."""
     lengths = []
     encodings = []
     for line in headers:
@@ -120,6 +129,17 @@ async def _payload(reader: asyncio.StreamReader, headers: list[bytes]) -> bytes:
     if encodings:
         if lengths or encodings != [b"chunked"]:
             raise ValueError("ambiguous request body")
+        return None
+    if len(lengths) != 1 or not lengths[0].isdigit():
+        raise ValueError("expected one content length")
+    length = int(lengths[0])
+    if not 0 < length <= _MAX_BYTES:
+        raise ValueError("notification size")
+    return length
+
+
+async def _payload(reader: asyncio.StreamReader, length: int | None) -> bytes:
+    if length is None:
         data = bytearray()
         for _ in range(256):
             line = await reader.readuntil(b"\r\n")
@@ -137,11 +157,6 @@ async def _payload(reader: asyncio.StreamReader, headers: list[bytes]) -> bytes:
             if await reader.readexactly(2) != b"\r\n":
                 break
         raise ValueError("invalid chunk framing")
-    if len(lengths) != 1 or not lengths[0].isdigit():
-        raise ValueError("expected one content length")
-    length = int(lengths[0])
-    if not 0 < length <= _MAX_BYTES:
-        raise ValueError("notification size")
     return await reader.readexactly(length)
 
 
@@ -156,13 +171,34 @@ _counter_lock = threading.Lock()
 _counts = dict.fromkeys((
     "routes_registered", "routes_removed", "receiver_errors", "request_errors",
     "rejected_connections", "rejected_requests", "rejected_notifications",
-    "dropped_notifications", "wakeup_errors", "dispatch_errors",
+    "rejected_400_empty_line_eof", "rejected_400_partial_line_eof", "rejected_400_request_line",
+    "rejected_400_headers", "rejected_400_payload", "rejected_400_notify",
+    "rejected_no_route", "rejected_global_limit", "rejected_source_limit",
+    "rejected_route_limit", "rejected_route_lookup",
+    "rejected_queue_full", "rejected_handoff_full", "rejected_retiring", "rejected_lease_closed",
+    "accepted_notices", "delivered_notices", "filtered_notices", "discarded_receiver",
+    "discarded_parked", "discarded_stopped", "discarded_error", "worker_waits",
+    "dispatch_spawn_errors", "dropped_notifications", "wakeup_errors", "dispatch_errors",
 ), 0)
 
 
 def record_push_count(key: str, count: int = 1) -> None:
     with _counter_lock:
         _counts[key] += count
+
+
+def _connection_rejection(reason: str) -> None:
+    with _counter_lock:
+        _counts["rejected_connections"] += 1
+        _counts[reason] += 1
+
+
+def _bad_request(reason: str) -> HTTPStatus:
+    # Count the decision before the response write, even if the peer has gone.
+    with _counter_lock:
+        _counts["rejected_requests"] += 1
+        _counts[reason] += 1
+    return HTTPStatus.BAD_REQUEST
 
 
 def receiver_snapshot() -> dict[str, int | bool]:
@@ -197,6 +233,7 @@ class _Receiver:
         # Only the event loop touches client tasks and stream state.
         self.clients: dict[asyncio.Task, tuple[str, asyncio.StreamWriter]] = {}
         self.counts: Counter[str] = Counter()
+        self.classifying: set[asyncio.Task] = set()
         self.sock = socket.create_server(binding, family=family, backlog=_MAX_CLIENTS)
         self.sock.setblocking(False)
         self.address = self.sock.getsockname()
@@ -247,19 +284,35 @@ class _Receiver:
         host = peer[0] if peer else ""
         with _registry_lock:
             routes = self.sources[host]
-            # Allow a short burst while identifying requests from cameras on
-            # the same NVR. Each identified route has its own stricter quota.
-            limit = _CLIENTS_PER_CAMERA * routes + (4 if routes > 1 else 0)
-        if len(self.clients) >= _MAX_CLIENTS or self.counts[host] >= limit:
-            record_push_count("rejected_connections")
-            writer.close()
-            return
+            # Limit *additional* burst slots to available per-route headroom.
+            # Preserve the existing pre-routing allowance for shared NVRs:
+            # the route is unknown until we have read the request line.
+            share = _MAX_CLIENTS // max(1, len(self.routes))
+            base = _CLIENTS_PER_CAMERA * routes
+            minimum = base + (_CLIENTS_PER_CAMERA if routes > 1 else 0)
+            limit = max(minimum, min(share * routes, base + _BURST_SLOTS))
+        if not routes:
+            _connection_rejection("rejected_no_route")
+        elif len(self.clients) >= _MAX_CLIENTS:
+            _connection_rejection("rejected_global_limit")
+        else:
+            overflow = self.counts[host] >= limit
+            if not overflow or (routes > 1 and len(self.classifying) < _CLASSIFY_SLOTS):
+                self._start_request(reader, writer, peer, host, overflow)
+                return
+            _connection_rejection("rejected_source_limit")
+        writer.close()
+
+    def _start_request(self, reader, writer, peer, host, overflow: bool) -> None:
         task = asyncio.create_task(self._request(reader, writer, peer))
+        if overflow:
+            self.classifying.add(task)
         self.clients[task] = (host, writer)
         self.counts[host] += 1
         task.add_done_callback(self._done)
 
     def _done(self, task: asyncio.Task) -> None:
+        self.classifying.discard(task)
         host, writer = self.clients.pop(task)
         writer.close()
         self.counts[host] -= 1
@@ -267,23 +320,36 @@ class _Receiver:
             del self.counts[host]
 
     async def _post(self, reader: asyncio.StreamReader, peer: tuple) -> HTTPStatus:
-        request = await reader.readuntil(b"\r\n")
+        task = asyncio.current_task()
+        assert task is not None
+        if task in self.classifying:
+            async with asyncio.timeout(_CLASSIFY_SECONDS):
+                request = await reader.readuntil(b"\r\n")
+            self.classifying.remove(task)
+        else:
+            request = await reader.readuntil(b"\r\n")
         method, path, version = request[:-2].split(b" ")
         if method != b"POST" or version not in (b"HTTP/1.0", b"HTTP/1.1"):
-            return HTTPStatus.BAD_REQUEST
+            return _bad_request("rejected_400_request_line")
         with _registry_lock:
             lease = self.routes.get(path.decode("ascii"))
-            limit = max(1, min(_CLIENTS_PER_CAMERA, _MAX_CLIENTS // max(1, len(self.routes))))
+            # Only a dedicated source may spend burst slots on one route.
+            # An NVR with multiple routes keeps the strict per-camera cap.
+            per_route = _CLIENTS_PER_CAMERA
+            if self.sources[peer[0]] == 1:
+                per_route += _BURST_SLOTS
+            limit = max(1, min(per_route, _MAX_CLIENTS // max(1, len(self.routes))))
         if lease is None or not lease.matches(peer):
+            record_push_count("rejected_route_lookup")
             return HTTPStatus.NOT_FOUND
         # Include incomplete headers and requests queued on the serial lock.
         if len(lease.inflight) >= limit:
+            lease.flow.reject("route_limit")
             return HTTPStatus.SERVICE_UNAVAILABLE
         # Serialize same-lease POSTs in request line order. A stalled body
         # only occupies its own camera's budget and cannot stall other leases.
-        task = asyncio.current_task()
-        assert task is not None
         lease.inflight.add(task)
+        reason = "rejected_400_headers"
         try:
             async with lease.serial:
                 fields = []
@@ -296,8 +362,14 @@ class _Receiver:
                     if line == b"\r\n":
                         break
                     fields.append(line[:-2])
-                messages = _parse_notify(await _payload(reader, fields))
+                length = _body_length(fields)
+                reason = "rejected_400_payload"
+                payload = await _payload(reader, length)
+                reason = "rejected_400_notify"
+                messages = _parse_notify(payload)
                 return HTTPStatus.ACCEPTED if lease.enqueue(messages) else HTTPStatus.SERVICE_UNAVAILABLE
+        except _BAD_REQUEST_ERRORS:
+            return _bad_request(reason)
         finally:
             lease.inflight.discard(task)
 
@@ -306,9 +378,13 @@ class _Receiver:
             async with asyncio.timeout(_REQUEST_SECONDS):
                 try:
                     status = await self._post(reader, peer)
-                except (asyncio.IncompleteReadError, asyncio.LimitOverrunError, ValueError, LookupError, ET.ParseError):
-                    status = HTTPStatus.BAD_REQUEST
-                if status != HTTPStatus.ACCEPTED:
+                except asyncio.IncompleteReadError as exc:
+                    status = _bad_request(
+                        "rejected_400_partial_line_eof" if exc.partial else "rejected_400_empty_line_eof"
+                    )
+                except _BAD_REQUEST_ERRORS:
+                    status = _bad_request("rejected_400_request_line")
+                if status not in (HTTPStatus.ACCEPTED, HTTPStatus.BAD_REQUEST):
                     record_push_count("rejected_requests")
                 writer.write(
                     f"HTTP/1.0 {status.value} {status.phrase}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".encode()
@@ -366,6 +442,111 @@ def _attach(lease: PushConsumer) -> _Receiver:
             raise OSError("previous ONVIF Push receiver is still closing")
 
 
+class PushFlow:
+    """One bounded notice budget per listener across all its leases and workers.
+
+    Reserve the worst case (every notice is a transition). A dequeue is not
+    completion. Only a terminal disposition frees the slot. Never invoke
+    worker code or acquire a receiver or lifecycle lock under this condition.
+    """
+
+    capacity = 128
+
+    def __init__(self) -> None:
+        self._changed = threading.Condition()
+        self._pending: dict[int, float] = {}
+        self._parked: set[int] = set()
+        self._retiring = False
+        self._counts = dict.fromkeys((
+            "accepted", "delivered", "filtered", "discarded", "discarded_receiver",
+            "discarded_parked", "discarded_stopped", "discarded_error", "drained",
+            "replayed", "high_water", "worker_waits", "drain_timeouts",
+            "rejected_route_limit", "rejected_queue_full", "rejected_lease_closed",
+            "rejected_handoff_full", "rejected_retiring",
+        ), 0)
+        self._blocked_since: float | None = None
+        self._resume_ms: float | None = None
+
+    def worker_wait(self) -> None:
+        with self._changed:
+            self._counts["worker_waits"] += 1
+        record_push_count("worker_waits")
+
+    def reject(self, reason: str) -> None:
+        with self._changed:
+            self._counts["rejected_" + reason] += 1
+            if reason in ("queue_full", "handoff_full", "retiring") and self._blocked_since is None:
+                self._blocked_since = time.monotonic()
+        record_push_count("rejected_" + reason)
+
+    def reserve(self, batch, receipt):
+        with self._changed:
+            if self._retiring:
+                self.reject("retiring")
+                return None
+            if len(self._pending) + len(batch) > self.capacity:
+                self.reject("handoff_full")
+                return None
+            first = self._counts["accepted"] + 1
+            stamped = [replace(raw, receipt=receipt, admission=first + i) for i, raw in enumerate(batch)]
+            self._pending.update(dict.fromkeys(range(first, first + len(batch)), receipt[1]))
+            self._counts["accepted"] += len(batch)
+            self._counts["high_water"] = max(self._counts["high_water"], len(self._pending))
+            if self._blocked_since is not None:
+                self._resume_ms = (receipt[1] - self._blocked_since) * 1000
+                self._blocked_since = None
+            record_push_count("accepted_notices", len(batch))
+            return stamped
+
+    def park(self, ticket: int | None) -> None:
+        with self._changed:
+            if ticket is not None and ticket in self._pending:
+                self._parked.add(ticket)
+
+    def finish(self, ticket: int | None, outcome: str, *, unclaimed: bool = False) -> None:
+        if ticket is None:
+            return
+        with self._changed:
+            if ticket not in self._pending or (unclaimed and ticket in self._parked):
+                return
+            del self._pending[ticket]
+            if outcome == "delivered" and ticket in self._parked:
+                self._counts["replayed"] += 1
+            self._parked.discard(ticket)
+            self._counts[outcome] += 1
+            if outcome.startswith("discarded_"):
+                self._counts["discarded"] += 1
+                record_push_count(outcome)
+            else:
+                record_push_count(outcome + "_notices")
+                if self._retiring:
+                    self._counts["drained"] += 1
+            if not self._pending:
+                self._changed.notify_all()
+
+    def retire(self, deadline: float) -> bool:
+        with self._changed:
+            self._retiring = True
+            if self._changed.wait_for(lambda: not self._pending, max(0, deadline - time.monotonic())):
+                return True
+            self._counts["drain_timeouts"] += 1
+            self._retiring = False
+            return False
+
+    def reopen(self) -> None:
+        with self._changed:
+            self._retiring = False
+
+    def snapshot(self) -> dict:
+        with self._changed:
+            now = time.monotonic()
+            return {
+                **self._counts, "retiring": self._retiring, "pending": len(self._pending),
+                "capacity": self.capacity, "last_resume_ms": self._resume_ms,
+                "oldest_ms": max(0.0, now - next(iter(self._pending.values()), now)) * 1000,
+            }
+
+
 class PushConsumer:
     """One camera's route, deadline and bounded handoff on a shared listener."""
 
@@ -377,6 +558,9 @@ class PushConsumer:
         self.path = "/" + secrets.token_urlsafe(32)
         self.serial = asyncio.Lock()
         self.inflight: set[asyncio.Task] = set()
+        # The listener replaces this flow before attachment. Standalone
+        # consumers transfer ownership to the caller at receive/seal.
+        self.flow = self._local_flow = PushFlow()
         self._ready = threading.Condition()
         self._closed = False
         self._accept_until = float("inf")
@@ -429,10 +613,17 @@ class PushConsumer:
 
     def enqueue(self, batch: list[_RawOnvifNotification]) -> bool:
         with self._ready:
-            if self._closed or time.monotonic() >= self._accept_until or len(self._pending) >= _MAX_BATCHES:
+            stamped = None
+            if self._closed or time.monotonic() >= self._accept_until:
+                self.flow.reject("lease_closed")
+            elif len(self._pending) >= _MAX_BATCHES:
+                self.flow.reject("queue_full")
+            else:
+                stamped = self.flow.reserve(batch, (datetime.now(timezone.utc), time.monotonic()))
+            if stamped is None:
                 record_push_count("rejected_notifications", len(batch))
                 return False
-            self._pending.append(batch)
+            self._pending.append(stamped)
             self._ready.notify()
             callback = self._wakeup
         self._signal(callback)
@@ -442,11 +633,18 @@ class PushConsumer:
         with self._ready:
             self._accept_until = deadline
 
+    def _take(self, batch: list[_RawOnvifNotification]) -> list[_RawOnvifNotification]:
+        if self.flow is self._local_flow:
+            for notice in batch:
+                self.flow.finish(notice.admission, "delivered")
+            return [replace(notice, admission=None) for notice in batch]
+        return batch
+
     def seal(self) -> list[list[_RawOnvifNotification]]:
         """Stop accepting callbacks and hand already accepted batches to the owner."""
         with self._ready:
             self._accept_until = float("-inf")
-            pending = list(self._pending)
+            pending = [self._take(batch) for batch in self._pending]
             self._pending.clear()
             return pending
 
@@ -463,7 +661,7 @@ class PushConsumer:
         with self._ready:
             self._ready.wait_for(lambda: self._pending or self._closed, timeout)
             if self._pending:
-                return self._pending.popleft()
+                return self._take(self._pending.popleft())
             if self._closed:
                 raise OSError("ONVIF Push consumer stopped")
             return []
@@ -479,10 +677,13 @@ class PushConsumer:
     def request_close(self) -> None:
         """Cancel delivery without joining the listener or affecting peer leases."""
         with self._ready:
-            if self._closed:
+            if self._closed and not self._pending:
                 return
             self._closed = True
             if self._pending:
+                for batch in self._pending:
+                    for notice in batch:
+                        self.flow.finish(notice.admission, "discarded_receiver")
                 record_push_count("dropped_notifications", sum(map(len, self._pending)))
             self._pending.clear()
             self._ready.notify_all()

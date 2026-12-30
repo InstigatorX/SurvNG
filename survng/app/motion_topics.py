@@ -20,6 +20,8 @@ ADAPTIVE_VISUAL_BACKUP_TOPIC = "adaptive/visual_backup"
 ADAPTIVE_ACTIVE_FOLLOWUP_TOPIC = "adaptive/active_followup"
 # Topic of the Admin test trigger; any topic starting with "manual" is manual.
 MANUAL_TEST_TOPIC = "manual/test"
+# IsInside describes occupancy on this topic. The rule name is configurable.
+FIELD_DETECTOR_TOPIC = "ruleengine/fielddetector/objectsinside"
 
 
 class MotionTriggerKind(StrEnum):

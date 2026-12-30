@@ -132,13 +132,14 @@ def shared_snapshot() -> dict[str, int | float | bool | None]:
         "scheduler_running": bool(owner and owner.thread.is_alive() and owner.loop.is_running()),
         "scheduler_owners": owners,
         "ready_cameras": 0, "dispatch_busy": 0, "dispatch_capacity": 0, "dispatch_wait_max_ms": None,
+        "dispatch_capacity_limit": DispatchPool.max_workers,
     }
     if owner:
         pool = owner.dispatch
         with pool.lock:
             stats.update(
                 ready_cameras=len(pool.ready), dispatch_busy=pool.busy,
-                dispatch_capacity=pool.capacity, dispatch_wait_max_ms=pool.wait_max_ms,
+                dispatch_capacity=len(pool.threads), dispatch_wait_max_ms=pool.wait_max_ms,
             )
     for lane in ("control", "renew", "release"):
         busy, capacity, wait = getattr(owner, lane).utilization() if owner else (0, 0, None)

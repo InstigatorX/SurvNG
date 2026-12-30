@@ -285,10 +285,15 @@ def test_unclassified_detector_never_claims_a_payload_class() -> None:
 def test_listener_field_detector_does_not_depend_on_rule_name(rule: str) -> None:
     topic = "tns1:RuleEngine/FieldDetector/ObjectsInside"
     message = (
-        f'<tt:Source><tt:SimpleItem Name="Rule" Value="{rule}"/></tt:Source>'
+        f'<tt:Message><tt:Source><tt:SimpleItem Name="Rule" Value="{rule}"/></tt:Source>'
         '<tt:Data><tt:SimpleItem Name="IsInside" Value="true"/></tt:Data>'
+        '</tt:Message>'
     )
-    assert _tapo_listener()._motion_event_state(topic, message) is None
+    listener = _tapo_listener()
+    assert listener._motion_event_state(topic, message) is True
+    assert listener._motion_event_state(topic, message.replace("true", "false")) is False
+    assert listener._motion_event_state("RuleEngine/Other/ObjectsInside", message) is None
+    assert not priority_motion_topic(topic, message)
 
 
 @pytest.mark.parametrize("topic", [

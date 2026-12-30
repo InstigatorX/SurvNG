@@ -525,17 +525,17 @@ class CameraWorker:
             media_sessions=media_sessions,
             owner_generation=media_session_generation,
         )
-        self.onvif = OnvifEventListener(
+        onvif = OnvifEventListener(
             camera,
             self.handle_motion_event,
             cache_dir=onvif_cache_dir or storage_dir / "onvif",
             on_doorbell=self.handle_doorbell_press,
         )
         self.motion_analysis.set_onvif_effectiveness_observer(
-            self.onvif.record_ema_observation
+            lambda *args, **kwargs: self.onvif.record_ema_observation(*args, **kwargs)
         )
         self.motion_analysis.set_security_verification_context(
-            onvif_effectiveness=self.onvif.effectiveness_snapshot,
+            onvif_effectiveness=lambda: self.onvif.effectiveness_snapshot(),
             route_watch=route_detection_watch,
             record_ema_candidate=record_ema_route_candidate,
             load_ema_candidates=load_ema_route_candidates,
@@ -545,7 +545,7 @@ class CameraWorker:
             camera_id=camera.id,
             state=self.runtime_state,
             capture=self.capture,
-            onvif=self.onvif,
+            onvif=onvif,
             motion_runtime=self.motion_runtime,
         )
         self.status_reporter = CameraStatusService(
@@ -554,7 +554,6 @@ class CameraWorker:
             capture=self.capture,
             motion_analysis=self.motion_analysis,
             motion_evidence=self.motion_evidence,
-            onvif=self.onvif,
             qualification_pipeline=self.motion_pipeline,
             observation_pipeline=self.motion_observation_pipeline,
             fusion_pipeline=self.motion_fusion_pipeline,
@@ -938,6 +937,11 @@ class CameraWorker:
     def active_workers(self) -> list[str]:
         return self.lifecycle.active_workers()
 
+    @property
+    def onvif(self) -> OnvifEventListener:
+        """The lifecycle service owns the current listener across reloads."""
+        return self.lifecycle.onvif
+
     def stop_onvif_events(self) -> None:
         """Release the camera's ONVIF subscription without stopping video."""
         self.lifecycle.stop_onvif_events()
@@ -1058,14 +1062,21 @@ class CameraWorker:
         event_at: datetime | None = None,
         *,
         active: bool = True,
+        received_epoch: float | None = None,
     ) -> None:
-        self.motion_runtime.handle_event(topic, message, event_at, active=active)
+        if received_epoch is None:
+            self.motion_runtime.handle_event(topic, message, event_at, active=active)
+        else:
+            self.motion_runtime.handle_event(topic, message, event_at, active=active, received_epoch=received_epoch)
 
     def handle_doorbell_press(
         self,
         topic: str,
         message: str = "",
         event_at: datetime | None = None,
+        *,
+        received_epoch: float | None = None,
+        received_monotonic: float | None = None,
     ) -> bool:
         """Queue an incident check for a doorbell press (not camera motion)."""
         doorbell = self.camera.doorbell
@@ -1075,6 +1086,8 @@ class CameraWorker:
             message=message,
             cooldown_seconds=doorbell.cooldown_seconds,
             max_per_5m=doorbell.max_per_5m,
+            **({} if received_epoch is None else {"received_epoch": received_epoch}),
+            **({} if received_monotonic is None else {"received_monotonic": received_monotonic}),
         )
         LOGGER.info(
             "Doorbell press on %s (%s): %s",

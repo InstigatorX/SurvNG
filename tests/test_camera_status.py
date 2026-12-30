@@ -118,6 +118,7 @@ def _service(*, enabled: bool = True, live_clock: float | None = 99.0):
     incidents = Mock()
     incidents.status.return_value = {"refinement_failures": 0}
     lifecycle = Mock()
+    lifecycle.onvif = onvif
     lifecycle.runtime_status.return_value = {"active_worker_count": 4}
     service = CameraStatusService(
         camera=CameraConfig(
@@ -129,7 +130,6 @@ def _service(*, enabled: bool = True, live_clock: float | None = 99.0):
         capture=capture,
         motion_analysis=analysis,
         motion_evidence=evidence,
-        onvif=onvif,
         qualification_pipeline=pipelines[0],
         observation_pipeline=pipelines[1],
         fusion_pipeline=pipelines[2],
@@ -147,7 +147,12 @@ def _service(*, enabled: bool = True, live_clock: float | None = 99.0):
 
 
 def test_status_snapshot_preserves_api_shape_and_dynamic_subsystem_state() -> None:
-    status = _service().snapshot()
+    service = _service()
+    replacement = SimpleNamespace(**vars(service.lifecycle.onvif))
+    replacement.last_event_at = "after-transfer"
+    service.lifecycle.onvif = replacement
+    status = service.snapshot()
+    assert status["onvif_last_event_at"] == "after-transfer"
 
     assert status["connected"] is True
     assert status["last_frame_age_seconds"] == 1.0

@@ -6,8 +6,10 @@ import socket
 import threading
 import time
 from contextlib import ExitStack
+from datetime import datetime, timezone
 from http.client import HTTPConnection
 from urllib.parse import urlsplit
+from unittest.mock import Mock
 
 import pytest
 
@@ -63,6 +65,26 @@ def test_push_preserves_motion_order_and_camera_times(chunked):
         assert consumer.receive(timeout=0) == []
 
 
+@pytest.mark.parametrize("seal", [False, True])
+def test_receipt_precedes_dispatch_and_keeps_individual_camera_times(seal):
+    payload = _notify("true", "false", "true").replace(
+        b' UtcTime="2026-12-28T00:29:32Z"', b"", 1,
+    ).replace(b"2026-12-28T00:29:32Z", b"2001-01-01T00:00:00Z", 1)
+    with PushConsumer(_PEER) as consumer:
+        before, started = datetime.now(timezone.utc), time.monotonic()
+        assert _post(consumer, payload) == 202
+        after, accepted = datetime.now(timezone.utc), time.monotonic()
+        batch = consumer.seal()[0] if seal else consumer.receive(timeout=0)
+    decoder = push.NotificationDecoder()
+    events = [decoder.normalize_event("gate", "push", 1, None, raw) for raw in batch]
+    assert [event.camera_timestamp for event in events] == [
+        None, datetime(2001, 1, 1, tzinfo=timezone.utc), datetime(2026, 12, 28, 0, 29, 32, tzinfo=timezone.utc),
+    ]
+    assert before <= events[0].received_at <= after
+    assert started <= events[0].received_monotonic <= accepted
+    assert len({(event.received_at, event.received_monotonic) for event in events}) == 1
+
+
 def test_callback_rejects_other_camera_and_retired_path_without_logging(capfd):
     with PushConsumer(_PEER) as old:
         previous = urlsplit(old.url)
@@ -75,6 +97,52 @@ def test_callback_rejects_other_camera_and_retired_path_without_logging(capfd):
         out, err = capfd.readouterr()
         assert previous.path not in out + err
         assert urlsplit(current.url).path not in out + err
+
+
+def test_bad_request_reasons_are_fixed_and_exclusive(capfd):
+    from survng.app.onvif_scheduler import shared_snapshot
+
+    with PushConsumer(_PEER) as consumer:
+        post = f"POST {consumer.path} HTTP/1.1\r\n".encode()
+        cases = (
+            (b"", "empty_line_eof"),
+            (b"POST /partial", "partial_line_eof"),
+            (b"\r\n", "request_line"),
+            (b"GET / HTTP/1.1\r\n", "request_line"),
+            (b"POST /\xff HTTP/1.1\r\n", "request_line"),
+            (post, "headers"),
+            (post + b"invalid\r\n\r\n", "headers"),
+            (post + b"Content-Length: 1\r\nContent-Length: 1\r\n\r\n", "headers"),
+            (post + b"Content-Length: 2\r\n\r\nx", "payload"),
+            (post + b"Transfer-Encoding: chunked\r\n\r\nwrong\r\n", "payload"),
+            (post + b"Content-Length: 1\r\n\r\n<", "notify"),
+            (post + b"Content-Length: 4\r\n\r\n<x/>", "notify"),
+        )
+        keys = {"rejected_400_" + reason for _, reason in cases}
+        before = shared_snapshot()
+        for data, reason in cases:
+            with socket.create_connection(consumer.server_address, timeout=2) as client:
+                client.sendall(data)
+                client.shutdown(socket.SHUT_WR)
+                assert client.recv(128).startswith(b"HTTP/1.0 400 ")
+            after = shared_snapshot()
+            assert after["rejected_requests"] == before["rejected_requests"] + 1
+            assert {k for k in after if k.startswith("rejected_400_")} == keys
+            for key in keys:
+                assert after[key] - before[key] == int(key == "rejected_400_" + reason)
+            before = after
+        assert consumer.receive(0) == []
+        assert _post(consumer, _notify("true"), target="/unknown") == 404
+        assert _post(consumer, _notify("true")) == 202
+        consumer.set_deadline(time.monotonic())
+        assert _post(consumer, _notify("true")) == 503
+        after = shared_snapshot()
+        assert after["rejected_requests"] == before["rejected_requests"] + 2
+        assert after["rejected_route_lookup"] == before["rejected_route_lookup"] + 1
+        assert after["rejected_lease_closed"] == before["rejected_lease_closed"] + 1
+        assert all(after[key] == before[key] for key in keys)
+        out, err = capfd.readouterr()
+        assert consumer.path not in out + err + str(after)
 
 
 def test_expired_lease_rejects_new_posts_and_seals_accepted_batch():
@@ -189,9 +257,9 @@ def test_close_interrupts_both_pending_receive_and_partial_body(monkeypatch):
     reading = threading.Event()
     original = push._payload
 
-    async def read(reader, headers):
+    async def read(reader, length):
         reading.set()
-        return await original(reader, headers)
+        return await original(reader, length)
 
     monkeypatch.setattr(push, "_payload", read)
     stopped = threading.Event()
@@ -275,9 +343,9 @@ def test_slow_post_serializes_only_its_own_route(monkeypatch):
     reading = threading.Event()
     original = push._payload
 
-    async def read(reader, headers):
+    async def read(reader, length):
         reading.set()
-        return await original(reader, headers)
+        return await original(reader, length)
 
     monkeypatch.setattr(push, "_payload", read)
     with PushConsumer(_PEER) as a, PushConsumer(_PEER) as b:
@@ -324,9 +392,9 @@ def test_retiring_one_route_cancels_its_stalled_body_only(monkeypatch):
     reading = threading.Event()
     original = push._payload
 
-    async def read(reader, headers):
+    async def read(reader, length):
         reading.set()
-        return await original(reader, headers)
+        return await original(reader, length)
 
     monkeypatch.setattr(push, "_payload", read)
     with PushConsumer(_PEER) as a, PushConsumer(_PEER) as b:
@@ -454,3 +522,231 @@ def test_shared_snapshot_does_not_wait_for_busy_workers():
         assert retired["dispatch_wait_max_ms"] is retired["renew_wait_max_ms"] is None
         assert retired["dispatch_errors"] - baseline["dispatch_errors"] == 1
         assert "private details" not in str(retired)
+
+
+def test_single_source_initialization_burst_is_bounded_and_ordered():
+    with PushConsumer(_PEER) as lease, ExitStack() as stack:
+        clients = []
+        with_body = _notify("true")
+        # Hold the first body back so the other complete requests overlap.
+        for i in range(12):
+            client = stack.enter_context(socket.create_connection(lease.server_address, timeout=2))
+            body = _notify("false" if i else "true")
+            header = f"POST {lease.path} HTTP/1.0\r\nContent-Length: {len(body)}\r\n\r\n".encode()
+            client.sendall(header + (body if i else b""))
+            clients.append(client)
+            if i == 0:
+                deadline = time.monotonic() + 1
+                while not lease.serial.locked() and time.monotonic() < deadline:
+                    time.sleep(0.001)
+                assert lease.serial.locked()
+        deadline = time.monotonic() + 1
+        while len(lease.inflight) < 12 and time.monotonic() < deadline:
+            time.sleep(0.001)
+        assert len(lease.inflight) == 12
+        before = push.receiver_snapshot()
+        with socket.create_connection(lease.server_address, timeout=1) as overflow:
+            assert overflow.recv(1) == b""
+        after = push.receiver_snapshot()
+        assert after["rejected_connections"] == before["rejected_connections"] + 1
+        assert after["rejected_source_limit"] == before["rejected_source_limit"] + 1
+        clients[0].sendall(with_body)
+        assert all(b"202 Accepted" in client.recv(128) for client in clients)
+        assert [lease.receive(0)[0].simple_items[0][1] for _ in clients] == ["true"] + ["false"] * 11
+        assert lease.receive(0) == []
+
+
+def test_connection_reasons_distinguish_global_capacity_and_unknown_source(monkeypatch):
+    with PushConsumer(_PEER) as lease:
+        receiver = lease._receiver
+        writer = Mock()
+        before = push.receiver_snapshot()
+        writer.get_extra_info.return_value = ("192.0.2.1", 8080)
+        receiver._accept(None, writer)
+        monkeypatch.setattr(push, "_MAX_CLIENTS", 0)
+        writer.get_extra_info.return_value = _PEER[1]
+        receiver._accept(None, writer)
+        assert writer.close.call_count == 2
+        after = push.receiver_snapshot()
+        assert after["rejected_connections"] - before["rejected_connections"] == 2
+        for key in ("rejected_no_route", "rejected_global_limit"):
+            assert after[key] - before[key] == 1
+
+
+def test_pre_routing_reserves_shared_source_slack_at_64_routes():
+    # Eight outstanding requests have not identified their route yet.
+    # Four sibling requests must still reach the per-route check.
+    receiver = Mock()
+    receiver.routes = range(64)
+    receiver.clients = range(8)
+    receiver.sources = {_HOST: 2}
+    writer = Mock()
+    writer.get_extra_info.return_value = _PEER[1]
+    for pending in range(8, 12):
+        receiver.counts = {_HOST: pending}
+        push._Receiver._accept(receiver, None, writer)
+    assert receiver._start_request.call_count == 4
+    writer.close.assert_not_called()
+
+
+@pytest.mark.parametrize("leading", [16, 32])
+def test_shared_source_overflow_classifies_siblings_before_rejecting(leading):
+    with PushConsumer(_PEER) as busy, PushConsumer(_PEER) as peer, ExitStack() as sockets:
+        receiver = busy._receiver
+        stop = time.monotonic() + 2
+        while not receiver.serving and time.monotonic() < stop:
+            time.sleep(0.001)
+        assert receiver.serving
+        paused, resume = threading.Event(), threading.Event()
+
+        def pause():
+            paused.set()
+            resume.wait(2)
+
+        # Queue a full burst in the TCP backlog before accepting any sockets.
+        receiver.loop.call_soon_threadsafe(pause)
+        assert paused.wait(2)
+        clients = []
+        try:
+            for i in range(leading + 4):
+                client = sockets.enter_context(socket.create_connection(busy.server_address, timeout=2))
+                route = busy if i < leading else peer
+                body = _notify("true")
+                header = f"POST {route.path} HTTP/1.1\r\nContent-Length: {len(body)}\r\n\r\n".encode()
+                client.sendall(header if route is busy else header + body)
+                clients.append(client)
+        finally:
+            resume.set()
+        assert all(b"202 Accepted" in client.recv(128) for client in clients[leading:])
+        assert all(peer.receive(0) for _ in range(4))
+        assert all(b"503 Service Unavailable" in client.recv(128) for client in clients[4:leading])
+        assert len(busy.inflight) == 4
+
+
+def test_shared_source_overflow_slots_are_bounded_and_recovered(monkeypatch):
+    monkeypatch.setattr(push, "_CLASSIFY_SLOTS", 1)
+    monkeypatch.setattr(push, "_CLASSIFY_SECONDS", 0.5)
+    with PushConsumer(_PEER) as a, PushConsumer(_PEER) as b, ExitStack() as sockets:
+        # Fill the ordinary shared allowance with unidentified clients.
+        for _ in range(16):
+            sockets.enter_context(socket.create_connection(a.server_address, timeout=2))
+        extra = sockets.enter_context(socket.create_connection(a.server_address, timeout=2))
+        before = push.receiver_snapshot()
+        with socket.create_connection(a.server_address, timeout=2) as rejected:
+            assert rejected.recv(1) == b""
+        assert push.receiver_snapshot()["rejected_source_limit"] == before["rejected_source_limit"] + 1
+        assert extra.recv(1) == b""  # The incomplete line expires before the 3-second request timeout.
+        deadline = time.monotonic() + 1
+        while a._receiver.classifying and time.monotonic() < deadline:
+            time.sleep(0.001)
+        assert not a._receiver.classifying
+        assert _post(b, _notify("true")) == 202
+
+
+def test_atomic_notice_budget_includes_parked_and_queued_work(tmp_path):
+    from survng.app.onvif_handoff import PushContinuity
+    from tests.test_onvif_push import LocalTransport, BASE, _handoff_worker, _wait_push, service
+
+    first, second = _handoff_worker(tmp_path), _handoff_worker(tmp_path)
+    source = first.onvif
+    source._open_events = lambda *args: (Mock(), service(LocalTransport(BASE, "")))
+    first.lifecycle.start()
+    try:
+        _wait_push(lambda: source.last_connected_at)
+        route = source._push_consumer
+        with PushContinuity([second.camera]) as transfer:
+            transfer.park(first)
+            first.lifecycle.stop()
+            values = ["true", "false"] * 32
+            assert _post(route, _notify(*values)) == 202
+            assert _post(route, _notify(*values[:-1])) == 202
+            _wait_push(lambda: len(source.handoff.queue) == 127)
+            assert _post(route, _notify("false", "true")) == 503
+            assert _post(route, _notify("false")) == 202
+            assert _post(route, _notify("true")) == 503
+            transfer.adopt(second)
+            second.lifecycle.start()
+        _wait_push(lambda: second.handle_motion_event.call_count == 128)
+        assert _post(route, _notify("true")) == 202
+        _wait_push(lambda: second.handle_motion_event.call_count == 129)
+        state = source.lease_diagnostics()["push_flow"]
+        assert state["accepted"] == state["delivered"] == 129
+        assert state["high_water"] == 128
+        assert state["rejected_handoff_full"] == 2
+        assert state["discarded"] == state["pending"] == 0
+        assert [c.kwargs["active"] for c in second.handle_motion_event.call_args_list] == [True, False] * 64 + [True]
+        second.lifecycle.stop()
+    finally:
+        source.stop()
+
+
+@pytest.mark.parametrize("timeout", [False, True])
+def test_planned_retirement_fences_new_posts_and_drains_or_refuses(tmp_path, monkeypatch, timeout):
+    from survng.app import onvif_handoff as handoff
+    from tests.test_onvif_push import LocalTransport, BASE, _handoff_worker, _wait_push, service
+
+    old, new = (_handoff_worker(tmp_path, f"retire-{timeout}") for _ in range(2))
+    new.camera.onvif.port += 1
+    source = old.onvif
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+
+    def slow(*args, active, **kwargs):
+        calls.append(active)
+        entered.set()
+        release.wait(3)
+
+    source.on_motion = slow
+    source._open_events = lambda *args: (Mock(), service(LocalTransport(BASE, "")))
+    old.lifecycle.start()
+    try:
+        _wait_push(lambda: source.last_connected_at)
+        route = source._push_consumer
+        assert _post(route, _notify("true")) == 202 and entered.wait(1)
+        assert _post(route, _notify("false")) == 202
+        if timeout:
+            monkeypatch.setattr(handoff, "QUIESCE_SECONDS", 0.05)
+            with pytest.raises(handoff.PushPreflightBusy), handoff.PushContinuity([new.camera]) as transfer:
+                transfer.prepare([old])
+            assert source.running and _post(route, _notify("true")) == 202
+            release.set()
+            _wait_push(lambda: len(calls) == 3)
+        else:
+            with handoff.PushContinuity([new.camera]) as transfer:
+                thread = threading.Thread(target=transfer.prepare, args=([old],))
+                thread.start()
+                _wait_push(lambda: route.flow.snapshot()["retiring"])
+                assert _post(route, _notify("true")) == 503
+                release.set()
+                thread.join(2)
+                assert not thread.is_alive() and calls == [True, False]
+                assert route.flow.snapshot()["drained"] == 2
+                old.lifecycle.stop()
+        assert not new.handle_motion_event.called
+    finally:
+        release.set()
+        old.lifecycle.stop()
+
+
+def test_stop_mid_batch_preserves_prior_duplicate_disposition(tmp_path):
+    from tests.test_onvif_push import listener
+
+    stop = threading.Event()
+    worker = listener(tmp_path, lambda *args, active: None if active else stop.set())
+    route = PushConsumer(_PEER)
+    route.flow = worker.handoff.flow
+    assert route.enqueue(push._parse_notify(_notify("true", "true", "false", "true")))
+    worker._deliver_push_batch(route.receive(0), worker._generation, stop)
+    counts = route.flow.snapshot()
+    assert counts["accepted"] == 4
+    assert counts["filtered"] == counts["discarded_stopped"] == 1
+    assert counts["delivered"] == 2 and counts["pending"] == 0
+
+
+def test_standalone_consumption_releases_notice_budget():
+    with PushConsumer(_PEER) as route:
+        batch = push._parse_notify(_notify(*(["true"] * 64)))
+        for _ in range(3):
+            assert route.enqueue(batch)
+            assert len(route.receive(0)) == 64
+        assert route.flow.snapshot()["pending"] == 0

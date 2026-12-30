@@ -994,6 +994,85 @@ def test_a_quick_flip_within_one_second_is_three_events():
     assert listener.duplicate_notifications == 0
 
 
+@pytest.mark.parametrize("raw", [False, True], ids=["parsed", "raw-soap"])
+def test_repeat_filter_forgets_only_the_topic_with_an_unstamped_end(raw):
+    start = _motion_notice(True)
+    end = _motion_notice(False, utc=None)
+    other = _motion_notice(True)
+    other.Topic = "tns1:VideoSource/MotionAlarm"
+
+    def batch(*notices):
+        if raw:
+            return [(notice.Topic, notice.Message) for notice in notices]
+        return _pulled(*notices)
+
+    listener, _, on_motion = _run_notices(
+        [batch(start, start, other), batch(end), batch(start, start, other), _faulted_pull()],
+        limit=1, raw=raw,
+    )
+    calls = [call for call in on_motion.call_args_list if call.args[0] == _MOTION_TOPIC]
+    assert [call.kwargs["active"] for call in calls] == [True, False, True]
+    assert calls[0].args[2] == calls[2].args[2] is not None
+    assert calls[1].args[2] is None
+    assert listener.notifications_received == 4
+    assert listener.duplicate_notifications == 3
+
+
+@pytest.mark.parametrize("stamp", [None, "2026-11-30T02:46:49Z"])
+def test_repeat_filter_retired_dispatch_cannot_change_replacement_history(stamp):
+    on_motion = Mock()
+    listener = OnvifEventListener(_camera(), on_motion)
+    retired = listener._generation
+    normalize = listener.normalize_event
+    start = _motion_notice(True)
+
+    def dispatch_start():
+        return listener._dispatch_notifications([(start, None)], listener._generation, listener._stop)
+
+    def replace_during_normalization(*args):
+        assert not listener._lifecycle_lock.locked()
+        event = normalize(*args)
+        if event.generation == retired:
+            # Let the new generation deliver its initial state before the
+            # old dispatch resumes. Test the generation fence independently.
+            with listener._lifecycle_lock:
+                listener._generation += 1
+                listener._stop = threading.Event()
+                listener._last_delivered = {}
+            assert dispatch_start() == 1
+        return event
+
+    with patch.object(listener, "normalize_event", side_effect=replace_during_normalization):
+        stale = listener._dispatch_notifications(
+            [(_motion_notice(False, utc=stamp), None)], retired, listener._stop,
+        )
+    assert dispatch_start() == 0
+    assert stale == 0
+    assert listener.notifications_received == listener.duplicate_notifications == 1
+    on_motion.assert_called_once()
+
+
+def test_repeat_filter_stop_during_normalization_leaves_history_untouched():
+    listener = OnvifEventListener(_camera(), Mock())
+    generation, stop = listener._generation, listener._stop
+    listener._dispatch_notifications([(_motion_notice(True), None)], generation, stop)
+    history = listener._last_delivered.copy()
+    normalize = listener.normalize_event
+
+    def stop_after_normalization(*args):
+        event = normalize(*args)
+        stop.set()
+        return event
+
+    with patch.object(listener, "normalize_event", side_effect=stop_after_normalization):
+        delivered = listener._dispatch_notifications(
+            [(_motion_notice(False, utc=None), None)], generation, stop,
+        )
+    assert listener._last_delivered == history
+    assert delivered == 0
+    listener.on_motion.assert_called_once()
+
+
 def test_a_new_subscription_delivers_the_current_state_again():
     on = _tapo_xml(True)
     listener, stop, on_motion = _run_notices(
@@ -1003,6 +1082,44 @@ def test_a_new_subscription_delivers_the_current_state_again():
     )
     assert on_motion.call_count == 2
     assert listener.duplicate_notifications == 0
+
+
+def test_retired_doorbell_classification_cannot_hide_replacement_press():
+    from survng.app import onvif_events
+
+    camera = _camera()
+    camera.doorbell.enabled = True
+    on_doorbell = Mock(return_value=True)
+    listener = OnvifEventListener(camera, Mock(), on_doorbell=on_doorbell)
+    topic = "tns1:RuleEngine/MyRuleDetector/Visitor"
+    classify = onvif_events.reported_notice_state
+
+    def dispatch(value):
+        xml = f'<tt:Message><tt:Data><tt:SimpleItem Name="State" Value="{value}"/></tt:Data></tt:Message>'
+        raw = listener._raw_pullmessages_notifications(_soap([(topic, xml)]))
+        listener._dispatch_notifications(listener._notification_inputs([], raw), listener._generation, listener._stop)
+
+    def replace_during_classification(message, items):
+        assert not listener._lifecycle_lock.locked()
+        state = classify(message, items)
+        if state is True:
+            # The old worker resumes after its successor receives a release.
+            with listener._lifecycle_lock:
+                listener._generation += 1
+                listener._stop = threading.Event()
+                listener._doorbell_states.clear()
+                listener._last_delivered = {}
+            dispatch("false")
+        return state
+
+    with patch.object(onvif_events, "reported_notice_state", side_effect=replace_during_classification):
+        dispatch("true")
+    on_doorbell.assert_not_called()
+    dispatch("true")
+    on_doorbell.assert_called_once()
+    dispatch("true")
+    on_doorbell.assert_called_once()
+    assert listener.doorbell_presses == 1
 
 
 def test_a_doorbell_press_after_a_resubscribe_is_not_lost():
