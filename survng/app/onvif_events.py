@@ -733,6 +733,12 @@ class OnvifEventListener(NotificationDecoder):
                 with self._lifecycle_lock:
                     if stop_event.is_set() or generation != self._generation:
                         return
+                    # A release missed while disconnected must not hide the
+                    # next press. Reset both histories for this subscription.
+                    self._doorbell_states.clear()
+                    # The new subscription's first report of the current state is
+                    # delivered even when it repeats the last one.
+                    self._last_delivered = {}
                     # Allow startup grace once per worker. A replacement lease
                     # cannot restore stale health until a pull succeeds.
                     if first_subscription:
@@ -743,12 +749,6 @@ class OnvifEventListener(NotificationDecoder):
                 capture = self._capture_of(pullpoint)
                 if self.last_connected_at:
                     self.resubscriptions += 1
-                # A release missed while disconnected must not hide the next
-                # press; the new subscription reports the current state.
-                self._doorbell_states.clear()
-                # The new subscription's first report of the current state is
-                # delivered even when it repeats the last one.
-                self._last_delivered = {}
                 retry_delay = RETRY_INITIAL_SECONDS
                 self.retry_attempts = 0
                 self._record_connection(generation)
@@ -1316,7 +1316,8 @@ class OnvifEventListener(NotificationDecoder):
                 self._push.last_delivery = receipt[1] if receipt else time.monotonic()
             outcome = "discarded_error"
             self._dispatch_notifications(self._notification_inputs([], notices), generation, stop_event)
-            outcome = "discarded_stopped" if stop_event.is_set() else "filtered"
+            retired = stop_event.is_set() or not self._generation_matches(generation)
+            outcome = "discarded_stopped" if retired else "filtered"
         finally:
             # Only unclaimed notices remain here. Parked callbacks retain
             # their reservations through replay, expiry and worker changes.
@@ -1339,7 +1340,17 @@ class OnvifEventListener(NotificationDecoder):
             )
             topic, message = event.notice.topic, event.notice.message_xml
             event_at = event.camera_timestamp
-            if self._is_repeated_notification(topic, message, notification):
+            stamped = (
+                getattr(notification, "UtcTime", None) is not None
+                or UTC_TIME_ATTRIBUTE.search(message) is not None
+            )
+            # Normalization may outlive the worker. Fence reads, writes and
+            # invalidation together so it cannot alter its successor's cache.
+            with self._lifecycle_lock:
+                if stop_event.is_set() or generation != self._generation:
+                    return delivered
+                repeated = self._is_repeated_notification_locked(topic, message, stamped)
+            if repeated:
                 self.duplicate_notifications += 1
                 self.handoff.flow.finish(event.notice.admission, "filtered")
                 continue
@@ -1366,10 +1377,16 @@ class OnvifEventListener(NotificationDecoder):
                     raw_notification.simple_items
                     if raw_notification is not None
                     else None,
+                    generation=generation,
+                    stop_event=stop_event,
                 )
                 if motion_state is None
                 else None
             )
+            # Classification can overlap retirement. Leave interrupted Push
+            # tickets unclaimed for the batch's stopped disposition.
+            if stop_event.is_set() or not self._generation_matches(generation):
+                return delivered
             try:
                 ONVIF_INSPECTOR.record(
                     camera_id=event.camera_id,
@@ -1620,8 +1637,8 @@ class OnvifEventListener(NotificationDecoder):
             margin = min(margin, granted * 0.5)
         return margin
 
-    def _is_repeated_notification(
-        self, topic: str, message: str, notification: Any
+    def _is_repeated_notification_locked(
+        self, topic: str, message: str, stamped: bool
     ) -> bool:
         """True for a re-sent copy of the last message delivered on ``topic``.
 
@@ -1630,9 +1647,10 @@ class OnvifEventListener(NotificationDecoder):
         camera's UtcTime are compared: without it, identical payloads can be
         distinct events (a repeated button press).
         """
-        if getattr(notification, "UtcTime", None) is None and not UTC_TIME_ATTRIBUTE.search(
-            message
-        ):
+        if not stamped:
+            # An unstamped notice breaks the sequence on this topic. The
+            # next stamped start may reuse the time of the previous start.
+            self._last_delivered.pop(topic, None)
             return False
         now = _monotonic()
         last = self._last_delivered.get(topic)
@@ -2211,6 +2229,9 @@ class OnvifEventListener(NotificationDecoder):
         topic: str,
         message: str,
         simple_items: tuple[tuple[str, str], ...] | None = None,
+        *,
+        generation: int,
+        stop_event: threading.Event,
     ) -> bool | None:
         """Track a configured doorbell topic: True for a new press.
 
@@ -2224,11 +2245,16 @@ class OnvifEventListener(NotificationDecoder):
         if not doorbell_topic_matches(topic, doorbell.topics):
             return None
         key = self._normalized_topic(topic)
-        previous = self._doorbell_states.get(key)
         state = reported_notice_state(message, simple_items)
+        # Classification can overlap a restart. Exchange state only for
+        # the generation that received this notice, outside any parsing.
+        with self._lifecycle_lock:
+            if stop_event.is_set() or generation != self._generation:
+                return False
+            previous = self._doorbell_states.get(key)
+            if state is not None:
+                self._doorbell_states[key] = state
         pressed = doorbell_press(message, previous, simple_items)
-        if state is not None:
-            self._doorbell_states[key] = state
         self.doorbell_notifications += 1
         return pressed
 
