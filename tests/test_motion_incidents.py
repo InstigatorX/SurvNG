@@ -994,6 +994,8 @@ def test_durable_completion_failure_retries_until_handler_succeeds() -> None:
         replacement_stop.set()
         replacement.request_stop()
         assert replacement.wait_stopped(1.0)
+        retries = [row for row in first.refinement_activity.snapshot()["recent"] if row["action"] == "retry"]
+        assert [row["retry_reason"] for row in retries] == ["completion_handler"]
 
 
 @pytest.mark.parametrize("audited", [False, True])
@@ -1075,6 +1077,8 @@ def test_transient_checkpoint_failure_reuses_inference(audited) -> None:
         assert [r["action"] for r in turns] == [
             "claim", "retry_write_failed", "reclaim", "reuse_local_result", "complete",
         ]
+        assert turns[1]["retry_reason"] == "checkpoint"
+        assert "retry_reason" not in turns[-1]
         assert turns[2]["kind"] == "probe"
         assert turns[2]["job"] == turns[3]["job"] == turns[4]["job"]
         assert service.status()["refinement_callback_failures"] == 1
@@ -1484,6 +1488,118 @@ def test_refinement_claim_error_recovers_and_completes(recovery_store, monkeypat
     assert service.status()["refinement_failures"] == 1
 
 
+@pytest.mark.parametrize("reason", ["recording_incomplete", "refinement_unavailable_preserved", "secret-error"])
+def test_retry_evidence_survives_ledger_expiry(tmp_path, reason):
+    store = EventStore(tmp_path)
+    job_id = _enqueue_recovery(store, _recovery_job(existing_event_id=7))
+    service, decision = _service(MotionDecisionOutcome(None, "", None), refinement_store=store)
+    phases = {
+        "refinement_plan_samples": 9.0, "recording_samples_requested": 5.0,
+        "recording_samples_decoded": 4.0, "recording_fallback_samples": 1.0,
+        "recording_batch_processes": 2.0, "recording_index_hole_lookups": 3.0,
+        "refinement_early_exit_skipped": 2.0,
+        "recording_open_segment_lookups": 0.0, "detector_request_ms": 61.1,
+        "recording_wait_ms": 10.25, "frame_decode_ms": 5.5,
+        "temporal_confirmation_wait_ms": 0.0, "decode_budget_wait_ms": 3.25,
+    }
+    decision.refine.return_value = MotionDecisionOutcome(
+        7, "secret-path", None, rejection_reason=reason,
+        processing_timing={"workflow_ms": 85, "phases_ms": {**phases, "secret-phase": 7}},
+    )
+    service._refinement_stop = stop = threading.Event()
+    retry = store.retry_detection_job
+
+    def release(*args, **kwargs):
+        stop.set()
+        return retry(*args, **kwargs)
+
+    with patch.object(store, "retry_detection_job", side_effect=release):
+        service._run_refinements_until_error()
+    assert _recovery_row(store, job_id)["last_error"] == reason
+    _age_recovery_job(store, job_id, 61)
+    assert store.expire_stale_detection_jobs("gate", maximum_age_seconds=20, event_maximum_age_seconds=60) == 1
+    assert _recovery_row(store, job_id)["last_error"] == "stale_refinement"
+    row = service.refinement_activity.snapshot()["recent"][-1]
+    assert row["action"] == "retry"
+    assert row["job"] == hashlib.sha256(job_id.encode()).hexdigest()[:16]
+    assert row["retry_reason"] == "nonterminal"
+    assert row["retry_stage"] == "completion"
+    assert row["sampling_failure"] == (reason if reason == "recording_incomplete" else None)
+    assert row["decision_reason"] == (reason if reason == "refinement_unavailable_preserved" else None)
+    assert row["workflow_ms"] == 85
+    assert {key: row[key] for key in phases} == phases
+    assert "phases_ms" not in row
+    assert "secret" not in json.dumps(row)
+
+
+@pytest.mark.parametrize(("previous", "reported", "replay", "expected"), [
+    (None, "recording_decode_failed", False, "recording_decode_failed"),
+    ("recording_not_ready", "recording_incomplete", False, "recording_incomplete"),
+    (None, "secret-error", False, None),
+    (None, ["secret-error"], False, None),
+    ("recording_not_ready", None, False, None),
+    ("recording_not_ready", "recording_not_ready", False, None),
+    (None, "recording_incomplete", True, None),
+])
+def test_retry_evidence_separates_current_sampling_from_decision(previous, reported, replay, expected):
+    store = MemoryDetectionJobStore()
+    job = _recovery_job()
+    if previous:
+        job.qualification["recording_sampling_failure"] = previous
+    job.qualification["object_detection_phases_ms"] = {"detector_request_ms": 999}
+    _enqueue_recovery(store, job)
+    service, decision = _service(MotionDecisionOutcome(None, "", None), refinement_store=store)
+
+    def refine(_topic, _message, _event_at, qualification, **kwargs):
+        if reported is not None:
+            qualification["recording_sampling_failure"] = reported
+        # Legacy providers can omit timing, leaving the prior phase map in
+        # qualification. Route replay may restore historical data without a pass.
+        timing = None if replay else {
+            "workflow_ms": 20, "phases_ms": qualification["object_detection_phases_ms"],
+        }
+        return MotionDecisionOutcome(
+            None, "", None, rejection_reason="no_eligible_object", processing_timing=timing,
+        )
+
+    decision.refine.side_effect = refine
+    service._refinement_stop = stop = threading.Event()
+    retry = store.retry_detection_job
+
+    def release(*args, **kwargs):
+        stop.set()
+        return retry(*args, **kwargs)
+
+    with patch.object(store, "retry_detection_job", side_effect=release):
+        service._run_refinements_until_error()
+    row = service.refinement_activity.snapshot()["recent"][-1]
+    assert row["decision_reason"] == "no_eligible_object"
+    assert row["sampling_failure"] == expected
+    assert "secret" not in json.dumps(row)
+    assert "detector_request_ms" not in row
+    assert row.get("workflow_ms") == (None if replay else 20)
+
+
+def test_retry_evidence_after_completion_store_failure(tmp_path):
+    store = EventStore(tmp_path)
+    _enqueue_recovery(store, _recovery_job(checkpointed=True))
+    service, decision = _service(MotionDecisionOutcome(None, "", None), refinement_store=store)
+    service.set_refinement_completion_handler(Mock())
+    service._refinement_stop = stop = threading.Event()
+
+    def failed_complete(*args, **kwargs):
+        stop.set()
+        raise sqlite3.OperationalError("secret-store-error")
+
+    with patch.object(store, "complete_detection_job", side_effect=failed_complete):
+        service._run_refinements_until_error()
+    decision.refine.assert_not_called()
+    row = service.refinement_activity.snapshot()["recent"][-1]
+    assert row["action"] == "retry"
+    assert row["retry_reason"] == "complete"
+    assert "secret" not in json.dumps(row)
+
+
 @pytest.mark.parametrize("indeterminate", [False, True])
 def test_inference_failure_retry_write_error_recovers(recovery_store, monkeypatch, indeterminate):
     job_id = _enqueue_recovery(recovery_store, _recovery_job())
@@ -1505,9 +1621,14 @@ def test_inference_failure_retry_write_error_recovers(recovery_store, monkeypatc
             decision.refine.return_value,
         ]
 
-    _service_result, decision, completion = _run_recovery_to_completion(
+    service, decision, completion = _run_recovery_to_completion(
         recovery_store, before_start=prepare,
     )
+    rows = service.refinement_activity.snapshot()["recent"]
+    failed = next(row for row in rows if row["action"] == "store_retry")
+    assert failed["stage"] == "release"
+    assert failed["retry_reason"] == ("nonterminal" if indeterminate else "execution")
+    assert "retry_reason" not in next(row for row in rows if row["action"] == "complete")
     assert decision.refine.call_count == 2
     completion.assert_called_once()
     assert _recovery_row(recovery_store, job_id)["state"] == "completed"
@@ -1537,6 +1658,8 @@ def test_bad_refinement_payload_is_terminal_and_next_job_completes(recovery_stor
     assert bad_row["state"] == "failed"
     assert bad_row["attempts"] == 1
     assert bad_row["last_error"].startswith("invalid_refinement_payload")
+    rows = service.refinement_activity.snapshot()["recent"]
+    assert next(row for row in rows if row["action"] == "invalid_payload")["retry_reason"] == "invalid_payload"
     assert _recovery_row(recovery_store, good_id)["state"] == "completed"
     decision.refine.assert_called_once()
     completion.assert_called_once()
