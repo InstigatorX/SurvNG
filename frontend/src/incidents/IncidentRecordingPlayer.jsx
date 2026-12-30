@@ -82,9 +82,13 @@ function rowsOverlapping(rows, startEpoch, endEpoch) {
   return rows.filter((row) => row.end_epoch > startEpoch && row.start_epoch < endEpoch);
 }
 
-function epochForMediaTime(rows, mediaTime) {
+function epochForMediaTime(rows, mediaTime, requireFrame = false) {
   if (!Number.isFinite(mediaTime)) return null;
-  const clip = rows.find((item) => item.media_start <= mediaTime && mediaTime < item.media_end) || rows[rows.length - 1];
+  const match = rows.find((item) => item.media_start <= mediaTime && mediaTime < item.media_end);
+  // The playhead can stop at the boundary. A frame outside this incident's
+  // playlist rows has no corresponding recorded detection.
+  if (requireFrame && (!match || mediaTime - match.media_start >= match.end_epoch - match.start_epoch)) return null;
+  const clip = match || rows[rows.length - 1];
   if (!clip) return null;
   const offset = Math.max(0, Math.min(clip.end_epoch - clip.start_epoch, mediaTime - clip.media_start));
   return clip.start_epoch + offset;
@@ -108,6 +112,8 @@ export function IncidentRecordingPlayer({
   initialEpoch = null,
   onPlayhead = null,
   onVideoFrame = null,
+  onSourceChange = null,
+  frameOverlay = null,
   // Optional: told once when this window has no recording, so a caller can move on.
   onUnavailable = null,
   // Optional: the camera's settings. A fisheye or panorama camera's video is
@@ -254,6 +260,9 @@ export function IncidentRecordingPlayer({
     ? `${recordingSegmentUrl(loaded.cameraId, segment.start_epoch, loaded.source, transport === "transcode")}&reload=${loaded.revision}`
     : "";
   const playbackUrl = manifestUrl || segmentUrl;
+  useEffect(() => {
+    onSourceChange?.(loaded?.source ?? null);
+  }, [loaded?.source, onSourceChange]);
 
   const frameListener = useRef(onVideoFrame);
   frameListener.current = onVideoFrame;
@@ -265,12 +274,26 @@ export function IncidentRecordingPlayer({
 
   const hasFrameListener = Boolean(onVideoFrame);
   const segmentStart = segment?.start_epoch;
+  const [videoAspect, setVideoAspect] = useState(0);
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video || analysisMode !== "saved") return;
+    // Detection coordinates are fractions of the actual picture, excluding
+    // letterboxing. A stream or adaptive resolution change can resize it.
+    function measure() {
+      setVideoAspect(video.videoHeight ? video.videoWidth / video.videoHeight : 0);
+    }
+    measure();
+    video.addEventListener("resize", measure);
+    return () => video.removeEventListener("resize", measure);
+  }, [analysisMode, playbackUrl]);
+
   useEffect(() => {
     const video = videoRef.current;
     if (!hasFrameListener || !video || !playbackUrl || loading || error) return;
     let handle;
     function report(time) {
-      const epoch = segment ? recordingSegmentEpoch(segment, time) : epochForMediaTime(loaded.rows, time);
+      const epoch = segment ? recordingSegmentEpoch(segment, time) : epochForMediaTime(loaded.rows, time, true);
       presented.current = [cameraId, loaded.source, epoch];
       frameListener.current?.(cameraId, loaded.source, epoch);
     }
@@ -521,6 +544,9 @@ export function IncidentRecordingPlayer({
       ) : null}
       <FisheyeView camera={camera} interactive sources=":scope > video" disabled={analysisMode !== "clean"} />
       <MediaZoom camera={camera} disabled={analysisMode !== "clean"} />
+      {frameOverlay && videoAspect > 0 && !loading && !error ? (
+        <div className="incident-recording-boxes" style={{ "--video-aspect": videoAspect }}>{frameOverlay}</div>
+      ) : null}
       <DebugDetectionOverlay
         videoRef={videoRef}
         active={showAnalysis && playing && !loading}

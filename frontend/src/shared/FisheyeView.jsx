@@ -48,7 +48,7 @@ function pickMedia(root, canvas, selector) {
   return { media: video || image, present };
 }
 
-function FisheyeCanvas({ cameraId, lens, interactive, sources }) {
+function FisheyeCanvas({ cameraId, lens, interactive, sources, onDrawnChange }) {
   const canvasRef = useRef(null);
   const viewRef = useRef(null);
   const redrawRef = useRef(true);
@@ -61,6 +61,12 @@ function FisheyeCanvas({ cameraId, lens, interactive, sources }) {
   if (fitRef.current !== fit) { fitRef.current = fit; redrawRef.current = true; }
   const [drawn, setDrawn] = useState(false);
   const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    if (!drawn || failed || !flat || !onDrawnChange) return;
+    onDrawnChange(true);
+    return () => onDrawnChange(false);
+  }, [drawn, failed, flat, onDrawnChange]);
+
   // The view lasts only while this camera stays on show here: it starts
   // straight ahead and returns there when the camera changes or the view closes.
   if (!viewRef.current) viewRef.current = defaultFisheyeView(lens);
@@ -330,12 +336,12 @@ function FisheyeCanvas({ cameraId, lens, interactive, sources }) {
  * in camera-frame coordinates do not line up with the flattened picture, so
  * pass disabled while one is on show.
  */
-export function FisheyeView({ camera, interactive = false, sources = "video, img", disabled = false }) {
+export function FisheyeView({ camera, interactive = false, sources = "video, img", disabled = false, onDrawnChange }) {
   const settings = camera?.live_view?.lens;
   const lens = useMemo(
     () => cameraFisheyeLens(camera),
     [settings?.projection, settings?.fov_degrees, settings?.center_x, settings?.center_y, settings?.radius, settings?.vertical_fov_degrees],
   );
   if (!lens || disabled || !camera?.id) return null;
-  return <FisheyeCanvas cameraId={camera.id} lens={lens} interactive={interactive} sources={sources} />;
+  return <FisheyeCanvas cameraId={camera.id} lens={lens} interactive={interactive} sources={sources} onDrawnChange={onDrawnChange} />;
 }

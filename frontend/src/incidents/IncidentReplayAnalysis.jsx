@@ -1,9 +1,10 @@
 import React from "react";
-import { Activity, Layers, Play } from "lucide-react";
+import { Activity, Layers, Play, Scan } from "lucide-react";
 import { formatDepthMeters } from "../shared/evidence.jsx";
 
 const MODES = [
   { mode: "clean", label: "Clean", Icon: Play, title: "Replay without an analysis overlay" },
+  { mode: "saved", label: "Saved boxes", Icon: Scan, title: "Show saved detections on matching recorded frames" },
   { mode: "ai", label: "AI", Icon: Activity, title: "Run OpenVINO detection while replaying" },
   { mode: "depth", label: "Depth", Icon: Layers, title: "Run detection with monocular depth while replaying" },
 ];
@@ -12,14 +13,20 @@ export function depthReplayConfigured(config) {
   return Boolean(config?.detector?.depth?.enabled && String(config?.detector?.depth?.model_path || "").trim());
 }
 
-// How a recording replay is drawn: plain, or with detection (and depth) run
-// on the frames as they play. AI and Depth run only while the recording plays.
-export function ReplayAnalysisControls({ analysisMode = "clean", depthLayer = "both", depthConfigured = false, onAnalysisModeChange, onDepthLayerChange }) {
-  const unavailable = (mode) => mode === "depth" && !depthConfigured;
+// Saved boxes reuse recorded observations. AI and Depth run the detector
+// only while the recording plays.
+export function ReplayAnalysisControls({ analysisMode = "clean", depthLayer = "both", depthConfigured = false, savedAvailable = false, savedOnOtherStream = "", onAnalysisModeChange, onDepthLayerChange }) {
   return <>
     <div className="incident-analysis-modes" role="group" aria-label="Replay analysis mode">
-      {MODES.map(({ mode, label, Icon, title }) => <button key={mode} type="button" className={analysisMode === mode ? "active" : ""} aria-pressed={analysisMode === mode}
-        aria-label={label} onClick={() => onAnalysisModeChange?.(mode)} disabled={unavailable(mode)} title={unavailable(mode) ? "Enable depth estimation in Intelligence settings" : title}><Icon size={14} aria-hidden="true" /><span>{label}</span></button>)}
+      {MODES.map(({ mode, label, Icon, title }) => {
+        if (mode === "saved" && !savedAvailable && !savedOnOtherStream) return null;
+        const otherStream = mode === "saved" && savedOnOtherStream;
+        const hint = otherStream ? `Select ${otherStream} to see saved boxes`
+          : mode === "depth" && !depthConfigured ? "Enable depth estimation in Intelligence settings" : "";
+        return <button key={mode} type="button" className={analysisMode === mode ? "active" : ""} aria-pressed={analysisMode === mode}
+          aria-label={label} onClick={() => onAnalysisModeChange?.(mode)} disabled={Boolean(hint)} title={hint || title}>
+          <Icon size={14} aria-hidden="true" /><span>{label}{otherStream ? ` · ${otherStream} only` : ""}</span></button>;
+      })}
     </div>
     {analysisMode === "depth" ? (
       <div className="incident-depth-layers" role="group" aria-label="Depth overlay layers">

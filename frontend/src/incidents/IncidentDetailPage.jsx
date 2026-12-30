@@ -1,14 +1,15 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Camera, ChevronLeft, ChevronRight, Download, ImageOff, Info, Pentagon, Play, RefreshCw, Sparkles } from "lucide-react";
+import { Camera, ChevronLeft, ChevronRight, Download, ImageOff, Info, Pentagon, Play, RefreshCw, Scan, Sparkles } from "lucide-react";
 import { eventCoverEpoch, incidentGalleryFrames, incidentEvidenceFrames } from "../incidentNavigation.mjs";
 import { appUrl, fetch, recordingsHref } from "../shared/api.js";
+import { sourceLabel } from "../shared/cameras.js";
 import { formatDateTime, formatTimeOnly } from "../shared/format.js";
 import { eventSnapshotDownloadUrl, eventSnapshotUrl, eventThumbnailUrl, recordingPreviewUrl } from "../shared/mediaUrls.js";
-import { observationBoxStyle, incidentEpisodeClips } from "../incidentScene.mjs";
+import { incidentEpisodeClips } from "../incidentScene.mjs";
 import {
-  boxFindsSimilar, cardIdentities, epochOf, estimatedBox, findObservation, followSegments, formatSpan, frameBoxes, incidentAssistantContext, incidentStoryTitle,
-  nearestObservation, objectBestObservation, objectName, observationSnapshotUrl, reviewKeyAction, reviewPosition, sameObservationFrame, snapshotDownloadEvent,
-  storyObjects, storyline,
+  boxFindsSimilar, cardIdentities, epochOf, estimatedBox, findObservation, followSegments, formatSpan, frameBoxes, frameDetection, frameDetections,
+  incidentAssistantContext, incidentStoryTitle, nearestObservation, objectBestObservation, objectKind, objectName, observationSnapshotUrl,
+  reviewKeyAction, reviewPosition, sameObservationFrame, snapshotDownloadEvent, storyObjects, storyline,
 } from "../incidentStory.mjs";
 import { IncidentRecordingPlayer } from "./IncidentRecordingPlayer.jsx";
 import { ReplayAnalysisControls, ReplayAnalysisStats, depthReplayConfigured } from "./IncidentReplayAnalysis.jsx";
@@ -40,6 +41,12 @@ const VERDICTS = [
 const NEARBY_SECONDS = 2;
 const SAME_MOMENT_SECONDS = 0.1;
 const NO_DETECTIONS = [];
+
+// Date.parse truncates the stored ISO capture time to milliseconds. Apply
+// the same precision to fractional decoded times (e.g. 2/30 seconds).
+function recordingFrameKey(cameraId, source, epoch) {
+  return `${cameraId}/${source}/${Math.trunc(epoch * 1000)}`;
+}
 
 function eventThumbnail(eventId, revision, evidenceRevision) {
   if (!eventId) return "";
@@ -84,10 +91,26 @@ function StillImage({ still, label, onLoad }) {
   </>;
 }
 
-// A still frame with every object's box from the same capture, colored by object.
-// A box whose sighting can be searched is a button: it opens Find similar for
-// that sighting, as the sighting card's Find similar button does.
-function StillFrame({ still, anchor, boxes, selectedId, legacyBoxes, label, onCover, cameraId = "", zones = null, onBoxSelect = null, onImageSize = null }) {
+// Camera-frame coordinates for both the original picture and recorded video.
+// Only stills offer Find similar, and only for a searchable sighting.
+function DetectionBoxes({ boxes, selectedId, onBoxSelect }) {
+  return boxes.map(({ object, observation, confidence, style }, index) => {
+    const kind = object?.kind || objectKind(observation);
+    const name = objectName(object || observation);
+    const dimmed = selectedId != null && String(object?.id) !== String(selectedId);
+    const label = name + (confidence == null ? "" : ` ${Math.round(confidence * 100)}%`)
+      + (kind === "uncertain" ? " · uncertain" : "") + (observation.estimated ? " · estimated" : "");
+    const nearTop = parseFloat(style.top) < 12;
+    const nearRight = parseFloat(style.left) > 60;
+    return <span key={observation.id ?? index} className={`story-box ${kind}${dimmed ? " dimmed" : ""}${observation.estimated ? " estimated" : ""}`} style={style}>
+      <span className={`${nearTop ? "inside" : ""}${nearRight ? " right" : ""}`}>{label}</span>
+      {onBoxSelect && object && boxFindsSimilar(object) ? <button type="button" className="story-box-hit" aria-label={`Find similar to ${name}`}
+        title={`Find incidents similar to this ${name.toLowerCase()}`} onClick={() => onBoxSelect(object)} /> : null}
+    </span>;
+  });
+}
+
+function StillFrame({ still, anchor, boxes, selectedId, label, onCover, cameraId = "", zones = null, onBoxSelect = null, onImageSize = null }) {
   // Once loaded, the picture's own shape wins. The detection frame can have
   // another one (a 4:3 analysis stream beside a 16:9 recording), and fitting
   // the picture to that stretched it sideways. Boxes are fractions of the
@@ -100,8 +123,8 @@ function StillFrame({ still, anchor, boxes, selectedId, legacyBoxes, label, onCo
   const { zoom, handlers, ref: pictureRef } = usePictureZoom({ enabled: still.status !== "loading" && still.status !== "unavailable", resetKey: still.src });
   const loaded = natural?.src === still.src ? natural : null;
   const guess = loaded || (still.width && still.height ? null : natural?.cameraId === cameraId ? natural : null);
-  const width = guess?.width || Number(still.width || anchor?.detection_frame_width || legacyBoxes?.[0]?.detection_frame_width) || 16;
-  const height = guess?.height || Number(still.height || anchor?.detection_frame_height || legacyBoxes?.[0]?.detection_frame_height) || 9;
+  const width = guess?.width || Number(still.width || anchor?.detection_frame_width || boxes[0]?.observation.detection_frame_width) || 16;
+  const height = guess?.height || Number(still.height || anchor?.detection_frame_height || boxes[0]?.observation.detection_frame_height) || 9;
   if (still.status === "loading") return <span role="status" className="incident-detail-image-empty story-frame-empty">Loading recording frame…</span>;
   if (still.status === "unavailable") return <div className="incident-detail-image-empty story-frame-empty"><ImageOff size={28} />Image unavailable
     {onCover ? <button type="button" onClick={onCover}>Original Incident</button> : null}</div>;
@@ -116,20 +139,7 @@ function StillFrame({ still, anchor, boxes, selectedId, legacyBoxes, label, onCo
         setNatural({ src: still.src, cameraId, width: image.naturalWidth, height: image.naturalHeight });
         onImageSize?.({ src: still.src, width: image.naturalWidth, height: image.naturalHeight });
       }} />
-    {boxes.map(({ object, observation }) => {
-      const style = observationBoxStyle(observation);
-      if (!style) return null;
-      const dimmed = selectedId != null && String(object.id) !== String(selectedId);
-      return <span key={observation.id} className={`story-box ${object.kind}${dimmed ? " dimmed" : ""}${observation.estimated ? " estimated" : ""}`} style={style}>
-        <span>{objectName(object)}{object.kind === "uncertain" ? "? · uncertain" : ""}{observation.estimated ? " · estimated" : ""}</span>
-        {onBoxSelect && boxFindsSimilar(object) ? <button type="button" className="story-box-hit" aria-label={`Find similar to ${objectName(object)}`}
-          title={`Find incidents similar to this ${objectName(object).toLowerCase()}`} onClick={() => onBoxSelect(object)} /> : null}
-      </span>;
-    })}
-    {(legacyBoxes || []).map((item, index) => {
-      const style = observationBoxStyle(item);
-      return style ? <span key={`legacy-${index}`} className={`story-box ${item.label === "person" ? "person" : "other"}`} style={style}><span>{objectName(item)}</span></span> : null;
-    })}
+    {loaded && <DetectionBoxes boxes={boxes} selectedId={selectedId} onBoxSelect={onBoxSelect} />}
     {zones?.length ? <ZoneLayer zones={zones} frameWidth={width} frameHeight={height} /> : null}
   </div>;
 }
@@ -402,6 +412,10 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
   const [depthLayer, setDepthLayer] = useState("both");
   const [analysisStats, setAnalysisStats] = useState(null);
   const [zonesVisible, setZonesVisible] = useState(false);
+  // By default the original picture shows detections and a flattened view
+  // stays interactive. Requesting boxes explicitly shows the camera picture.
+  const [boxesVisible, setBoxesVisible] = useState(null);
+  const [flattened, setFlattened] = useState(false);
   const [similarRequest, setSimilarRequest] = useState(null); // { objectId, key } from a box click
   const [imageSize, setImageSize] = useState(null); // the shown picture's loaded size
 
@@ -648,52 +662,54 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
     : stillCandidates({ cameraId: targetCamera, epoch: targetEpoch, saved, nearby });
   const still = useIncidentStill(playback ? [] : candidates);
   const anchor = still.observation;
-  const shownBoxes = frameBoxes(objects, anchor);
-  // A recording frame between analysed frames has no box of its own. Keep the
-  // followed object marked with an estimate, shown as one.
-  const estimate = selected && still.status === "ready" && !still.legacy
-    && !shownBoxes.some(({ object }) => String(object.id) === String(selected.id))
-    ? estimatedBox(selected, targetCamera, still.epoch ?? targetEpoch) : null;
-  const boxes = estimate ? [...shownBoxes, { object: selected, observation: estimate }] : shownBoxes;
   const boxEvent = still.kind === "retained" || still.kind === "snapshot" ? still.event
     : still.legacy ? (incident?.objects ? incident : coverEvent)
       : relatedEventId && Number(relatedEvent?.id) === Number(relatedEventId) ? relatedEvent : null;
-  const snapshotObjects = visualSearchObjects(boxEvent).filter((item) => item.label !== "face");
-  const legacyBoxes = snapshotObjects.filter((item) => item.box);
   // Recording frames may be between analyzed samples. Only a matching decoded
   // timestamp on the same camera and stream establishes an observation.
-  const recordingDetections = useMemo(() => {
+  const { recordingDetections, annotatedStreams } = useMemo(() => {
     const frames = new Map();
+    const annotatedStreams = new Set();
     for (const object of objects) {
       for (const observation of object.observations || []) {
         const source = observation.image?.source || observation.frame_source;
         if (source !== "recorded_main" && source !== "recorded_live") continue;
         const stamp = epochOf(observation.captured_at);
         if (!Number.isFinite(stamp) || observation.image?.analyzed_frame === false || observation.frame_timestamp_exact === false) continue;
-        const key = `${observation.camera_id}/${source}/${Math.round(stamp * 1000)}`;
+        const key = recordingFrameKey(observation.camera_id, source, stamp);
         if (!frames.has(key)) frames.set(key, []);
-        frames.get(key).push({ id: observation.id, label: object.label, observations: [observation] });
+        const detection = frameDetection(observation, object);
+        if (detection.style) annotatedStreams.add(`${observation.camera_id}/${source}`);
+        frames.get(key).push(detection);
       }
     }
-    return frames;
+    return { recordingDetections: frames, annotatedStreams };
   }, [objects]);
   const recordingObjectsAt = useCallback((cameraId, source, epoch) => recordingDetections.get(
-    `${cameraId}/recorded_${source}/${Math.round(epoch * 1000)}`,
+    recordingFrameKey(cameraId, `recorded_${source}`, epoch),
   ) || NO_DETECTIONS, [recordingDetections]);
   const [playbackObjects, setPlaybackObjects] = useState(NO_DETECTIONS);
+  const [playbackSource, setPlaybackSource] = useState(null);
   const onVideoFrame = useCallback((cameraId, source, epoch) => {
     setPlaybackObjects(Number.isFinite(epoch) ? recordingObjectsAt(cameraId, source, epoch) : NO_DETECTIONS);
   }, [recordingObjectsAt]);
   function displayedObjects() {
     if (playback) return playbackObjects;
     if (still.status !== "ready" || imageSize?.src !== still.src) return NO_DETECTIONS;
-    if (anchor?.image?.analyzed_frame === false) return NO_DETECTIONS;
-    if (anchor) return objects.flatMap((object) => {
-      const observation = object.observations?.find((item) => item.image?.analyzed_frame !== false && sameObservationFrame(item, anchor));
-      return observation ? [{ id: object.id, label: object.label, observations: [observation] }] : [];
-    });
+    if (anchor) return frameDetections(objects, anchor);
     if (still.source && Number.isFinite(still.actual)) return recordingObjectsAt(targetCamera, still.source, still.actual);
-    return snapshotObjects.map((object) => ({ label: object.label, confidence: object.snapshot_detection_confidence ?? object.confidence }));
+    return visualSearchObjects(boxEvent).filter((item) => item.label !== "face").map((item) => frameDetection(item));
+  }
+  const detections = displayedObjects();
+  const boxes = detections.filter(({ style }) => style);
+  // Only a followed sighting on a recording still can have an estimated
+  // position. It never supplies a score or a row in Observed objects.
+  if (selected && still.source && still.status === "ready" && !boxes.some(({ object }) => object === selected)) {
+    const estimate = estimatedBox(selected, targetCamera, still.epoch ?? targetEpoch);
+    if (estimate) {
+      const box = frameDetection(estimate, selected);
+      if (box.style) boxes.push(box);
+    }
   }
   const frameCamera = playback ? playback.segments[playback.index]?.cameraId : targetCamera;
   const shownEpoch = playback && Number.isFinite(cursor) ? cursor : (still.epoch ?? targetEpoch);
@@ -806,11 +822,21 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
   const timelineHref = recordingsHref({ cameraId: frameCamera, epoch: Number.isFinite(shownEpoch) ? shownEpoch : startEpoch, source: still.source || "main" });
   const segment = playback?.segments[playback.index];
   const depthConfigured = depthReplayConfigured(appConfig);
-  // Without depth set up a depth replay plays clean; the choice is kept.
-  const replayMode = analysisMode === "depth" && !depthConfigured ? "clean" : analysisMode;
-  const replayModeLabel = { ai: "AI detection", depth: "Depth" }[replayMode];
+  const savedAvailable = Boolean(playback && annotatedStreams.has(`${frameCamera}/recorded_${playbackSource}`));
+  const otherSource = playbackSource === "main" ? "live" : "main";
+  const savedOnOtherStream = playback && playbackSource && !savedAvailable && annotatedStreams.has(`${frameCamera}/recorded_${otherSource}`)
+    ? sourceLabel(otherSource) : "";
+  const replayMode = playback?.savedBoxes && savedAvailable ? "saved"
+    : analysisMode === "depth" && !depthConfigured ? "clean" : analysisMode;
+  function changeReplayMode(next) {
+    if (playback) setPlayback({ ...playback, savedBoxes: next === "saved" });
+    setAnalysisMode(next === "saved" ? "clean" : next);
+    setAnalysisStats(null);
+  }
+  const replayModeLabel = { saved: "Saved boxes", ai: "AI detection", depth: "Depth" }[replayMode];
   const frameSettings = appConfig?.cameras?.find((camera) => camera.id === frameCamera);
   const frameZones = drawableZones(frameSettings?.zones);
+  const showBoxes = boxes.length > 0 && boxesVisible !== false && !flattened;
   const relatedAnchorId = Number(incident?.representative_event_id) || Number((incident?.events || [])[0]?.id) || null;
   const snapshotEvent = snapshotDownloadEvent(incident);
   const snapshotHref = selectedFrame ? (still.status === "ready" ? appUrl(still.src) : "")
@@ -818,8 +844,7 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
   // Technical details list the boxes on the picture shown and its event's trigger.
   const technicalEvent = {
     trigger_source: (selectedFrame ? selectedFrame.event : coverEvent || incident)?.trigger_source,
-    objects: [...boxes.map(({ object, observation }) => ({ label: objectName(object), box: observation.box })),
-      ...(legacyBoxes || []).map((item) => ({ label: item.label, box: item.box }))],
+    objects: boxes.map(({ object, observation }) => ({ label: objectName(object || observation), box: observation.box })),
   };
   function showFrame(frame) {
     selectObject(null);
@@ -923,15 +948,17 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
               {playback && segment ? <IncidentRecordingPlayer key={playback.key} cameraId={segment.cameraId} startEpoch={segment.start} endEpoch={segment.end}
                 initialEpoch={playback.initialEpoch} timeZone={zone} autoPlay onPlayhead={setCursor} onVideoFrame={onVideoFrame} onEnded={playbackEnded} onClose={stopPlayback}
                 analysisMode={replayMode} depthLayer={depthLayer} onAnalysisStats={setAnalysisStats}
+                onSourceChange={setPlaybackSource} frameOverlay={replayMode === "saved" && boxes.length ? <DetectionBoxes boxes={boxes} selectedId={focusId} /> : null}
                 controlsContainer={compactFrame ? playbackControlsSlot : null}
                 onUnavailable={() => { if (playback.index + 1 < playback.segments.length) playbackEnded(true); }}
                 camera={frameSettings} />
-                : <StillFrame still={still} anchor={anchor} boxes={boxes} selectedId={focusId} legacyBoxes={legacyBoxes}
+                : <StillFrame still={still} anchor={anchor} boxes={showBoxes ? boxes : NO_DETECTIONS} selectedId={focusId}
                   label={`${selectedFrame?.frameLabel || "Incident"} at ${cameraName(frameCamera)}`} cameraId={String(frameCamera || "")} onCover={!isCover ? () => selectObject(null) : null}
                   zones={zonesVisible ? frameZones : null} onBoxSelect={findSimilarFromBox} onImageSize={setImageSize} />}
               {/* Keep lens gestures outside the original picture's zoom surface. */}
               {!playback && still.status === "ready" ? <FisheyeView key={still.src} camera={frameSettings} interactive
-                sources=":scope > .story-frame-image > img" disabled={zonesVisible && frameZones.length > 0} /> : null}
+                sources=":scope > .story-frame-image > img" onDrawnChange={setFlattened}
+                disabled={(zonesVisible && frameZones.length > 0) || (boxesVisible === true && boxes.length > 0)} /> : null}
               </div>
               <div className="story-frame-hud">
                 <div className="story-frame-chips">
@@ -944,8 +971,13 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
                   {!playback ? <button type="button" className="story-play" disabled={!canPlay} onClick={startFollowing}>
                     <Play size={16} fill="currentColor" />{selected ? `Follow ${objectName(selected)}` : "Play incident"}</button> : null}
                   {canPlay ? <ReplayAnalysisControls analysisMode={replayMode} depthLayer={depthLayer} depthConfigured={depthConfigured}
-                    onAnalysisModeChange={(next) => { setAnalysisMode(next); setAnalysisStats(null); }} onDepthLayerChange={setDepthLayer} /> : null}
+                    savedAvailable={savedAvailable} savedOnOtherStream={savedOnOtherStream}
+                    onAnalysisModeChange={changeReplayMode} onDepthLayerChange={setDepthLayer} /> : null}
                   {!playback && <>
+                    <button type="button" aria-label="Detection boxes" aria-pressed={showBoxes}
+                      disabled={!boxes.length} onClick={() => setBoxesVisible(!showBoxes)}
+                      title={!boxes.length ? "No detection boxes for this frame" : showBoxes ? "Hide detection boxes" : "Show detection boxes on the original picture"}>
+                      <Scan size={14} aria-hidden="true" /><span>Detection boxes</span></button>
                     {frameZones.length ? <button type="button" aria-pressed={zonesVisible} onClick={() => setZonesVisible((visible) => !visible)}
                       title={zonesVisible ? "Hide zones" : "Show zones"} aria-label={zonesVisible ? "Hide zones" : "Show zones"}><Pentagon size={14} aria-hidden="true" /><span>Zones</span></button> : null}
                     {snapshotHref ? <a href={snapshotHref} download aria-label="Download snapshot" title={selectedFrame ? "Download the displayed image" : "Download the incident's saved snapshot at full size"}>
@@ -959,7 +991,7 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
                 <summary aria-label="Technical details" title="Technical details"><Info size={17} aria-hidden="true" /></summary>
                 <div className="story-technical-panel" role="region" aria-label="Technical details" tabIndex={0}>
                   <strong>Technical details</strong>
-                  {canPlay && replayMode !== "clean" ? <div className="incident-replay-analysis story-analysis-stats">
+                  {canPlay && (replayMode === "ai" || replayMode === "depth") ? <div className="incident-replay-analysis story-analysis-stats">
                     <ReplayAnalysisStats analysisMode={replayMode} analysisStats={analysisStats} />
                   </div> : null}
                   <IncidentTechnicalDetails incident={incident} event={technicalEvent} imageSize={!playback && still.status === "ready" && imageSize?.src === still.src ? imageSize : null} timeZone={zone} />
@@ -970,7 +1002,7 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
             </section>
             <div className="story-side-pane">
               <aside className="story-aside" aria-label="Incident details">
-                <ObservedObjectsPanel incident={incident} detections={displayedObjects()}>
+                <ObservedObjectsPanel incident={incident} detections={detections}>
                   <IncidentPeople key={currentId} day={day} timeZone={zone} incidentId={incident.incident_id || currentId} eventIds={incident.event_ids || (incident.events || []).map((event) => event.id)} revision={incident.revision} onNames={setFaceNames} onObjects={setFaceObjects} />
                   {incident.incident_id && <IncidentAiReview key={incident.incident_id} incidentId={incident.incident_id} revision={incident.revision}
                     timeZone={zone} onReady={applyGeneratedTitle} open={expandedSection === "ai-review"}

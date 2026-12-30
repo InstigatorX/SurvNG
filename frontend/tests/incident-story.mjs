@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import {
-  cardIdentities, cropBackgroundStyle, estimatedBox, establishmentReasonText, followSegments, formatSpan, frameBoxes, incidentStoryTitle,
+  cardIdentities, cropBackgroundStyle, estimatedBox, establishmentReasonText, followSegments, formatSpan, frameBoxes, frameDetection, frameDetections, incidentStoryTitle,
   layoutStoryLane, nearestObservation, objectKind, boxFindsSimilar, canFindSimilar, incidentAssistantContext, snapshotDownloadEvent, objectPath, objectSummary, reviewKeyAction, reviewPosition, storyObjects, storyline,
 } from "../src/incidentStory.mjs";
 import { BASE, CAMERAS, queueFor, storyIncident } from "./fixtures/incident-story.mjs";
@@ -98,6 +98,14 @@ const otherFrames = [{
   ],
 }];
 assert.equal(frameBoxes(otherFrames, cover).length, 0);
+const contextImage = { ...cover, image: { ...cover.image, analyzed_frame: false } };
+assert.deepEqual(frameBoxes(objects, contextImage), [], "context images do not inherit detections");
+assert.deepEqual(frameDetections([{ observations: [contextImage] }], cover), []);
+assert.equal(frameDetection({ ...cover, snapshot_detection_confidence: 0 }).confidence, 0);
+assert.equal(frameDetection({ ...cover, confidence: null }, byLabel.car).confidence, null, "a missing frame score stays unknown");
+const missingBox = frameDetection({ ...cover, box: null }, byLabel.car);
+assert.equal(missingBox.style, null);
+assert.equal(missingBox.confidence, .82, "the table can show a detection without geometry");
 const crop = cropBackgroundStyle({ detection_frame_width: 1000, detection_frame_height: 500, box: { x1: 450, y1: 200, x2: 550, y2: 300 } }, 1, 0);
 assert.deepEqual(crop, { backgroundSize: "1000% 500%", backgroundPosition: "50% 50%" });
 assert.equal(cropBackgroundStyle({ box: { x1: 0, y1: 0, x2: 1, y2: 1 } }), null);

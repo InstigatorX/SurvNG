@@ -199,7 +199,7 @@ async function storyChecks(width) {
     }
     if (path.includes("/recordings/window")) {
       const start = Number(url.searchParams.get("start_epoch")), end = Number(url.searchParams.get("end_epoch"));
-      return route.fulfill({ json: { camera_id: path.match(/cameras\/([^/]+)\//)[1], source: "main", start_epoch: start, end_epoch: end, recordings: [{ start_epoch: start, end_epoch: end, duration_seconds: end - start, name: "segment" }] } });
+      return route.fulfill({ json: { camera_id: path.match(/cameras\/([^/]+)\//)[1], source: url.searchParams.get("source"), start_epoch: start, end_epoch: end, recordings: [{ start_epoch: start, end_epoch: end, duration_seconds: end - start, name: "segment" }] } });
     }
     if (path.includes("/incidents/observations/")) return route.fulfill({ contentType: "image/svg+xml", body: sceneSvg(cameraOf.get(decodeURIComponent(path.split("/")[4]))) });
     if (path.endsWith(".jpg")) return route.fulfill({ contentType: "image/svg+xml", body: svg });
@@ -316,6 +316,15 @@ async function storyChecks(width) {
     return Math.abs((label.top + label.bottom - bounds.top - bounds.bottom) / 2) <= 1;
   })), "object labels and icons sit in the vertical middle of each row");
   assert.deepEqual(await detectionRows.allTextContents(), ["Car82%", "Person82%"]);
+  const labels = page.locator(".story-frame .story-box > span");
+  const boxesToggle = page.getByRole("button", { name: "Detection boxes", exact: true });
+  assert.deepEqual(await labels.allTextContents(), ["Car 82%", "Person 82%"], "show each detector score on the picture, not its peak across the incident");
+  assert.equal(await boxesToggle.getAttribute("aria-pressed"), "true");
+  await boxesToggle.click();
+  assert.equal(await page.locator(".story-box").count(), 0, "hidden annotations have no invisible Find similar buttons");
+  assert.equal(await detectionRows.count(), 2, "hiding the overlay preserves the frame's detections");
+  await boxesToggle.click();
+  assert.equal(await labels.count(), 2);
   assert.equal(await detectionRows.locator("svg").count(), 2, "each frame detection has its object icon");
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   // Shortcuts are review-mode only.
@@ -338,6 +347,9 @@ async function storyChecks(width) {
   // Supply decoded-frame timestamps explicitly so this fixture needs no media codec.
   await page.evaluate(() => {
     localStorage.setItem("survng.recordingTransport", "original");
+    Object.defineProperties(HTMLVideoElement.prototype, {
+      videoWidth: { get: () => 800 }, videoHeight: { get: () => 600 },
+    });
     HTMLVideoElement.prototype.requestVideoFrameCallback = function(callback) {
       window.presentIncidentFrame = (time) => callback(performance.now(), { mediaTime: time });
       return 1;
@@ -350,30 +362,49 @@ async function storyChecks(width) {
   await windowRequested;
   await page.waitForFunction(() => document.querySelector(".story-frame .incident-recording-player")?.dataset.cameraId === "front-driveway");
   assert.equal(await page.locator(".story-frame-chip.strong").innerText(), "Front Driveway");
+  const savedBoxes = page.getByRole("button", { name: "Saved boxes" });
+  if (width === 390) {
+    await savedBoxes.waitFor();
+    assert.ok(await savedBoxes.isDisabled(), "the phone starts on Sub, which has no saved boxes");
+    assert.match(await savedBoxes.getAttribute("title"), /Select Main/);
+    await page.getByRole("button", { name: "Main", exact: true }).click();
+    await page.locator('.story-frame video[src*="source=main"]').first().waitFor({ state: "attached" });
+  }
   await page.waitForFunction(() => typeof window.presentIncidentFrame === "function");
   const segmentStart = Number(new URL(await page.locator(".story-frame video[src]").getAttribute("src"), origin).searchParams.get("epoch"));
   await page.evaluate((time) => window.presentIncidentFrame(time), BASE + 30.5 - segmentStart);
   await detectionRows.filter({ hasText: "Car82%" }).waitFor();
   assert.equal(await detectionRows.count(), 2);
+  assert.equal(await labels.count(), 0, "clean replay has no overlay");
+  await savedBoxes.click();
+  await labels.first().waitFor();
+  assert.deepEqual(await labels.allTextContents(), ["Car 82%", "Person 82%"]);
+  const videoOverlay = await page.locator(".incident-recording-boxes").boundingBox();
+  assert.ok(Math.abs(videoOverlay.width / videoOverlay.height - 4 / 3) < .01, "video annotations follow the decoded shape inside the letterbox");
+  assert.equal(await page.locator(".story-box-hit").count(), 0, "recording annotations do not intercept playback controls");
   const score = incident.scene_objects.find((object) => object.id === "object-car").observations.find((item) => item.id === "obs-cover-car");
   score.confidence = .83;
   await page.evaluate(() => window.dispatchEvent(new Event("online")));
   await detectionRows.filter({ hasText: "Car83%" }).waitFor();
+  assert.deepEqual(await labels.allTextContents(), ["Car 83%", "Person 82%"]);
   score.confidence = .82;
   await page.evaluate((time) => window.presentIncidentFrame(time), BASE + 31 - segmentStart);
   await page.getByText("No object detections for this frame.").waitFor();
+  assert.equal(await labels.count(), 0, "boxes clear between analyzed frames");
   await page.getByRole("button", { name: "Close playback" }).click();
   // 4 · Correct the uncertain object.
   await page.locator(".story-card", { hasText: "Dog" }).click();
   await page.getByRole("heading", { name: "Correct this object" }).waitFor();
   assert.match(await page.locator(".story-frame-chips").innerText(), /Side Yard[\s\S]*Only supporting image/);
-  assert.equal(await page.locator(".story-box.uncertain").count(), 1);
   await detectionRows.filter({ hasText: "Dog41%" }).waitFor();
+  assert.equal(await page.locator(".story-box.uncertain").count(), 1);
+  assert.match(await labels.innerText(), /Dog.*41%.*uncertain/);
   assert.equal(await detectionRows.count(), 1, "only the dog is observed on the side-yard image");
   await page.getByRole("button", { name: "Change label" }).click();
   await page.getByLabel("New label").fill("cat");
   await page.getByRole("button", { name: "Save label" }).click();
   await page.getByText("Label corrected.").waitFor();
+  assert.equal(await labels.innerText(), "Cat", "a corrected label does not inherit the old label's confidence");
   assert.equal(await reviewToggle.getAttribute("aria-expanded"), "false", "Sightings keeps the review closed across corrections");
   await reviewToggle.click();
   assert.equal(await sightingsToggle(page).getAttribute("aria-expanded"), "false");
@@ -651,6 +682,11 @@ async function stillEvidenceChecks() {
   delete incident.snapshot_observation_id;
   delete incident.snapshot_url;
   incident.snapshot_path = "available";
+  incident.objects = [
+    { ...sighting, label: "car", snapshot_detection_confidence: .73 },
+    { ...sighting, label: "person", snapshot_visible: false },
+    { ...sighting, label: "face" },
+  ];
   incident.snapshot_captured_at = new Date((BASE + 30.5) * 1000).toISOString();
   const requests = [];
   const original = Promise.withResolvers();
@@ -666,7 +702,7 @@ async function stillEvidenceChecks() {
       if (url.searchParams.get("source") === "main") return route.fulfill({ status: 500 });
       return route.fulfill({
         contentType: "image/svg+xml", body: svg,
-        headers: { "X-SurvNG-Actual-Timestamp": String(BASE + 48) },
+        headers: { "X-SurvNG-Actual-Timestamp": String(BASE + 48.0008) },
       });
     }
     if (path.endsWith("/snapshot.jpg")) return original.promise.then(() => route.fulfill({
@@ -682,6 +718,7 @@ async function stillEvidenceChecks() {
   await originalRequested; // The upgrade starts before any zoom gesture.
   assert.equal(await picture.locator("img:visible").evaluate((image) => image.naturalWidth), 1280,
     "the lower-resolution cover is visible while the original is in flight");
+  assert.deepEqual(await picture.locator(".story-box > span").allTextContents(), ["Car 73%"], "only visible snapshot detections use the snapshot confidence");
   await picture.hover();
   await page.mouse.wheel(0, -240);
   await frame.locator(".story-frame-image.zoomed").waitFor();
@@ -703,9 +740,19 @@ async function stillEvidenceChecks() {
   // the followed person is marked with an estimate only.
   assert.equal(await frame.locator(".story-box:not(.estimated)").count(), 0);
   assert.equal(await frame.locator(".story-box.person.estimated").count(), 1);
+  assert.doesNotMatch(await frame.locator(".story-box.estimated").innerText(), /%/);
   assert.equal(await page.locator(".story-object-scores tbody tr").count(), 0, "an estimated position is not a detection from the decoded image");
   assert.match(await frame.locator(".story-frame-chips time").getAttribute("datetime"), /15:25:08\.000Z/);
   assert.match(await page.getByRole("link", { name: "View in Timeline" }).getAttribute("href"), /source=live/);
+  const at48 = new Date((BASE + 48) * 1000).toISOString().replace(".000Z", ".000800Z");
+  for (const source of ["recorded_main", "recorded_live"]) {
+    person.observations.push({ ...sighting, id: source, captured_at: at48, confidence: source === "recorded_live" ? .68 : .94,
+      image: { ...sighting.image, source, captured_at: at48 } });
+  }
+  await page.evaluate(() => window.dispatchEvent(new Event("online")));
+  await page.locator(".story-object-scores tbody tr").filter({ hasText: "Person68%" }).waitFor();
+  assert.deepEqual(await frame.locator(".story-box > span").allTextContents(), ["Person 68%"], "a decoded still uses its own stream and actual time");
+  assert.equal(await frame.locator(".story-box.estimated").count(), 0);
   await page.close();
 }
 
@@ -1119,6 +1166,15 @@ async function viewerToolsChecks(width) {
       await canvas.waitFor();
       assert.equal(await picture.locator(".story-box:visible").count(), 0, "camera-frame boxes stay off a flattened still");
       await checkLensPan(page, canvas);
+      const boxes = frame.getByRole("button", { name: "Detection boxes", exact: true });
+      assert.equal(await boxes.getAttribute("aria-pressed"), "false");
+      await boxes.click();
+      await picture.locator(".story-box:visible").first().waitFor();
+      assert.equal(await canvas.count(), 0, "showing detections restores the original camera picture");
+      await boxes.click();
+      await canvas.waitFor();
+      await page.reload();
+      await canvas.waitFor();
       await zones.click();
       assert.equal(await canvas.count(), 0);
       assert.equal(await picture.locator(".snapshot-zone-layer polygon").count(), 2);

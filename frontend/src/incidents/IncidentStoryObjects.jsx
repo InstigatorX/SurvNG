@@ -4,7 +4,7 @@ import { apiErrorDetail } from "../shared/apiErrors.mjs";
 import { formatTimeOnly } from "../shared/format.js";
 import { recordingPreviewUrl } from "../shared/mediaUrls.js";
 import { IncidentObjectIcon } from "../shared/evidence.jsx";
-import { sceneEstablishmentText, sceneObjectDetection } from "../incidentScene.mjs";
+import { sceneEstablishmentText } from "../incidentScene.mjs";
 import {
   canFindSimilar, cropBackgroundStyle, epochOf, objectBestObservation, objectName, objectPath,
   objectSummary, observationSnapshotUrl,
@@ -82,7 +82,7 @@ export function ObservedObjectsPanel({ children, incident, detections, hidden = 
       {detections.length ? <table className="story-object-scores">
         <thead><tr><th scope="col">Object</th><th scope="col" title="Detector confidence in this frame">Confidence</th></tr></thead>
         <tbody>{detections.map((object, index) => {
-          const { confidence } = sceneObjectDetection(object);
+          const { confidence } = object;
           return <tr key={object.id ?? index}><th scope="row"><span className="story-frame-object-label"><IncidentObjectIcon label={object.label} size={16} />{objectName(object)}</span></th>
             <td>{confidence === null ? "Unavailable" : `${Math.round(confidence * 100)}%`}</td></tr>;
         })}</tbody>

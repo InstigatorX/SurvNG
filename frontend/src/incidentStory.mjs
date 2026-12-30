@@ -1,7 +1,7 @@
 // Incident detail ("story") read models: title, storyline lanes, object
 // cards, cross-camera paths and review-mode keys. Pure functions over the
 // scene payload, so the view and its tests share one source of truth.
-import { incidentSceneObjects } from "./incidentScene.mjs";
+import { incidentSceneObjects, observationBoxStyle, sceneObjectDetection } from "./incidentScene.mjs";
 import { formatTimeOnly } from "./shared/format.js";
 import { kindHeadline } from "./incidentKind.mjs";
 
@@ -278,12 +278,25 @@ export function sameObservationFrame(observation, anchor) {
     && (!source || !observedSource || source === observedSource);
 }
 
-// Every object's box in the same captured frame as ``anchor``.
-export function frameBoxes(objects, anchor) {
-  if (!anchor) return [];
+// Only the detector result on this frame can supply a score for the label.
+// The sighting's own confidence is its peak across the incident.
+export function frameDetection(observation, object = null) {
+  const label = object?.label || observation.label;
+  const { confidence } = sceneObjectDetection(object
+    ? { label, observations: [observation] }
+    : { label, confidence: observation.snapshot_detection_confidence ?? observation.confidence });
+  return { id: observation.id, label, confidence, object, observation, style: observationBoxStyle(observation) };
+}
+
+export function frameDetections(objects, anchor) {
+  if (!anchor || anchor.image?.analyzed_frame === false) return [];
   return objects.flatMap((object) => (object.observations || [])
-    .filter((observation) => observation.box && sameObservationFrame(observation, anchor))
-    .map((observation) => ({ object, observation })));
+    .filter((observation) => observation.image?.analyzed_frame !== false && sameObservationFrame(observation, anchor))
+    .map((observation) => frameDetection(observation, object)));
+}
+
+export function frameBoxes(objects, anchor) {
+  return frameDetections(objects, anchor).filter(({ style }) => style);
 }
 
 // Where the object's box would be at ``epoch`` on one camera, when no analysed
