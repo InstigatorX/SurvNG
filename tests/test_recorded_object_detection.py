@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+import weakref
 from collections import defaultdict
 from datetime import datetime, timezone
 from io import BytesIO
@@ -397,6 +398,175 @@ class RecordedBatchPolicyTest(unittest.TestCase):
                     self.assertFalse(backend.sampled_look_current(self.event, qualification, incomplete))
                     shorten()
                     self.assertFalse(backend.sampled_look_current(self.event, qualification, look))
+
+    def test_verified_last_picture_covers_its_own_interval_only(self):
+        from survng.app.recording_process.recorder import Recorder
+
+        for mode in ("covered", "nonmonotonic", "corrupt", "missing", "disagreement",
+                     "unpaired", "wrong_frame", "damaged", "budget", "changed", "decoder_error"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                recorder = Recorder("ffmpeg", Path(tmp), segment_seconds=10, hardware_acceleration="off")
+                name = "19700101-001633.050000+0000-" + "d" * 32 + "-000000004.mp4"
+                path = Path(tmp) / name
+                path.write_bytes(b"fixture")
+                row = dict(path=str(path), name=name, size_bytes=7, modified_at=path.stat().st_mtime,
+                           start_epoch=993.05, end_epoch=1003.05, duration_seconds=10., source="main",
+                           playback_duration_seconds=10.01 if mode == "disagreement" else 10.)
+                recorder._store_recording_rows("gate", "main", [row], closed_timing=True)
+                backend = self.backend(stages=[[-.25, .25, 3.]], event_refinement_retry_seconds=12)
+                backend.recorder = recorder
+                backend.decode_budget = Mock()
+                process = Mock()
+                backend.decode_budget.acquire_process.return_value = None if mode == "budget" else process
+                packets = [
+                    dict(pts=i, dts=i, pts_time=str(i / 1000), duration=100, flags="K__" if not i else "___")
+                    for i in range(0, 10000, 100)
+                ]
+                if mode == "nonmonotonic":
+                    packets[-2]["pts"] -= 120
+                if mode == "corrupt":
+                    packets[-1]["flags"] = "_C_"
+                if mode == "missing":
+                    packets.pop()
+                metadata = dict(format=dict(duration=10., start_time=0.), streams=[dict(time_base="1/1000")],
+                                packets=packets)
+                answer = SimpleNamespace(returncode=0, stderr="", stdout=json.dumps(metadata))
+                red = np.zeros((16, 16, 3), np.uint8)
+                green = np.ones_like(red)
+
+                def decode(path, offsets, **kwargs):
+                    if mode == "decoder_error":
+                        kwargs["failed"](recorded_evidence.SamplingFailure.DECODE)
+                    result = {}
+                    for t in offsets:
+                        if t > 9.9:
+                            continue
+                        if t < 9.8:
+                            result[t] = _DecodedRecordedFrame(red, t, True)
+                            continue
+                        result[t] = _DecodedRecordedFrame(
+                            green, 9.89 if mode == "wrong_frame" else 9.9, mode != "unpaired",
+                            damaged=mode == "damaged",
+                        )
+                        if mode == "changed":
+                            path.write_bytes(b"replaced")
+                    return result, 1
+
+                backend._read_recorded_frames.side_effect = decode
+                backend._read_recorded_frame.return_value = red
+                backend._detect_objects.side_effect = lambda *a, **kw: []
+                qualification = {"refinement_split_allowed": True}
+                with patch("survng.app.recording_process.index.subprocess.run", return_value=answer) as probe:
+                    result = backend.detect(self.event, qualification=qualification)
+                backend.decode_budget.reserve_workflow.return_value.release.assert_called_once()
+                if mode == "covered":
+                    self.assertIsNone(result.sampling_failure)
+                    backend._read_recorded_frame.assert_not_called()
+                    self.assertAlmostEqual(result.sampled_offsets[-1], 2.95)
+                    self.assertIs(backend._detect_objects.call_args_list[-1].args[0], green)
+                    self.assertEqual(result.timings_ms["recording_tail_recoveries"], 1)
+                    look = json.loads(json.dumps(result.sampled_look))
+                    self.assertTrue(backend.sampled_look_current(self.event, qualification, look))
+                    self.assertFalse(backend.sampled_look_current(self.event, qualification, dict(look, tails={})))
+                    self.assertFalse(backend.sampled_look_current(self.event, qualification, dict(look, version=3)))
+                    with recorder._index_connection() as db:
+                        db.execute("update recordings set playback_duration_seconds=9.94")
+                    self.assertFalse(backend.sampled_look_current(self.event, qualification, look))
+                    with recorder._index_connection() as db:
+                        db.execute("update recordings set playback_duration_seconds=10.")
+                    self.assertTrue(backend.sampled_look_current(self.event, qualification, look))
+                    # A final index update can finish during the file check.
+                    # The file identity alone cannot validate the earlier row.
+                    for update in ("playback_duration_seconds=9.94", "playable=0"):
+                        def change_during_stat(row):
+                            identity = original(row)
+                            with recorder._index_connection() as db:
+                                db.execute("update recordings set " + update)
+                            return identity
+
+                        original = recorder._tail_identity
+                        with patch.object(recorder, "_tail_identity", change_during_stat):
+                            self.assertFalse(backend.sampled_look_current(self.event, qualification, look))
+                        with recorder._index_connection() as db:
+                            db.execute("update recordings set playable=1, playback_duration_seconds=10.")
+                    path.write_bytes(b"changed after completion")
+                    self.assertFalse(backend.sampled_look_current(self.event, qualification, look))
+                else:
+                    self.assertIsNotNone(result.sampling_failure)
+                    self.assertFalse(result.sampled_offsets)
+                if mode in ("budget", "decoder_error"):
+                    probe.assert_not_called()
+                    process.release.assert_not_called()
+                else:
+                    probe.assert_called_once()
+                    self.assertLessEqual(probe.call_args.kwargs["timeout"], 1.)
+                    process.release.assert_called_once()
+
+    def test_last_picture_checks_budget_after_file_stat_and_process_grant(self):
+        from survng.app.recording_process.recorder import Recorder
+
+        for stage in ("stat", "grant"):
+            for reason in ("timeout", "stop"):
+                with self.subTest(stage=stage, reason=reason), tempfile.TemporaryDirectory() as tmp:
+                    recorder = Recorder("ffmpeg", Path(tmp), segment_seconds=10, hardware_acceleration="off")
+                    path = Path(tmp) / ("19700101-001633.050000+0000-" + "d" * 32 + "-000000004.mp4")
+                    row = dict(path=str(path), playback_duration_seconds=10., size_bytes=7, modified_at=1.,
+                               start_epoch=993.05, playable=True)
+                    backend = self.backend()
+                    backend.recorder = recorder
+                    backend.decode_budget = Mock()
+                    lease = Mock()
+                    now, stopped = 1., False
+                    backend.stop_requested = lambda: stopped
+
+                    def delay(where):
+                        nonlocal now, stopped
+                        if where == stage:
+                            if reason == "stop":
+                                stopped = True
+                            else:
+                                now += .1
+
+                    def stat(row):
+                        delay("stat")
+                        return "unchanged"
+
+                    def acquire(**kwargs):
+                        delay("grant")
+                        return lease
+
+                    backend.decode_budget.acquire_process.side_effect = acquire
+                    timing = {"recording_tail_probes": 0, "recording_tail_probe_ms": 0}
+                    with patch.object(recorder, "_tail_identity", stat), patch.object(
+                        recorder, "_probe_recording", return_value=(None, "unexpected probe")
+                    ) as probe, patch.object(time, "monotonic", lambda: now):
+                        self.assertEqual(backend._read_terminal_picture(
+                            path, row, 9.95, 1000., 1.05, timing, Mock(),
+                        ), (None, 0))
+                    probe.assert_not_called()
+                    self.assertEqual(backend.decode_budget.acquire_process.call_count, int(stage == "grant"))
+                    self.assertEqual(lease.release.call_count, int(stage == "grant"))
+
+    def test_rejected_terminal_picture_released_before_fallback(self):
+        image = None
+
+        def terminal(_):
+            nonlocal image
+            frame = np.zeros((8, 8, 3), np.uint8)
+            image = weakref.ref(frame)
+            return _DecodedRecordedFrame(frame, 4.95, True), 1
+
+        def fallback(*args, **kwargs):
+            self.assertIsNotNone(image)
+            self.assertIsNone(image())
+            return None
+
+        sampler = _EventRecordedSampler(
+            camera_id="gate", recorder=SimpleNamespace(), frame_reader=fallback,
+            rows=[], may_follow_cut=lambda: image is None,
+        )
+        self.assertEqual(sampler.frames_at(Path("old.mp4"), [5.], deadline=None, read_tail=terminal),
+                         ({}, 1, 1))
 
     def test_rejected_cut_does_not_hold_an_extra_picture(self):
         first = dict(path="old.mp4", start_epoch=995., end_epoch=1000.04)
@@ -4005,7 +4175,7 @@ class RecordedEvidenceReadinessTest(unittest.TestCase):
         return backend
 
     @staticmethod
-    def decoded(_sampler, _path, offsets, *, deadline=None, prefetch=()):
+    def decoded(_sampler, _path, offsets, *, deadline=None, prefetch=(), read_tail=None):
         from survng.app.motion_pipeline.object_detection import _DecodedRecordedFrame
         frame = np.zeros((20, 30, 3), dtype=np.uint8)
         return {offset: _DecodedRecordedFrame(frame, offset, True) for offset in offsets}, 1, 0
@@ -4170,7 +4340,7 @@ class RecordedEvidenceReadinessTest(unittest.TestCase):
         self.assertEqual(prefix.resume_stage, 1)
         backend._detect_objects.reset_mock()
 
-        def decoded(sampler, path, offsets, *, deadline=None, prefetch=()):
+        def decoded(sampler, path, offsets, *, deadline=None, prefetch=(), read_tail=None):
             requested.extend(offsets)
             return self.decoded(sampler, path, offsets, deadline=deadline)
 

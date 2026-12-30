@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
@@ -12,6 +13,7 @@ import time
 import uuid
 from collections import OrderedDict, deque
 from collections.abc import Iterable
+from contextlib import AbstractContextManager
 from datetime import datetime, timedelta, timezone
 from itertools import groupby, islice
 from operator import itemgetter
@@ -207,7 +209,7 @@ class RecordingIndexMixin:
         """A best-effort indexed pair after a clean EOF. Never wait for a writer."""
         with connect_database(self.index_path, "recording_index", mode="ro", timeout=0) as conn:
             rows = conn.execute(
-                "SELECT path,start_epoch,end_epoch,playback_duration_seconds,playable "
+                "SELECT path,start_epoch,end_epoch,playback_duration_seconds,playable,size_bytes,modified_at "
                 "FROM recordings INDEXED BY recordings_range "
                 "WHERE camera_id=? AND source='main' AND start_epoch BETWEEN ? AND ? "
                 "ORDER BY start_epoch,end_epoch LIMIT 3",
@@ -218,24 +220,88 @@ class RecordingIndexMixin:
             return []
         return [self._bound_recording_availability(dict(row)) for row in rows]
 
+    @staticmethod
+    def _tail_identity(row: dict) -> str | None:
+        """Tie a measured packet interval to the indexed file, without reading media."""
+        try:
+            info = Path(row["path"]).stat()
+        except OSError:
+            LOGGER.debug("cannot verify the last recording picture", exc_info=True)
+            return None
+        if info.st_size != row["size_bytes"] or info.st_mtime != row["modified_at"]:
+            return None
+        values = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns,
+                  row["playback_duration_seconds"])
+        return hashlib.sha256(repr(values).encode()).hexdigest()
+
+    def recording_tail_picture(
+        self, row: dict, offset: float, *, probe_slot: Callable[[], AbstractContextManager[float]],
+    ) -> tuple[float, str] | None:
+        """Prove which picture was still being displayed at an otherwise empty EOF."""
+        path = Path(row["path"])
+        measured = row.get("playback_duration_seconds")
+        if (not isinstance(measured, (float, int)) or not 0 < offset < measured
+                or not row.get("size_bytes") or row.get("modified_at") is None
+                or row.get("open") or row.get("timing_uncertain") or not row.get("playable")
+                or self.recording_time_uncertain(path) or not GENERATED_SUFFIX.search(path.name)
+                or recording_video_lead(row)):
+            return None
+        identity = self._tail_identity(row)
+        if identity is None:
+            return None
+        video: dict[str, float] = {}
+        # Keep both media stats outside the process lease. The caller
+        # owns process admission and the remaining sampling deadline.
+        with probe_slot() as timeout:
+            if timeout <= 0:
+                return None
+            _, error = self._probe_recording(path, first_video=video, ordered=True, timeout=timeout)
+        if error:
+            LOGGER.debug("cannot verify the last recording picture from packet metadata")
+            return None
+        last = video.get("last_pts")
+        if (last is None or video["lead"] != 0
+                or not math.isclose(video["presentation"], measured, rel_tol=0, abs_tol=1e-6)
+                or not last + 1e-6 <= offset < video["presentation"] - 1e-6
+                or self.recording_time_uncertain(path) or self._tail_identity(row) != identity):
+            return None
+        return last, identity
+
     def recording_clocks_current(
         self, camera_id: str, clocks: dict[str, float], *, fresh: bool,
         cuts: dict[str, tuple[float, str]] | None = None,
+        tails: dict[str, str] | None = None,
     ) -> bool:
-        """Check only the files used for inference, without media I/O or discovery."""
+        """Check indexed clocks. Only a recovered last picture also needs a file stat."""
         if not clocks:
             return False
         # Including camera and source in the predicate can turn a few
         # primary-key lookups into a scan of this camera's entire history.
         # A conflicting row must not look like an unindexed open fragment.
         paths = tuple(dict.fromkeys((*clocks, *cuts))) if cuts else tuple(clocks)
-        with self._index_connection() as conn:
-            rows = conn.execute(
-                "select path,camera_id,source,start_epoch,playable,end_epoch,playback_duration_seconds from recordings "
-                f"where path in ({','.join('?' for _ in paths)})", paths,
-            ).fetchall()
+
+        def selected_rows() -> list[sqlite3.Row]:
+            with self._index_connection() as conn:
+                return conn.execute(
+                    "select path,camera_id,source,start_epoch,playable,end_epoch,playback_duration_seconds,"
+                    "size_bytes,modified_at from recordings "
+                    f"where path in ({','.join('?' for _ in paths)})", paths,
+                ).fetchall()
+
+        rows = selected_rows()
         if any(r["camera_id"] != camera_id or r["source"] != "main" or not r["playable"] for r in rows):
             return False
+        if tails:
+            indexed = {r["path"]: r for r in rows}
+            if any(path not in clocks or path not in indexed or self.recording_time_uncertain(path)
+                   or self._tail_identity(indexed[path]) != identity for path, identity in tails.items()):
+                return False
+            # File access can block. Reject an intervening suspension, cut
+            # or changed duration without holding a transaction over I/O.
+            if indexed != {r["path"]: r for r in selected_rows()} or any(
+                self.recording_time_uncertain(path) for path in tails
+            ):
+                return False
         starts = {r["path"]: r["start_epoch"] for r in rows}
         key = camera_id, "main"
         # The publisher sees the closing timestamp before its deferred index
@@ -2907,6 +2973,7 @@ class RecordingIndexMixin:
 
     def _probe_recording(
         self, path: Path, *, first_video: dict[str, float] | None = None, ordered: bool = False,
+        timeout: float = 8,
     ) -> tuple[float | None, str]:
         ffprobe = str(Path(self.ffmpeg_path).with_name("ffprobe")) if Path(self.ffmpeg_path).name == "ffmpeg" else "ffprobe"
         count = 1 if first_video is None else _CLOSED_CUT_PACKET_LIMIT + 1
@@ -2922,7 +2989,7 @@ class RecordingIndexMixin:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
-                timeout=8,
+                timeout=timeout,
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
             return None, f"probe failed: temporary {exc}"
@@ -2949,6 +3016,9 @@ class RecordingIndexMixin:
             spans = _packet_spans(payload, first_video["lead"], duration, ordered=ordered)
             if spans is not None:
                 first_video["decode"], first_video["presentation"] = spans
+                if ordered and not result.stderr:
+                    scale = int(payload["streams"][0]["time_base"].split("/")[1])
+                    first_video["last_pts"] = (payload["packets"][-1]["pts"] - payload["packets"][0]["pts"]) / scale
         return duration, ""
 
     def schedule_revalidation(self, path: Path, error: str) -> None:
