@@ -18,7 +18,7 @@ async function railSeconds(page) {
 }
 
 async function playheadSeconds(page) {
-  const text = await page.locator(".recording-hero-controls :is(time, .recordings-v2-date-toggle)").first().textContent();
+  const text = await page.locator(":is(.recording-hero-controls, .event-rail-controls) :is(time, .recordings-v2-date-toggle)").first().textContent();
   const match = /(\d+):(\d\d):(\d\d)\s*([AP]M)/.exec(text || "");
   if (!match) return NaN;
   const hours = (Number(match[1]) % 12) + (match[4] === "PM" ? 12 : 0);
@@ -36,6 +36,36 @@ async function waitPlayhead(page, predicate, message) {
 }
 
 export async function checks({ open, shot, query, at, assert }) {
+  {
+    const page = await open({ width: 1440, height: 900 }, query);
+    let mainAvailable = true;
+    const name = "20260909-120000.000000+0000-approximate-" + "a".repeat(32) + "-000000000.mp4";
+    await page.route("**/recordings/day?*", async (route) => {
+      const response = await route.fetch();
+      const json = await response.json();
+      if (!mainAvailable || new URL(route.request().url()).searchParams.get("source") === "live") json.availability = [];
+      json.available_sources = mainAvailable ? ["main"] : [];
+      json.approximate_clips = [{ name, source: "live", start_epoch: at(12), end_epoch: at(12) + 10 }];
+      await route.fulfill({ response, json });
+    });
+    // A timed incident link must still seek Main when Sub has only an estimated clip.
+    await page.goto(new URL(`timeline?${query.replace("source=main", "source=live")}`, page.url()).href);
+    await waitPlayhead(page, (value) => Math.abs(value - 14.53 * 3600) < 20, "timed fallback to Main");
+    const clips = page.locator(".event-rail-clips");
+    await clips.locator("summary").waitFor();
+    await clips.locator("summary").click();
+    const link = clips.getByRole("link");
+    const url = new URL(await link.getAttribute("href"), page.url());
+    assert.equal(url.searchParams.get("approximate"), name);
+    assert.equal(url.searchParams.get("source"), "live");
+    assert.equal(url.searchParams.get("epoch"), String(at(12)));
+    assert.equal(await link.getAttribute("target"), "_blank");
+    mainAvailable = false;
+    await page.reload();
+    await clips.locator("summary").waitFor();
+    assert.match(await page.locator(".recordings-v2-message").innerText(), /approximate/i);
+    await page.close();
+  }
   // Screenshots of every view in both form factors and both themes.
   for (const [name, viewport, mobile] of [["desktop", { width: 1440, height: 900 }, false], ["mobile", { width: 390, height: 844 }, true]]) {
     for (const view of ["rail", "cameras", "catchup"]) {
@@ -68,7 +98,7 @@ export async function checks({ open, shot, query, at, assert }) {
   assert.ok(settled >= afterWheel - 1 && settled - afterWheel < 5, `a committed scrub is not undone by stale playback time (${afterWheel} → ${settled})`);
   await desktop.waitForFunction(() => {
     const rail = document.querySelector(".event-rail .event-rail-playhead span")?.textContent?.trim();
-    const hero = /(\d+:\d\d:\d\d)/.exec(document.querySelector(".recording-hero-controls :is(time, .recordings-v2-date-toggle)")?.textContent || "")?.[1];
+    const hero = /(\d+:\d\d:\d\d)/.exec(document.querySelector(":is(.recording-hero-controls, .event-rail-controls) :is(time, .recordings-v2-date-toggle)")?.textContent || "")?.[1];
     return rail && rail === hero;
   }, null, { timeout: 5000 }).catch(() => { throw new Error("the rail line matches playback after a scrub"); });
   await desktop.locator(".event-rail-card", { hasText: "Car" }).first().click();
@@ -129,19 +159,25 @@ export async function checks({ open, shot, query, at, assert }) {
   assert.deepEqual(lanes.errors, [], "lanes and catch-up interactions must not raise errors");
   await lanes.close();
 
-  // Desktop day navigation lives in the player HUD: previous/next day on
-  // either side of the date picker; Today and speed beside the transport.
+  // Desktop day navigation is in the Event Rail, above its event filter:
+  // previous/next day on either side of the date picker, then Today. Event
+  // navigation and speed stay in the player HUD.
   const days = await open({ width: 1440, height: 900 }, query);
   await settle(days);
   const hud = days.locator(".recording-hero-controls");
-  for (const name of ["Previous day", "Next day", "Previous event", "Next event"]) assert.ok(await hud.getByRole("button", { name, exact: true }).isVisible(), `${name} is in the HUD on desktop`);
-  for (const name of ["Today", "Nearby", "Export"]) assert.ok(await hud.getByRole("button", { name }).isVisible(), `${name} is in the HUD on desktop`);
+  const dayNav = days.locator(".event-rail-controls .event-rail-day");
+  for (const name of ["Previous day", "Next day", "Today"]) {
+    assert.ok(await dayNav.getByRole("button", { name, exact: true }).isVisible(), `${name} is in the rail on desktop`);
+    assert.equal(await hud.getByRole("button", { name, exact: true }).count(), 0, `${name} is not repeated in the HUD`);
+  }
+  for (const name of ["Previous event", "Next event"]) assert.ok(await hud.getByRole("button", { name, exact: true }).isVisible(), `${name} is in the HUD on desktop`);
+  for (const name of ["Nearby", "Export"]) assert.ok(await hud.getByRole("button", { name }).isVisible(), `${name} is in the HUD on desktop`);
   assert.ok(await hud.locator(".timeline-hud-rate select").isVisible(), "playback speed is in the HUD on desktop");
-  assert.equal(await hud.locator(".timeline-hud-day .recordings-v2-date-toggle").count(), 1, "the HUD date opens the day picker");
+  assert.equal(await dayNav.locator(".recordings-v2-date-toggle").count(), 1, "the rail date opens the day picker");
   assert.equal(await days.locator(".rail-controls").isVisible(), false, "no control row under the player");
-  await hud.getByRole("button", { name: "Previous day", exact: true }).click();
+  await dayNav.getByRole("button", { name: "Previous day", exact: true }).click();
   await waitParam(days, "date", "value === '2026-09-08'", "Previous day changes the recording day");
-  await days.locator(".recording-hero-controls").getByRole("button", { name: "Next day", exact: true }).click();
+  await dayNav.getByRole("button", { name: "Next day", exact: true }).click();
   await waitParam(days, "date", "value === '2026-09-09'", "Next day changes the recording day");
   assert.deepEqual(days.errors, [], "day navigation must not raise errors");
   await days.close();
@@ -199,11 +235,14 @@ export async function checks({ open, shot, query, at, assert }) {
   assert.deepEqual(linked.errors, [], "event links on the phone rail must not raise errors");
   await linked.close();
 
-  // Classic layout remains available.
+  // The classic layout is retired: an old view=classic link opens the rail.
   const classic = await open({ width: 1440, height: 900 }, `${query}&view=classic`);
   await settle(classic);
-  assert.equal(await classic.locator(".recordings-v2-track").count(), 1, "classic keeps the horizontal track");
-  assert.equal(await classic.locator(".event-rail").count(), 0);
+  assert.match(await classic.locator(".recordings-v2-page").getAttribute("class"), /timeline-layout-rail/, "view=classic falls back to the rail");
+  assert.equal(await classic.locator(".event-rail").count(), 1, "the fallback shows the Event Rail");
+  assert.equal(await classic.locator(".recordings-v2-track").count(), 0, "no classic track remains");
+  assert.equal(new URL(classic.url()).searchParams.get("view"), null, "the URL drops the retired view");
+  assert.deepEqual(classic.errors, [], "an old classic link must not raise errors");
   await classic.close();
 
   // B · Edge rail with loupe on a phone.
@@ -217,7 +256,9 @@ export async function checks({ open, shot, query, at, assert }) {
   await mobile.mouse.move(box.x + box.width / 2, box.y + box.height * 0.3);
   await mobile.mouse.down();
   await mobile.mouse.move(box.x + box.width / 2, box.y + box.height * 0.6, { steps: 6 });
-  await mobile.waitForSelector(".edge-rail-loupe img");
+  await mobile.waitForSelector(".edge-rail-loupe");
+  // The scrubbed frame is shown in the player, so the loupe carries only the time.
+  assert.equal(await mobile.locator(".edge-rail-loupe img").count(), 0, "the loupe shows no image of its own");
   await shot(mobile, "mobile-loupe");
   await mobile.mouse.up();
   assert.equal(await mobile.locator(".edge-rail-loupe").count(), 0, "the loupe closes on release");

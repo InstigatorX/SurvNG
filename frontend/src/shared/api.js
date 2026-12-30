@@ -41,7 +41,6 @@ export function recordingsHref(context, options = {}) {
     source: context.source,
     eventId: context.eventId,
     trailEventIds: options.trailEventIds,
-    queryMode: options.queryMode,
   }));
 }
 

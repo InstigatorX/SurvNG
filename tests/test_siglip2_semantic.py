@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import tempfile
 import threading
 import time
@@ -12,7 +13,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
-from tokenizers import Tokenizer
+from tokenizers import Padding, Tokenizer, normalizers
 from tokenizers.models import WordLevel
 from tokenizers.pre_tokenizers import Whitespace
 
@@ -24,12 +25,22 @@ from survng.app.semantic_search import (
     build_semantic_search,
 )
 from survng.app.siglip2_search import (
+    SIGLIP2_FILES,
+    SIGLIP2_PACKAGE_DIRNAME,
     SIGLIP2_TEXT_LENGTH,
     Siglip2Tokenizer,
     ensure_siglip2_package,
     siglip2_manifest,
     siglip2_package_dir,
     siglip2_semantic_contract,
+)
+
+
+# Text and its leading ids (end-of-sequence is 1, then pad id 0 to 64), taken
+# from the pinned tokenizer.json with tokenizers 0.23.3 and 1.0.0.
+_SIGLIP2_GOLDEN_IDS: tuple[tuple[str, tuple[int, ...]], ...] = (
+    ("red truck", (854, 9564, 1)),
+    ("RED TRUCK", (854, 9564, 1)),
 )
 
 
@@ -117,13 +128,34 @@ class Siglip2PackageTest(unittest.TestCase):
                 storage / "models" / "siglip2-base-patch16-224",
             )
             self.assertEqual(
-                siglip2_package_dir("cache/siglip", storage),
-                storage / "cache" / "siglip",
-            )
-            self.assertEqual(
                 siglip2_package_dir(str(storage / "absolute"), storage),
                 storage / "absolute",
             )
+
+    def test_relative_cache_path_is_read_from_the_working_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            storage = root / "storage"
+            checkout = root / "checkout"
+            checkout.mkdir()
+            previous = os.getcwd()
+            os.chdir(checkout)
+            try:
+                relative = "models/siglip2-base-patch16-224"
+                self.assertEqual(siglip2_package_dir(relative, storage), Path(relative))
+                # A finished package at the old storage-relative location is
+                # kept rather than downloaded again...
+                legacy = storage / relative
+                legacy.mkdir(parents=True)
+                (legacy / "semantic_model.json").write_text("{}", encoding="utf-8")
+                self.assertEqual(siglip2_package_dir(relative, storage), legacy)
+                # ...until the package is in the working-directory location.
+                local = checkout / relative
+                local.mkdir(parents=True)
+                (local / "semantic_model.json").write_text("{}", encoding="utf-8")
+                self.assertEqual(siglip2_package_dir(relative, storage), Path(relative))
+            finally:
+                os.chdir(previous)
 
 
 class Siglip2ContractTest(unittest.TestCase):
@@ -174,16 +206,66 @@ class Siglip2ContractTest(unittest.TestCase):
             unk_token="[UNK]",
         ))
         tokenizer.pre_tokenizer = Whitespace()
-        tokenizer.enable_padding(length=SIGLIP2_TEXT_LENGTH, pad_id=0, pad_token="[PAD]")
+        tokenizer.padding = Padding(length=SIGLIP2_TEXT_LENGTH, pad_id=0, pad_token="[PAD]")
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "tokenizer.json"
             tokenizer.save(str(path))
-            encoded = Siglip2Tokenizer(path)(["RED truck", "red truck"])
+            loaded = Siglip2Tokenizer(path)
+            self.assertEqual(loaded.vocabulary_digest, hashlib.sha256(path.read_bytes()).hexdigest())
+            encoded = loaded(["RED truck", "red truck"])
 
         self.assertEqual(encoded["input_ids"].shape, (2, SIGLIP2_TEXT_LENGTH))
         self.assertTrue(np.array_equal(encoded["input_ids"][0], encoded["input_ids"][1]))
         self.assertEqual(int(encoded["input_ids"][0, 0]), 2)
         self.assertEqual(int(encoded["input_ids"][0, -1]), 0)
+
+    def test_tokenizer_keeps_the_file_normalizer_and_truncates_to_64(self) -> None:
+        # Like the real file, this one has a normalizer of its own: lowercasing
+        # must run before it, not replace it. Without it "-" is a token (unknown).
+        tokenizer = Tokenizer(WordLevel(
+            {"[PAD]": 0, "[UNK]": 1, "red": 2, "truck": 3},
+            unk_token="[UNK]",
+        ))
+        tokenizer.normalizer = normalizers.Replace("-", " ")
+        tokenizer.pre_tokenizer = Whitespace()
+        tokenizer.padding = Padding(length=SIGLIP2_TEXT_LENGTH, pad_id=0, pad_token="[PAD]")
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "tokenizer.json"
+            tokenizer.save(str(path))
+            encoded = Siglip2Tokenizer(path)(["RED-Truck", "red truck " * 50])["input_ids"]
+
+        self.assertEqual(encoded[0].tolist(), [2, 3, *([0] * (SIGLIP2_TEXT_LENGTH - 2))])
+        self.assertEqual(encoded[1].tolist(), [2, 3] * (SIGLIP2_TEXT_LENGTH // 2))
+
+    def test_the_pinned_tokenizer_file_keeps_its_token_ids(self) -> None:
+        """A tokenizers upgrade must not move ids from the pinned tokenizer.json.
+
+        The vocabulary digest covers the file, not the library, so a library
+        that tokenized differently would only show up as shifted search results.
+        Set SURVNG_SIGLIP2_TOKENIZER to an installed file to require this check;
+        without it the test looks under the repository's models directory and
+        skips when the file is not there.
+        """
+        requested = os.environ.get("SURVNG_SIGLIP2_TOKENIZER")
+        path = Path(requested or (
+            Path(__file__).resolve().parents[1] / "models" / SIGLIP2_PACKAGE_DIRNAME / "tokenizer.json"
+        ))
+        if requested:
+            self.assertTrue(path.is_file(), f"SURVNG_SIGLIP2_TOKENIZER is not a file: {path}")
+        elif not path.is_file():
+            self.skipTest(f"the SigLIP 2 tokenizer file is not installed at {path}")
+        pinned = next(digest for name, digest, _size in SIGLIP2_FILES if name == "tokenizer.json")
+        loaded = Siglip2Tokenizer(path)
+        if requested:
+            self.assertEqual(loaded.vocabulary_digest, pinned, f"{path} is not the pinned SigLIP 2 tokenizer file")
+        elif loaded.vocabulary_digest != pinned:
+            self.skipTest(f"{path} is not the pinned SigLIP 2 tokenizer file")
+
+        encoded = loaded([text for text, _ids in _SIGLIP2_GOLDEN_IDS])["input_ids"]
+
+        for row, (text, ids) in zip(encoded, _SIGLIP2_GOLDEN_IDS):
+            with self.subTest(text=text):
+                self.assertEqual(row.tolist(), [*ids, *([0] * (SIGLIP2_TEXT_LENGTH - len(ids)))])
 
 
 class Siglip2StartupTest(unittest.TestCase):

@@ -11,13 +11,21 @@ from __future__ import annotations
 import math
 from typing import Any
 
-from .camera_semantics import semantic_label_compatible
+from .camera_semantics import DETECTOR_FIELD_BASIS, semantic_label_compatible
 from .config import CameraConfig, DetectionZone
 from .motion_correlation import _aligned_motion_regions, assess_motion_objects
 from .scene_activity import _number, evaluate_scene_activity
-from .scene_context_memory import normalized_box
-from .stationary_policy import stationary_object_policy
-from .zones import _point_in_polygon, apply_depth_zone_filters, apply_detection_zones, class_confidence_threshold
+from .scene_context_memory import known_long_enough, normalized_box, same_subject_label
+from .stationary_policy import (
+    DEFAULT_PERSON_SUPPRESSION,
+    ESTABLISHMENT_SCENE_MEMORY_MIN_KNOWN_SECONDS,
+    PERSON_SUPPRESSION_VALUES,
+    STATIONARY_EXEMPTABLE_LABELS,
+    policy_person_suppression,
+    stationary_object_policy,
+    stationary_suppression_exempt,
+)
+from .zones import _point_in_polygon, apply_depth_zone_filters, apply_detection_zones, class_confidence_threshold, zone_geometry_required
 
 ESTABLISHMENT_ZONE_POLICY_VERSION = "establishment_zones_v1"
 ESTABLISHMENT_ZONE_POLICY_VERSION_V2 = "establishment_zones_v2"
@@ -27,6 +35,55 @@ NOTICE_VERIFICATION_SECONDS = 10.0
 # Motion the qualifier located, with no detector class that explains it.
 MOTION_REGION_EVIDENCE_KIND = "zone_located_motion"
 
+# What an established incident is. An object incident has a qualifying object;
+# otherwise a doorbell press, speech or validated motion established it.
+INCIDENT_KINDS = ("object", "doorbell", "speech", "motion")
+# Supported reasons that rest on no qualifying object.
+MOTION_INCIDENT_REASONS = frozenset({"eligible_zone_motion", "measured_motion"})
+# Evidence from before zone policies admitted a notice without judging objects;
+# such a decision does not say which kind of incident it is.
+UNCLASSIFIED_INCIDENT_REASONS = frozenset({"admitted_camera_notice"})
+SPEECH_INCIDENT_REASONS = frozenset({"admitted_speech_notice"})
+DOORBELL_INCIDENT_REASONS = frozenset({"admitted_doorbell_press"})
+
+
+def incident_kind(reason: str, evidence: dict[str, Any] | None = None) -> str | None:
+    """The kind of incident one supported establishment decision makes.
+
+    It follows from the reason alone (and, for a doorbell press, whether a
+    visitor was seen), so stored decisions and SQL filters classify the same
+    way. ``event_store.scenes`` mirrors this rule in SQL. ``None`` for a
+    pre-zone notice admission, which did not judge objects.
+    """
+    evidence = evidence if isinstance(evidence, dict) else {}
+    if reason in UNCLASSIFIED_INCIDENT_REASONS:
+        return None
+    if reason in MOTION_INCIDENT_REASONS:
+        return "motion"
+    if reason in SPEECH_INCIDENT_REASONS:
+        return "speech"
+    if reason in DOORBELL_INCIDENT_REASONS:
+        return "object" if evidence.get("supporting_observation_ids") else "doorbell"
+    return "object"
+
+
+def combined_incident_kind(kinds) -> str | None:
+    """One incident's kind from its supported decisions: an object wins, then
+    a doorbell press, then speech, then motion. ``None`` when none says."""
+    present = set(kinds)
+    return next((kind for kind in INCIDENT_KINDS if kind in present), None)
+# Double-check of a parked vehicle: seconds of footage after the shaky look
+# that may still show the vehicle in its place. 0 turns the check off.
+PARKED_DOUBLE_CHECK_CHOICES = (0, 3, 5, 10, 30)
+DEFAULT_PARKED_DOUBLE_CHECK_SECONDS = 5
+# Time allowed beyond that footage for its later pass to be analysed. When it
+# has passed with no clear look, the incident stands.
+PARKED_DOUBLE_CHECK_ANALYSIS_GRACE_SECONDS = 3.0
+PARKED_DOUBLE_CHECK_WITHDRAWN = "parked_subject_still_at_place"
+# Overlap with the remembered box at which a cut box is considered at all;
+# the place geometry (_at_place) then decides.
+PARKED_DOUBLE_CHECK_MIN_IOU = 0.3
+
 
 def effective_stationary_presence(camera: CameraConfig, detector_config: Any | None = None) -> str:
     """Resolve a camera inherit to the detector's presence mode."""
@@ -34,6 +91,42 @@ def effective_stationary_presence(camera: CameraConfig, detector_config: Any | N
     if value == "inherit":
         value = getattr(detector_config, "stationary_subject_presence", "ignore")
     return value if value in {"ignore", "activity"} else "ignore"
+
+
+def effective_stationary_person_suppression(camera: CameraConfig, detector_config: Any | None = None) -> str:
+    """Resolve a camera inherit to the detector's person setting."""
+    value = getattr(camera, "stationary_person_suppression", "inherit")
+    if value == "inherit":
+        value = getattr(detector_config, "stationary_person_suppression", DEFAULT_PERSON_SUPPRESSION)
+    return value if value in PERSON_SUPPRESSION_VALUES else DEFAULT_PERSON_SUPPRESSION
+
+
+def _stationary_suppressible(payload: dict[str, Any], policy: dict[str, Any] | None) -> bool:
+    """A scene-context box this snapshot may suppress; an exempt person is not."""
+    return not stationary_suppression_exempt(payload.get("label"), policy_person_suppression(policy))
+
+
+def effective_parked_double_check_seconds(camera: CameraConfig, detector_config: Any | None = None) -> int:
+    """Resolve a camera inherit to the detector's double-check time."""
+    value = getattr(camera, "parked_double_check_seconds", "inherit")
+    if value == "inherit":
+        value = getattr(detector_config, "parked_double_check_seconds", DEFAULT_PARKED_DOUBLE_CHECK_SECONDS)
+    return _double_check_seconds(value, DEFAULT_PARKED_DOUBLE_CHECK_SECONDS)
+
+
+def _double_check_seconds(value: Any, default: int) -> int:
+    try:
+        seconds = int(value)
+    except (TypeError, ValueError):
+        return default
+    return seconds if seconds in PARKED_DOUBLE_CHECK_CHOICES and seconds == value else default
+
+
+def policy_parked_double_check_seconds(policy: dict[str, Any] | None) -> int:
+    """The double-check time a snapshot recorded; a snapshot without one has none."""
+    if not isinstance(policy, dict) or "parked_double_check_seconds" not in policy:
+        return 0
+    return _double_check_seconds(policy.get("parked_double_check_seconds"), 0)
 
 
 def effective_activity_attribution(camera: CameraConfig, detector_config: Any | None = None) -> str:
@@ -69,10 +162,14 @@ def establishment_zone_policy(
 ) -> dict[str, Any]:
     """Snapshot the geometry used to admit activity, without alert settings.
 
-    ``notifications_enabled`` and per-zone confidence thresholds are omitted
-    on purpose. The detector acceptance threshold is included when the caller
-    has one, so a later replay does not borrow whatever threshold is configured
-    then. A snapshot recorded without that field keeps its original meaning.
+    ``notifications_enabled`` is omitted on purpose. Each zone carries its two
+    switches: ``behavior`` (whether objects count) and its motion switch
+    (``exclude_from_ema`` and ``motion_incidents``: count, detect only or
+    ignore), plus its own confidence threshold, so an object
+    meets the same threshold here as at detection. The detector acceptance
+    threshold is included when the caller has one, so a later replay does not
+    borrow whatever threshold is configured then. A snapshot recorded without
+    a field keeps its original meaning.
     """
     if require_incident_zone is None:
         require_incident_zone = True if camera.require_incident_zone is None else bool(camera.require_incident_zone)
@@ -86,6 +183,9 @@ def establishment_zone_policy(
             "object_classes": list(zone.object_classes),
             "min_depth_m": zone.min_depth_m,
             "max_depth_m": zone.max_depth_m,
+            "exclude_from_ema": bool(zone.exclude_from_ema),
+            "motion_incidents": bool(zone.motion_incidents),
+            "confidence_threshold": zone.confidence_threshold,
         })
     policy = {
         "version": 1,
@@ -99,6 +199,8 @@ def establishment_zone_policy(
         policy["class_confidence_thresholds"] = normalized
     policy["stationary_subject_presence"] = effective_stationary_presence(camera, detector_config)
     policy["object_activity_attribution"] = effective_activity_attribution(camera, detector_config)
+    policy["stationary_person_suppression"] = effective_stationary_person_suppression(camera, detector_config)
+    policy["parked_double_check_seconds"] = effective_parked_double_check_seconds(camera, detector_config)
     return policy
 
 
@@ -116,6 +218,9 @@ def _camera_from_policy(policy: dict[str, Any]) -> CameraConfig:
             object_classes=[str(item) for item in raw.get("object_classes") or []],
             min_depth_m=raw.get("min_depth_m"),
             max_depth_m=raw.get("max_depth_m"),
+            exclude_from_ema=_snapshot_ignores_motion(raw),
+            motion_incidents=raw.get("motion_incidents") is not False,
+            confidence_threshold=_zone_threshold(raw.get("confidence_threshold")),
         ))
     return CameraConfig(
         id="establishment-policy",
@@ -138,6 +243,47 @@ def _class_thresholds(values: dict[str, float] | None) -> dict[str, float]:
     return normalized
 
 
+def _snapshot_ignores_motion(raw: dict[str, Any]) -> bool:
+    """Whether a snapshotted zone ignores motion.
+
+    Snapshots taken before zones recorded their motion switch let an Ignore
+    zone with no class list block motion, so such a zone keeps that meaning.
+    """
+    if "exclude_from_ema" in raw:
+        return bool(raw.get("exclude_from_ema"))
+    return raw.get("behavior") == "ignore" and not any(str(item).strip() for item in raw.get("object_classes") or [])
+
+
+def _zone_threshold(value: Any) -> float | None:
+    try:
+        threshold = float(value)
+    except (TypeError, ValueError):
+        return None
+    return threshold if math.isfinite(threshold) and 0.01 <= threshold <= 0.99 else None
+
+
+def _incident_zone_thresholds(camera: CameraConfig, label: str, point: dict[str, Any] | None) -> list[float | None]:
+    """Thresholds of the incident zones that take this class at its foot point.
+
+    ``None`` stands for a zone without its own threshold (it uses the class or
+    detector threshold). An empty list means no such zone contains the point.
+    """
+    if not isinstance(point, dict):
+        return []
+    try:
+        x, y = float(point["x"]), float(point["y"])
+    except (KeyError, TypeError, ValueError):
+        return []
+    lowered = label.lower()
+    thresholds = []
+    for item in camera.zones:
+        classes = {value.strip().lower() for value in item.object_classes if value.strip()}
+        if (item.enabled and item.behavior == "incident" and len(item.points) >= 3
+                and (not classes or lowered in classes) and _point_in_polygon(x, y, item)):
+            thresholds.append(item.confidence_threshold)
+    return thresholds
+
+
 def _admission_confidence(payload: dict[str, Any]) -> float:
     """Real score for admission. A same-track median replaces the frame score."""
     median = payload.get("semantic_median_confidence")
@@ -153,18 +299,40 @@ def _admission_confidence(payload: dict[str, Any]) -> float:
     return value if math.isfinite(value) else 0.0
 
 
-def _confidence_admitted(payload: dict[str, Any], policy: dict[str, Any] | None) -> bool:
-    """True when this snapshot does not carry a detector threshold, or the score meets it."""
-    if not isinstance(policy, dict) or "confidence_threshold" not in policy:
-        return True
-    try:
-        default = float(policy["confidence_threshold"])
-    except (TypeError, ValueError):
-        return True
-    if not math.isfinite(default):
-        return True
+def _confidence_admitted(
+    payload: dict[str, Any], policy: dict[str, Any] | None, zone_thresholds: list[float | None] | None = None,
+    *, zone_required: bool = False,
+) -> bool:
+    """True when the score meets the threshold that applies where the object is.
+
+    Inside incident zones that take its class, the lowest of those zones'
+    thresholds applies (a zone without its own uses the class or detector
+    threshold), as at detection. In full-frame mode the class or detector
+    threshold also admits it, as at detection. Elsewhere the class or detector
+    threshold applies. A snapshot with neither kind of threshold admits any score.
+    """
+    zone_values = [value for value in zone_thresholds or [] if value is not None]
+    default = None
+    if isinstance(policy, dict) and "confidence_threshold" in policy:
+        try:
+            default = float(policy["confidence_threshold"])
+        except (TypeError, ValueError):
+            default = None
+        if default is not None and not math.isfinite(default):
+            default = None
     label = str(payload.get("label") or "")
-    required = class_confidence_threshold(label, default, _class_thresholds(policy.get("class_confidence_thresholds")))
+    base = (
+        class_confidence_threshold(label, default, _class_thresholds(policy.get("class_confidence_thresholds")))
+        if default is not None else None
+    )
+    if zone_thresholds:
+        uses_base = len(zone_values) < len(zone_thresholds) or not zone_required
+        # An unknown base threshold admits any score wherever it applies.
+        required = None if uses_base and base is None else min(zone_values + ([base] if uses_base else []))
+    else:
+        required = base
+    if required is None:
+        return True
     return _admission_confidence(payload) >= required
 
 
@@ -191,6 +359,11 @@ def discovery_requires_confirmation(observations, policy: dict[str, Any] | None,
         if not isinstance(observation, dict):
             continue
         saw_box = True
+        # An unaligned substream cannot prove that a subject is excluded.
+        # Request main-stream evidence even for an apparent ignore-zone hit.
+        payload = observation.get("payload", observation)
+        if isinstance(payload, dict) and payload.get("frame_geometry_trusted") is False:
+            return True
         if interpret_establishment_observation(
             observation, policy, frame_width=frame_width, frame_height=frame_height,
         )["establishment_eligible"]:
@@ -245,6 +418,11 @@ def interpret_establishment_observation(observation: dict[str, Any], policy: dic
         camera = _camera_from_policy(policy)
     except (TypeError, ValueError):
         return base
+    if payload.get("frame_geometry_trusted") is False:
+        if zone_geometry_required(camera, label):
+            return base
+        # Preserve full-frame admission without assigning speculative zones.
+        camera = camera.model_copy(update={"zones": []})
     item = {"label": label, "confidence": 0.99, "box": box}
     if isinstance(payload.get("depth_stats"), dict):
         item["depth_stats"] = payload["depth_stats"]
@@ -263,16 +441,26 @@ def interpret_establishment_observation(observation: dict[str, Any], policy: dic
         reason = "ignored_zone"
         eligible = False
     else:
-        reason = "outside_incident_zone" if policy_restricts(policy) else "full_frame"
+        # Outside every zone that admits it: an incident zone that does not
+        # list its class also leaves it out, in full-frame mode too.
+        unlisted = item.get("zone_admission_reason") == "outside_incident_zone"
+        reason = "outside_incident_zone" if policy_restricts(policy) or unlisted else "full_frame"
         eligible = reason == "full_frame"
     # The substituted confidence answers only "which zone contains the foot."
     # Opening an incident uses the detection's own score, or the median already
-    # computed for this same track.
-    admitted = _confidence_admitted(payload, policy)
+    # computed for this same track, against the threshold that applies there.
+    zone_required = bool(policy.get("require_incident_zone")) and any(
+        entry.enabled and entry.behavior == "incident" and len(entry.points) >= 3 for entry in camera.zones
+    )
+    admitted = _confidence_admitted(
+        payload, policy, _incident_zone_thresholds(camera, label, item.get("zone_point")),
+        zone_required=zone_required,
+    )
     admission_reason = "below_confidence" if eligible and not admitted else reason
     role = str(payload.get("activity_role") or "")
     effect = ""
-    if eligible and role == "scene_context":
+    exempt = role == "scene_context" and not _stationary_suppressible(payload, policy)
+    if eligible and role == "scene_context" and not exempt:
         if stationary_presence_enforced(policy):
             effect = "enforce"
             admission_reason = "stationary_scene_context"
@@ -289,16 +477,25 @@ def interpret_establishment_observation(observation: dict[str, Any], policy: dic
         "activity_role": role or "indeterminate",
         "stationary_presence": policy.get("stationary_subject_presence") if isinstance(policy, dict) else None,
         "stationary_counterfactual": effect == "shadow",
+        "stationary_person_exempt": exempt,
     }
 
 
 def interpret_motion_region(region, policy: dict[str, Any] | None) -> dict[str, Any]:
     """Spatial zone result for one normalized motion region with no label.
 
-    The region's bottom centre is tested like a detection's foot point. A zone
-    limited to listed object classes neither admits nor ignores motion that
-    names no class, and a class-limited incident zone still has to be met when
-    the policy requires an incident zone.
+    The region's bottom centre is tested like a detection's foot point. Each
+    zone has two switches: whether motion counts (count, detect only or
+    ignore) and whether objects count (``behavior``). Only the motion switch
+    and the incident-zone requirement decide motion:
+
+    - in a zone that ignores motion (``exclude_from_ema``): ignored, whatever
+      else covers the spot;
+    - in a Detect only zone (``motion_incidents`` false): it helped find
+      objects, but opens no motion incident, whatever else covers the spot;
+    - in an incident zone (whatever classes it lists): counts;
+    - elsewhere, including Ignore-objects zones: counts unless the camera
+      requires an incident zone.
     """
     base = {"region": None, "establishment_eligible": False, "reason": "insufficient_spatial_evidence",
             "zones": [], "behaviors": []}
@@ -315,13 +512,14 @@ def interpret_motion_region(region, policy: dict[str, Any] | None) -> dict[str, 
         camera = _camera_from_policy(policy)
     except (TypeError, ValueError):
         return base
-    zones = [zone for zone in camera.zones if zone.enabled and len(zone.points) >= 3 and zone.behavior != "none"]
-    unrestricted = [zone for zone in zones if not any(item.strip() for item in zone.object_classes)]
+    zones = [zone for zone in camera.zones if zone.enabled and len(zone.points) >= 3]
     x, y = (x1 + x2) / 2.0, y2
-    matches = [zone for zone in unrestricted if _point_in_polygon(x, y, zone)]
+    matches = [zone for zone in zones if _point_in_polygon(x, y, zone)]
     behaviors = [zone.behavior for zone in matches]
-    if "ignore" in behaviors:
-        reason, eligible = "ignored_zone", False
+    if any(zone.exclude_from_ema for zone in matches):
+        reason, eligible = "motion_ignored_zone", False
+    elif any(not zone.motion_incidents for zone in matches):
+        reason, eligible = "motion_detect_only_zone", False
     elif "incident" in behaviors:
         reason, eligible = "incident_zone", True
     elif bool(policy.get("require_incident_zone")) and any(zone.behavior == "incident" for zone in zones):
@@ -357,10 +555,14 @@ def _notice_motion_regions(notice, policy: dict[str, Any] | None) -> dict[str, A
     }
 
 
-def _notice_camera_claim(notice) -> dict[str, Any] | None:
+def _notice_camera_claim(notice, *, semantic_only: bool = False) -> dict[str, Any] | None:
+    """The camera's class claim on a notice. ``semantic_only`` skips claims
+    read from detector fields, which never make a notice semantic."""
     semantics = notice.get("camera_semantics") if isinstance(notice, dict) else None
     reports = semantics.get("reports") if isinstance(semantics, dict) else None
     for report in reports or []:
+        if semantic_only and isinstance(report, dict) and report.get("basis") == DETECTOR_FIELD_BASIS:
+            continue
         if isinstance(report, dict) and report.get("category"):
             claim = {"category": str(report["category"])}
             if report.get("reported_class"):
@@ -424,14 +626,18 @@ def _unrestricted_admits(payload: dict[str, Any], policy: dict[str, Any] | None)
     """Confidence and stationary policy for a full frame, where zones do not apply."""
     if not _confidence_admitted(payload, policy):
         return False
-    return not (stationary_presence_enforced(policy) and str(payload.get("activity_role") or "") == "scene_context")
+    return not (
+        stationary_presence_enforced(policy)
+        and str(payload.get("activity_role") or "") == "scene_context"
+        and _stationary_suppressible(payload, policy)
+    )
 
 
 def _motion_region_rejection(located: dict[str, Any] | None) -> str | None:
     if not located or not located["alignment_reliable"] or not located["regions"]:
         return None
     reasons = {item["reason"] for item in located["regions"]}
-    if reasons == {"ignored_zone"}:
+    if reasons <= {"ignored_zone", "motion_ignored_zone", "motion_detect_only_zone"}:
         return "ignored_zone"
     if reasons == {"outside_incident_zone"}:
         return "outside_incident_zone"
@@ -523,6 +729,9 @@ def _assign_known_stationary_roles(
 
     An explicit role is left alone. The current event does not count as a prior,
     and a snapshot recorded before this policy does not consult the live ledger.
+    The subject must also have been known for the minimum known time at the
+    event's own time; the policy snapshot does not record the camera's
+    tolerance, so the longest minimum applies.
     """
     if memory is None:
         return
@@ -535,17 +744,23 @@ def _assign_known_stationary_roles(
         epoch = float(sample_epoch if observed_at_epoch is None else observed_at_epoch)
         if sample_epoch is not None:
             epoch = max(epoch, sample_epoch)
+        # A sample is one frame: its other detections may show that a box is
+        # a remembered subject partly hidden, as in live attribution.
+        detections = []
         for observation in sample.get("observations") or []:
             if not isinstance(observation, dict):
                 continue
             payload = observation.get("payload", observation)
-            if not isinstance(payload, dict) or str(payload.get("activity_role") or ""):
+            if not isinstance(payload, dict):
                 continue
             label = str(payload.get("label") or "").strip().lower()
             box = normalized_box(payload)
-            if not label or box is None:
+            if label and box is not None:
+                detections.append((payload, label, box))
+        for index, (payload, label, box) in enumerate(detections):
+            if str(payload.get("activity_role") or ""):
                 continue
-            matched, priors, _age = memory.match(
+            found = memory.lookup(
                 camera_id=camera_id,
                 label=label,
                 box=box,
@@ -553,9 +768,231 @@ def _assign_known_stationary_roles(
                 observed_at_epoch=epoch,
                 min_iou=thresholds.scene_memory_min_iou,
                 ttl_seconds=thresholds.scene_memory_ttl_seconds,
+                occluders=tuple(
+                    (other_label, other_box)
+                    for other, (_payload, other_label, other_box) in enumerate(detections)
+                    if other != index
+                ),
             )
-            if matched and priors >= thresholds.scene_memory_min_prior_sightings:
+            if (
+                found is not None
+                and found.prior_sightings >= thresholds.scene_memory_min_prior_sightings
+                and known_long_enough(
+                    found.known_seconds, ESTABLISHMENT_SCENE_MEMORY_MIN_KNOWN_SECONDS,
+                )
+            ):
                 payload["activity_role"] = "scene_context"
+
+
+# A box that lies this much inside a scene-context subject's box and is at
+# least this large a part of it is a part of that parked vehicle: its box
+# shortened by snow or rain at the lens, or cut at a light change. Overlap
+# alone is not enough: a vehicle that stops in front of a parked one is
+# closer to the camera, so its box is larger and reaches outside the place.
+STILL_PLACE_MIN_CONTAINED = 0.9
+STILL_PLACE_MIN_AREA_FRACTION = 0.4
+# A part of the vehicle also keeps at least three of its box's edges, each
+# within a tenth of the box's width or height: snow or a light change cuts
+# one side. A smaller vehicle in front of a large parked one (a car before a
+# truck) shares at most its bottom edge.
+STILL_PLACE_MIN_SHARED_EDGES = 3
+STILL_PLACE_EDGE_TOLERANCE = 0.1
+# The parked subject must be at the same place before the box and after it,
+# by the memory's own match: a vehicle leaving in steps is not.
+STILL_PLACE_SAME_PLACE_IOU = 0.72
+STILL_PLACE_ROLE_SOURCE = "later_still_subject_at_place"
+
+
+def _sample_box(payload: dict[str, Any], sample: dict[str, Any]) -> tuple[float, float, float, float] | None:
+    width, height = _frame_size(payload, sample)
+    box = payload.get("box")
+    try:
+        if not isinstance(box, dict) or float(width) <= 0 or float(height) <= 0:
+            return None
+        values = (float(box["x1"]) / float(width), float(box["y1"]) / float(height),
+                  float(box["x2"]) / float(width), float(box["y2"]) / float(height))
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not all(math.isfinite(value) for value in values) or values[2] <= values[0] or values[3] <= values[1]:
+        return None
+    return values
+
+
+def _on_place(box: tuple[float, float, float, float], place: tuple[float, float, float, float]) -> bool:
+    width = min(box[2], place[2]) - max(box[0], place[0])
+    height = min(box[3], place[3]) - max(box[1], place[1])
+    if width <= 0 or height <= 0:
+        return False
+    overlap = width * height
+    area = (box[2] - box[0]) * (box[3] - box[1])
+    place_area = (place[2] - place[0]) * (place[3] - place[1])
+    place_width, place_height = place[2] - place[0], place[3] - place[1]
+    shared = sum((
+        abs(box[0] - place[0]) <= STILL_PLACE_EDGE_TOLERANCE * place_width,
+        abs(box[2] - place[2]) <= STILL_PLACE_EDGE_TOLERANCE * place_width,
+        abs(box[1] - place[1]) <= STILL_PLACE_EDGE_TOLERANCE * place_height,
+        abs(box[3] - place[3]) <= STILL_PLACE_EDGE_TOLERANCE * place_height,
+    ))
+    if shared < STILL_PLACE_MIN_SHARED_EDGES:
+        return False
+    return overlap / area >= STILL_PLACE_MIN_CONTAINED and area / place_area >= STILL_PLACE_MIN_AREA_FRACTION
+
+
+def _iou(box: tuple[float, float, float, float], other: tuple[float, float, float, float]) -> float:
+    width = min(box[2], other[2]) - max(box[0], other[0])
+    height = min(box[3], other[3]) - max(box[1], other[1])
+    if width <= 0 or height <= 0:
+        return 0.0
+    overlap = width * height
+    union = (box[2] - box[0]) * (box[3] - box[1]) + (other[2] - other[0]) * (other[3] - other[1]) - overlap
+    return overlap / union if union > 0 else 0.0
+
+
+def _overlaps(box: tuple[float, float, float, float], place: tuple[float, float, float, float]) -> bool:
+    return min(box[2], place[2]) > max(box[0], place[0]) and min(box[3], place[3]) > max(box[1], place[1])
+
+
+def _moves_on_its_own(payload: dict[str, Any]) -> bool:
+    evidence = payload.get("activity_evidence")
+    evidence = evidence if isinstance(evidence, dict) else {}
+    return bool(
+        evidence.get("credible_movement") is True
+        or evidence.get("zone_entry") is True
+        or payload.get("temporal_zone_entry") is True
+        or evidence.get("robust_new_appearance") is True
+        or payload.get("temporal_robust_new_appearance") is True
+    )
+
+
+def _still_subject_places(samples, policy: dict[str, Any] | None) -> dict[str, list[tuple[float, str, str, tuple]]]:
+    """Places of suppressible scene-context subjects, by camera, with their times."""
+    places: dict[str, list[tuple[float, str, str, tuple]]] = {}
+    for sample in samples or []:
+        if not isinstance(sample, dict) or sample.get("status") != "complete":
+            continue
+        captured = _number(sample.get("captured_epoch"))
+        if captured is None:
+            continue
+        for observation in sample.get("observations") or []:
+            payload = observation.get("payload", observation) if isinstance(observation, dict) else None
+            if not isinstance(payload, dict) or str(payload.get("activity_role") or "") != "scene_context":
+                continue
+            if not _stationary_suppressible(payload, policy) or _moves_on_its_own(payload):
+                continue
+            box = _sample_box(payload, sample)
+            label = str(payload.get("label") or "").strip().lower()
+            if box is not None and label:
+                places.setdefault(str(sample.get("camera_id") or ""), []).append(
+                    (captured, label, str(observation.get("id") or payload.get("id") or ""), box))
+    return places
+
+
+def _with_still_place_roles(samples, policy: dict[str, Any] | None):
+    """Treat an undecided box that is part of a parked subject as that subject.
+
+    A light change can split a parked car's track, and one jumping end frame
+    then keeps the short track undecided (the departure guard); snow at the
+    lens shortens its box until the memory no longer matches it. Either box
+    is the remembered subject when the same subject is seen still, as scene
+    context, at the same place in an earlier and a later frame of the same
+    decision: a subject that was leaving could not be. The box must lie
+    inside the subject's and keep at least three of its edges.
+
+    A box keeps its own role when it moves credibly, enters a zone or appears
+    robustly as new; when, in its own frame, it overlaps a scene-context
+    subject without lying inside it (another vehicle beside or in front of
+    the parked one; a box nested inside is the detector boxing the same
+    vehicle twice); or when its track is seen so in any frame of the decision.
+
+    Returns copies of the samples, so stored observations keep the role they
+    were stamped with, and the identifiers whose role was taken from the place.
+    """
+    places = _still_subject_places(samples, policy)
+    if not places:
+        return samples, []
+
+    def beside_place(sample, box, label, own_id) -> bool:
+        captured = _number(sample.get("captured_epoch"))
+        return any(
+            when == captured and place_id != own_id
+            and same_subject_label(place_label, label)
+            and _overlaps(box, place) and not _on_place(box, place)
+            for when, place_label, place_id, place in places.get(str(sample.get("camera_id") or ""), [])
+        )
+
+    # Tracks seen overlapping a scene-context subject without lying inside it.
+    # "Inside" is _on_place, edges included, so a box nested in the subject
+    # that keeps fewer than three of its edges (snow cutting a corner, the
+    # detector boxing half the vehicle) also counts as another vehicle here,
+    # with its whole track. That errs towards raising an incident.
+    beside_tracks: set[str] = set()
+    for sample in samples or []:
+        if not isinstance(sample, dict) or sample.get("status") != "complete":
+            continue
+        for observation in sample.get("observations") or []:
+            payload = observation.get("payload", observation) if isinstance(observation, dict) else None
+            if not isinstance(payload, dict) or not payload.get("scene_track_key"):
+                continue
+            box = _sample_box(payload, sample)
+            label = str(payload.get("label") or "").strip().lower()
+            own_id = str(observation.get("id") or payload.get("id") or "")
+            if box is not None and label and str(payload.get("activity_role") or "") != "scene_context" \
+                    and beside_place(sample, box, label, own_id):
+                beside_tracks.add(str(payload["scene_track_key"]))
+    promoted: list[str] = []
+    result = []
+    for sample in samples or []:
+        if not isinstance(sample, dict) or sample.get("status") != "complete":
+            result.append(sample)
+            continue
+        captured = _number(sample.get("captured_epoch"))
+        camera_places = places.get(str(sample.get("camera_id") or ""), [])
+        # A later sighting of the subject still at the place it held before.
+        later = [
+            item for item in camera_places
+            if captured is not None and item[0] > captured and any(
+                earlier[0] < captured and same_subject_label(earlier[1], item[1])
+                and _iou(earlier[3], item[3]) >= STILL_PLACE_SAME_PLACE_IOU
+                for earlier in camera_places
+            )
+        ]
+        if not later:
+            result.append(sample)
+            continue
+        observations = []
+        changed = False
+        for observation in sample.get("observations") or []:
+            payload = observation.get("payload", observation) if isinstance(observation, dict) else None
+            label = str(payload.get("label") or "").strip().lower() if isinstance(payload, dict) else ""
+            if (
+                not isinstance(payload, dict)
+                or not label
+                or str(payload.get("activity_role") or "") not in {"", "indeterminate"}
+                or not _stationary_suppressible({**payload, "activity_role": "scene_context"}, policy)
+                or _moves_on_its_own(payload)
+            ):
+                observations.append(observation)
+                continue
+            box = _sample_box(payload, sample)
+            own_id = str(observation.get("id") or payload.get("id") or "")
+            if (
+                box is None
+                or str(payload.get("scene_track_key") or "") in beside_tracks
+                or beside_place(sample, box, label, own_id)
+            ) or not any(
+                same_subject_label(place_label, label) and _on_place(box, place)
+                for _, place_label, _, place in later
+            ):
+                observations.append(observation)
+                continue
+            updated = {**payload, "activity_role": "scene_context", "activity_role_source": STILL_PLACE_ROLE_SOURCE}
+            observations.append({**observation, "payload": updated} if "payload" in observation else updated)
+            identifier = str(observation.get("id") or payload.get("id") or payload.get("observation_key") or "")
+            if identifier:
+                promoted.append(identifier)
+            changed = True
+        result.append({**sample, "observations": observations} if changed else sample)
+    return result, sorted(set(promoted))
 
 
 def _notice_activity_assessment(samples, notice):
@@ -653,7 +1090,9 @@ def _speech_establishment(result, zone, activity, interpretations, samples, noti
         if identifier
     }
     people = [item for item in interpretations if labels.get(item.get("observation_id")) in SPEECH_SUBJECT_LABELS]
-    present = [item for item in people if item.get("establishment_eligible")]
+    # A person supports speech where an object would count, at its threshold.
+    # A resident standing still still counts: speech is their activity.
+    present = [item for item in people if item.get("establishment_eligible") and item.get("confidence_admitted") is not False]
     ignored = [item for item in people if item.get("reason") in _IGNORED_REASONS]
     epoch = notice.get("epoch")
     if present:
@@ -743,7 +1182,194 @@ def _doorbell_establishment(result, zone, interpretations, samples, notice):
     return result
 
 
+def _complete_observations(samples):
+    """Each observation of a complete sample with its frame time and identifier."""
+    for sample in samples or []:
+        if not isinstance(sample, dict) or sample.get("status") != "complete":
+            continue
+        captured = _number(sample.get("captured_epoch"))
+        for observation in sample.get("observations") or []:
+            payload = observation.get("payload", observation) if isinstance(observation, dict) else None
+            if not isinstance(payload, dict):
+                continue
+            identifier = str(observation.get("id") or payload.get("id") or payload.get("observation_key") or "")
+            yield sample, captured, identifier, payload
+
+
+def _at_place(box: tuple[float, float, float, float], place: tuple[float, float, float, float]) -> bool:
+    """The box is the subject at its place: part of it (still-place geometry) or the same box."""
+    return _on_place(box, place) or _iou(box, place) >= STILL_PLACE_SAME_PLACE_IOU
+
+
+def provisional_parked_support(
+    result: dict[str, Any],
+    samples,
+    *,
+    policy: dict[str, Any] | None,
+    memory,
+    event_key: str,
+    observed_at_epoch: float | None,
+) -> dict[str, Any] | None:
+    """Whether a supported decision rests only on a remembered parked subject's place.
+
+    Every supporting observation must be an undecided box (not active, not a
+    person, not moving on its own) of a subject the scene memory knows as
+    parked, long enough and with enough prior sightings, lying at that
+    subject's place. Such a decision is a shaky look at the parked subject:
+    snow or rain at the lens, or a light switching, can make it look as if it
+    moved. Anything else (a person, a new arrival, motion with no box, a box
+    that moves credibly) is never provisional.
+    """
+    hold = policy_parked_double_check_seconds(policy)
+    supporting = set(str(item) for item in result.get("supporting_observation_ids") or [])
+    if (
+        result.get("status") != "supported" or hold <= 0 or memory is None
+        or not supporting or not stationary_presence_enforced(policy)
+    ):
+        return None
+    thresholds = stationary_object_policy("balanced")
+    places: dict[tuple, dict[str, Any]] = {}
+    found_ids: set[str] = set()
+    support_epoch: float | None = None
+    for sample, captured, identifier, payload in _complete_observations(samples):
+        if identifier not in supporting:
+            continue
+        label = str(payload.get("label") or "").strip().lower()
+        box = normalized_box(payload)
+        if (
+            not label or label in STATIONARY_EXEMPTABLE_LABELS or box is None or captured is None
+            or str(payload.get("activity_role") or "") not in {"", "indeterminate"}
+            or _moves_on_its_own(payload)
+            or not _stationary_suppressible({**payload, "activity_role": "scene_context"}, policy)
+        ):
+            return None
+        epoch = captured if observed_at_epoch is None else max(float(observed_at_epoch), captured)
+        # A box cut by snow overlaps the remembered box less than the memory's
+        # own match needs, so look wider and then require the place geometry.
+        query = dict(camera_id=str(sample.get("camera_id") or ""), label=label, box=box, event_key=event_key,
+                     observed_at_epoch=epoch, ttl_seconds=thresholds.scene_memory_ttl_seconds)
+        if callable(getattr(memory, "known_subjects", None)):
+            candidates = memory.known_subjects(**query, min_iou=PARKED_DOUBLE_CHECK_MIN_IOU)
+        else:
+            candidates = [memory.lookup(**query, min_iou=thresholds.scene_memory_min_iou)]
+        candidates = [
+            found for found in candidates
+            if found is not None
+            and found.prior_sightings >= thresholds.scene_memory_min_prior_sightings
+            and known_long_enough(found.known_seconds, ESTABLISHMENT_SCENE_MEMORY_MIN_KNOWN_SECONDS)
+            and _at_place(box, tuple(found.box))
+        ]
+        if not candidates:
+            return None
+        found = max(candidates, key=lambda subject: (subject.prior_sightings, _iou(box, tuple(subject.box))))
+        places[(label, tuple(round(value, 6) for value in found.box))] = {"label": label, "box": [float(v) for v in found.box]}
+        found_ids.add(identifier)
+        # The hold runs from the first shaky look.
+        support_epoch = captured if support_epoch is None else min(support_epoch, captured)
+    if found_ids != supporting or support_epoch is None:
+        return None
+    return {
+        "hold_seconds": hold,
+        "support_epoch": support_epoch,
+        "deadline_epoch": support_epoch + hold + PARKED_DOUBLE_CHECK_ANALYSIS_GRACE_SECONDS,
+        "places": sorted(places.values(), key=lambda item: (item["label"], item["box"])),
+        "observation_ids": sorted(found_ids),
+    }
+
+
+def resolve_provisional_support(provisional: dict[str, Any], samples) -> str | None:
+    """Settle a provisional decision from frames after its first shaky look, within its hold.
+
+    ``"confirm"`` when a later frame shows the subject leaving its place:
+    active, moving on its own, or a box of it overlapping the place without
+    being at it. ``"withdraw"`` when a later frame shows it still at its place,
+    as scene context or undecided (another shaky look at the same place), and
+    none shows it leaving. ``None`` while no later frame has been seen. A
+    departure in any frame wins over a still one.
+    """
+    try:
+        start = float(provisional["support_epoch"])
+        end = start + float(provisional["hold_seconds"])
+        places = [(str(item["label"]), tuple(float(v) for v in item["box"])) for item in provisional["places"]]
+    except (KeyError, TypeError, ValueError):
+        return None
+    still = departed = False
+    for _sample, captured, _identifier, payload in _complete_observations(samples):
+        if captured is None or not start < captured <= end:
+            continue
+        label = str(payload.get("label") or "").strip().lower()
+        box = normalized_box(payload)
+        if not label or box is None:
+            continue
+        for place_label, place in places:
+            if not same_subject_label(place_label, label) or not _overlaps(box, place):
+                continue
+            if str(payload.get("activity_role") or "") == "active" or _moves_on_its_own(payload) or not _at_place(box, place):
+                departed = True
+            else:
+                still = True
+    if departed:
+        return "confirm"
+    return "withdraw" if still else None
+
+
+def withdrawn_provisional_result(result: dict[str, Any], provisional: dict[str, Any]) -> dict[str, Any]:
+    """The decision once a later frame showed the parked subject still at its place."""
+    withdrawn = dict(result)
+    zone = dict(result.get("zone_interpretation") or {})
+    zone.update(establishment_eligible=False, reason=PARKED_DOUBLE_CHECK_WITHDRAWN)
+    withdrawn.update(
+        status="unsupported",
+        reason=PARKED_DOUBLE_CHECK_WITHDRAWN,
+        summary="A parked vehicle SurvNG knows looked different for a moment; a later look showed it still in its place.",
+        activity_epoch=None,
+        supporting_observation_ids=[],
+        evidence_kind="none",
+        zone_interpretation=zone,
+        provisional={**provisional, "resolution": "withdrawn"},
+    )
+    withdrawn.pop("incident_kind", None)
+    return withdrawn
+
+
 def evaluate_scene_establishment(
+    samples,
+    *,
+    policy: dict[str, Any] | None = None,
+    notice: dict[str, Any] | None = None,
+    scene_context_memory=None,
+    event_key: str = "",
+    observed_at_epoch: float | None = None,
+) -> dict[str, Any]:
+    """Establish from evidence; a parked subject's shaky look waits for a clearer one.
+
+    A supported decision that rests only on a remembered parked subject's
+    place (provisional_parked_support) carries ``provisional``. When frames
+    within its hold already settle it, it is withdrawn or confirmed here;
+    otherwise the store settles it from a later pass or at its deadline.
+    """
+    result = _evaluate_scene_establishment(
+        samples, policy=policy, notice=notice, scene_context_memory=scene_context_memory,
+        event_key=event_key, observed_at_epoch=observed_at_epoch,
+    )
+    kind = incident_kind(str(result.get("reason") or ""), result) if result.get("status") == "supported" else None
+    if kind:
+        result["incident_kind"] = kind
+    provisional = provisional_parked_support(
+        result, samples, policy=policy if isinstance(policy, dict) else None, memory=scene_context_memory,
+        event_key=event_key, observed_at_epoch=observed_at_epoch,
+    )
+    if provisional is None:
+        return result
+    outcome = resolve_provisional_support(provisional, samples)
+    if outcome == "withdraw":
+        return withdrawn_provisional_result(result, provisional)
+    if outcome == "confirm":
+        provisional = {**provisional, "resolution": "confirmed", "resolved_by": "later_frame"}
+    return {**result, "provisional": provisional}
+
+
+def _evaluate_scene_establishment(
     samples,
     *,
     policy: dict[str, Any] | None = None,
@@ -768,13 +1394,29 @@ def evaluate_scene_establishment(
             event_key=event_key,
             observed_at_epoch=observed_at_epoch,
         )
+    still_place_ids: list[str] = []
+    if (
+        isinstance(policy, dict) and "stationary_subject_presence" in policy
+        and policy.get("object_activity_attribution") != "off"
+        and (stationary_presence_enforced(policy) or stationary_presence_shadow(policy))
+    ):
+        samples, still_place_ids = _with_still_place_roles(samples, policy)
     activity = evaluate_scene_activity(
         samples,
         ignore_stationary_scene_context=stationary_presence_enforced(policy),
+        stationary_exempt_labels=(
+            STATIONARY_EXEMPTABLE_LABELS
+            if policy_person_suppression(policy) == "exempt"
+            else frozenset()
+        ),
     )
     if not isinstance(policy, dict):
         policy = None
     restricting = policy_restricts(policy)
+    # Every camera with a zone policy is judged by the same rules; a camera
+    # without zones is one full-frame area. Only evidence recorded before zone
+    # policies were snapshotted keeps the old unrestricted handling.
+    zoned = policy is not None
     notice_activity = _notice_activity_assessment(samples, notice)
     camera_policy = _camera_notice_policy(notice)
     indexed = {}
@@ -812,6 +1454,11 @@ def evaluate_scene_establishment(
         "zone_interpretation": zone,
         "witnesses": activity.get("witnesses") or [],
     }
+    if still_place_ids:
+        result["diagnostics"] = {
+            **(result.get("diagnostics") or {}),
+            "still_place_observation_ids": still_place_ids,
+        }
     if any(item.get("stationary_counterfactual") for item in interpretations):
         result["diagnostics"] = {
             **(result.get("diagnostics") or {}),
@@ -822,7 +1469,7 @@ def evaluate_scene_establishment(
         result["policy_version"] = "establishment_activity_v3"
     if isinstance(notice, dict) and notice.get("source") == "doorbell":
         return _doorbell_establishment(result, zone, interpretations, samples, notice)
-    if restricting and isinstance(notice, dict) and notice.get("source") == "speech":
+    if zoned and isinstance(notice, dict) and notice.get("source") == "speech":
         return _speech_establishment(result, zone, activity, interpretations, samples, notice)
     if camera_policy is not None:
         result["camera_notice_admission"] = {
@@ -843,6 +1490,18 @@ def evaluate_scene_establishment(
                     captured = _number(observation.get("payload", observation).get("captured_at_epoch"))
                     if captured is not None:
                         epochs.append(captured)
+            # Consensus can corroborate a generic notice long after it fired.
+            # Keep every supporting ID, but only date the notice from nearby
+            # frames. Measured movement has its own activity clock.
+            noticed = _number(notice.get("epoch"))
+            if not semantic and noticed is not None:
+                cutoff = noticed + NOTICE_VERIFICATION_SECONDS
+                activity_epoch = max((at for at in epochs if at <= cutoff), default=noticed)
+                # A pass containing only late frames can begin after the notice.
+                if result.get("start_epoch") is not None:
+                    result["start_epoch"] = min(result["start_epoch"], activity_epoch)
+            else:
+                activity_epoch = max(epochs) if epochs else notice.get("epoch")
             zone_reason = "incident_zone" if any(indexed[key]["reason"] == "incident_zone" for key in admitted_ids) else "full_frame"
             zone.update(establishment_eligible=True, reason=zone_reason)
             result.update(
@@ -853,11 +1512,11 @@ def evaluate_scene_establishment(
                     if semantic else
                     "A temporally confirmed object verified the camera's motion report."
                 ),
-                activity_epoch=max(epochs) if epochs else notice.get("epoch"),
+                activity_epoch=activity_epoch,
                 supporting_observation_ids=admitted_ids,
                 evidence_kind="camera_semantic_confirmed_object" if semantic else "temporally_confirmed_object",
             )
-            claim = _notice_camera_claim(notice)
+            claim = _notice_camera_claim(notice, semantic_only=True)
             if semantic and claim:
                 result["camera_claim"] = claim
             return True
@@ -887,7 +1546,20 @@ def evaluate_scene_establishment(
         )
         return result
 
-    if not restricting and (notice_activity is None or activity["status"] == "supported"):
+    # Named apart from the witness loop below, which binds its own `located`.
+    region_placement = _notice_motion_regions(notice, policy) if notice else None
+    if region_placement is not None:
+        zone["motion_regions"] = region_placement["regions"]
+        zone["motion_alignment_reliable"] = region_placement["alignment_reliable"]
+    # A notice that carries no motion placement (a manual test, an older
+    # adaptive or camera notice) on a camera whose zones restrict nothing is
+    # handled as before zones were snapshotted: it is the reason to look and
+    # stands for the incident itself. The rules table covers placed motion.
+    unplaced_notice = (
+        not restricting and isinstance(notice, dict) and camera_policy is None
+        and region_placement is None and notice.get("source") in {"camera", "motion"}
+    )
+    if (not zoned or unplaced_notice) and (notice_activity is None or activity["status"] == "supported"):
         if notice and result.get("status") != "supported" and camera_policy is not None:
             # A camera notice is a reason to look, not activity by itself.
             eligible_ids = [key for key, allowed in unrestricted_allowed.items() if allowed]
@@ -912,18 +1584,12 @@ def evaluate_scene_establishment(
             zone.update(establishment_eligible=True, reason="full_frame")
         return result
 
-    # Named apart from the witness loop below, which binds its own `located`.
-    region_placement = _notice_motion_regions(notice, policy) if notice else None
-    if region_placement is not None:
-        zone["motion_regions"] = region_placement["regions"]
-        zone["motion_alignment_reliable"] = region_placement["alignment_reliable"]
 
     def establish_from_motion_regions():
-        # A region is only spatial evidence where some of the frame cannot
-        # establish an incident. On a full frame every valid region is
-        # eligible, which would turn an unexplained correlation notice into
-        # an incident.
-        if not restricting or not region_placement or not region_placement["eligible"]:
+        # Validated motion where motion counts makes a motion incident when no
+        # qualifying object does: motion alone, or motion beside objects that
+        # are ignored, below threshold, stationary or not listed for the spot.
+        if not region_placement or not region_placement["eligible"]:
             return False
         if camera_policy is not None and not (
             camera_policy.get("trigger_class") == "generic_camera" and camera_policy.get("motion_validated") is True
@@ -978,12 +1644,23 @@ def evaluate_scene_establishment(
     if activity.get("status") == "supported" or notice:
         considered = witness_interpretations or interpretations
         reason = _rejection_reason(considered)
-        if restricting and not considered:
+        if zoned and not considered:
             reason = _motion_region_rejection(region_placement) or reason
         # A notice must satisfy its recorded activity policy as well as the
-        # zone policy. It cannot override an ineligible physical witness.
-        if notice and activity.get("status") != "supported":
-            eligible_ids = sorted(item["observation_id"] for item in interpretations if _admits_activity(item) and item["observation_id"])
+        # zone policy. No eligible witness exists here (one would have
+        # established above), so movement that only ignored or ineligible
+        # objects showed must not stop an eligible object verifying the notice.
+        if notice:
+            # When only ignored or ineligible subjects were seen moving, that
+            # movement is theirs: an eligible box verifies the notice only if
+            # it was seen moving itself or explains the triggering motion.
+            moved_elsewhere = activity.get("status") == "supported"
+            correlated = set((notice_activity or {}).get("supporting_observation_ids") or [])
+            eligible_ids = sorted(
+                item["observation_id"] for item in interpretations
+                if _admits_activity(item) and item["observation_id"]
+                and (not moved_elsewhere or item.get("activity_role") == "active" or item["observation_id"] in correlated)
+            )
             if notice_activity is not None:
                 supporting = set(notice_activity["supporting_observation_ids"])
                 verified_ids = [identifier for identifier in eligible_ids if identifier in supporting]

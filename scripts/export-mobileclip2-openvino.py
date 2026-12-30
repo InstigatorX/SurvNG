@@ -27,6 +27,8 @@ VALIDATION_PROMPTS = [
 
 
 def _dependencies() -> tuple[Any, Any, Any, Any]:
+    # OpenVINO reports usage to Google Analytics unless this is 1.
+    os.environ.setdefault("OPENVINO_TELEMETRY_OPTOUT", "1")
     try:
         import open_clip
         import openvino as ov
@@ -37,6 +39,11 @@ def _dependencies() -> tuple[Any, Any, Any, Any]:
             "Missing export dependencies. Run: "
             ".venv/bin/pip install -r requirements-semantic-export.txt"
         ) from exc
+    if not callable(getattr(torch.jit, "trace", None)):
+        raise SystemExit(
+            f"torch {torch.__version__} has no torch.jit.trace, which OpenVINO "
+            "convert_model needs. Install torch>=2.15.0,<2.16."
+        )
     return open_clip, ov, torch, hf_hub_download
 
 

@@ -3,7 +3,7 @@
 export const BROWSER_APPEARANCE_THEMES = ["auto", "light", "dark"];
 
 export const BROWSER_APPEARANCE_COLORS = Object.freeze({
-  light: "#edf1f3",
+  light: "#ffffff",
   dark: "#071015",
 });
 

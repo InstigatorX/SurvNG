@@ -18,6 +18,7 @@ from survng.app.scene_zone_admission import (
     evaluate_scene_establishment,
     interpret_establishment_observation,
 )
+from tests.scene_activity_helpers import add_recorded_looks
 from tests.test_manager_lifecycle import manager_with_mocks
 
 
@@ -151,6 +152,35 @@ def test_discovery_confirmation_follows_establishment_eligibility():
     assert discovery_requires_confirmation([ignored], zones, frame_width=0, frame_height=0) is True
 
 
+def test_unaligned_full_frame_review_never_assigns_optional_zones():
+    observation = {"label": "person", "box": box(20, 80), "confidence": .85, "frame_geometry_trusted": False}
+    for classes in ([], ["car"]):
+        zones = [zone("Yard", "incident", 0, 1)]
+        if classes:
+            zones.append(zone("Road", "ignore", 0, 1, classes=classes))
+        result = interpret_establishment_observation(
+            observation, policy(*zones, require=False, confidence_threshold=.6), frame_width=160, frame_height=100,
+        )
+        assert result["establishment_eligible"] and result["confidence_admitted"]
+        assert result["reason"] == "full_frame"
+        assert result["zones"] == []
+
+
+def test_untrusted_live_geometry_cannot_establish_or_exclude_a_zoned_subject():
+    zones = restricting()
+    samples = physical(["person"], [box(20, 80)], confidence=0.9)
+    observation = samples[0]["observations"][0]
+    observation.update(frame_source="live_fallback", frame_geometry_trusted=False)
+    result = evaluate_scene_establishment(samples, policy=zones, notice={"source": "motion", "epoch": 1000})
+    assert result["status"] == "unsupported"
+    assert result["reason"] == "insufficient_spatial_evidence"
+    # A substream box appearing to be in an ignore zone is equally inconclusive.
+    observation.update(frame_source="live_discovery", box=box(20, 40))
+    assert discovery_requires_confirmation([{"payload": observation}], zones, frame_width=160, frame_height=100)
+    observation["frame_geometry_trusted"] = True
+    assert not discovery_requires_confirmation([{"payload": observation}], zones, frame_width=160, frame_height=100)
+
+
 def test_ignore_only_discovery_stays_in_the_ledger_without_confirmation(tmp_path):
     store = EventStore(tmp_path)
     frame = np.zeros((100, 160, 3), dtype=np.uint8)
@@ -259,29 +289,33 @@ def test_unverified_alignment_and_class_limited_zones_do_not_place_motion():
         notice=motion_notice([0.3, 0.1, 0.5, 0.4], alignment={"reliable": True, "scale_x": 1.0, "scale_y": 1.0, "offset_x": 0.0, "offset_y": 0.5}),
     )
     assert shifted["reason"] == "eligible_zone_motion"
+    # Motion counts in an incident zone whatever classes it lists.
     cars_only = policy(zone("Driveway", "incident", 0.5, 1, classes=["car"]), require=True)
-    assert evaluate_scene_establishment(bare_sample(), policy=cars_only, notice=motion_notice([0.3, 0.6, 0.5, 0.9]))["reason"] == "outside_incident_zone"
+    assert evaluate_scene_establishment(bare_sample(), policy=cars_only, notice=motion_notice([0.3, 0.6, 0.5, 0.9]))["reason"] == "eligible_zone_motion"
     people_ignore = policy(zone("People", "ignore", 0, 1, classes=["person"]), require=False)
     assert evaluate_scene_establishment(bare_sample(), policy=people_ignore, notice=motion_notice([0.3, 0.6, 0.5, 0.9]))["reason"] == "eligible_zone_motion"
     malformed = evaluate_scene_establishment(bare_sample(), policy=restricting(), notice=motion_notice([0.5, 0.6, 0.3, 0.9], ["x", 1, 2, 3]))
     assert malformed["reason"] == "insufficient_spatial_evidence"
 
 
-def test_full_frame_motion_regions_do_not_open_an_incident():
-    # Without a zone restriction every valid region is full-frame eligible.
-    # A correlation notice that nothing explains must stay unconfirmed.
+def test_full_frame_motion_regions_open_a_motion_incident():
+    # Without zones the whole frame counts, for motion as for objects. Motion
+    # that no qualifying object explains makes a motion incident.
     for zones in (policy(require=False), policy()):
-        pending = evaluate_scene_establishment(
+        motion = evaluate_scene_establishment(
             bare_sample(), policy=zones, notice=motion_notice([0.3, 0.6, 0.5, 0.9], correlation=True),
         )
-        assert pending["zone_interpretation"]["restricting"] is False
-        assert pending["status"] == "pending"
-        assert pending["reason"] == "awaiting_activity_confirmation"
+        assert motion["zone_interpretation"]["restricting"] is False
+        assert motion["status"] == "supported"
+        assert motion["reason"] == "eligible_zone_motion"
+        assert motion["incident_kind"] == "motion"
         uncorrelated = evaluate_scene_establishment(
             physical(["car"], [box(20, 80)], confidence=0.9),
             policy=zones, notice=motion_notice([0.7, 0.05, 0.9, 0.3], correlation=True),
         )
-        assert uncorrelated["reason"] == "object_not_motion_correlated"
+        assert uncorrelated["reason"] == "eligible_zone_motion"
+        assert uncorrelated["incident_kind"] == "motion"
+        assert uncorrelated["supporting_observation_ids"] == []
 
 
 def test_activity_witnesses_do_not_clobber_eligible_zone_motion():
@@ -439,11 +473,13 @@ def test_policy_snapshot_records_the_detector_threshold_without_alert_settings()
     assert stamped["confidence_threshold"] == 0.7
     assert stamped["class_confidence_thresholds"] == {"robot_lawnmower": 0.8}
     assert "notifications_enabled" not in json.dumps(stamped)
-    assert "confidence_threshold" not in stamped["zones"][0]
+    # The zone's own threshold and motion switch are part of admission.
+    assert stamped["zones"][0]["confidence_threshold"] == 0.2
+    assert stamped["zones"][0]["exclude_from_ema"] is False
     assert "confidence_threshold" not in establishment_zone_policy(camera)
 
 
-def commit(store, camera, at, frames, zones, *, label="person", track="subject", alert=False, named=None, confirmation=True, confidence=0.3, include_policy=True):
+def commit(store, camera, at, frames, zones, *, label="person", track="subject", alert=False, named=None, confirmation=True, confidence=0.3, include_policy=True, snapshot="", presentation=None):
     observed = []
     recorded = []
     for index, boxes in enumerate(frames):
@@ -472,10 +508,185 @@ def commit(store, camera, at, frames, zones, *, label="person", track="subject",
         qualification["scene_confirmation"] = True
     event = store.add_event(
         camera, "motion", created_at=datetime.fromtimestamp(at, timezone.utc).isoformat(),
-        objects_json=json.dumps([observed[-1], {"status": "scene_observations", "observations": observed, "samples": samples},
+        snapshot_path=snapshot,
+        objects_json=json.dumps([{**observed[-1], **(presentation or {})}, {"status": "scene_observations", "observations": observed, "samples": samples},
                                  {"status": "motion_qualification", "motion_qualification": qualification}]),
     )
     return event, samples
+
+
+@pytest.mark.parametrize("case", ["gate", "locked", "context", "outside", "reverse"])
+def test_delayed_activity_overlaps_quiet_window(tmp_path, case):
+    store = EventStore(tmp_path)
+
+    def motion(at, y=80):
+        event, _ = commit(store, "gate", at, [[("car", box(x, y))] for x in (20, 50)], restricting())
+        return store.scene_incident(event_id=event["id"])
+
+    # First activity ends at 1001. The next trigger misses the deadline by 1.02s.
+    if case == "reverse":
+        late = motion(1045.5)
+        first = motion(1000)
+        assert store.scene_incident_version(late["incident_id"])["id"] == first["incident_id"]
+        return
+    first = motion(1000)
+    second = motion(1047.02)
+    older, newer = first["incident_id"], second["incident_id"]
+    assert older != newer
+    if case == "locked":
+        with store._connect() as conn:
+            conn.execute("update scene_episodes set boundary_locked=1 where incident_id=?", (older,))
+    # A delayed sequence begins before expiry and qualifies after it.
+    motion(1046.1 if case == "outside" else 1045.5, 40 if case == "context" else 80)
+    assert store.scene_incident_version(newer)["id"] == (older if case == "gate" else newer)
+    with store._connect() as conn:
+        assert conn.execute("select max(last_activity_epoch) from scene_episodes").fetchone()[0] == pytest.approx(1048.02)
+    if case == "gate":
+        assert motion(1092)["incident_id"] == older
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("positions", [(20, 35, 50), (20, 35, 50, 65)])
+def test_earlier_frames_connect_without_advancing_activity(tmp_path, reverse, positions):
+    store = EventStore(tmp_path)
+    frames = [[("car", box(x, 80))] for x in (20, 50)]
+    if not reverse:
+        first, _ = commit(store, "gate", 1000, frames, restricting())
+    second, _ = commit(store, "gate", 1047.5, frames, restricting())
+    newer = store.scene_incident(event_id=second["id"])["incident_id"]
+    samples = recorded_frames("gate", 1045.5, [[("car", box(x, 80))] for x in positions])
+    later_looks(store, second, samples, restricting())
+    if reverse:
+        store = EventStore(tmp_path)
+        first, _ = commit(store, "gate", 1000, frames, restricting())
+    older = store.scene_incident(event_id=first["id"])["incident_id"]
+    assert older != newer
+    assert store.scene_incident_version(newer)["id"] == older
+    with store._connect() as conn:
+        assert conn.execute("select max(last_activity_epoch) from scene_episodes").fetchone()[0] == 1048.5
+
+
+def test_refinement_past_newer_incident_keeps_original_id(tmp_path):
+    store = EventStore(tmp_path)
+    frames = [[("car", box(x, 80))] for x in (20, 50)]
+    first, _ = commit(store, "gate", 1000, frames, restricting())
+    second, _ = commit(store, "gate", 1046.5, frames, restricting())
+    older, newer = [store.scene_incident(event_id=e["id"])["incident_id"] for e in (first, second)]
+    assert older != newer
+    samples = recorded_frames("gate", 1045.5, [[("car", box(x, 80))] for x in (20, 35, 50, 65)])
+    later_looks(store, first, samples, restricting())
+    for link in (older, newer):
+        assert store.scene_incident_version(link)["id"] == older
+
+
+def test_overlap_after_episode_rollover(tmp_path, monkeypatch):
+    from survng.app.event_store import scenes
+
+    monkeypatch.setattr(scenes, "MAX_SCENE_EPISODE_SECONDS", 60)
+    store = EventStore(tmp_path)
+    frames = [[("car", box(x, 80))] for x in (20, 50)]
+    def motion(at):
+        event, _ = commit(store, "gate", at, frames, restricting())
+        return store.scene_incident(event_id=event["id"])
+
+    older = motion(1000)["incident_id"]
+    motion(1040)
+    assert len(motion(1080)["episodes"]) == 2
+    newer = motion(1127)["incident_id"]
+    assert newer != older
+    assert motion(1125.5)["incident_id"] == older
+    assert store.scene_incident_version(newer)["id"] == older
+
+
+def test_long_activity_links_each_sample_to_one_decision_and_its_start(tmp_path):
+    store = EventStore(tmp_path)
+    event, _ = commit(store, "gate", 1000, [[("car", box(x, 80))] for x in (20, 50)], restricting())
+    # Each save overlaps the last one. The first
+    # shows the activity starting before the event's own two samples.
+    for step in range(25):
+        frames = [[("car", box(20 + (step * 2 + i) * 15 % 90, 80))] for i in range(3)]
+        samples = recorded_frames("gate", 999 + step * 2, frames)
+        later_looks(store, event, samples, restricting())
+    with store._connect() as conn:
+        links = [row[0] for row in conn.execute(
+            "select count(*) from scene_decision_samples group by decision_id")]
+        newest = conn.execute(
+            "select d.* from scene_activity_decisions d join scene_event_establishment e on e.decision_id=d.id"
+        ).fetchone()
+        captured = [row[0] for row in conn.execute(
+            "select s.captured_epoch from scene_decision_samples d join acquired_samples s on s.id=d.sample_id "
+            "where d.decision_id=? order by s.captured_epoch", (newest["id"],))]
+        unlinked = conn.execute("select count(*) from acquired_samples s where not exists("
+                                "select 1 from acquired_sample_events e where e.sample_id=s.id)").fetchone()[0]
+    assert len(links) > 20
+    # Three samples of this save, two of the event and the one at the start.
+    assert max(links) <= 6
+    assert json.loads(newest["evidence_json"])["start_epoch"] == captured[0] == 999
+    assert captured[-1] == 1049
+    assert not unlinked
+
+
+@pytest.mark.parametrize("failed_id", ["sample-0", "sample-~"])
+def test_activity_start_is_carried_by_completed_captures(tmp_path, failed_id):
+    store = EventStore(tmp_path)
+    # The first look shows the activity starting before the event's own samples.
+    event, _ = commit(store, "gate", 1000, [[("car", box(x, 80))] for x in (20, 50)], restricting())
+    opening = recorded_frames("gate", 999, [[("car", box(x, 80))] for x in (80, 20, 50)])
+    # Discovery also saw that moment. Another recorded read of it failed, and
+    # the failed read's ID can sort on either side.
+    second = {**opening[0], "id": "sample-second", "observations": [], "metadata": {"source": "live_discovery"}}
+    failed = {**second, "id": failed_id, "status": "failed",
+              "metadata": {"source": "recorded_main", "reason": "recorded_frame_unavailable"}}
+    later = recorded_frames("gate", 1001, [[("car", box(x, 80))] for x in (50, 80, 20)])
+    starts = []
+    for samples in ([*opening, second, failed], later):
+        later_looks(store, event, samples, restricting())
+        with store._connect() as conn:
+            decision = conn.execute(
+                "select d.* from scene_activity_decisions d join scene_event_establishment e on e.decision_id=d.id "
+                "where e.event_id=?", (event["id"],)).fetchone()
+            assert json.loads(decision["evidence_json"])["start_epoch"] == 999
+            starts.append({(row["id"], row["status"]) for row in conn.execute(
+                "select s.id,s.status from scene_decision_samples l join acquired_samples s on s.id=l.sample_id "
+                "where l.decision_id=? and s.captured_epoch=999", (decision["id"],))})
+    complete = {(sample_id, status) for sample_id, status in starts[0] if status == "complete"}
+    assert len(complete) == 2
+    assert starts == [complete | {(failed_id, "failed")}, complete]
+
+
+def test_late_overlap_does_not_reopen_expired_incident(tmp_path):
+    store = EventStore(tmp_path)
+    frames = [[("car", box(x, 80))] for x in (20, 50)]
+    later, _ = commit(store, "gate", 1045.5, frames, restricting())
+    store.settle_scene_incidents(1100)
+    earlier, _ = commit(store, "gate", 1000, frames, restricting())
+    result = store.scene_incident(event_id=later["id"])
+    assert result["incident_id"] == store.scene_incident(event_id=earlier["id"])["incident_id"]
+    assert result["state"] == "complete"
+
+
+@pytest.mark.parametrize("confirmation", ["deadline", "later_pass"])
+def test_overlap_rechecked_when_held_activity_is_confirmed(tmp_path, monkeypatch, confirmation):
+    from survng.app.event_store import scene_admission
+    from tests.test_parked_double_check_store import HELD
+
+    store = EventStore(tmp_path)
+    frames = [[("car", box(x, 80))] for x in (20, 50)]
+    first, _ = commit(store, "gate", 1000, frames, restricting())
+    second, _ = commit(store, "gate", 1047, frames, restricting())
+    prior = scene_admission.evaluate_scene_establishment
+    held = dict(HELD, support_epoch=1046.5, deadline_epoch=1055)
+    monkeypatch.setattr(scene_admission, "evaluate_scene_establishment",
+                        lambda *a, **kw: dict(prior(*a, **kw), provisional=held))
+    bridge, samples = commit(store, "gate", 1045.5, frames, restricting())
+    older, newer = [store.scene_incident(event_id=e["id"])["incident_id"] for e in (first, second)]
+    assert older != newer
+    if confirmation == "deadline":
+        store.settle_scene_incidents(1056)
+    else:
+        monkeypatch.setattr(scene_admission, "resolve_provisional_support", lambda *_: "confirm")
+        later_looks(store, bridge, samples, None)
+    assert store.scene_incident_version(newer)["id"] == older
 
 
 def test_ignore_only_physical_movement_is_retained_without_an_incident(tmp_path):
@@ -509,7 +720,7 @@ def test_eligible_movement_contains_ignored_uncertain_and_stationary_objects(tmp
     assert not any(decision["eligible"] for item in incident["alert_decisions"] for decision in item["objects"])
     assert incident["establishment"]["zone_interpretation"]["ignored_observation_ids"]
     before = [tuple(row) for row in store._connect().execute("select id,captured_epoch,payload_json from acquired_observations order by id")]
-    store.update_object_tracking(event["id"], {"scene_observations": [], "scene_samples": samples, "state": "complete"})
+    add_recorded_looks(store, event["id"], [], samples)
     with store._connect() as conn:
         assert [tuple(row) for row in conn.execute("select id,captured_epoch,payload_json from acquired_observations order by id")] == before
         assert conn.execute("select count(*) from scene_incidents").fetchone()[0] == 1
@@ -628,7 +839,12 @@ def recorded_frames(camera, at, frames, *, track="subject"):
     return scene_sample_records(recorded, observed, 0, camera, source="recorded_main")
 
 
-def test_tracking_fills_a_missing_zone_snapshot_without_prolonging_ignore_activity(tmp_path):
+def later_looks(store, event, samples, zones):
+    add_recorded_looks(store, event["id"], [item for sample in samples for item in sample["observations"]],
+                       samples, zone_policy=zones)
+
+
+def test_later_looks_in_an_ignored_zone_do_not_prolong_activity(tmp_path):
     store = EventStore(tmp_path)
     zones = restricting()
     event, _ = commit(
@@ -641,24 +857,17 @@ def test_tracking_fills_a_missing_zone_snapshot_without_prolonging_ignore_activi
     samples = recorded_frames("gate", activity + 20, [[("car", box(20, 40))], [("car", box(50, 40))]], track="later")
     assert evaluate_scene_activity(samples)["status"] == "supported"
     assert evaluate_scene_establishment(samples, policy=zones)["status"] == "unsupported"
-    observations = [item for sample in samples for item in sample["observations"]]
-    payload = {
-        "scene_observations": observations, "scene_samples": samples, "state": "complete",
-        "frame_width": 160, "frame_height": 100, "establishment_zone_policy": zones,
-    }
-    store.update_object_tracking(event["id"], payload)
+    later_looks(store, event, samples, zones)
     during = store.scene_incident(event_id=event["id"])
     assert datetime.fromisoformat(during["episodes"][0]["last_activity_at"]).timestamp() == pytest.approx(activity)
     assert during["establishment"]["reason"] == "video_verified_activity"
     with store._connect() as conn:
         stored = json.loads(conn.execute("select objects_json from events where id=?", (event["id"],)).fetchone()[0])
-        tracking = next(item["object_tracking"] for item in stored if item.get("status") == "object_tracking")
         qualification = next(item["motion_qualification"] for item in stored if item.get("status") == "motion_qualification")
         retained = conn.execute("select count(*) from acquired_observations").fetchone()[0]
-    assert "establishment_zone_policy" not in tracking
     assert qualification["establishment_zone_policy"]["zones"][0]["name"] == "NoMotion"
     assert retained >= 4
-    store.update_object_tracking(event["id"], payload)
+    later_looks(store, event, samples, zones)
     with store._connect() as conn:
         assert conn.execute("select count(*) from acquired_observations").fetchone()[0] == retained
         assert conn.execute("select count(*) from scene_incidents").fetchone()[0] == 1
@@ -666,25 +875,384 @@ def test_tracking_fills_a_missing_zone_snapshot_without_prolonging_ignore_activi
     assert store.scene_incident(event_id=event["id"])["state"] == "complete"
 
 
-def test_tracking_does_not_replace_an_existing_zone_snapshot(tmp_path):
+def test_priority_follows_supporting_subject_and_peak_across_cameras(tmp_path):
     store = EventStore(tmp_path)
-    zones = restricting()
-    event, _ = commit(store, "gate", 1000, [[("person", box(20, 80))], [("person", box(50, 80))]], zones)
-    incident = store.scene_incident(event_id=event["id"])
-    activity = datetime.fromisoformat(incident["episodes"][0]["last_activity_at"]).timestamp()
-    samples = recorded_frames("gate", activity + 20, [[("car", box(20, 40))], [("car", box(50, 40))]], track="ignored")
-    assert evaluate_scene_activity(samples)["status"] == "supported"
-    assert evaluate_scene_establishment(samples, policy=policy(require=False))["status"] == "supported"
-    store.update_object_tracking(event["id"], {
-        "scene_observations": [item for sample in samples for item in sample["observations"]],
-        "scene_samples": samples, "state": "complete",
-        "frame_width": 160, "frame_height": 100,
-        "establishment_zone_policy": policy(require=False),
-    })
-    during = store.scene_incident(event_id=event["id"])
-    assert datetime.fromisoformat(during["episodes"][0]["last_activity_at"]).timestamp() == pytest.approx(activity)
+    road_rule = {"label": "car", "priority": "low", "targets": [
+        {"camera_id": camera, "zone": "Road"} for camera in ("back-left", "back-middle", "back-right")]}
+    drive_rule = {"label": "car", "priority": "high", "targets": [
+        {"camera_id": camera, "zone": "Driveway"} for camera in ("gate", "lower-garage")]}
+    for rule in (road_rule, drive_rule):
+        store.save_incident_priority_rule(rule)
+
+    road = policy(zone("Road", "incident", 0, 1, notifications=False))
+    driveway = policy(zone("Driveway", "incident", 0, 1))
+    cars = [[("car", box(10, 80))], [("car", box(55, 80))]]
+    # A car parked beside the moving person remains in the incident's roster.
+    walker = [[("person", box(10, 70)), ("car", box(110, 90))],
+              [("person", box(55, 70)), ("car", box(110, 90))]]
+    def observed(camera, at, frames, zones):
+        event, _ = commit(store, camera, at, frames, zones, confidence=0.85)
+        incident = store.scene_incident(event_id=event["id"])
+        assert store.incident_priority_for_event(event["id"]) == incident["priority"]
+        return incident
+
+    passing = observed("back-left", 1000, cars, road)
+    driveway_car = observed("gate", 1001, cars, driveway)
+    passing_person = observed("back-right", 1200, walker, road)
+    driveway_person = observed("lower-garage", 1250, walker, driveway)
+    assert passing["priority"] == "low" and "Road" in passing["priority_reason"]
+    assert driveway_car["priority"] == "high" and "gate" in driveway_car["priority_reason"]
+    for incident in (passing_person, driveway_person):
+        assert incident["priority"] == "normal"
+        assert {o["label"] for o in incident["scene_objects"]} == {"person", "car"}
+        assert {c["label"] for c in incident["priority_candidates"]} == {"person"}
+    assert [c["id"] for c in store.list_scene_incident_cards(priority="high", limit=1)] == [driveway_car["id"]]
+    assert store.count_scene_incidents(priority="normal") == 2
+    assert [r["incident_id"] for r in store.preview_incident_priority(drive_rule)["matches"]] == [driveway_car["id"]]
+
+    merged = store.correct_scene_incident(passing["id"], passing["revision"], {
+        "operation": "merge", "incident_ids": [driveway_car["id"]],
+        "expected_revisions": {driveway_car["id"]: driveway_car["revision"]}})
+    assert merged["priority"] == "high"
+    assert store.incident_priority_for_event(passing["representative_event_id"]) == "high"
+    again = EventStore(tmp_path)
+    notification = next(item for item in again.list_scene_incident_notifications() if item["id"] == merged["id"])
+    assert notification["priority"] == "high" and "Driveway" in notification["priority_reason"]
+    assert "priority_candidates" not in notification
+    split = again.correct_scene_incident(merged["id"], merged["revision"], {
+        "operation": "split", "episode_ids": [p["id"] for p in merged["episodes"] if p["camera_id"] == "gate"]})
+    assert split["priority"] == "low"
+    assert again.incident_priority_for_event(passing["representative_event_id"]) == "low"
+    assert len(again.list_scene_incident_cards(priority="high")) == 1
+
+
+def test_priority_overlapping_rules_and_unmatched_activity_on_the_same_camera(tmp_path):
+    store = EventStore(tmp_path)
+    zones = policy(zone("Road", "incident", 0, 1), zone("Driveway", "incident", 0, 1, x0=0.55))
+    for name, level in [("Road", "low"), ("Driveway", "high")]:
+        store.save_incident_priority_rule({"label": "car", "priority": level,
+                                           "targets": [{"camera_id": "gate", "zone": name}]})
+
+    def move(at, label, start, end):
+        event, _ = commit(store, "gate", at, [[(label, box(start, 75))], [(label, box(end, 75))]],
+                          zones, confidence=0.9)
+        return store.scene_incident(event_id=event["id"])
+
+    first = move(1000, "car", 5, 45)
+    second = move(1008, "person", 5, 45)
+    third = move(1015, "car", 88, 123)
+    last = move(1023, "car", 5, 45)
+    assert len({i["id"] for i in (first, second, third, last)}) == 1
+    assert [i["priority"] for i in (first, second, third, last)] == ["low", "normal", "high", "high"]
+    assert last["priority_reason"] == third["priority_reason"]
+
+
+def pictured_car(store, at, place, *, framed=False, picture=True, camera="gate", **overrides):
+    presentation = {"snapshot_primary_subject": True, "snapshot_edge_clearance_ratio": .15 if framed else 0,
+                    "snapshot_subject_area_ratio": .2 if framed else .05, **overrides}
+    event, _ = commit(store, camera, at, [[("car", box(10, 80))], [("car", box(55, 80))]],
+                      policy(zone(place, "incident", 0, 1)), named=[place], alert=True, confidence=.85,
+                      snapshot=f"snapshots/{at}.webp" if picture else "", presentation=presentation)
+    return event["id"]
+
+
+def assert_priority_cover(store, event_id, priority, expected):
+    detail = store.scene_incident(event_id=event_id)
+    card, = store.list_scene_incident_cards(incident_ids=[detail["id"]])
+    notice = next(n for n in store.list_scene_incident_notifications() if n["id"] == detail["id"])
+    for view in (detail, card, notice):
+        assert view["priority"] == priority
+        assert view["representative_event_id"] == expected
+        assert view.get("snapshot_observation_id") == detail.get("snapshot_observation_id")
+        assert view["snapshot_captured_at"] == detail["snapshot_captured_at"]
+    return detail
+
+
+def test_priority_cover_escalates_before_framing_and_survives_rule_changes(tmp_path):
+    store = EventStore(tmp_path)
+    road_rule = store.save_incident_priority_rule({"label": "car", "priority": "low",
+                                                  "targets": [{"camera_id": "gate", "zone": "Road"}]})
+    yard_rule = store.save_incident_priority_rule({"label": "car", "priority": "high",
+                                                  "targets": [{"camera_id": "gate", "zone": "Yard"}]})
+    road = pictured_car(store, 1000, "Road", framed=True)
+    assert_priority_cover(store, road, "low", road)
+    drive = pictured_car(store, 1008, "Driveway")
+    medium = assert_priority_cover(store, road, "normal", drive)
+    assert "Driveway" in medium["priority_reason"]
+    yard = pictured_car(store, 1016, "Yard")
+    assert_priority_cover(store, road, "high", yard)
+    pictured_car(store, 1024, "Road", framed=True)
+    store.save_incident_priority_rule({**road_rule, "priority": "high"}, road_rule["id"])
+    store.delete_incident_priority_rule(yard_rule["id"])
+    assert_priority_cover(EventStore(tmp_path), road, "high", yard)
+    store.save_incident_priority_rule(yard_rule)
+    better = pictured_car(store, 1032, "Yard", framed=True)
+    assert_priority_cover(store, road, "high", better)
+
+
+def test_upgrade_keeps_legacy_peak_and_does_not_infer_old_image_ranks(tmp_path):
+    store = EventStore(tmp_path)
+    road = pictured_car(store, 1000, "Road", framed=True)
+    pictured_car(store, 1008, "Driveway")
     with store._connect() as conn:
-        stored = json.loads(conn.execute("select objects_json from events where id=?", (event["id"],)).fetchone()[0])
-    qualification = next(item["motion_qualification"] for item in stored if item.get("status") == "motion_qualification")
-    assert qualification["establishment_zone_policy"]["zones"][0]["name"] == "NoMotion"
-    assert "establishment_zone_policy" not in next(item["object_tracking"] for item in stored if item.get("status") == "object_tracking")
+        conn.execute("alter table scene_priority_observations drop column priority_rank")
+    store.save_incident_priority_rule({"label": "car", "priority": "high",
+                                       "targets": [{"camera_id": "gate", "zone": "Driveway"}]})
+    upgraded = EventStore(tmp_path)
+    assert_priority_cover(upgraded, road, "normal", road)
+    with upgraded._connect() as conn:
+        assert conn.execute("select count(priority_rank) from scene_priority_observations").fetchone()[0] == 0
+    new = pictured_car(upgraded, 1016, "Driveway")
+    assert_priority_cover(upgraded, road, "high", new)
+
+
+@pytest.mark.parametrize("rejection", [
+    {"semantic_final_admission": "rejected", "incident_admission_reason": "insufficient_qualifying_confirmations"},
+    {"temporal_consensus": False, "incident_ineligible_reasons": ["temporal_unconfirmed"]},
+])
+def test_final_rejection_vetoes_raw_driveway_activity_for_priority(tmp_path, rejection):
+    store = EventStore(tmp_path)
+    store.save_incident_priority_rule({"label": "car", "priority": "low",
+                                       "targets": [{"camera_id": "gate", "zone": "Road"}]})
+    road = pictured_car(store, 1000, "Road")
+    rejected = pictured_car(store, 1008, "Driveway", framed=True, incident_eligible=False,
+                            alert_eligible=False, **rejection)
+    detail = assert_priority_cover(store, road, "low", road)
+    assert rejected in detail["event_ids"]
+    assert {c["zone"] for c in detail["priority_candidates"]} == {"Road"}
+    assert not store.preview_incident_priority({"label": "car", "priority": "high",
+                                               "targets": [{"camera_id": "gate", "zone": "Driveway"}]})["matches"]
+
+
+def test_confirmed_priority_supersedes_provisional_ineligibility(tmp_path):
+    store = EventStore(tmp_path)
+    store.save_incident_priority_rule({"label": "car", "priority": "low",
+                                       "targets": [{"camera_id": "gate", "zone": "Road"}]})
+    road = pictured_car(store, 1000, "Road", framed=True)
+    drive, _ = commit(store, "gate", 1008, [[("car", box(10, 80))], [("car", box(55, 80))]],
+                      policy(zone("Driveway", "incident", 0, 1)), named=["Driveway"], alert=False,
+                      confidence=.85, snapshot="snapshots/drive.webp",
+                      presentation={"incident_eligible": True, "alert_eligible": True})
+    assert_priority_cover(store, road, "normal", drive["id"])
+
+
+@pytest.mark.parametrize("visible", [True, False])
+def test_promoted_image_preserves_its_subjects_priority(tmp_path, visible):
+    store = EventStore(tmp_path)
+    store.save_incident_priority_rule({"label": "car", "priority": "high",
+                                       "targets": [{"camera_id": "gate", "zone": "Driveway"}]})
+    road = pictured_car(store, 1000, "Road", framed=True)
+    drive = pictured_car(store, 1008, "Driveway", provisional_detection=True, frame_captured_at_epoch=1009,
+                         snapshot_visible=visible)
+    main = {"label": "car", "confidence": .95, "box": {"x1": 350, "y1": 350, "x2": 650, "y2": 650},
+            "temporal_consensus": True}
+    assert store.promote_refinement_cover(
+        drive, snapshot_path="snapshots/main.webp", recording_path="", captured_at=1009,
+        frame_width=1920, frame_height=1080, cover_objects=[main], source="recorded_main", timestamp_exact=True)
+    detail = assert_priority_cover(store, road, "high", drive)
+    assert not detail.get("snapshot_observation_id")
+    assert store.list_scene_incident_cards()[0]["_cover_file"] == "snapshots/main.webp"
+
+
+def test_rejected_label_outlier_does_not_veto_confirmed_track(tmp_path):
+    from survng.app.scene_identity import observation_identity
+
+    # The selected frame called the car a truck. Consensus reports the
+    # winning label on both the rejected box and a confirmed off-cover box.
+    raw = [dict(label=label, box=box(10 + i, 80), captured_at_epoch=1000 + i,
+                scene_track_key="vehicle", snapshot_visible=i == 2)
+           for i, label in enumerate(("car", "car", "truck"))]
+    rejected = dict(raw[2], label="car", incident_eligible=False, temporal_consensus=False,
+                    incident_ineligible_reasons=["temporal_unconfirmed"])
+    confirmed = dict(raw[1], incident_eligible=True, temporal_consensus=True)
+    vetoes = EventStore(tmp_path)._rejected_priority_sources(
+        {"camera_id": "gate", "created_at": 1002},
+        [rejected, confirmed, {"status": "scene_observations", "observations": raw}])
+    assert observation_identity("gate", 1002, raw[2]) in vetoes
+    for item in raw[:2]:
+        assert observation_identity("gate", item["captured_at_epoch"], item) not in vetoes
+
+
+def test_rejected_track_outside_the_cover_does_not_promote_another_car(tmp_path):
+    store = EventStore(tmp_path)
+    store.save_incident_priority_rule({"label": "car", "priority": "low",
+                                       "targets": [{"camera_id": "gate", "zone": "Road"}]})
+    road = pictured_car(store, 1000, "Road")
+    # Consensus chose the first look as the off-cover detection. The movement
+    # decision also uses the second look, linked only by the raw track key.
+    commit(store, "gate", 1008, [[("car", box(10, 80))], [("car", box(55, 80))]],
+           policy(zone("Driveway", "incident", 0, 1)), alert=True, confidence=.85,
+           presentation={"box": box(10, 80), "captured_at_epoch": 1008, "snapshot_visible": False,
+                         "scene_track_key": None, "semantic_final_admission": "rejected",
+                         "incident_eligible": False, "alert_eligible": False})
+    assert_priority_cover(store, road, "low", road)
+
+
+def test_priority_cover_falls_back_when_highest_has_no_image(tmp_path):
+    store = EventStore(tmp_path)
+    store.save_incident_priority_rule({"label": "car", "priority": "high",
+                                       "targets": [{"camera_id": "gate", "zone": "Yard"}]})
+    road = pictured_car(store, 1000, "Road")
+    pictured_car(store, 1008, "Yard", picture=False)
+    assert_priority_cover(store, road, "high", road)
+
+
+def test_priority_cover_follows_retained_frame_across_merge_and_split(tmp_path):
+    store = EventStore(tmp_path)
+    store.save_incident_priority_rule({"label": "car", "priority": "high",
+                                       "targets": [{"camera_id": "garage", "zone": "Yard"}]})
+    road = pictured_car(store, 1000, "Road", framed=True)
+    yard = pictured_car(store, 1001, "Yard", camera="garage")
+    # The original image is still retained as evidence after the event picture changes.
+    with store._connect() as conn:
+        conn.execute("update events set snapshot_path='', objects_json='[]',evidence_revision=7 where id=?", (yard,))
+    a, b = (store.scene_incident(event_id=event) for event in (road, yard))
+    merged = store.correct_scene_incident(a["id"], a["revision"], {
+        "operation": "merge", "incident_ids": [b["id"]], "expected_revisions": {b["id"]: b["revision"]}})
+    detail = assert_priority_cover(store, road, "high", yard)
+    assert detail["snapshot_observation_id"] and detail["camera_id"] == "garage"
+    assert detail["evidence_revision"] == 7
+    manager = manager_with_mocks()
+    manager.config.integration_notifications.base_url = "https://ha.example/survng"
+    notice = manager.incident_notification_payload(store.list_scene_incident_notifications()[0])
+    assert notice["snapshot_url"] == (
+        f"https://ha.example/survng/api/incidents/observations/{detail['snapshot_observation_id']}/snapshot")
+    assert store.list_scene_incident_cards()[0]["_cover_file"] == "snapshots/1001.webp"
+    store.correct_scene_incident(merged["id"], merged["revision"], {
+        "operation": "split", "episode_ids": [b["episodes"][0]["id"]]})
+    assert_priority_cover(store, road, "normal", road)
+
+
+def test_priority_uses_new_activity_while_preview_can_match_older_evidence(tmp_path):
+    store = EventStore(tmp_path)
+    places = policy(zone("Driveway", "incident", 0, 1))
+    cars = [[("car", box(10, 80))], [("car", box(55, 80))]]
+    event, samples = commit(store, "gate", 1000, cars, places)
+    rule = {"label": "car", "priority": "high", "targets": [{"camera_id": "gate", "zone": "Driveway"}]}
+    store.save_incident_priority_rule(rule)
+    original = store.scene_incident(event_id=event["id"])
+    assert original["priority"] == "normal"
+    assert store.preview_incident_priority(rule)["matches"][0]["incident_id"] == original["id"]
+    add_recorded_looks(store, event["id"], [], samples)
+    assert store.scene_incident(event_id=event["id"])["priority"] == "normal"
+    new, _ = commit(store, "gate", 1200, cars, places)
+    assert store.scene_incident(event_id=new["id"])["priority"] == "high"
+
+
+def test_generic_presence_cannot_raise_a_parked_car_or_lock_in_priority(tmp_path):
+    store = EventStore(tmp_path)
+    places = policy(zone("Road", "incident", 0, 1))
+    store.save_incident_priority_rule({"label": "car", "priority": "low",
+                                       "targets": [{"camera_id": "gate", "zone": "Road"}]})
+    still = [[("car", box(30, 70))], [("car", box(30, 70))]]
+    event, _ = commit(store, "gate", 1000, still, places, confirmation=False)
+    opened = store.scene_incident(event_id=event["id"])
+    assert opened["establishment"]["reason"] == "verified_camera_notice"
+    assert opened["priority"] == "normal" and not opened["priority_candidates"]
+    assert opened["priority_reason"].startswith("Medium ")
+    assert store.incident_priority_for_event(event["id"]) is None
+    moving = [[("car", box(10, 70))], [("car", box(55, 70))]]
+    moved, _ = commit(store, "gate", 1010, moving, places)
+    later = store.scene_incident(event_id=moved["id"])
+    assert later["id"] == opened["id"] and later["priority"] == "low"
+
+
+@pytest.mark.parametrize("upgrade", [False, True])
+def test_later_looks_score_only_new_activity_when_priority_rules_change(tmp_path, upgrade):
+    store = EventStore(tmp_path)
+    driveway = policy(zone("Driveway", "incident", 0, 1))
+    def frames(label):
+        return [[(label, box(10, 70))], [(label, box(55, 70))]]
+
+    event, _ = commit(store, "gate", 1000, frames("car"), driveway)
+    assert store.scene_incident(event_id=event["id"])["priority"] == "normal"
+    if upgrade:
+        with store._connect() as conn:
+            conn.execute("drop table scene_priority_observations")
+            conn.execute("drop table scene_episode_priorities")
+        store = EventStore(tmp_path)
+    rule = {"label": "car", "priority": "high", "targets": [{"camera_id": "gate", "zone": "Driveway"}]}
+    store.save_incident_priority_rule(rule)
+
+    def look(at, label):
+        samples = recorded_frames("gate", at, frames(label), track=f"{label}-{at}")
+        later_looks(store, event, samples, driveway)
+        return store.scene_incident(event_id=event["id"])
+
+    # This decision supports both the new person and the earlier car.
+    # Only the person first qualifies under the current rule.
+    store = EventStore(tmp_path)
+    assert look(1006, "person")["priority"] == "normal"
+    assert look(1006, "person")["priority"] == "normal"
+    assert look(1012, "car")["priority"] == "high"
+
+
+def test_priority_matches_mixed_case_detector_labels_in_preview_and_assignment(tmp_path):
+    store = EventStore(tmp_path)
+    rule = {"label": "car", "priority": "high", "targets": [{"camera_id": "gate", "zone": "Driveway"}]}
+    store.save_incident_priority_rule(rule)
+    event, _ = commit(store, "gate", 1000, [[("Car", box(10, 70))], [("Car", box(55, 70))]],
+                      policy(zone("Driveway", "incident", 0, 1)))
+    incident = store.scene_incident(event_id=event["id"])
+    assert incident["priority"] == "high"
+    assert {c["label"] for c in incident["priority_candidates"]} == {"car"}
+    assert store.preview_incident_priority(rule)["matches"][0]["incident_id"] == incident["id"]
+
+
+def test_priority_allows_only_witnessed_exempt_stationary_people():
+    from survng.app.event_store.incident_priority import qualifying_zones
+
+    samples = physical(["person", "person"], [box(20, 80), box(20, 80)])
+    samples[-1]["metadata"]["activity_witnesses"][0].update(
+        kind="localized_motion", normalized_displacement=0.0004,
+    )
+    for sample in samples:
+        sample["observations"][0]["activity_role"] = "scene_context"
+        sample["metadata"]["confirmation_complete"] = True
+    zones = dict(restricting(), stationary_subject_presence="ignore", object_activity_attribution="enforce",
+                 stationary_person_suppression="exempt")
+    decision = evaluate_scene_establishment(samples, policy=zones)
+    assert decision["status"] == "supported"
+    assert qualifying_zones(decision) == {"observation-1": ["Yard"]}
+    assert not qualifying_zones({**decision, "physical_evidence": {}})
+    zones["stationary_person_suppression"] = "suppress"
+    assert not qualifying_zones(evaluate_scene_establishment(samples, policy=zones))
+
+
+@pytest.mark.parametrize("window_days", [0, 1])
+def test_semantic_priority_filters_before_limit(tmp_path, window_days):
+    from survng.app.semantic_search import SemanticEvidence, SemanticIndex, SemanticModelIdentity
+
+    store = EventStore(tmp_path)
+    index = SemanticIndex(store.db_path)
+    index.set_cache_window_days(window_days)
+    identity = SemanticModelIdentity("test", "model", "preprocessing", 2)
+    frames = [[("car", box(10, 80))], [("car", box(55, 80))]]
+    events = {}
+    for camera, level, count, vector in [("road", "low", 65, [1., 0.]), ("gate", "high", 1, [.8, .6])]:
+        store.save_incident_priority_rule({"label": "car", "priority": level,
+                                           "targets": [{"camera_id": camera, "zone": "Lane"}]})
+        event, _ = commit(store, camera, 1000, frames, policy(zone("Lane", "incident", 0, 1)))
+        events[level] = event["id"]
+        records = [SemanticEvidence(event["id"], camera, event["created_at"], "object_crop", str(i),
+                                    event["snapshot_path"], "car", evidence_revision=event["evidence_revision"])
+                   for i in range(count)]
+        index.upsert(records, [vector] * count, identity)
+
+    def search(**filters):
+        return [hit.event_id for hit in index.search([1., 0.], identity, limit=60, **filters)]
+
+    assert search() == [events["low"]] * 60
+    assert search(priority="high") == [events["high"]]
+    assert search(priority="normal") == []
+    assert search(priority="normal,high") == [events["high"]]
+    assert search(priority="low,high") == [events["low"]] * 60
+
+    # An event inherits the peak across the merged incident, even with a warm index.
+    road = store.scene_incident(event_id=events["low"])
+    gate = store.scene_incident(event_id=events["high"])
+    store.correct_scene_incident(road["id"], road["revision"], {
+        "operation": "merge", "incident_ids": [gate["id"]],
+        "expected_revisions": {gate["id"]: gate["revision"]}})
+    assert search(priority="high") == [events["low"]] * 60
+    assert search(priority="low") == []

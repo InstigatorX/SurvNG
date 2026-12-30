@@ -1,6 +1,7 @@
 """Current writers round-trip without compatibility rewriting."""
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 from datetime import datetime
@@ -8,8 +9,8 @@ from datetime import datetime
 import pytest
 
 from survng.app.config import (
-    AppConfig, CameraMotionQualificationConfig, DetectorConfig,
-    MotionQualificationConfig, ObjectTrackingConfig, PropertyZoneOverlay,
+    AppConfig, CameraMotionQualificationConfig,
+    MotionQualificationConfig, PropertyZoneOverlay,
     load_config, save_config,
 )
 from survng.app.config_init import initialize_config
@@ -17,7 +18,6 @@ from survng.app.config_secrets import secrets_key_path, secrets_path
 from survng.app.event_store import EventStore
 from survng.app.incident_utils import portable_media_path
 from survng.app.manager import validate_motion_pipeline_configuration
-from survng.app.object_track.registry import build_builtin_object_tracker_registry
 from survng.app.recorder import Recorder
 
 
@@ -42,20 +42,6 @@ def test_removed_fields_and_rectangle_zones_are_rejected():
         PropertyZoneOverlay(camera_id='gate', zone_name='yard', x=.5, y=.5, width=.2, height=.1)
 
 
-@pytest.mark.parametrize('implementation', ['bytetrack', 'survng_hybrid_candidate', 'ultralytics_tracktrack', 'ultralytics_botsort', 'ultralytics_deepocsort', 'ultralytics_fasttrack'])
-def test_retired_trackers_are_rejected(implementation):
-    with pytest.raises(ValueError):
-        ObjectTrackingConfig(implementation=implementation)
-    with pytest.raises(ValueError):
-        build_builtin_object_tracker_registry().require(implementation)
-
-
-@pytest.mark.parametrize('implementation', ['survng_sparse_identity', 'survng_hybrid'])
-def test_current_trackers_are_available(implementation):
-    config = ObjectTrackingConfig(implementation=implementation)
-    assert build_builtin_object_tracker_registry().create(implementation, config, .7)
-
-
 @pytest.mark.parametrize('implementation', ['legacy_qualifier', 'legacy_motion_scorer', 'score_event_state', 'score_trigger', 'depth_object_evidence'])
 def test_retired_graphs_are_not_rewritten(implementation):
     config = AppConfig.model_validate({'motion_qualification': {'pipeline': {'qualification': [{'stage_id': 'old', 'implementation': implementation}]}}})
@@ -63,10 +49,54 @@ def test_retired_graphs_are_not_rewritten(implementation):
         validate_motion_pipeline_configuration(config)
 
 
-def test_face_profile_rename_has_no_alias():
-    assert DetectorConfig().face_embedding_profile == 'openvino_raw'
-    with pytest.raises(ValueError):
-        DetectorConfig(face_embedding_profile='legacy_openvino')
+def test_removed_tracking_section_loads_and_keeps_the_settings_still_used(tmp_path):
+    saved = {
+        'enabled': True, 'implementation': 'survng_hybrid', 'sample_fps': 2.0, 'max_active_cameras': 4,
+        'reid_enabled': True, 'reid_model_path': '/models/person-reid.xml', 'reid_device': 'GPU',
+        'vehicle_reid_enabled': True, 'vehicle_reid_model_path': '/models/vehicle-reid.xml',
+        'visit_match_threshold': 0.9, 'deferred_reid_rate_per_minute': 6,
+        'confirmation_confidence_threshold': 0.42, 'related_sequence_window_seconds': 77,
+        'camera_transition_routes': [{'from_camera': 'yard', 'to_camera': 'gate', 'min_seconds': 1, 'max_seconds': 9}],
+    }
+    path = tmp_path / 'config.json'
+    save_config(AppConfig.model_validate({
+        'storage_dir': str(tmp_path / 'recordings'),
+        'cameras': [{'id': name, 'name': name, 'stream_url': f'rtsp://{name}.invalid/main'} for name in ('yard', 'gate')],
+    }), path)
+    raw = json.loads(path.read_text())
+    for name in ('scene_confirmation_confidence_threshold', 'related_sequence_window_seconds', 'camera_transition_routes'):
+        del raw['detector'][name]
+    raw['detector']['tracking'] = saved
+    path.write_text(json.dumps(raw))
+    config = load_config(path)
+    detector = config.detector
+    assert detector.scene_confirmation_confidence_threshold == 0.42
+    assert detector.related_sequence_window_seconds == 77
+    assert [(route.from_camera, route.to_camera) for route in detector.camera_transition_routes] == [('yard', 'gate')]
+    save_config(config, path)
+    written = json.loads(path.read_text())['detector']
+    assert 'tracking' not in written
+    assert written['scene_confirmation_confidence_threshold'] == 0.42
+    assert load_config(path).detector == detector
+
+
+def test_current_setting_wins_over_the_removed_tracking_section():
+    config = AppConfig.model_validate({'detector': {
+        'related_sequence_window_seconds': 30, 'tracking': {'related_sequence_window_seconds': 77},
+    }})
+    assert config.detector.related_sequence_window_seconds == 30
+
+
+def test_config_with_retired_face_pipeline_fields_still_loads():
+    retired = {
+        'face_recognition_enabled': True, 'face_embedding_profile': 'adaface',
+        'face_detection_model_path': '/models/face_detector/face-detection-retail-0004.xml',
+        'face_recognition_device': 'GPU', 'face_match_threshold': 0.3, 'face_max_observations': 1000,
+        'face_evidence_enabled': True, 'face_auto_identify_enabled': False,
+    }
+    config = AppConfig.model_validate({'detector': {**retired, 'face_capture_enabled': True}})
+    assert config.detector.face_capture_enabled
+    assert not set(retired) & set(config.model_dump()['detector'])
 
 
 def test_initialize_creates_private_artifacts_and_applies_overrides(tmp_path):
@@ -193,3 +223,58 @@ def test_initializer_rejects_redacted_template_before_writing(tmp_path):
     assert not destination.exists()
     assert not secrets_path(destination).exists()
     assert not secrets_key_path(secrets_path(destination)).exists()
+
+
+def test_v1_2_0_event_index_leftover_is_dropped(tmp_path):
+    EventStore(tmp_path)
+    with sqlite3.connect(tmp_path / 'survng.sqlite3') as conn:
+        conn.execute('create index idx_event_camera_epoch on events(camera_id, julianday(created_at), id)')
+    reopened = EventStore(tmp_path)
+    with reopened._connect() as conn:
+        names = {row[0] for row in conn.execute("select name from sqlite_master where type='index'")}
+    assert 'idx_event_camera_epoch' not in names
+
+
+def test_startup_reports_a_manager_failure_instead_of_a_telemetry_failure():
+    from types import SimpleNamespace
+    from unittest.mock import Mock, patch
+
+    from survng.app import main
+
+    for failure in (ValueError('invalid configuration'), sqlite3.OperationalError('unreadable')):
+        with patch.object(main, 'get_manager', side_effect=failure):
+            with pytest.raises(type(failure)):
+                main._record_process_lifecycle('startup_started')
+    # A failed telemetry write alone stays non-fatal.
+    telemetry = Mock()
+    telemetry.record_lifecycle_event.side_effect = sqlite3.OperationalError('locked')
+    with patch.object(main, 'get_manager', return_value=SimpleNamespace(telemetry=telemetry)):
+        main._record_process_lifecycle('startup_started')
+
+
+def test_shutdown_lifecycle_events_never_build_a_manager():
+    from unittest.mock import patch
+
+    from survng.app import main
+
+    with (
+        patch.dict(main.__dict__, {'manager': None}),
+        patch.object(main, 'get_manager', side_effect=AssertionError('built at shutdown')),
+    ):
+        main._record_process_lifecycle('shutdown_requested')
+        main._record_process_lifecycle('shutdown_completed')
+
+
+def test_retired_tables_are_dropped_and_scene_changes_is_not_written(tmp_path):
+    EventStore(tmp_path)
+    with sqlite3.connect(tmp_path / 'survng.sqlite3') as conn:
+        conn.execute('create table scene_changes(id integer primary key, incident_id text, revision integer, created_at real)')
+        conn.execute('create table tracking_comparisons(id integer primary key)')
+        conn.execute('create table scene_migrations(name text primary key)')
+        conn.execute('create table scene_acquisition_migrations(name text primary key)')
+    store = EventStore(tmp_path)
+    event = store.add_event(camera_id='gate', kind='motion', topic='motion', message='motion', snapshot_path='', recording_path='')
+    assert store.scene_incident(event_id=event['id'])
+    with sqlite3.connect(tmp_path / 'survng.sqlite3') as conn:
+        tables = {row[0] for row in conn.execute("select name from sqlite_master where type='table'")}
+    assert not tables & {'scene_changes', 'tracking_comparisons', 'scene_migrations', 'scene_acquisition_migrations'}

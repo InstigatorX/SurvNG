@@ -182,7 +182,7 @@ def test_camera_primary_batch_preserves_route_provenance_for_admission() -> None
         delivery_job_id=route_id,
         prequalified=MotionQualificationResult(
             True, 0.8, 0.5, "route_watch", 1,
-            {"route_detection_watch": {
+            {"security_verification_reason": "route_watch", "route_detection_watch": {
                 "origin_camera_id": "back-left", "origin_event_id": 58395,
             }},
         ),
@@ -201,6 +201,8 @@ def test_camera_primary_batch_preserves_route_provenance_for_admission() -> None
     assert persisted_qualification["features"]["route_detection_watch"] == {
         "origin_camera_id": "back-left", "origin_event_id": 58395,
     }
+    assert persisted_qualification["features"]["security_verification_reason"] == "route_watch"
+    assert persisted_qualification["route_trigger_at_epoch"] == now.timestamp()
 
 
 def test_retained_episode_camera_notice_supplies_semantic_provenance() -> None:
@@ -420,6 +422,11 @@ def test_camera_rescue_semantic_notice_bypasses_ema_qualification(
     (CELL_MOTION_TOPIC, CELL_MOTION_ACTIVE),
     ("onvif/motion", "motion"),
     ("tns1:VideoSource/MotionAlarm", ACTIVE),
+    # A camera-local track under a rule named Person still needs normal validation.
+    ("tns1:RuleEngine/FieldDetector/ObjectsInside",
+     '<Message><Source><SimpleItem Name="Rule" Value="Person"/></Source>'
+     '<Key><SimpleItem Name="ObjectId" Value="67"/></Key>'
+     '<Data><SimpleItem Name="IsInside" Value="true"/></Data></Message>'),
     # Cleared, ambiguous, malformed and unknown vendor payloads.
     ("tns1:RuleEngine/MyRuleDetector/PeopleDetect", INACTIVE),
     ("tns1:RuleEngine/MyRuleDetector/PeopleDetect", '<tt:SimpleItem Name="State" Value="unknown"/>'),
@@ -725,6 +732,149 @@ def test_learned_camera_nuisance_remains_suppressed_without_forced_check() -> No
     assert published["confident_nuisance"] is True
 
 
+def _region_rejection(score: float) -> MotionQualificationResult:
+    """A learned stationary-region rejection with all its categorical evidence."""
+    return MotionQualificationResult(
+        False,
+        score,
+        0.48,
+        "stationary_region",
+        4,
+        {
+            "stationary_region_count": 1,
+            "motion_progress": 0.2,
+            "robust_displacement": 0.01,
+            "stationary_max_displacement_threshold": 0.03,
+        },
+    )
+
+
+@pytest.mark.parametrize("score", [0.48, 0.51, 0.71])
+def test_a_region_rejection_scoring_at_the_threshold_is_not_a_confident_nuisance(score) -> None:
+    # The region alone vetoed motion the scorer would otherwise accept.
+    assert not is_confident_nuisance(_region_rejection(score))
+    assert is_confident_nuisance(_region_rejection(0.47))
+
+
+def _camera_batch_orchestrator(result, *, decision_id, rate=0.0, mode="camera"):
+    events = MotionEventCoordinator(queue_size=4, retry_limit=2)
+    now = datetime.now(timezone.utc)
+    qualification = Mock()
+    qualification.settings.return_value = (mode, "balanced", 640)
+    qualification.rescue_settings.return_value = (True, 0.03)
+    qualification.suppression_verification_rate.return_value = rate
+    qualification.qualify_burst.return_value = (result, {})
+    qualification.with_pipeline_telemetry.return_value = result
+    incidents = Mock()
+    incidents.process.return_value = Mock(as_dict=Mock(return_value={
+        "event_id": None,
+        "object_detected": False,
+        "snapshot_path": "",
+        "rejection_reason": "no_eligible_object",
+    }))
+    state = Mock()
+    orchestrator = MotionDecisionOrchestrator(
+        camera_id="gate",
+        events=events,
+        audit_recorder=Mock(),
+        config=MotionQualificationConfig(burst_quiet_seconds=0.1),
+        qualification=qualification,
+        incidents=incidents,
+        media=Mock(),
+        analysis=Mock(),
+        state=state,
+    )
+    trigger = MotionTrigger(
+        topic="onvif/motion",
+        message="motion",
+        event_at=now,
+        received_at=now.timestamp(),
+        decision_id=decision_id,
+    )
+    return orchestrator, trigger, incidents, state
+
+
+@pytest.mark.parametrize("score", [0.48, 0.51, 0.71])
+def test_a_region_rejection_scoring_at_the_threshold_is_verified_by_the_detector(score) -> None:
+    orchestrator, trigger, incidents, state = _camera_batch_orchestrator(
+        _region_rejection(score), decision_id="camera-region-above",
+    )
+
+    orchestrator._process_batch(MotionTriggerBatch((trigger,)), threading.Event())
+
+    # Verified exactly like a stationary_foreground rejection.
+    assert incidents.process.call_count == 1
+    assert incidents.process.call_args.kwargs["require_eligible_object"] is True
+    published = state.publish_event.call_args.args[1]
+    assert published["confident_nuisance"] is False
+    assert published["borderline_candidate"] is False
+    assert published["suppression_verification_candidate"] is True
+    assert published["camera_uncertainty_verification"] is True
+    state.increment_stat.assert_any_call("camera_uncertainty_checks", 1)
+
+
+def test_a_region_rejection_below_the_threshold_still_skips_the_detector() -> None:
+    orchestrator, trigger, incidents, state = _camera_batch_orchestrator(
+        _region_rejection(0.47), decision_id="camera-region-below",
+    )
+
+    orchestrator._process_batch(MotionTriggerBatch((trigger,)), threading.Event())
+
+    incidents.process.assert_not_called()
+    published = state.publish_event.call_args.args[1]
+    assert published["confident_nuisance"] is True
+    assert published["suppression_verification_candidate"] is False
+
+
+@pytest.mark.parametrize(("topic", "reason", "verify"), [
+    ("onvif/motion", "persistent_scene_motion", True),
+    ("onvif/motion", "stationary_region", False),
+    ("adaptive/motion", "persistent_scene_motion", False),
+])
+def test_pending_verification_on_retry_is_specific_to_generic_persistent_motion(
+    topic, reason, verify,
+) -> None:
+    result = _region_rejection(0.2) if reason == "stationary_region" else MotionQualificationResult(
+        False, 0.5, 0.48, reason, 4,
+        {"motion_progress": 0.2, "direction_consistency": 0.3, "containment_radius": 0.02},
+    )
+    orchestrator, trigger, incidents, _ = _camera_batch_orchestrator(
+        result, decision_id="retry", mode="adaptive", rate=0.0,
+    )
+    trigger.topic = topic
+    trigger.retry_count = 1
+    trigger.retry_qualification_result = result
+    trigger.retry_diagnostics = {"continuous_initially_pending": True}
+
+    orchestrator._process_batch(MotionTriggerBatch((trigger,)), threading.Event())
+
+    assert incidents.process.called is verify
+
+
+def test_an_adaptive_only_region_rejection_keeps_the_sampled_check() -> None:
+    result = _region_rejection(0.71)
+    orchestrator, _trigger, incidents, state = _camera_batch_orchestrator(
+        result, decision_id="adaptive-region-above", mode="adaptive",
+    )
+    now = datetime.now(timezone.utc)
+    trigger = MotionTrigger(
+        topic="adaptive/motion",
+        message="adaptive motion",
+        event_at=now,
+        received_at=now.timestamp(),
+        decision_id="adaptive-region-above",
+        prequalified=result,
+    )
+
+    orchestrator._process_batch(MotionTriggerBatch((trigger,)), threading.Event())
+
+    # Adaptive-only batches are verified only by the sampled rate, as before.
+    incidents.process.assert_not_called()
+    published = state.publish_event.call_args.args[1]
+    assert published["suppression_verification_candidate"] is False
+    assert published["camera_uncertainty_verification"] is False
+
+
 @pytest.mark.parametrize("live_probe", [False, True])
 def test_active_followup_requires_correlated_object_and_records_audit(
     live_probe: bool,
@@ -1025,3 +1175,118 @@ def test_doorbell_trigger_survives_durable_round_trip() -> None:
 
 def test_doorbell_takes_the_fast_path_without_burst_delay() -> None:
     assert _first_quiet_seconds("survng/doorbell", "") == 0.0
+
+
+def _garage_orchestrator(process):
+    events = MotionEventCoordinator(queue_size=4, retry_limit=2, camera_id="garage")
+    qualification = Mock()
+    qualification.settings.return_value = ("adaptive", "balanced", 320)
+    qualification.rescue_settings.return_value = (False, 0.0)
+    qualification.suppression_verification_rate.return_value = 0.0
+    incidents = Mock()
+    incidents.process.side_effect = process
+    audit = Mock()
+    state = Mock()
+    orchestrator = MotionDecisionOrchestrator(
+        camera_id="garage",
+        events=events,
+        audit_recorder=audit,
+        config=MotionQualificationConfig(burst_quiet_seconds=0.1),
+        qualification=qualification,
+        incidents=incidents,
+        media=Mock(),
+        analysis=Mock(),
+        state=state,
+        model_labels=lambda: ["person", "car"],
+    )
+    return orchestrator, qualification, incidents, audit, state
+
+
+def _garage_handler(store):
+    import json
+
+    import numpy as np
+
+    from survng.app.config import CameraConfig, DetectionZone
+    from survng.app.motion_pipeline import MotionDecisionHandler
+    from survng.app.zones import apply_detection_zones
+
+    camera = CameraConfig(
+        id="garage", name="Garage", stream_url="rtsp://example.invalid/main",
+        zones=[DetectionZone(
+            name="Parked car", behavior="ignore", object_classes=["car"],
+            points=[{"x": 0.0, "y": 0.5}, {"x": 1.0, "y": 0.5},
+                    {"x": 1.0, "y": 1.0}, {"x": 0.0, "y": 1.0}],
+        )],
+    )
+
+    def provider(_event_at, _qualification=None):
+        car = {"label": "car", "confidence": 0.9,
+               "box": {"x1": 20, "y1": 60, "x2": 80, "y2": 95}}
+        apply_detection_zones(camera, [car], 100, 100, 0.35)
+        return np.zeros((100, 100, 3), dtype=np.uint8), [car], "recording.mp4"
+
+    return MotionDecisionHandler(
+        camera_id="garage", events=store, detection_provider=provider,
+        snapshot_writer=lambda _frame, _at: "garage.webp",
+        object_serializer=json.dumps,
+    )
+
+
+def test_backup_visual_check_on_ignored_parked_car_creates_no_incident() -> None:
+    store = Mock()
+    store.add_event.return_value = {"id": 42, "created": True}
+    handler = _garage_handler(store)
+
+    def process(topic, message, event_at, qualification, **kwargs):
+        return handler.handle(
+            topic, message, event_at, qualification,
+            require_eligible_object=kwargs["require_eligible_object"],
+            require_motion_correlation=kwargs["require_motion_correlation"],
+        )
+
+    orchestrator, qualification, incidents, audit, state = _garage_orchestrator(process)
+    now = datetime.now(timezone.utc)
+    result = MotionQualificationResult(
+        True, 0.8, 0.5, "visual_backup", 1,
+        {"motion_regions": [[0.1, 0.1, 0.3, 0.3]]},
+    )
+    qualification.with_pipeline_telemetry.return_value = result
+    trigger = MotionTrigger(
+        topic="adaptive/visual_backup", message="backup visual check",
+        event_at=now, received_at=now.timestamp(), prequalified=result,
+    )
+
+    orchestrator._process_batch(MotionTriggerBatch((trigger,)), threading.Event())
+
+    process_kwargs = incidents.process.call_args.kwargs
+    assert process_kwargs["require_eligible_object"] is True
+    assert process_kwargs["require_motion_correlation"] is True
+    store.add_event.assert_not_called()
+    assert audit.record_audit.call_args.kwargs["object_detected"] is False
+
+
+def test_camera_alarm_on_ignored_parked_car_does_not_require_an_object() -> None:
+    store = Mock()
+    store.add_event.return_value = {"id": 42, "created": True}
+    handler = _garage_handler(store)
+
+    def process(topic, message, event_at, qualification, **kwargs):
+        return handler.handle(
+            topic, message, event_at, qualification,
+            require_eligible_object=kwargs["require_eligible_object"],
+            require_motion_correlation=kwargs["require_motion_correlation"],
+        )
+
+    orchestrator, qualification, incidents, _audit, _state = _garage_orchestrator(process)
+    qualification.settings.return_value = ("camera_rescue", "balanced", 640)
+    now = datetime.now(timezone.utc)
+    trigger = MotionTrigger(
+        topic="RuleEngine/VehicleDetect", message="",
+        event_at=now, received_at=now.timestamp(),
+    )
+
+    orchestrator._process_batch(MotionTriggerBatch((trigger,)), threading.Event())
+
+    assert incidents.process.call_args.kwargs["require_eligible_object"] is False
+    store.add_event.assert_called_once()

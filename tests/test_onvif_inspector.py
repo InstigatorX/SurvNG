@@ -1,6 +1,45 @@
 from datetime import datetime, timezone
 
+from survng.app.config import CameraConfig
 from survng.app.onvif_inspector import OnvifInspector
+
+
+def test_snapshot_reports_each_listener_transport_without_credentials():
+    class Listener:
+        pass
+
+    inspector = OnvifInspector()
+    gate = Listener()
+    gate.camera = CameraConfig(
+        id="gate", name="Gate", stream_url="rtsp://camera/main",
+        onvif={"enabled": True, "transport": "push", "password": "camera-secret"},
+    )
+    gate.push_delivery_state = "quiet"
+    legacy = Listener()
+    inspector.register_listener("gate", gate)
+    inspector.register_listener("legacy", legacy)
+    cameras = inspector.state_snapshot()["cameras"]
+    assert cameras["gate"]["transport"] == "push"
+    assert cameras["gate"]["push_delivery_state"] == "quiet"
+    assert "push_delivery_state" not in cameras["legacy"]
+    assert cameras["legacy"]["transport"] == "pullpoint"
+    assert "camera-secret" not in str(cameras)
+
+
+def test_snapshot_cannot_identify_a_listener_restarted_during_counter_collection():
+    class RestartingListener:
+        listener_generation = "previous"
+
+        @property
+        def notifications_received(self):
+            self.listener_generation = "next"
+            return 2
+
+    inspector = OnvifInspector()
+    listener = RestartingListener()
+    inspector.register_listener("gate", listener)
+    assert inspector.state_snapshot()["cameras"]["gate"]["listener_generation"] is None
+    assert inspector.state_snapshot()["cameras"]["gate"]["listener_generation"] == "next"
 
 
 def test_classifies_reolink_topics():
@@ -53,6 +92,8 @@ def test_records_state_transitions():
     assert activated.changed is True
 
     state = inspector.state_snapshot()
+    assert isinstance(state["shared"]["receiver_running"], bool)
+    assert isinstance(state["shared"]["routes"], int)
     assert state["cameras"]["gate"]["classes"]["vehicle"]["active"] is True
 
 

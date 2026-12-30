@@ -6,7 +6,11 @@ import re
 from typing import Iterable
 from xml.etree import ElementTree
 
-from .motion_topics import normalize_motion_topic, semantic_motion_kind
+from .motion_topics import (
+    is_unclassified_detector_topic,
+    normalize_motion_topic,
+    semantic_motion_kind,
+)
 
 _CATEGORY_LABELS = {
     "person": {"person", "people", "human", "pedestrian"},
@@ -16,7 +20,29 @@ _CATEGORY_LABELS = {
 }
 _VALUE_FIELDS = {"class", "classification", "objectclass", "objecttype"}
 # IsInside is the state of an ONVIF FieldDetector (Dahua IVS intrusion) rule.
-_STATE_FIELDS = {"state", "ismotion", "motion", "isinside"}
+# The Is<Name> fields after it are the states of Tapo RuleEngine detectors
+# (PeopleDetector/People carries IsPeople, and so on). A Tapo TPSmartEvent
+# names its subject in the field instead: IsVehicle, IsPet, IsPackageDeliver.
+CAMERA_STATE_FIELDS = frozenset({
+    "state", "ismotion", "motion", "isinside",
+    "ispeople", "istpsmartevent", "isintrusion", "islinecross", "istamper",
+    "isvehicle", "ispet", "ispackagedeliver", "ispackagepickup",
+})
+# The class a Tapo detector field names on an unclassified detector topic.
+# Package fields name no class SurvNG detects, so they stay unknown class.
+_DETECTOR_FIELD_CATEGORIES = {
+    "ispeople": "person",
+    "isvehicle": "vehicle",
+    "ispet": "animal",
+}
+# Report basis for a class read from a detector field. Such reports are
+# provenance only: no observed payload has confirmed them yet, so they do not
+# open the semantic fast path.
+DETECTOR_FIELD_BASIS = "detector_field"
+_STATE_FIELDS = CAMERA_STATE_FIELDS
+# Only FieldDetector/ObjectsInside uses IsInside for motion. Never infer it
+# from an incidental keyword in the message, such as a rule named MotionZone.
+LISTENER_STATE_FIELDS = CAMERA_STATE_FIELDS - {"isinside"}
 _INACTIVE = {"false", "0", "off", "inactive"}
 _ACTIVE = {"true", "1", "on", "active"}
 _BROAD_CLASSES = {"people", "human"}
@@ -79,6 +105,8 @@ def _explicit_items(message: str) -> list[tuple[str, str]]:
 
 def camera_semantic_reports(topic: str, message: str, configured_labels: Iterable[object] = ()) -> list[dict[str, object]]:
     """Return camera claims as provenance, never as detector observations."""
+    if is_unclassified_detector_topic(topic):
+        return _detector_field_reports(topic, _explicit_items(message), configured_labels)
     topic_category = _topic_category(topic)
     items = _explicit_items(message)
     states = [value.strip().lower() for name, value in items if _key(name) in _STATE_FIELDS]
@@ -120,6 +148,33 @@ def camera_semantic_reports(topic: str, message: str, configured_labels: Iterabl
             report["reported_class"] = reported_class
         reports.append(report)
     return reports
+
+
+def _detector_field_reports(
+    topic: str, items: list[tuple[str, str]], configured_labels: Iterable[object]
+) -> list[dict[str, object]]:
+    """Classes named by affirmative Tapo detector fields (IsVehicle=true).
+
+    Only the fields in ``_DETECTOR_FIELD_CATEGORIES`` name a class; any other
+    payload word leaves the notice unknown class.
+    """
+    categories = [
+        _DETECTOR_FIELD_CATEGORIES[_key(name)]
+        for name, value in items[:32]
+        if _key(name) in _DETECTOR_FIELD_CATEGORIES and value.strip().lower() in _ACTIVE
+    ]
+    labels = [str(label).strip() for label in configured_labels if str(label).strip()]
+    return [
+        {
+            "topic": str(topic),
+            "category": category,
+            "candidate_model_classes": [
+                label for label in labels if _key(label) in _CATEGORY_LABELS[category]
+            ],
+            "basis": DETECTOR_FIELD_BASIS,
+        }
+        for category in dict.fromkeys(categories)
+    ]
 
 
 def active_camera_semantic_kind(topic: str, message: str) -> str | None:
@@ -182,6 +237,7 @@ def camera_notice_admission(
     reports = [
         report for report in camera_semantic_reports(topic, text, labels)
         if report.get("category") in SEMANTIC_FAST_PATH_CATEGORIES
+        and report.get("basis") != DETECTOR_FIELD_BASIS
     ]
     if not reports:
         return {**generic, "reason": "no_semantic_claim"}
@@ -210,6 +266,21 @@ def _notice_items(message: str, items: Iterable[tuple[str, str]] | None) -> list
         if parsed:
             return parsed
     return _explicit_items(str(message or "").strip())
+
+
+def field_detector_state(
+    message: str, data: Iterable[tuple[str, str]] | None = None,
+) -> bool | None:
+    """Use grouped Data when available, or explicit items in a Zeep message."""
+    items = _explicit_items(message) if data is None else data
+    for name, value in items:
+        if name.strip().lower() == "isinside":
+            state = value.strip().lower()
+            if state in _ACTIVE:
+                return True
+            if state in _INACTIVE:
+                return False
+    return None
 
 
 def reported_notice_state(
@@ -243,7 +314,18 @@ def reported_notice_category(
     category = _topic_category(topic)
     if category:
         return category
-    for name, value in _notice_items(message, items)[:32]:
+    notice_items = _notice_items(message, items)
+    if is_unclassified_detector_topic(topic):
+        # An affirmative field names the subject; a cleared one still names
+        # what the notice was about when nothing is affirmed.
+        fields = [
+            (_DETECTOR_FIELD_CATEGORIES[_key(name)], value.strip().lower() in _ACTIVE)
+            for name, value in notice_items[:32]
+            if _key(name) in _DETECTOR_FIELD_CATEGORIES
+        ]
+        if fields:
+            return next((field for field, active in fields if active), fields[0][0])
+    for name, value in notice_items[:32]:
         if _key(name) not in _VALUE_FIELDS:
             continue
         value_key = _key(value)

@@ -29,7 +29,7 @@ def manual_detection(tmp_path: Path):
     snapshot = tmp_path / "original.jpg"
     assert cv2.imwrite(str(snapshot), np.zeros((48, 64, 3), dtype=np.uint8))
     objects = [{
-        "label": "person", "confidence": 0.9, "track_id": "person-1",
+        "label": "person", "confidence": 0.9,
         "box": {"x1": 2, "y1": 4, "x2": 20, "y2": 40},
     }]
     event = store.add_event(
@@ -49,8 +49,7 @@ def manual_detection(tmp_path: Path):
     return manager, event, endpoint
 
 
-@pytest.mark.parametrize("replacement", ["refinement", "tracking_cover"])
-def test_manual_detection_rejects_a_replaced_snapshot(manual_detection, tmp_path, replacement):
+def test_manual_detection_rejects_a_replaced_snapshot(manual_detection, tmp_path):
     manager, event, endpoint = manual_detection
     promoted_snapshot = tmp_path / "promoted.jpg"
     assert cv2.imwrite(str(promoted_snapshot), np.full((96, 128, 3), 255, dtype=np.uint8))
@@ -60,18 +59,10 @@ def test_manual_detection_rejects_a_replaced_snapshot(manual_detection, tmp_path
     def detect(frame, confidence_threshold=None):
         assert frame.shape[:2] == (48, 64)
         assert frame.mean() == 0
-        if replacement == "refinement":
-            promoted = manager.events.refine_event_evidence(
-                event["id"], snapshot_path=str(promoted_snapshot), recording_path="",
-                objects_json=json.dumps([{"label": "car", "confidence": 0.9, "box": current_box}]),
-            )
-        else:
-            promoted = manager.events.promote_tracking_cover(
-                event["id"], snapshot_path=str(promoted_snapshot), captured_at=1_700_000_000,
-                frame_width=128, frame_height=96,
-                tracked_objects=[{"track_id": "person-1", "box": current_box, "confidence": 0.9}],
-                cover_metrics={},
-            )
+        promoted = manager.events.refine_event_evidence(
+            event["id"], snapshot_path=str(promoted_snapshot), recording_path="",
+            objects_json=json.dumps([{"label": "car", "confidence": 0.9, "box": current_box}]),
+        )
         assert promoted is not None
         expected_event.update(promoted)
         return [{"label": "person", "confidence": 0.9, "box": {"x1": 1, "y1": 2, "x2": 10, "y2": 40}}]

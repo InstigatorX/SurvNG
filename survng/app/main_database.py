@@ -2,35 +2,45 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import sqlite3
 import threading
 import time
 import uuid
+from collections.abc import Callable, Iterator
+from contextlib import closing, contextmanager
 from pathlib import Path
 from types import TracebackType
-from typing import Any, Literal
+from typing import Any, Literal, Self
+from weakref import WeakSet
 
 from .perf_samples import SlowSiteTable, caller_site
+from .retention_metrics import DatabaseRetentionTiming
 from .runtime_metrics import LatencyHistogram
 
 LOGGER = logging.getLogger(__name__)
 MAX_DATABASE_METRIC_DOMAINS = 16
 _DOMAIN_RE = re.compile(r"[a-z][a-z0-9_]{0,31}")
 
-_WRITE_PREFIXES = (
-    "alter ",
-    "begin immediate",
-    "create ",
-    "delete ",
-    "drop ",
-    "insert ",
-    "pragma journal_mode",
-    "replace ",
-    "update ",
-    "vacuum",
-)
+# SQLite reports BEGIN for both a deferred snapshot and an immediate writer.
+# Only the former is allowed through the read authorizer without ownership.
+_COMMENTS = re.compile(r"--[^\n]*|/\*.*?\*/", re.DOTALL)
+_DEFERRED_BEGIN = re.compile(r"\s*begin(?:\s+deferred)?(?:\s+transaction)?\s*;?\s*", re.I)
+# SQLite calls the authorizer once for every table, column and function while it
+# prepares a statement, trigger bodies included. Each call has to take the GIL
+# back, so with detector threads busy a single prepare could wait out dozens of
+# switch intervals. A plain SELECT cannot write and needs no authorization.
+# (Table-valued pragmas can, so those keep it.)
+_PLAIN_SELECT = re.compile(r"\s*select\b(?!.*pragma_)", re.I | re.DOTALL)
+_READ_ACTIONS = frozenset((
+    sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION, sqlite3.SQLITE_RECURSIVE,
+))
+_READ_PRAGMAS = frozenset((
+    "table_info", "table_xinfo", "table_list", "index_info", "index_xinfo", "index_list",
+    "foreign_key_list", "foreign_key_check", "integrity_check", "quick_check",
+))
 
 
 class DatabaseMetrics:
@@ -40,6 +50,10 @@ class DatabaseMetrics:
         self.name = name
         self._lock = threading.Lock()
         self.transactions = LatencyHistogram()
+        self.statements = LatencyHistogram()
+        self.commits = LatencyHistogram()
+        self.writer_waits = LatencyHistogram()
+        self.writer_holds = LatencyHistogram()
         self._failed = 0
         self._busy = 0
 
@@ -59,6 +73,10 @@ class DatabaseMetrics:
             "transactions_failed": failed,
             "busy_errors": busy,
             "transaction_ms": self.transactions.snapshot(),
+            "statements_ms": self.statements.snapshot(),
+            "commit_ms": self.commits.snapshot(),
+            "write_lock_wait_ms": self.writer_waits.snapshot(),
+            "write_lock_hold_ms": self.writer_holds.snapshot(),
         }
 
 
@@ -69,7 +87,9 @@ def _is_busy_error(error: sqlite3.OperationalError) -> bool:
     return "locked" in text or "busy" in text
 
 
-# Transactions slower than this are attributed to their call site (diagnostic).
+# The owner socket also attributes transactions from 250 ms up to this
+# existing slow threshold. The two tables have independent capacity.
+SUBSECOND_TRANSACTION_MS = 250.0
 SLOW_TRANSACTION_MS = 1000.0
 # A statement at least this slow inside a transaction has its call site kept.
 SLOW_STATEMENT_MS = 100.0
@@ -84,6 +104,9 @@ SLOW_TRANSACTIONS = SlowSiteTable(
     "database transaction",
     SLOW_TRANSACTION_MS,
     warn_when=held_write_lock_too_long,
+)
+SUBSECOND_TRANSACTIONS = SlowSiteTable(
+    "database transaction", SUBSECOND_TRANSACTION_MS, limit=16, log_interval_seconds=None,
 )
 
 # Startup recovery (repairing orphaned rows, backfills, re-queueing work a
@@ -106,6 +129,134 @@ def _database_identity(scope: str, path: Path) -> tuple[str, str, int, int] | No
     except OSError:
         return None
     return (scope, str(path.resolve()), stat.st_dev, stat.st_ino)
+
+
+_RECOVERY_PAGE_ROWS = 16_384
+_RECOVERY_MAX_PAGES = 40
+_RECOVERY_MAX_LINKS = 200_000
+
+
+def startup_recovery_guard(scope: str, path: Path) -> Callable[[], None]:
+    """Bind the interrupted-job reset, orphan check and recovery stamp to one file."""
+    identity = _database_identity(scope, path)
+
+    def check() -> None:
+        if identity is None or identity != _database_identity(scope, path):
+            raise RuntimeError("main database replaced during startup recovery")
+
+    return check
+
+
+def startup_event_links_intact(
+    connect: Callable[[], sqlite3.Connection], path: Path,
+) -> bool:
+    """Only a stable, complete check can skip the ordinary EXCEPT query.
+
+    Never authorize a write from these pages. data_version is comparable
+    only on one connection. This idle observer holds no snapshot. Each
+    page uses its own timed reader and releases its read lock promptly.
+    """
+    check_file = startup_recovery_guard("event_store", path)
+    with closing(connect()) as observer:
+        version = observer.execute("pragma main.data_version").fetchall()
+        clean = bool(version) and not observer.in_transaction and _check_link_pages(connect)
+        stable = clean and version == observer.execute("pragma main.data_version").fetchall()
+    check_file()
+    return stable
+
+
+def _check_link_pages(connect: Callable[[], sqlite3.Connection]) -> bool:
+    links = [
+        ("motion_audits", "event_id", "event_id", "idx_motion_audits_event"),
+        ("motion_audits", "related_event_id", "related_event_id", "idx_motion_audits_related_event"),
+    ]
+    sources = [*links, ("events", "id", "created_at", "idx_events_created_at")]
+    with connect() as db:
+        db.execute("begin")
+        # Names alone do not prove that INDEXED BY is usable. Older or
+        # imported databases may have different partial-index predicates.
+        for table, key, sort, index in sources:
+            definition = db.execute(
+                "select i.partial, x.name, x.coll, s.sql from pragma_index_list(?) i "
+                "join pragma_index_xinfo(i.name) x on x.seqno=0 "
+                "join sqlite_schema s on s.name=i.name and s.type='index' where i.name=?", (table, index),
+            ).fetchone()
+            if not definition or definition[1] != sort or definition[2] != "BINARY":
+                return False
+            if definition[0]:
+                predicate = " ".join((definition[3] or "").lower().split()).partition(" where ")[2]
+                if key != sort or predicate != f"{key} is not null":
+                    return False
+        if db.execute("pragma encoding").fetchone()[0] != "UTF-8":
+            return False
+        if not db.execute(
+            "select 1 from events indexed by idx_events_created_at limit 1 offset ?", (_RECOVERY_PAGE_ROWS,)
+        ).fetchone():
+            return False
+        for table, key, sort, index in sources:
+            if key != sort and db.execute(
+                f"select 1 from {table} indexed by {index} where {sort} is null limit 1"
+            ).fetchone():
+                return False
+
+    pending: set[int] = set()
+    pages = 0
+    for table, key, sort, index in sources:
+        parents = table == "events"
+        if parents and not pending:
+            break
+        audit = key == sort
+        # Only integer IDs cross the JSON boundary. Never expose arbitrary
+        # timestamp text to sqlite3's implicit decoder on a legacy store.
+        edge_sql = (
+            "null" if audit else
+            "case when typeof(max(cursor_key))='text' and length(cast(max(cursor_key) as blob))<=128 "
+            "then cast(max(cursor_key) as blob) end"
+        )
+        boundary = None
+        while True:
+            if pages >= _RECOVERY_MAX_PAGES:
+                return False
+            pages += 1
+            # Re-read equal timestamps to avoid losing the end of a tie.
+            # Duplicate audit links require only one membership check.
+            where = f"where {sort} is not null" if audit else ""
+            if boundary is not None:
+                where = f"where {sort} {'>' if audit else '>='} ?"
+            args = () if boundary is None else (boundary,)
+            with connect() as db:
+                packed, edge = db.execute(
+                    f"select json_group_array(case when typeof(link)='integer' then link end), "
+                    f"{edge_sql} from (select {key} as link, {sort} as cursor_key "
+                    f"from {table} indexed by {index} {where} order by {sort} limit ?)",
+                    (*args, _RECOVERY_PAGE_ROWS),
+                ).fetchone()
+            ids = json.loads(packed)
+            if None in ids:
+                return False
+            if parents:
+                pending.difference_update(ids)
+                if not pending:
+                    break
+            else:
+                pending.update(ids)
+                if len(pending) > _RECOVERY_MAX_LINKS:
+                    return False
+            if len(ids) < _RECOVERY_PAGE_ROWS:
+                break
+            if audit:
+                edge = ids[-1]
+            elif edge is None:
+                return False
+            else:
+                try:
+                    edge = edge.decode("utf-8")
+                except UnicodeDecodeError:
+                    return False
+            if edge == boundary:
+                return False
+            boundary = edge
+    return not pending
 
 
 def startup_recovery_pending(
@@ -169,11 +320,15 @@ def create_index_logged(connection: sqlite3.Connection, name: str, sql: str) -> 
     ).fetchone()
     if exists:
         return
-    LOGGER.warning("Building database index %s once; this reads its whole table", name)
+    LOGGER.info("Building database index %s once; this reads its whole table", name)
     started = time.perf_counter()
     connection.execute(sql)
-    LOGGER.warning(
-        "Built database index %s in %.1f s", name, time.perf_counter() - started,
+    elapsed = time.perf_counter() - started
+    # A build on an empty or small table is instant; only a slow one is worth
+    # a warning (and the journal).
+    LOGGER.log(
+        logging.WARNING if elapsed >= 1.0 else logging.INFO,
+        "Built database index %s in %.1f s", name, elapsed,
     )
 
 _METRICS: dict[str, DatabaseMetrics] = {}
@@ -197,14 +352,17 @@ def database_metrics(name: str) -> DatabaseMetrics:
         return metrics
 
 
-def database_metrics_snapshot() -> dict[str, Any]:
+def database_metrics_snapshot(*, include_subsecond: bool = False) -> dict[str, Any]:
     with _METRICS_LOCK:
         domains = dict(_METRICS)
-    return {
+    snapshot = {
         "metric_failures": _METRIC_FAILURES,
         "domains": {name: metrics.snapshot() for name, metrics in sorted(domains.items())},
         "slow_transactions": SLOW_TRANSACTIONS.snapshot(),
     }
+    if include_subsecond:
+        snapshot["subsecond_transactions"] = SUBSECOND_TRANSACTIONS.snapshot()
+    return snapshot
 
 
 def _record_transaction_safely(
@@ -221,11 +379,31 @@ def _record_transaction_safely(
         return
     try:
         duration_ms = (time.perf_counter() - started) * 1000.0
-        database_metrics(domain).record_transaction(duration_ms, error)
+        metrics = database_metrics(domain)
+        metrics.record_transaction(duration_ms, error)
+        if timings_ms:
+            for field, histogram in (
+                ("statements_ms", metrics.statements),
+                ("commit_ms", metrics.commits),
+                ("write_lock_ms", metrics.writer_holds),
+                ("write_lock_wait_ms", metrics.writer_waits),
+            ):
+                if timings_ms.get(field, 0.0) > 0.0:
+                    histogram.record(timings_ms[field])
         if site is not None and duration_ms >= SLOW_TRANSACTION_MS:
             SLOW_TRANSACTIONS.record(
                 f"{domain} {site}", duration_ms, slowest_site=slowest_site,
                 **(timings_ms or {"write_lock_ms": 0.0}),
+            )
+        elif site is not None and duration_ms >= SUBSECOND_TRANSACTION_MS:
+            # Keep the socket addition small. Only report phases measured
+            # by this connection, without the operation-specific profiles.
+            timings = timings_ms or {"write_lock_ms": 0.0}
+            SUBSECOND_TRANSACTIONS.record(
+                f"{domain} {site}", duration_ms, slowest_site=slowest_site,
+                **{name: timings[name] for name in (
+                    "write_lock_ms", "write_lock_wait_ms", "statements_ms", "slowest_statement_ms", "commit_ms",
+                ) if name in timings},
             )
     except Exception as metric_error:
         _METRIC_FAILURES += 1
@@ -233,6 +411,22 @@ def _record_transaction_safely(
             LOGGER.warning(
                 "database metric recording failed (%s)", type(metric_error).__name__
             )
+
+
+class _MeasuredCursor(sqlite3.Cursor):
+    connection: ClosingDatabaseConnection
+
+    def execute(self, sql: str, parameters: Any = (), /) -> Self:
+        self.connection._execute(super().execute, sql, parameters)
+        return self
+
+    def executemany(self, sql: str, parameters: Any, /) -> Self:
+        self.connection._batch(super().executemany, sql, parameters, transaction=True)
+        return self
+
+    def executescript(self, sql_script: str, /) -> Self:
+        self.connection._batch(super().executescript, sql_script)
+        return self
 
 
 class ClosingDatabaseConnection(sqlite3.Connection):
@@ -243,11 +437,14 @@ class ClosingDatabaseConnection(sqlite3.Connection):
     _transaction_site: str | None = None
     # Milliseconds this connection held the shared write lock (main only).
     _write_lock_held_ms = 0.0
-    # Milliseconds spent committing or rolling back.
+    # The EMA writer owns a single connection across multiple batch contexts.
+    close_on_exit = True
+    _statements_ms = 0.0
     _commit_ms = 0.0
 
     def __enter__(self) -> "ClosingDatabaseConnection":
         result = super().__enter__()
+        self._statements_ms = self._commit_ms = 0.0
         self._transaction_site = caller_site(1)
         self._transaction_started = time.perf_counter()
         return result
@@ -262,12 +459,15 @@ class ClosingDatabaseConnection(sqlite3.Connection):
         try:
             # sqlite3's own __exit__ commits (or rolls back) without calling
             # the Python-level commit(), so its cost is measured here.
+            committing = exc_type is None and self.in_transaction
             exit_started = time.perf_counter()
             try:
                 return super().__exit__(exc_type, exc_value, traceback)
             finally:
-                self._commit_ms += (time.perf_counter() - exit_started) * 1000.0
-                self.close()
+                if committing:
+                    self._commit_ms += (time.perf_counter() - exit_started) * 1000.0
+                if self.close_on_exit:
+                    self.close()
         except BaseException as exit_error:
             error = exit_error
             raise
@@ -281,7 +481,45 @@ class ClosingDatabaseConnection(sqlite3.Connection):
             )
 
     def _transaction_timings(self) -> tuple[dict[str, float], str]:
-        return {"write_lock_ms": self._write_lock_held_ms}, ""
+        return {
+            "write_lock_ms": self._write_lock_held_ms,
+            "statements_ms": self._statements_ms,
+            "commit_ms": self._commit_ms,
+        }, ""
+
+    def _timed(self, call: Any, *args: Any) -> Any:
+        started = time.perf_counter()
+        try:
+            return call(*args)
+        finally:
+            self._statements_ms += (time.perf_counter() - started) * 1000.0
+
+    def _execute(self, call: Any, sql: str, parameters: Any) -> None:
+        self._timed(call, sql, parameters)
+
+    def _batch(self, call: Any, *args: Any, transaction: bool = False) -> None:
+        self._timed(call, *args)
+
+    def cursor(self, factory: Any = None) -> Any:
+        return super().cursor(_MeasuredCursor if factory is None else factory)
+
+    def execute(self, sql: str, parameters: Any = (), /) -> sqlite3.Cursor:
+        return self.cursor().execute(sql, parameters)
+
+    def executemany(self, sql: str, parameters: Any, /) -> sqlite3.Cursor:
+        return self.cursor().executemany(sql, parameters)
+
+    def executescript(self, sql_script: str, /) -> sqlite3.Cursor:
+        return self.cursor().executescript(sql_script)
+
+    def commit(self) -> None:
+        committing = self.in_transaction
+        started = time.perf_counter()
+        try:
+            super().commit()
+        finally:
+            if committing:
+                self._commit_ms += (time.perf_counter() - started) * 1000.0
 
 
 _FACTORIES: dict[str, type[ClosingDatabaseConnection]] = {}
@@ -303,19 +541,130 @@ def closing_connection_factory(domain: str) -> type[ClosingDatabaseConnection]:
     return factory
 
 
+_EXHAUSTED = object()
+
+
+class _MainCursor(_MeasuredCursor):
+    """Track readers that can hold SQLite locks even outside BEGIN.
+
+    A cursor stops counting as a reader once its rows are known to be
+    exhausted: SQLite has reset the statement and released its snapshot.
+    Iteration delegates to SQLite's native iterator and adds no per-row
+    Python call. ``fetchone`` cannot tell that it returned the last row, so
+    a retained cursor read that way should be closed before promoting a
+    contended reader.
+    """
+
+    connection: MainDatabaseConnection
+
+    def execute(self, sql: str, parameters: Any = (), /) -> Self:
+        super().execute(sql, parameters)
+        if self.description is not None:
+            self.connection._readers.add(self)
+        else:
+            self.connection._readers.discard(self)
+        return self
+
+    def __iter__(self) -> Iterator[Any]:  # type: ignore[override]
+        # Through self, so a subclass that measures each row is still called.
+        yield from iter(self.__next__, _EXHAUSTED)
+        # Reached only when SQLite reported the end of the result set. An
+        # abandoned iteration leaves the cursor registered as a live reader.
+        self.connection._readers.discard(self)
+
+    def fetchone(self) -> Any:
+        row = super().fetchone()
+        if row is None:
+            self.connection._readers.discard(self)
+        return row
+
+    def fetchmany(self, size: int | None = None) -> list[Any]:
+        if size is None:
+            size = self.arraysize
+        rows = super().fetchmany(size)
+        # A size below one says nothing about the rows that remain.
+        if size > 0 and len(rows) < size:
+            self.connection._readers.discard(self)
+        return rows
+
+    def fetchall(self) -> list[Any]:
+        rows = super().fetchall()
+        self.connection._readers.discard(self)
+        return rows
+
+    def close(self) -> None:
+        super().close()
+        self.connection._readers.discard(self)
+
+
 class MainDatabaseConnection(ClosingDatabaseConnection):
     """Serialize only write transactions while preserving concurrent WAL reads."""
 
     metrics_domain = "main"
+    recording_verdicts: dict[str, str]
     _write_lock: threading.RLock | None = None
+    _authorizing = False
     _writer_lock_held = False
     _write_lock_acquired_at = 0.0
+    _write_lock_wait_ms = 0.0
+    _readers: WeakSet[_MainCursor]
+    _pending_sql = ""
+    _needs_writer = False
+    _needs_transaction = False
     # Where a slow transaction's time went (diagnostic): inside SQLite
     # statements, in COMMIT (fsync, WAL checkpoint), or neither (Python work
     # between statements, row fetching, or waiting for the GIL).
-    _statements_ms = 0.0
     _slowest_statement_ms = 0.0
     _slowest_statement_site = ""
+
+    _profile_label = ""
+    _profile_calls = 0
+    _profile_ms = 0.0
+    _statement_calls = 0
+
+    _phase_ms: dict[str, float] | None = None
+
+    def profile_phases(self, *fields: str) -> None:
+        """Attribute this transaction to the operation inside a shared write helper."""
+        self._transaction_site = caller_site(0)
+        self._phase_ms = dict.fromkeys(fields, 0.0)
+
+    @contextmanager
+    def time_phase(self, field: str, *, sql_field: str | None = None) -> Iterator[None]:
+        timings = self._phase_ms
+        if timings is None or field not in timings:
+            yield
+            return
+        statements_before = self._statements_ms
+        started = time.perf_counter()
+        try:
+            yield
+        finally:
+            timings[field] += (time.perf_counter() - started) * 1000.0
+            if sql_field is not None:
+                timings[sql_field] += self._statements_ms - statements_before
+
+    def count_phase_items(self, field: str, count: int) -> None:
+        if self._phase_ms is not None and field in self._phase_ms:
+            self._phase_ms[field] += count
+
+    def profile_lookup(self, label: str, *, phases: tuple[str, ...] = ()) -> None:
+        """Count SQL calls from this point and measure the named lookup through fetch."""
+        if phases:
+            self._phase_ms = dict.fromkeys(phases, 0.0)
+        self._profile_label = label
+        self._profile_calls = self._statement_calls = 0
+        self._profile_ms = 0.0
+
+    def profiled_fetchall(self, label: str, sql: str, parameters: Any) -> list[Any]:
+        if self._profile_label != label:
+            return self.execute(sql, parameters).fetchall()
+        started = time.perf_counter()
+        try:
+            return self.execute(sql, parameters).fetchall()
+        finally:
+            self._profile_calls += 1
+            self._profile_ms += (time.perf_counter() - started) * 1000.0
 
     def _timed(self, call: Any, *arguments: Any) -> Any:
         started = time.perf_counter()
@@ -324,34 +673,107 @@ class MainDatabaseConnection(ClosingDatabaseConnection):
         finally:
             elapsed = (time.perf_counter() - started) * 1000.0
             self._statements_ms += elapsed
+            if self._profile_label:
+                self._statement_calls += 1
             if elapsed > self._slowest_statement_ms:
                 self._slowest_statement_ms = elapsed
                 if elapsed >= SLOW_STATEMENT_MS:
                     self._slowest_statement_site = caller_site(0)
 
     def _transaction_timings(self) -> tuple[dict[str, float], str]:
-        return {
+        timings = {
             "write_lock_ms": self._write_lock_held_ms,
             "statements_ms": self._statements_ms,
             "slowest_statement_ms": self._slowest_statement_ms,
             "commit_ms": self._commit_ms,
-        }, self._slowest_statement_site
+        }
+        if self._write_lock_wait_ms:
+            timings["write_lock_wait_ms"] = self._write_lock_wait_ms
+        if self._profile_label:
+            timings["statement_calls"] = self._statement_calls
+            timings[f"{self._profile_label}_calls"] = self._profile_calls
+            timings[f"{self._profile_label}_ms"] = self._profile_ms
+        if self._phase_ms is not None:
+            timings.update(self._phase_ms)
+        return timings, self._slowest_statement_site
 
     def set_write_lock(self, write_lock: threading.RLock) -> None:
+        if self._write_lock is None:
+            self._readers = WeakSet()
         self._write_lock = write_lock
+        self._authorize_statements(True)
 
-    def _before_statement(self, statement: str) -> None:
-        normalized = statement.lstrip().lower()
-        if self._writer_lock_held or not normalized.startswith(_WRITE_PREFIXES):
+    def _authorize_statements(self, enabled: bool) -> None:
+        # Enabling expires every cached statement, so a write prepared while
+        # this connection owned the writer cannot run again without it.
+        if enabled != self._authorizing:
+            self.set_authorizer(self._authorize if enabled else None)
+            self._authorizing = enabled
+
+    def cursor(self, factory: Any = None) -> Any:
+        if factory is not None and factory is not sqlite3.Cursor and not issubclass(factory, _MainCursor):
+            raise TypeError("main database cursors must preserve writer ownership")
+        return super().cursor(_MainCursor if factory in (None, sqlite3.Cursor) else factory)
+
+    def blobopen(
+        self, table: str, column: str, row: int, /, *, readonly: bool = False, name: str = "main",
+    ) -> sqlite3.Blob:
+        # Incremental writes bypass the authorizer and UPDATE triggers.
+        # Even a read handle could pin a snapshot outside our cursor tracking.
+        raise sqlite3.NotSupportedError("use SQL for main database BLOBs instead of incremental BLOB handles")
+
+    def _authorize(
+        self, action: int, name: str | None, argument: str | None,
+        database: str | None, source: str | None,
+    ) -> int:
+        """Deny an unowned write while preparing it. Never wait inside SQLite."""
+        if self._writer_lock_held or action in _READ_ACTIONS:
+            return sqlite3.SQLITE_OK
+        if action == sqlite3.SQLITE_TRANSACTION:
+            if name != "BEGIN" or _DEFERRED_BEGIN.fullmatch(_COMMENTS.sub(" ", self._pending_sql)):
+                return sqlite3.SQLITE_OK
+        if action == sqlite3.SQLITE_PRAGMA and name:
+            if name.lower() in _READ_PRAGMAS or (
+                argument is None and name.lower() not in {"wal_checkpoint", "optimize", "incremental_vacuum"}
+            ):
+                return sqlite3.SQLITE_OK
+        self._needs_writer = True
+        # Python's legacy transaction control skips implicit BEGIN when
+        # DML starts with WITH. Give these statements the same rollback
+        # boundary as normal DML. A schema operation owns its own boundary.
+        self._needs_transaction = (
+            action in (sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE)
+            and name not in ("sqlite_master", "sqlite_temp_master")
+        )
+        return sqlite3.SQLITE_DENY
+
+    def _acquire_writer(self) -> None:
+        if self._writer_lock_held:
             return
         if self._write_lock is None:
             raise RuntimeError("main database connection has no write lock")
-        self._write_lock.acquire()
+        if not self._write_lock.acquire(False):
+            # The writer might itself be waiting for this snapshot to end.
+            # Never release and replay a read on a different snapshot.
+            if self.in_transaction or self._readers:
+                raise sqlite3.OperationalError("database is busy: cannot promote a live reader")
+            started = time.perf_counter()
+            self._write_lock.acquire()
+            self._write_lock_wait_ms += (time.perf_counter() - started) * 1000.0
         self._writer_lock_held = True
         self._write_lock_acquired_at = time.perf_counter()
+        # The owner may write anything.
+        self._authorize_statements(False)
 
-    def _release_write_lock(self) -> None:
-        if self._writer_lock_held:
+    def _release_write_lock(self, *, closed: bool = False) -> None:
+        if not self._writer_lock_held or (not closed and self.in_transaction):
+            return
+        try:
+            # Force cached write statements to be authorized again when a
+            # later transaction uses the same SQL on this connection.
+            if not closed:
+                self._authorize_statements(True)
+        finally:
             self._writer_lock_held = False
             self._write_lock_held_ms += (
                 time.perf_counter() - self._write_lock_acquired_at
@@ -359,24 +781,43 @@ class MainDatabaseConnection(ClosingDatabaseConnection):
             assert self._write_lock is not None
             self._write_lock.release()
 
-    def execute(self, sql: str, parameters: Any = (), /) -> sqlite3.Cursor:
-        self._before_statement(sql)
-        return self._timed(super().execute, sql, parameters)
+    def _execute(self, call: Any, sql: str, parameters: Any) -> None:
+        if self._writer_lock_held:
+            self._batch(call, sql, parameters)
+            return
+        self._needs_writer = False
+        if self._write_lock is not None:
+            self._authorize_statements(_PLAIN_SELECT.match(sql) is None)
+        self._pending_sql = sql
+        try:
+            self._timed(call, sql, parameters)
+            return
+        except sqlite3.DatabaseError as error:
+            if not self._needs_writer or error.sqlite_errorcode != sqlite3.SQLITE_AUTH:
+                raise
+        finally:
+            self._pending_sql = ""
+        # Only preparation was denied. No parameters were consumed or
+        # statements run. Attribute both preparations to one SQL call.
+        if self._profile_label:
+            self._statement_calls -= 1
+        self._batch(call, sql, parameters, transaction=self._needs_transaction)
 
-    def executemany(self, sql: str, parameters: Any, /) -> sqlite3.Cursor:
-        self._before_statement(sql)
-        return self._timed(super().executemany, sql, parameters)
-
-    def executescript(self, sql_script: str, /) -> sqlite3.Cursor:
-        self._before_statement(sql_script)
-        return self._timed(super().executescript, sql_script)
+    def _batch(self, call: Any, *args: Any, transaction: bool = False) -> None:
+        # Acquire before executing any part of a script or consuming a
+        # generator. Neither operation can safely be replayed.
+        self._acquire_writer()
+        try:
+            if transaction and not self.in_transaction:
+                sqlite3.Connection.execute(self, "BEGIN")
+            self._timed(call, *args)
+        finally:
+            self._release_write_lock()
 
     def commit(self) -> None:
-        started = time.perf_counter()
         try:
             super().commit()
         finally:
-            self._commit_ms += (time.perf_counter() - started) * 1000.0
             self._release_write_lock()
 
     def rollback(self) -> None:
@@ -387,9 +828,166 @@ class MainDatabaseConnection(ClosingDatabaseConnection):
 
     def close(self) -> None:
         try:
-            super().close()
+            # sqlite3_close_v2 can defer releasing a read snapshot until its
+            # statement dies. A cancelled task's traceback can retain that
+            # statement indefinitely. Closing each cursor mutates the set.
+            if self._write_lock is not None and self._readers:
+                for cursor in tuple(self._readers):
+                    cursor.close()
         finally:
-            self._release_write_lock()
+            super().close()
+            self._release_write_lock(closed=True)
+
+
+_TIMEOUTS = {
+    "jobs": 10.0, "recording_index": 10.0, "exports": 10.0, "face": 10.0,
+    "volume_identity": 5.0, "speech": 2.0, "telemetry": 2.0, "ema": 2.0,
+}
+
+
+def connect_database(
+    path: Path, domain: str, *, mode: Literal["ro", "rw", "rwc"] | None = None,
+    timeout: float | None = None,
+) -> ClosingDatabaseConnection:
+    """Open a store with its own writer. Main connections require the shared lock."""
+    default_timeout = _TIMEOUTS[domain]
+    # sqlite3.connect sets the busy handler from timeout, in seconds.
+    connection = sqlite3.connect(
+        path if mode is None else path.absolute().as_uri() + "?mode=" + mode,
+        uri=mode is not None, timeout=default_timeout if timeout is None else timeout,
+        factory=closing_connection_factory(domain),
+    )
+    try:
+        if domain != "volume_identity":
+            connection.row_factory = sqlite3.Row
+        if domain == "telemetry":
+            connection.execute("pragma foreign_keys=on")
+        if domain in {"speech", "telemetry"}:
+            connection.execute("pragma synchronous=normal")
+        elif domain in {"jobs", "ema"}:
+            connection.execute("pragma synchronous=full")
+        return connection
+    except BaseException:
+        connection.close()
+        raise
+
+
+# SQLite checkpoints inside whichever COMMIT leaves the log above 1,000 pages.
+# That commit then copies every logged page to its place in the database file
+# and waits for two more disk syncs, all while holding the shared writer.
+CHECKPOINT_INTERVAL_SECONDS = 30.0
+CHECKPOINT_BACKOFF_SECONDS = 2.0
+# Commits still checkpoint a log this long (32 MB of 4 KB pages), so it stays
+# bounded if the background pass is held up.
+BACKSTOP_CHECKPOINT_PAGES = 8192
+_CHECKPOINTED: set[str] = set()
+
+
+class MainDatabaseCheckpointer:
+    """Copy the main database's log back from a background thread.
+
+    A passive checkpoint never blocks a reader or a writer, so it runs without
+    the shared write lock. Commits keep their own disk sync and durability.
+    """
+
+    def __init__(self, database_path: Path, *, interval: float = CHECKPOINT_INTERVAL_SECONDS) -> None:
+        self._path = database_path
+        self._interval = interval
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._condition = threading.Condition()
+        self._pending: threading.Event | None = None
+        self._accept_after = float("inf")  # unavailable until the initial pass succeeds
+        self.retention_timing = DatabaseRetentionTiming()
+
+    def request_checkpoint(self) -> threading.Event | None:
+        """Wake the worker. The event signals the end of an attempt, even on failure."""
+        with self._condition:
+            if self._stop.is_set() or time.monotonic() < self._accept_after:
+                return None
+            if self._pending is None:
+                self._pending = threading.Event()
+                self._condition.notify()
+            return self._pending
+
+    def start(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._run, name="survng-database-checkpoint", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        with self._condition:
+            self._condition.notify()
+        thread = self._thread
+        if thread is not None:
+            thread.join(timeout=30.0)
+            if thread.is_alive():
+                raise RuntimeError("main database checkpoint is still running")
+        self._thread = None
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            try:
+                self._checkpoint_until_stopped()
+            except sqlite3.Error:
+                LOGGER.warning("background database checkpoint failed; commits checkpoint until it recovers",
+                               exc_info=True)
+                self._stop.wait(self._interval)
+
+    def _checkpoint_until_stopped(self) -> None:
+        # One connection throughout: closing the last connection to a database
+        # also checkpoints, and would do so after every idle transaction.
+        with closing(sqlite3.connect(
+            self._path.absolute().as_uri() + "?mode=rw", uri=True, timeout=10.0, isolation_level=None,
+        )) as connection:
+            done = None
+            try:
+                while not self._stop.is_set():
+                    frames = None
+                    self.retention_timing.start_pass()
+                    try:
+                        frames = self.checkpoint(connection)
+                    finally:
+                        self.retention_timing.end_pass(done, frames)
+                    logged, copied = frames
+                    with self._condition:
+                        # Back off if a reader pins the log or another checkpoint is busy.
+                        self._accept_after = time.monotonic()
+                        if copied < logged or logged < 0:
+                            self._accept_after += CHECKPOINT_BACKOFF_SECONDS
+                        # Repeated, because a settings reload can overlap two owners.
+                        _CHECKPOINTED.add(str(self._path))
+                        if done is not None:
+                            done.set()
+                        self._condition.wait_for(
+                            lambda: self._pending is not None or self._stop.is_set(), self._interval,
+                        )
+                        # Requests during a pass need a new pass covering their commits.
+                        done, self._pending = self._pending, None
+            finally:
+                with self._condition:
+                    _CHECKPOINTED.discard(str(self._path))
+                    self._accept_after = float("inf")
+                    if done is not None:
+                        done.set()
+                    if self._pending is not None:
+                        self._pending.set()
+                        self._pending = None
+
+    @staticmethod
+    def checkpoint(connection: sqlite3.Connection) -> tuple[int, int]:
+        """Return the pages in the log and how many of them are copied."""
+        logged = copied = 0
+        # The log restarts only once all of it is copied. Pick up the few
+        # pages committed during a pass. An open reader can pin the rest.
+        for _attempt in range(3):
+            _busy, logged, copied = connection.execute("pragma wal_checkpoint(passive)").fetchone()
+            if copied >= logged:
+                break
+        return logged, copied
 
 
 def connect_main_database(
@@ -397,11 +995,24 @@ def connect_main_database(
     *,
     timeout: float,
     write_lock: threading.RLock,
+    enable_foreign_keys: bool = False,
 ) -> MainDatabaseConnection:
     connection = sqlite3.connect(
         database_path,
         timeout=timeout,
         factory=MainDatabaseConnection,
     )
-    connection.set_write_lock(write_lock)
-    return connection
+    try:
+        # Retain the existing owner policy. The storage reconciler uses
+        # SQLite's default. Other main owners explicitly enable enforcement.
+        if enable_foreign_keys:
+            sqlite3.Connection.execute(connection, "pragma foreign_keys=on")
+        if str(database_path) in _CHECKPOINTED:
+            sqlite3.Connection.execute(
+                connection, f"pragma wal_autocheckpoint={BACKSTOP_CHECKPOINT_PAGES}",
+            )
+        connection.set_write_lock(write_lock)
+        return connection
+    except BaseException:
+        connection.close()
+        raise

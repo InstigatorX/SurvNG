@@ -1,15 +1,40 @@
-export function semanticIncidentRequest({ query, cameraFilter, objectFilter, startAt, endAt, limit = 60 }) {
-  return {
+import { incidentFilterValues } from "./incidentNavigation.mjs";
+
+export function semanticIncidentRequest({ query, cameraFilter, objectFilter, priorityFilter, startAt, endAt, limit = 60, attributes = [] }) {
+  const request = {
     query: String(query || "").trim(),
-    camera_ids: cameraFilter && cameraFilter !== "all" ? [cameraFilter] : [],
-    object_labels: objectFilter && objectFilter !== "all" ? [objectFilter] : [],
+    camera_ids: incidentFilterValues(cameraFilter),
+    object_labels: incidentFilterValues(objectFilter),
     start_at: String(startAt || ""),
     end_at: String(endAt || ""),
     limit: Math.max(1, Math.min(100, Number(limit) || 60)),
   };
+  if (priorityFilter && priorityFilter !== "all") request.priority = priorityFilter;
+  // Person attributes (an attribute-only search sends an empty query).
+  const wanted = [...new Set((Array.isArray(attributes) ? attributes : []).map((value) => String(value || "").trim()).filter(Boolean))];
+  if (wanted.length) request.attributes = wanted;
+  return request;
 }
 
-export function rankSemanticIncidentDetails(details, zoneFilter = "all") {
+// The highest detector confidence an incident carries for the chosen object
+// types (any type when none is chosen), or null when it carries none.
+export function incidentPeakConfidence(detail, labels = []) {
+  const wanted = new Set(labels);
+  const objects = [
+    ...(Array.isArray(detail?.objects) ? detail.objects : []),
+    ...(Array.isArray(detail?.scene_objects) ? detail.scene_objects.flatMap((object) => [object, ...(object.observations || []).map((item) => ({ ...item, label: item.label || object.label }))]) : []),
+    ...(Array.isArray(detail?.events) ? detail.events.flatMap((event) => (Array.isArray(event.objects) ? event.objects : [])) : []),
+  ];
+  let peak = null;
+  for (const object of objects) {
+    const confidence = Number(object?.confidence);
+    if (!Number.isFinite(confidence) || (wanted.size && !wanted.has(object.label))) continue;
+    peak = peak == null ? confidence : Math.max(peak, confidence);
+  }
+  return peak;
+}
+
+export function rankSemanticIncidentDetails(details, zoneFilter = "all", { minConfidence = 0, labels = [] } = {}) {
   const semanticRank = (detail) => Number(
     detail?.semantic_search?.rank_score ?? detail?.semantic_search?.score ?? -1,
   );
@@ -17,7 +42,10 @@ export function rankSemanticIncidentDetails(details, zoneFilter = "all") {
   for (const detail of Array.isArray(details) ? details : []) {
     if (!detail?.id) continue;
     const zones = Array.isArray(detail.zones) ? detail.zones : [];
-    if (zoneFilter && zoneFilter !== "all" && !zones.includes(zoneFilter)) continue;
+    const wantedZones = incidentFilterValues(zoneFilter);
+    if (wantedZones.length && !wantedZones.some((zone) => zones.includes(zone))) continue;
+    // The same rule as the list: one detection of a chosen type must reach the floor.
+    if (minConfidence > 0 && !((incidentPeakConfidence(detail, labels) ?? -1) >= minConfidence)) continue;
     const current = unique.get(detail.id);
     if (!current || semanticRank(detail) > semanticRank(current)) {
       unique.set(detail.id, detail);
@@ -43,4 +71,15 @@ export async function mapWithConcurrency(items, concurrency, mapper) {
   }
   await Promise.all(Array.from({ length: workerCount }, worker));
   return results;
+}
+
+// Keep the matches the incident list would also show under the same review and
+// people filters, and give each its review mark. ``listed`` maps the id of
+// every incident the list returns to its verdict.
+export function keepListedIncidents(details, listed, { keepUnlisted = false } = {}) {
+  return (Array.isArray(details) ? details : []).flatMap((detail) => {
+    const id = String(detail?.incident_id || detail?.id || "");
+    if (id && listed.has(id)) return [{ ...detail, review_verdict: listed.get(id) }];
+    return id && keepUnlisted ? [detail] : [];
+  });
 }

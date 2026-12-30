@@ -106,6 +106,7 @@ class MotionPipeline:
         continuous_analysis: bool = False,
         motion_sources: Sequence[str] = (),
         stage_factory: Callable[[], Sequence[MotionStage]] | None = None,
+        background_image_required: bool = True,
     ) -> None:
         if not stages:
             raise ValueError("motion pipeline requires at least one stage")
@@ -143,6 +144,7 @@ class MotionPipeline:
         self.continuous_analysis = bool(continuous_analysis)
         self.motion_sources = tuple(dict.fromkeys(str(source) for source in motion_sources if source))
         self._stage_factory = stage_factory
+        self.background_image_required = background_image_required
         parallel_workers = max((len(group) for group in self.execution_groups), default=1)
         self._executor = (
             ThreadPoolExecutor(
@@ -259,6 +261,7 @@ class MotionPipeline:
                 continuous_analysis=self.continuous_analysis,
                 motion_sources=self.motion_sources,
                 stage_factory=self._stage_factory,
+                background_image_required=self.background_image_required,
             )
         except BaseException:
             self._close_stage_sequence(stages)

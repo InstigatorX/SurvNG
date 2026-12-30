@@ -24,7 +24,6 @@ from .types import (
     INFERENCE_STATUS_TIMEOUT_SECONDS,
     LOGGER,
     MAX_INFERENCE_FRAME_BYTES,
-    PERSON_REID_REQUEST_TIMEOUT_SECONDS,
     InferenceRollbackIncomplete,
     InferenceUnavailable,
     InferenceWorkload,
@@ -92,19 +91,10 @@ class _InferenceWorker:
     @property
     def configured_device(self) -> str:
         if self.role == "face":
-            return self.config.face_recognition_device
+            # Face capture compiles its models for the CPU.
+            return "CPU"
         if self.role == "depth":
             return self.config.depth.device
-        if self.role == "reid":
-            devices = {
-                self.config.tracking.reid_device
-                if self.config.tracking.reid_enabled
-                else "",
-                self.config.tracking.vehicle_reid_device
-                if self.config.tracking.vehicle_reid_enabled
-                else "",
-            } - {""}
-            return next(iter(devices)) if len(devices) == 1 else "AUTO"
         return self.config.device
 
     def update_config_reference(self, config: DetectorConfig) -> None:
@@ -233,24 +223,14 @@ class _InferenceWorker:
     def _active_config_payload(self) -> dict[str, Any]:
         payload = self.config.model_dump(mode="json")
         if self.role == "object":
-            payload["face_recognition_enabled"] = False
             if time.monotonic() < self._fallback_until:
                 payload["device"] = "CPU"
         elif self.role == "face":
             payload["enabled"] = False
-            if time.monotonic() < self._fallback_until:
-                payload["face_recognition_device"] = "CPU"
         elif self.role == "depth":
             payload["enabled"] = False
-            payload["face_recognition_enabled"] = False
             if time.monotonic() < self._fallback_until:
                 payload["depth"]["device"] = "CPU"
-        else:
-            payload["enabled"] = False
-            payload["face_recognition_enabled"] = False
-            if time.monotonic() < self._fallback_until:
-                payload["tracking"]["reid_device"] = "CPU"
-                payload["tracking"]["vehicle_reid_device"] = "CPU"
         return payload
 
     def _ensure_worker_locked(
@@ -482,6 +462,15 @@ class _InferenceWorker:
         for item in result:
             if not isinstance(item, dict):
                 continue
+            polygon = item.get("mask_polygon")
+            if isinstance(polygon, (list, tuple)):
+                try:
+                    item["mask_polygon"] = [
+                        [float(x) * scale_x, float(y) * scale_y] for x, y in polygon
+                    ]
+                except (TypeError, ValueError):
+                    # Never return a malformed mask in a different space from its box.
+                    item.pop("mask_polygon", None)
             box = item.get("box")
             if isinstance(box, dict):
                 for key, factor in (
@@ -605,6 +594,10 @@ class _InferenceWorker:
                         # has started; ipc_frame is still the original here.
                         ipc_frame, box_scale = self._prepare_object_frame(ipc_frame)
                     request.update(self._write_frame_locked(ipc_frame))
+                # Startup and frame preparation can outlive a camera stop.
+                # Once sent, the request owns the shared frame and pipe until
+                # its matching reply arrives or the worker is retired.
+                check_evidence_cancellation()
                 try:
                     connection.send(request)
                     remaining = deadline - time.monotonic()
@@ -631,11 +624,16 @@ class _InferenceWorker:
                     )
                 if not response.get("ok"):
                     raise RuntimeError(str(response.get("error") or f"{operation} failed"))
+                if operation == "status":
+                    # Publish under the same lock as the generation that
+                    # answered. An old poll must not overwrite a new handshake.
+                    self._status = dict(response.get("result") or {})
                 self._last_error = ""
                 completed = True
-                return self._restore_object_boxes(response.get("result"), box_scale)
             finally:
                 self._lock.release()
+            check_evidence_cancellation()
+            return self._restore_object_boxes(response.get("result"), box_scale)
         finally:
             with self._admission:
                 if admitted:
@@ -661,15 +659,11 @@ class _InferenceWorker:
     ) -> dict[str, Any]:
         if self.start_enabled:
             try:
-                next_status = dict(
-                    self.request(
-                        "status",
-                        timeout=INFERENCE_STATUS_TIMEOUT_SECONDS,
-                        workload=workload,
-                    ) or {}
+                self.request(
+                    "status",
+                    timeout=INFERENCE_STATUS_TIMEOUT_SECONDS,
+                    workload=workload,
                 )
-                with self._lock:
-                    self._status = next_status
             except Exception:
                 with self._lock:
                     self._last_error = (
@@ -679,6 +673,36 @@ class _InferenceWorker:
             status = dict(self._status)
         status["isolation"] = self.isolation_status()
         return status
+
+    def _object_model_state_locked(self) -> bool | None:
+        if self._process is None or not self._process.is_alive():
+            return None
+        return bool(
+            self._status.get("enabled")
+            and (
+                self._status.get("openvino_loaded")
+                or self._status.get("opencv_loaded")
+                or self._status.get("coreml_loaded")
+            )
+        )
+
+    def object_model_loaded(self) -> bool:
+        """Read the live generation's model state without a status round trip."""
+        with self._lock:
+            return self._object_model_state_locked() is True
+
+    def live_object_model_unloaded(self) -> bool:
+        """Only a known unloaded generation warrants a maintenance respawn.
+
+        Leave a busy worker alone and let normal crash recovery own its
+        restart delay while there is no live generation.
+        """
+        if not self._lock.acquire(blocking=False):
+            return False
+        try:
+            return not self._stopping and self._object_model_state_locked() is False
+        finally:
+            self._lock.release()
 
     def cached_status(self) -> dict[str, Any]:
         """Return worker readiness without adding an IPC request to a hot path."""
@@ -775,10 +799,6 @@ class _InferenceWorker:
                 },
                 "fallback_active": now < self._fallback_until,
                 "fallback_seconds_remaining": round(max(0.0, self._fallback_until - now), 1),
-                "request_timeout_seconds": (
-                    PERSON_REID_REQUEST_TIMEOUT_SECONDS
-                    if self.role == "reid"
-                    else INFERENCE_REQUEST_TIMEOUT_SECONDS
-                ),
+                "request_timeout_seconds": INFERENCE_REQUEST_TIMEOUT_SECONDS,
                 "max_frame_bytes": MAX_INFERENCE_FRAME_BYTES,
             }

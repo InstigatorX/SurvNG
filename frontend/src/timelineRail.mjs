@@ -8,7 +8,7 @@ export const RAIL_SPANS = [
   { minutes: 1440, label: "24h" },
 ];
 
-export const TIMELINE_VIEWS = ["rail", "cameras", "catchup", "classic"];
+export const TIMELINE_VIEWS = ["rail", "cameras", "catchup"];
 
 export function normalizedRailMinutes(value) {
   const minutes = Number(value);
@@ -151,7 +151,7 @@ export function storyEventAt(items, epoch, graceSeconds = 3, preferredId = null)
 }
 
 /**
- * Pairs of incidents on different cameras that share a tracked identity and
+ * Pairs of incidents on different cameras that share an identity and
  * start within `withinSeconds`: the swimlanes draw these as one person.
  */
 export function crossCameraLinks(events, withinSeconds = 120) {

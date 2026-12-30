@@ -7,6 +7,8 @@ import subprocess
 import threading
 import time
 import unittest
+from contextlib import ExitStack
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -29,7 +31,6 @@ from survng.app.config import (
     CameraConfig,
     ImageStorageConfig,
     MotionQualificationConfig,
-    ObjectTrackingConfig,
 )
 from survng.app.detector import objects_to_json
 from survng.app.image_storage import DurableImageWriter
@@ -41,8 +42,6 @@ from survng.app.motion_decisions import (
     is_borderline_candidate,
     should_verify_suppression,
 )
-from survng.app.object_tracking import ObjectTrackingSessionFactory
-from survng.app.tracking_frames import CameraFrameTimeline
 from survng.app.motion_pipeline import (
     EVIDENCE_REPOSITORY_SERVICE,
     MotionDecisionHandlerFactory,
@@ -157,13 +156,6 @@ def make_worker(
             detector=detector_backend,
             recorder=recording_provider,
         ),
-        object_tracking_session_factory=ObjectTrackingSessionFactory(
-            config=ObjectTrackingConfig(enabled=False),
-            detector=detector_backend,
-            update_event=lambda _event_id, _tracking, _objects: None,
-            publisher=None,
-            limiter=threading.BoundedSemaphore(1),
-        ),
         motion_analysis_limiter=FairMotionAnalysisLimiter(2),
         image_writer=DurableImageWriter(ImageStorageConfig()),
     )
@@ -184,6 +176,15 @@ def motion_frame_pair(
     return [
         (start_at, np.zeros(shape, dtype=np.uint8)),
         (start_at + 1.0, np.full(shape, 255, dtype=np.uint8))]
+
+
+def motion_workers_exit(worker: CameraWorker, timeout: float = 2.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while worker.motion_runtime.active_workers():
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.01)
+    return True
 
 
 def prime_visual_backup_scene(worker: CameraWorker, started_at: float) -> None:
@@ -215,7 +216,7 @@ def seed_capture_frame(
             source=source,
             image=frame.copy(),
             captured_at_epoch=captured_at,
-            captured_at_monotonic=frame_clock,
+            received_at_monotonic=frame_clock,
             captured_at_iso=datetime.fromtimestamp(
                 captured_at, timezone.utc
             ).isoformat(),
@@ -241,7 +242,7 @@ class CameraWorkerTest(unittest.TestCase):
             def observe(at):
                 worker._capture_frame(CapturedFrame(
                     source="live", image=image, captured_at_epoch=at,
-                    captured_at_monotonic=at, captured_at_iso="2026-01-01T00:00:00+00:00",
+                    received_at_monotonic=at, captured_at_iso="2026-01-01T00:00:00+00:00",
                     width=8, height=8, sequence=int(at),
                 ))
 
@@ -278,7 +279,7 @@ class CameraWorkerTest(unittest.TestCase):
             def observe(at):
                 worker._capture_frame(CapturedFrame(
                     source="live", image=image, captured_at_epoch=at,
-                    captured_at_monotonic=at, captured_at_iso="2026-01-01T00:00:00+00:00",
+                    received_at_monotonic=at, captured_at_iso="2026-01-01T00:00:00+00:00",
                     width=8, height=8, sequence=int(at),
                 ))
 
@@ -378,45 +379,6 @@ class CameraWorkerTest(unittest.TestCase):
                 "maximum_triggers_5m": 2,
             })
 
-    def test_tracking_pause_and_resume_preserve_camera_runtime_state(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            worker = make_worker(
-                CameraConfig(id="gate", name="Gate", stream_url="rtsp://camera/main"),
-                Path(tmpdir),
-            )
-            tracking = Mock()
-            tracking.stop.return_value = True
-            worker.tracking_lifecycle.bind_for_compatibility(tracking)
-            worker._stop.clear()
-
-            worker.pause_object_tracking_session()
-            worker.resume_object_tracking_session()
-
-            tracking.stop.assert_called_once_with()
-            tracking.set_accepting.assert_called_once_with(True)
-            self.assertFalse(worker._stop.is_set())
-
-    def test_detection_disable_keeps_admission_closed_when_tracking_sync_fails(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            worker = make_worker(
-                CameraConfig(id="gate", name="Gate", stream_url="rtsp://camera/main"),
-                Path(tmpdir),
-            )
-            with patch.object(
-                worker.tracking_lifecycle,
-                "sync_accepting",
-                side_effect=[RuntimeError("sync failed"), None],
-            ) as sync:
-                with self.assertRaisesRegex(RuntimeError, "detection remains disabled") as raised:
-                    worker.set_detection_enabled(False)
-
-            self.assertIn("sync failed", str(raised.exception))
-            self.assertFalse(worker.runtime_state.detection_enabled)
-            self.assertEqual(sync.call_count, 1)
-            self.assertTrue(worker.lifecycle.runtime_status()["detection_cleanup_required"])
-            with worker.runtime_state.detection_work() as admitted:
-                self.assertFalse(admitted)
-
     def test_start_skips_fov_when_detection_disabled(self) -> None:
         camera = CameraConfig(
             id="gate",
@@ -427,11 +389,11 @@ class CameraWorkerTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             worker = make_worker(camera, Path(temp_dir))
             worker.runtime_state.detection_enabled = False
-            worker.lifecycle.start = Mock()
+            worker.capture.start = Mock(return_value=True)
             worker._spawn_startup_spatial_alignment = Mock()
             worker.motion_incidents.start_drain = Mock(return_value=True)
             worker.start()
-            worker.lifecycle.start.assert_called_once_with()
+            worker.capture.start.assert_called_once_with()
             worker._spawn_startup_spatial_alignment.assert_not_called()
             worker.motion_incidents.start_drain.assert_called_once()
 
@@ -446,20 +408,19 @@ class CameraWorkerTest(unittest.TestCase):
             worker = make_worker(camera, Path(temp_dir))
             worker.runtime_state.phase = CameraLifecyclePhase.RUNNING
             order: list[str] = []
-            worker.lifecycle.set_detection_enabled = Mock(
-                side_effect=lambda _enabled: order.append("lifecycle")
+            worker.motion_runtime.wait_stopped = Mock(
+                side_effect=lambda **kwargs: order.append("joined") or True
             )
             worker.motion_incidents.start_drain = Mock(
-                side_effect=lambda cutoff: order.append("drain")
+                side_effect=lambda cutoff: order.append("drain") or True
             )
             before = time.time()
             worker.set_detection_enabled(False)
-            self.assertEqual(order, ["lifecycle", "drain"])
+            self.assertEqual(order, ["joined", "drain"])
             self.assertGreaterEqual(worker.motion_incidents.start_drain.call_args.args[0], before)
             # Turning off an already-off camera does not move the cutoff.
-            worker.runtime_state.detection_enabled = False
             worker.set_detection_enabled(False)
-            self.assertEqual(order, ["lifecycle", "drain", "lifecycle"])
+            self.assertEqual(order, ["joined", "drain"])
 
     def test_detection_enable_requests_fov_calibration(self) -> None:
         camera = CameraConfig(
@@ -576,7 +537,7 @@ class CameraWorkerTest(unittest.TestCase):
                 source=source,
                 image=image,
                 captured_at_epoch=100.0,
-                captured_at_monotonic=100.0,
+                received_at_monotonic=100.0,
                 captured_at_iso="2026-01-01T00:00:00+00:00",
                 width=width,
                 height=height,
@@ -603,7 +564,7 @@ class CameraWorkerTest(unittest.TestCase):
             source="live",
             image=blank,
             captured_at_epoch=100.0,
-            captured_at_monotonic=100.0,
+            received_at_monotonic=100.0,
             captured_at_iso="2026-01-01T00:00:00+00:00",
             width=8,
             height=8,
@@ -626,6 +587,54 @@ class CameraWorkerTest(unittest.TestCase):
         self.assertEqual(trusted.get("reference_width"), 8)
         self.assertEqual(trusted.get("reference_height"), 8)
 
+    def test_first_cut_alignment_seeks_the_middle_of_video_after_audio(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            worker = make_worker(CameraConfig(id="gate", name="Gate", stream_url="rtsp://camera/main"), root)
+            first = root / f"19700101-000140.000000+0000-{'a' * 32}-000000000.mp4"
+            next_cut = root / first.name.replace("000000000.mp4", "000000001.mp4")
+            first.touch()
+            next_cut.touch()
+            rows = [
+                {"path": str(path), "start_epoch": 101.5, "duration_seconds": 4.0}
+                for path in (first, next_cut)
+            ]
+            with patch.object(worker.motion_object_detector.recorder, "recording_rows", return_value=rows):
+                self.assertEqual(worker._stable_recording_candidates(), [(next_cut, 2.0), (first, 3.5)])
+
+    def test_alignment_waits_for_a_recent_main_segment_instead_of_a_stale_one(self) -> None:
+        # A still from hours ago can be daytime colour against night IR live,
+        # which fails ORB matching on an unchanged view and marks FOV untrusted.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            worker = make_worker(CameraConfig(id="gate", name="Gate", stream_url="rtsp://camera/main"), root)
+            stale = root / "stale.mp4"
+            fresh = root / "fresh.mp4"
+            stale.touch()
+            fresh.touch()
+            now = 1_000_000.0
+            stale_row = {"path": str(stale), "start_epoch": now - 40_000.0, "duration_seconds": 10.0}
+            fresh_row = {"path": str(fresh), "start_epoch": now - 15.0, "duration_seconds": 10.0}
+            recorder = worker.motion_object_detector.recorder
+            decoded: list[Path] = []
+
+            def decode(path, **_kwargs):
+                decoded.append(path)
+                return np.zeros((8, 8, 3), dtype=np.uint8)
+
+            with (
+                patch("survng.app.camera.time.time", return_value=now),
+                patch("survng.app.camera.decode_recording_still", side_effect=decode),
+            ):
+                with patch.object(recorder, "recording_rows", return_value=[stale_row]):
+                    self.assertIsNone(worker._latest_stable_recording_still())
+                    self.assertEqual(decoded, [])
+                    # Stream info still reports the newest segment, whatever its age.
+                    self.assertEqual(worker.latest_closed_main_recording(), stale)
+                with patch.object(recorder, "recording_rows", return_value=[stale_row, fresh_row]):
+                    self.assertIsNotNone(worker._latest_stable_recording_still())
+            self.assertEqual(decoded, [fresh])
+
     def test_startup_spatial_alignment_uses_recording_still(self) -> None:
         camera = CameraConfig(
             id="gate",
@@ -641,7 +650,7 @@ class CameraWorkerTest(unittest.TestCase):
                 source="live",
                 image=blank,
                 captured_at_epoch=100.0,
-                captured_at_monotonic=100.0,
+                received_at_monotonic=100.0,
                 captured_at_iso="2026-01-01T00:00:00+00:00",
                 width=8,
                 height=8,
@@ -683,6 +692,251 @@ class CameraWorkerTest(unittest.TestCase):
             )
             self.assertFalse(worker._spatial_alignment_startup_active)
 
+    def test_startup_alignment_spends_no_strike_until_a_fresh_segment_closes(self) -> None:
+        # Detection turned on at night after a day off: the only closed segment
+        # is a daytime still that would fail matching three times and mark the
+        # view untrusted. The attempt must wait for the first new segment.
+        camera = CameraConfig(
+            id="gate",
+            name="Gate",
+            stream_url="rtsp://camera/main",
+            live_stream_url="rtsp://camera/sub",
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            worker = make_worker(camera, root)
+            worker._stop.clear()
+            stale, fresh = root / "stale.mp4", root / "fresh.mp4"
+            stale.touch()
+            fresh.touch()
+            now = 1_000_000.0
+            stale_row = {"path": str(stale), "start_epoch": now - 40_000.0, "duration_seconds": 10.0}
+            fresh_row = {"path": str(fresh), "start_epoch": now - 15.0, "duration_seconds": 10.0}
+            lookups = {"n": 0}
+
+            def rows(*_args, **_kwargs):
+                lookups["n"] += 1
+                return [stale_row] if lookups["n"] <= 5 else [stale_row, fresh_row]
+
+            day = np.full((8, 8, 3), 200, dtype=np.uint8)
+            night = np.zeros((8, 8, 3), dtype=np.uint8)
+            live = CapturedFrame(
+                source="live",
+                image=night,
+                captured_at_epoch=now,
+                received_at_monotonic=100.0,
+                captured_at_iso="2026-01-01T00:00:00+00:00",
+                width=8,
+                height=8,
+                sequence=1,
+            )
+            worker.capture = Mock()
+            worker.capture.request_frame = Mock(return_value=live)
+            worker._effective_spatial_alignment = {"mode": "auto", "reliable": False}
+            compared: list[int] = []
+
+            def estimate(_live, main):
+                compared.append(int(main.mean()))
+                return None if main.mean() > 100 else (1.0, 1.0, 0.0, 0.0)
+
+            recorder = worker.motion_object_detector.recorder
+            with (
+                patch("survng.app.camera.time.time", return_value=now),
+                patch("survng.app.camera.decode_recording_still",
+                      side_effect=lambda path, **_kw: day if Path(path) == stale else night),
+                patch("survng.app.camera.SPATIAL_ALIGNMENT_ATTEMPT_INTERVAL_SECONDS", 0.0),
+                patch("survng.app.camera.SPATIAL_ALIGNMENT_STARTUP_POLL_SECONDS", 0.01),
+                patch.object(worker._stream_alignment, "_estimate", side_effect=estimate),
+                patch.object(recorder, "recording_rows", side_effect=rows),
+            ):
+                worker._run_startup_spatial_alignment(worker.runtime_state.generation)
+            self.assertGreater(lookups["n"], 5)
+            self.assertEqual(compared, [0, 0, 0])
+            self.assertTrue(worker._effective_spatial_alignment["reliable"])
+            self.assertEqual(worker._stream_alignment._failures, 0)
+
+    def _restart_alignment_worker(self, root: Path):
+        camera = CameraConfig(
+            id="gate",
+            name="Gate",
+            stream_url="rtsp://camera/main",
+            live_stream_url="rtsp://camera/sub",
+        )
+        worker = make_worker(camera, root)
+        worker._stop.clear()
+        live = CapturedFrame(
+            source="live",
+            image=np.zeros((8, 8, 3), dtype=np.uint8),
+            captured_at_epoch=1_000_000.0,
+            received_at_monotonic=100.0,
+            captured_at_iso="2026-01-01T00:00:00+00:00",
+            width=8,
+            height=8,
+            sequence=1,
+        )
+        worker.capture = Mock()
+        worker.capture.request_frame = Mock(return_value=live)
+        worker.capture.latest = Mock(return_value=live)
+        worker._effective_spatial_alignment = {"mode": "auto", "reliable": False}
+        return worker
+
+    def test_restart_alignment_ignores_the_previous_process_segment(self) -> None:
+        # The previous process closed its last segment seconds before this one
+        # started. The scene changed before the first new segment closed, so
+        # that still fails on an unchanged view; it must not be scored.
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            worker = self._restart_alignment_worker(root)
+            old, new = root / "old.mp4", root / "new.mp4"
+            old.touch()
+            new.touch()
+            started = 1_000_000.0
+            clock = {"now": started + 2.0}
+            old_row = {"path": str(old), "start_epoch": started - 4.0, "duration_seconds": 3.3}
+            new_row = {"path": str(new), "start_epoch": started + 7.0, "duration_seconds": 10.0}
+            lookups = {"n": 0}
+
+            def rows(*_args, **_kwargs):
+                lookups["n"] += 1
+                if lookups["n"] <= 5:
+                    return [old_row]
+                clock["now"] = started + 20.0
+                return [old_row, new_row]
+
+            stills = {old: 1, new: 2}
+            compared: list[int] = []
+
+            def estimate(_live, main):
+                compared.append(int(main[0, 0, 0]))
+                return None if main[0, 0, 0] == 1 else (1.0, 1.0, 0.0, 0.0)
+
+            worker._spatial_alignment_reference_after_epoch = started
+            recorder = worker.motion_object_detector.recorder
+            with (
+                patch("survng.app.camera.time.time", side_effect=lambda: clock["now"]),
+                patch("survng.app.camera.decode_recording_still",
+                      side_effect=lambda path, **_kw: np.full((8, 8, 3), stills[Path(path)], dtype=np.uint8)),
+                patch("survng.app.camera.SPATIAL_ALIGNMENT_ATTEMPT_INTERVAL_SECONDS", 0.0),
+                patch("survng.app.camera.SPATIAL_ALIGNMENT_STARTUP_POLL_SECONDS", 0.01),
+                patch.object(worker._stream_alignment, "_estimate", side_effect=estimate),
+                patch.object(recorder, "recording_rows", side_effect=rows),
+            ):
+                worker._run_startup_spatial_alignment(worker.runtime_state.generation)
+            self.assertGreater(lookups["n"], 5)
+            self.assertEqual(compared, [2, 2, 2])
+            self.assertTrue(worker._effective_spatial_alignment["reliable"])
+
+    def test_alignment_scores_a_failed_still_once_and_waits_for_the_next_segment(self) -> None:
+        # Lights changed after the first segment: its still fails against every
+        # later live frame. One strike, then the next segment calibrates.
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            worker = self._restart_alignment_worker(root)
+            first, second = root / "first.mp4", root / "second.mp4"
+            first.touch()
+            second.touch()
+            started = 1_000_000.0
+            clock = {"now": started + 20.0}
+            first_row = {"path": str(first), "start_epoch": started + 7.0, "duration_seconds": 10.0}
+            second_row = {"path": str(second), "start_epoch": started + 17.0, "duration_seconds": 10.0}
+            lookups = {"n": 0}
+
+            def rows(*_args, **_kwargs):
+                lookups["n"] += 1
+                if lookups["n"] <= 8:
+                    return [first_row]
+                clock["now"] = started + 30.0
+                return [first_row, second_row]
+
+            stills = {first: 1, second: 2}
+            compared: list[int] = []
+
+            def estimate(_live, main):
+                compared.append(int(main[0, 0, 0]))
+                return None if main[0, 0, 0] == 1 else (1.0, 1.0, 0.0, 0.0)
+
+            worker._spatial_alignment_reference_after_epoch = started
+            recorder = worker.motion_object_detector.recorder
+            with (
+                patch("survng.app.camera.time.time", side_effect=lambda: clock["now"]),
+                patch("survng.app.camera.decode_recording_still",
+                      side_effect=lambda path, **_kw: np.full((8, 8, 3), stills[Path(path)], dtype=np.uint8)),
+                patch("survng.app.camera.SPATIAL_ALIGNMENT_ATTEMPT_INTERVAL_SECONDS", 0.0),
+                patch("survng.app.camera.SPATIAL_ALIGNMENT_STARTUP_POLL_SECONDS", 0.01),
+                patch.object(worker._stream_alignment, "_estimate", side_effect=estimate),
+                patch.object(recorder, "recording_rows", side_effect=rows),
+            ):
+                worker._run_startup_spatial_alignment(worker.runtime_state.generation)
+            self.assertGreater(lookups["n"], 8)
+            self.assertEqual(compared, [1, 2, 2, 2])
+            self.assertTrue(worker._effective_spatial_alignment["reliable"])
+            self.assertEqual(worker._stream_alignment._failures, 0)
+
+    def test_alignment_saves_recheck_until_long_segment_closes(self) -> None:
+        for brief_main in (False, True):
+            with self.subTest(brief_main=brief_main):
+                self._check_long_segment_alignment(brief_main)
+
+    def _check_long_segment_alignment(self, brief_main: bool) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            worker = self._restart_alignment_worker(root)
+            live = worker.capture.request_frame("live")
+            worker._stream_alignment.observe(live)
+            started = 1_000_000.0
+            worker._spatial_alignment_reference_after_epoch = started
+            segment = root / "long.mp4"
+            segment.touch()
+            row = {"path": str(segment), "start_epoch": started, "duration_seconds": 120.0}
+            clock = 0.0
+
+            def advance(seconds):
+                nonlocal clock
+                clock += seconds
+
+            def run():
+                worker._run_startup_spatial_alignment(worker.runtime_state.generation)
+
+            with (
+                patch("survng.app.camera.time.time", side_effect=lambda: started + clock),
+                patch("survng.app.camera.time.monotonic", side_effect=lambda: clock),
+                patch("survng.app.camera.time.sleep", side_effect=advance),
+                patch.object(worker.motion_object_detector.recorder, "recording_rows", return_value=[row]) as rows,
+                patch("survng.app.camera.decode_recording_still", return_value=live.image) as decode,
+                patch.object(worker._stream_alignment, "_estimate", return_value=(1.0, 1.0, 0.0, 0.0)),
+                patch.object(worker, "_spawn_startup_spatial_alignment", side_effect=run) as spawn,
+            ):
+                if brief_main:
+                    # A brief main capture sets streams_ready permanently for
+                    # this generation, even though no more pairs arrive.
+                    worker._stream_alignment.observe(replace(live, source="main"))
+                    self.assertTrue(worker._stream_alignment.streams_ready)
+                run()
+                spawn.assert_not_called()
+                self.assertTrue(worker._spatial_alignment_recheck_armed)
+                # Live frames keep arriving while the recording is still open.
+                rows.reset_mock()
+                for _ in range(100):
+                    advance(0.1)
+                    worker._maybe_spawn_healthy_spatial_recheck()
+                self.assertLess(rows.call_count, 10)
+                decode.assert_not_called()
+                spawn.assert_not_called()
+                clock = 123.0
+                worker._maybe_spawn_healthy_spatial_recheck()
+                spawn.assert_called_once()
+                decode.assert_called_once()
+                self.assertTrue(worker._effective_spatial_alignment["reliable"])
+
+    def test_detection_on_bounds_the_reference_to_segments_after_it(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            worker = self._restart_alignment_worker(Path(temp_dir))
+            worker._stream_alignment._streams_ready = True
+            with patch("survng.app.camera.time.time", return_value=1_234.5):
+                worker._request_spatial_alignment_calibration(reason="detection_enabled")
+            self.assertEqual(worker._spatial_alignment_reference_after_epoch, 1_234.5)
+            self.assertFalse(worker._stream_alignment.streams_ready)
+
     def test_startup_spatial_alignment_timeout_stays_checking(self) -> None:
         camera = CameraConfig(
             id="gate",
@@ -696,17 +950,17 @@ class CameraWorkerTest(unittest.TestCase):
             worker.capture = Mock()
             worker.capture.request_frame = Mock(return_value=None)
             worker._effective_spatial_alignment = {"mode": "auto", "reliable": False}
-            worker._stream_alignment._streams_ready = True
+            worker.capture.latest.return_value = None
             worker._latest_stable_recording_still = Mock(return_value=None)  # type: ignore[method-assign]
             worker._spawn_startup_spatial_alignment = Mock()
-            with patch("survng.app.camera.SPATIAL_ALIGNMENT_STARTUP_SCORE_SECONDS", 0.05):
+            with patch("survng.app.camera.SPATIAL_ALIGNMENT_STARTUP_READY_SECONDS", 0.05):
                 with patch("survng.app.camera.SPATIAL_ALIGNMENT_STARTUP_POLL_SECONDS", 0.01):
                     worker._run_startup_spatial_alignment(worker.runtime_state.generation)
             self.assertEqual(worker._effective_spatial_alignment["mode"], "auto")
             self.assertFalse(worker._effective_spatial_alignment["reliable"])
-            self.assertTrue(worker._spatial_alignment_recheck_used)
-            self.assertFalse(worker._spatial_alignment_recheck_armed)
-            worker._spawn_startup_spatial_alignment.assert_called_once()
+            self.assertFalse(worker._spatial_alignment_recheck_used)
+            self.assertTrue(worker._spatial_alignment_recheck_armed)
+            worker._spawn_startup_spatial_alignment.assert_not_called()
             self.assertFalse(worker._spatial_alignment_startup_active)
             self.assertNotIn(
                 "main",
@@ -718,27 +972,23 @@ class CameraWorkerTest(unittest.TestCase):
             )
 
     def test_startup_spatial_alignment_rechecks_once_when_healthy(self) -> None:
-        camera = CameraConfig(
-            id="gate",
-            name="Gate",
-            stream_url="rtsp://camera/main",
-            live_stream_url="rtsp://camera/sub",
-        )
         with tempfile.TemporaryDirectory() as temp_dir:
-            worker = make_worker(camera, Path(temp_dir))
-            worker._stop.clear()
-            worker._effective_spatial_alignment = {"mode": "auto", "reliable": False}
+            worker = self._restart_alignment_worker(Path(temp_dir))
             worker._spatial_alignment_recheck_armed = True
-            worker._stream_alignment._streams_ready = True
-            spawned: list[bool] = []
-
-            def spawn() -> None:
-                spawned.append(True)
-
-            worker._spawn_startup_spatial_alignment = spawn  # type: ignore[method-assign]
-            worker._maybe_spawn_healthy_spatial_recheck()
-            worker._maybe_spawn_healthy_spatial_recheck()
-            self.assertEqual(spawned, [True])
+            worker.capture.latest.side_effect = [None, worker.capture.request_frame("live")]
+            with (
+                patch("survng.app.camera.time.monotonic", return_value=0.0) as clock,
+                patch.object(worker, "_reference_candidates", return_value=[(Path("closed.mp4"), 1.0)]),
+                patch.object(worker, "_spawn_startup_spatial_alignment") as spawn,
+            ):
+                worker._maybe_spawn_healthy_spatial_recheck()
+                spawn.assert_not_called()
+                self.assertTrue(worker._spatial_alignment_recheck_armed)
+                clock.return_value = 4.0
+                worker._maybe_spawn_healthy_spatial_recheck()
+                clock.return_value = 8.0
+                worker._maybe_spawn_healthy_spatial_recheck()
+                spawn.assert_called_once()
             self.assertTrue(worker._spatial_alignment_recheck_used)
             self.assertFalse(worker._spatial_alignment_recheck_armed)
 
@@ -771,7 +1021,7 @@ class CameraWorkerTest(unittest.TestCase):
                     source=source,
                     image=blank,
                     captured_at_epoch=captured_at,
-                    captured_at_monotonic=captured_at,
+                    received_at_monotonic=captured_at,
                     captured_at_iso="2026-01-01T00:00:00+00:00",
                     width=8,
                     height=8,
@@ -795,73 +1045,6 @@ class CameraWorkerTest(unittest.TestCase):
                 worker._effective_spatial_alignment["reference_source"],
                 "recording",
             )
-
-    def test_tracking_session_swap_preserves_camera_and_resizes_history(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            worker = make_worker(
-                CameraConfig(id="gate", name="Gate", stream_url="rtsp://camera/main"),
-                Path(tmpdir),
-            )
-            previous = Mock()
-            previous.stop.return_value = True
-            replacement = Mock()
-            replacement.config = ObjectTrackingConfig(sample_fps=3.0)
-            worker.tracking_lifecycle.bind_for_compatibility(previous)
-            worker._stop.clear()
-            worker.tracking_frames.frames.extend([
-                (1.0, np.zeros((2, 2, 3), dtype=np.uint8)),
-                (2.0, np.zeros((2, 2, 3), dtype=np.uint8))])
-
-            returned = worker.replace_object_tracking_session(replacement)
-
-            self.assertIs(returned, previous)
-            self.assertIs(worker.tracking_lifecycle.current(), replacement)
-            previous.stop.assert_called_once_with()
-            replacement.set_accepting.assert_called_once_with(True)
-            self.assertEqual(
-                worker.tracking_frames.frames.maxlen,
-                CameraFrameTimeline.buffer_size(3.0),
-            )
-            self.assertEqual(len(worker.tracking_frames.frames), 2)
-            self.assertFalse(worker._stop.is_set())
-
-    def test_tracking_session_swap_refuses_to_replace_busy_session(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            worker = make_worker(
-                CameraConfig(id="gate", name="Gate", stream_url="rtsp://camera/main"),
-                Path(tmpdir),
-            )
-            previous = Mock()
-            previous.stop.return_value = False
-            replacement = Mock()
-            worker.tracking_lifecycle.bind_for_compatibility(previous)
-
-            with self.assertRaisesRegex(RuntimeError, "did not stop"):
-                worker.replace_object_tracking_session(replacement)
-
-            self.assertIs(worker.tracking_lifecycle.current(), previous)
-            replacement.set_accepting.assert_not_called()
-
-    def test_tracking_session_swap_restores_pointer_when_replacement_cleanup_fails(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            worker = make_worker(
-                CameraConfig(id="gate", name="Gate", stream_url="rtsp://camera/main"),
-                Path(tmpdir),
-            )
-            previous = Mock()
-            previous.stop.return_value = True
-            replacement = Mock()
-            replacement.config = ObjectTrackingConfig(sample_fps=2.0)
-            replacement.set_accepting.side_effect = RuntimeError("accept failed")
-            replacement.stop.side_effect = RuntimeError("cleanup failed")
-            worker.tracking_lifecycle.bind_for_compatibility(previous)
-            worker._stop.clear()
-
-            with self.assertRaisesRegex(RuntimeError, "accept failed"):
-                worker.replace_object_tracking_session(replacement)
-
-            self.assertIs(worker.tracking_lifecycle.current(), previous)
-            previous.set_accepting.assert_called_once_with(True)
 
     def test_status_advertises_stable_dimensions_for_each_captured_source(self) -> None:
         camera = CameraConfig(id="gate", name="Gate", stream_url="rtsp://example.invalid/main")
@@ -887,56 +1070,6 @@ class CameraWorkerTest(unittest.TestCase):
         self.assertEqual(dimensions["live"], {"width": 896, "height": 672})
         self.assertEqual(dimensions["main"], {"width": 1920, "height": 1080})
 
-    def test_main_stream_buffer_bridges_unfinalized_recording_gap(self) -> None:
-        camera = CameraConfig(id="gate", name="Gate", stream_url="rtsp://example.invalid/main")
-        with tempfile.TemporaryDirectory() as tmpdir:
-            worker = make_worker(camera, Path(tmpdir))
-            worker._stop.clear()
-            worker.tracking_lifecycle.current().config = ObjectTrackingConfig(sample_fps=2.0)
-            first = np.full((900, 1600, 3), 1, dtype=np.uint8)
-            second = np.full((900, 1600, 3), 2, dtype=np.uint8)
-            worker._remember_tracking_frame(first, 100.0)
-            worker._remember_tracking_frame(second, 100.5)
-
-            samples = list(worker._recorded_tracking_frames(99.9, 101.0, 2.0, 1280))
-
-        self.assertEqual([sample[0] for sample in samples], [100.0, 100.5])
-        self.assertEqual(samples[0][1].shape, (360, 640, 3))
-        self.assertEqual(int(samples[0][1][0, 0, 0]), 1)
-        self.assertEqual(int(samples[1][1][0, 0, 0]), 2)
-
-    def test_live_stream_history_bridges_unfinalized_recording_gap(self) -> None:
-        camera = CameraConfig(id="gate", name="Gate", stream_url="rtsp://example.invalid/main")
-        with tempfile.TemporaryDirectory() as tmpdir:
-            worker = make_worker(camera, Path(tmpdir))
-            worker._stop.clear()
-            worker.tracking_lifecycle.current().config = ObjectTrackingConfig(sample_fps=2.0)
-            # No main history; live history alone fills the open-segment window.
-            for epoch, value in ((100.0, 7), (100.5, 8), (101.0, 9)):
-                worker._remember_tracking_frame(
-                    np.full((90, 160, 3), value, dtype=np.uint8),
-                    epoch,
-                    source="live",
-                )
-
-            samples = list(worker._recorded_tracking_frames(99.9, 101.2, 2.0, 1280))
-
-        self.assertEqual([sample[0] for sample in samples], [100.0, 100.5, 101.0])
-        self.assertEqual(int(samples[-1][1][0, 0, 0]), 9)
-
-
-    def test_main_stream_buffer_respects_tracking_sample_rate(self) -> None:
-        camera = CameraConfig(id="gate", name="Gate", stream_url="rtsp://example.invalid/main")
-        with tempfile.TemporaryDirectory() as tmpdir:
-            worker = make_worker(camera, Path(tmpdir))
-            worker.tracking_lifecycle.current().config = ObjectTrackingConfig(sample_fps=2.0)
-            frame = np.zeros((90, 160, 3), dtype=np.uint8)
-            worker._remember_tracking_frame(frame, 100.0)
-            worker._remember_tracking_frame(frame, 100.1)
-            worker._remember_tracking_frame(frame, 100.5)
-
-        self.assertEqual([sample[0] for sample in worker.tracking_frames.frames], [100.0, 100.5])
-
     def test_detection_off_drains_an_admitted_capture_callback(self) -> None:
         camera = CameraConfig(id="gate", name="Gate", stream_url="rtsp://example.invalid/main")
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -944,12 +1077,12 @@ class CameraWorkerTest(unittest.TestCase):
             entered, release, toggling, disabled = (threading.Event() for _ in range(4))
             frame = CapturedFrame(
                 source="live", image=np.zeros((90, 160, 3), dtype=np.uint8),
-                captured_at_epoch=100.0, captured_at_monotonic=50.0,
+                captured_at_epoch=100.0, received_at_monotonic=50.0,
                 captured_at_iso="1970-01-01T00:01:40+00:00",
                 width=160, height=90, sequence=1,
             )
 
-            def remember(*args, **kwargs):
+            def submit(*args, **kwargs):
                 entered.set()
                 release.wait(2.0)
 
@@ -958,7 +1091,7 @@ class CameraWorkerTest(unittest.TestCase):
                 worker.lifecycle.set_detection_enabled(False)
                 disabled.set()
 
-            with patch.object(worker.tracking_frames, "remember", side_effect=remember):
+            with patch.object(worker.motion_runtime, "submit_frame", side_effect=submit):
                 capture = threading.Thread(target=worker._capture_frame, args=(frame,))
                 toggle = threading.Thread(target=disable)
                 capture.start()
@@ -999,7 +1132,7 @@ class CameraWorkerTest(unittest.TestCase):
             worker = make_worker(camera, Path(tmpdir))
             frame = CapturedFrame(
                 source="live", image=np.zeros((90, 160, 3), dtype=np.uint8),
-                captured_at_epoch=100.0, captured_at_monotonic=50.0,
+                captured_at_epoch=100.0, received_at_monotonic=50.0,
                 captured_at_iso="1970-01-01T00:01:40+00:00",
                 width=160, height=90, sequence=1,
             )
@@ -1012,18 +1145,23 @@ class CameraWorkerTest(unittest.TestCase):
                 try:
                     self.assertTrue(worker.motion_analysis.running())
                     worker.lifecycle.set_detection_enabled(False)
-                    self.assertEqual(worker.motion_runtime.active_workers(), [])
+                    # With no recorded work left to finish, the drain ends and
+                    # nothing keeps running while detection is off.
+                    self.assertTrue(motion_workers_exit(worker))
                     self.assertFalse(worker._stop.is_set())
                     with (
                         patch.object(worker.motion_runtime, "submit_frame") as submit,
-                        patch.object(worker.tracking_frames, "remember") as remember,
                         patch.object(worker._stream_alignment, "observe") as align,
                     ):
                         worker._capture_frame(frame)
                         submit.assert_not_called()
-                        remember.assert_not_called()
                         align.assert_not_called()
                     self.assertFalse(worker.motion_analysis.frames)
+                    with patch.object(worker.onvif, "start", side_effect=RuntimeError("subscription failed")):
+                        with self.assertRaisesRegex(RuntimeError, "subscription failed"):
+                            worker.lifecycle.set_detection_enabled(True)
+                    self.assertTrue(motion_workers_exit(worker))
+                    self.assertFalse(worker.runtime_state.detection_enabled)
                     worker.lifecycle.set_detection_enabled(True)
                     self.assertTrue(worker.motion_analysis.running())
                     worker._capture_frame(frame)
@@ -1033,9 +1171,10 @@ class CameraWorkerTest(unittest.TestCase):
                     self.assertTrue(worker.motion_analysis.frames)
                     capture_start.assert_called_once_with()
                 finally:
-                    worker.lifecycle.set_detection_enabled(False)
+                    worker.stop()
+                    self.assertEqual(worker.motion_runtime.active_workers(), [])
 
-    def test_capture_observer_preserves_timestamp_for_motion_and_tracking(self) -> None:
+    def test_capture_observer_preserves_timestamp_for_motion(self) -> None:
         camera = CameraConfig(id="gate", name="Gate", stream_url="rtsp://example.invalid/main")
         config = MotionQualificationConfig(mode="adaptive", sample_fps=2.0)
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -1046,7 +1185,7 @@ class CameraWorkerTest(unittest.TestCase):
                 source="live",
                 image=np.zeros((90, 160, 3), dtype=np.uint8),
                 captured_at_epoch=100.25,
-                captured_at_monotonic=50.25,
+                received_at_monotonic=50.25,
                 captured_at_iso="1970-01-01T00:01:40.250000+00:00",
                 width=160,
                 height=90,
@@ -1056,7 +1195,7 @@ class CameraWorkerTest(unittest.TestCase):
                 source="main",
                 image=np.zeros((90, 160, 3), dtype=np.uint8),
                 captured_at_epoch=100.5,
-                captured_at_monotonic=50.5,
+                received_at_monotonic=50.5,
                 captured_at_iso="1970-01-01T00:01:40.500000+00:00",
                 width=160,
                 height=90,
@@ -1070,7 +1209,6 @@ class CameraWorkerTest(unittest.TestCase):
             while not worker.motion_analysis.frames and time.monotonic() < deadline:
                 time.sleep(0.01)
             motion_timestamp = worker.motion_analysis.frames[-1][0]
-            tracking_timestamp = worker.tracking_frames.frames[-1][0]
             worker._stop.set()
             worker.motion_runtime.request_stop()
             self.assertTrue(worker.motion_runtime.wait_stopped(
@@ -1079,9 +1217,8 @@ class CameraWorkerTest(unittest.TestCase):
             ))
 
         self.assertEqual(motion_timestamp, 100.25)
-        self.assertEqual(tracking_timestamp, 100.5)
 
-    def test_tracking_frame_includes_capture_time_and_rejects_stale_cache(self) -> None:
+    def test_detection_frame_includes_capture_time_and_rejects_stale_cache(self) -> None:
         camera = CameraConfig(id="gate", name="Gate", stream_url="rtsp://example.invalid/main")
         with tempfile.TemporaryDirectory() as tmpdir:
             worker = make_worker(camera, Path(tmpdir))
@@ -1089,20 +1226,20 @@ class CameraWorkerTest(unittest.TestCase):
             frame = np.zeros((20, 30, 3), dtype=np.uint8)
             captured_at = time.time() - 0.1
             frame_clock = time.monotonic() - 0.1
-            seed_capture_frame(worker, "main", frame, captured_at, frame_clock)
+            seed_capture_frame(worker, "live", frame, captured_at, frame_clock)
             with patch.object(
                 worker.capture,
                 "ensure_source",
                 return_value=SimpleNamespace(running=True),
             ):
-                sample = worker._get_latest_tracking_frame("main")
+                sample = worker._get_latest_detection_frame()
                 with worker.capture._lock:
-                    cached = worker.capture._frames["main"]
-                    worker.capture._frames["main"] = CapturedFrame(
+                    cached = worker.capture._frames["live"]
+                    worker.capture._frames["live"] = CapturedFrame(
                         source=cached.source,
                         image=cached.image,
                         captured_at_epoch=cached.captured_at_epoch,
-                        captured_at_monotonic=(
+                        received_at_monotonic=(
                             time.monotonic() - FRAME_STALE_SECONDS - 1.0
                         ),
                         captured_at_iso=cached.captured_at_iso,
@@ -1110,84 +1247,13 @@ class CameraWorkerTest(unittest.TestCase):
                         height=cached.height,
                         sequence=cached.sequence,
                     )
-                stale = worker._get_latest_tracking_frame("main")
+                stale = worker._get_latest_detection_frame()
 
         self.assertIsNotNone(sample)
-        sampled_frame, sampled_at, sampled_clock = sample
-        self.assertIsNot(sampled_frame, frame)
-        self.assertEqual(sampled_at, captured_at)
-        self.assertEqual(sampled_clock, frame_clock)
+        self.assertIsNot(sample.frame, frame)
+        self.assertEqual(sample.captured_at_epoch, captured_at)
+        self.assertEqual(sample.received_at_monotonic, frame_clock)
         self.assertIsNone(stale)
-
-    def test_tracking_frame_falls_back_to_live_until_main_is_ready(self) -> None:
-        camera = CameraConfig(
-            id="gate",
-            name="Gate",
-            stream_url="rtsp://example.invalid/main",
-            live_stream_url="rtsp://example.invalid/sub",
-        )
-        with tempfile.TemporaryDirectory() as tmpdir:
-            worker = make_worker(camera, Path(tmpdir))
-            worker._stop.clear()
-            live_frame = np.full((20, 30, 3), 7, dtype=np.uint8)
-            live_epoch = time.time() - 0.1
-            live_clock = time.monotonic() - 0.1
-            seed_capture_frame(worker, "live", live_frame, live_epoch, live_clock)
-            with patch.object(
-                worker.capture,
-                "ensure_source",
-                return_value=SimpleNamespace(running=True),
-            ) as ensure_source:
-                sample = worker._get_latest_tracking_frame_with_fallback()
-
-        self.assertIsNotNone(sample)
-        sampled_frame, sampled_at, sampled_clock = sample
-        self.assertEqual(int(sampled_frame[0, 0, 0]), 7)
-        self.assertEqual(sampled_at, live_epoch)
-        self.assertEqual(sampled_clock, live_clock)
-        self.assertEqual(
-            [call.args[0] for call in ensure_source.call_args_list],
-            ["main", "live"],
-        )
-
-    def test_tracking_frame_switches_to_main_when_main_is_ready(self) -> None:
-        camera = CameraConfig(
-            id="gate",
-            name="Gate",
-            stream_url="rtsp://example.invalid/main",
-            live_stream_url="rtsp://example.invalid/sub",
-        )
-        with tempfile.TemporaryDirectory() as tmpdir:
-            worker = make_worker(camera, Path(tmpdir))
-            worker._stop.clear()
-            now_epoch = time.time() - 0.1
-            now_clock = time.monotonic() - 0.1
-            seed_capture_frame(
-                worker,
-                "main",
-                np.full((40, 60, 3), 9, dtype=np.uint8),
-                now_epoch,
-                now_clock,
-            )
-            seed_capture_frame(
-                worker,
-                "live",
-                np.full((20, 30, 3), 7, dtype=np.uint8),
-                now_epoch,
-                now_clock,
-            )
-            with patch.object(
-                worker.capture,
-                "ensure_source",
-                return_value=SimpleNamespace(running=True),
-            ) as ensure_source:
-                sample = worker._get_latest_tracking_frame_with_fallback()
-
-        self.assertIsNotNone(sample)
-        sampled_frame, _, _ = sample
-        self.assertEqual(sampled_frame.shape, (40, 60, 3))
-        self.assertEqual(int(sampled_frame[0, 0, 0]), 9)
-        ensure_source.assert_called_once_with("main")
 
     def test_snapshot_filename_uses_event_time_not_processing_time(self) -> None:
         camera = CameraConfig(id="gate", name="Gate", stream_url="rtsp://example.invalid/main")
@@ -1324,38 +1390,6 @@ class CameraWorkerTest(unittest.TestCase):
         self.assertTrue(qualification["rescued_by_object"])
         self.assertTrue(qualification["effective_accepted"])
         self.assertFalse(qualification["would_suppress"])
-
-    def test_tracking_seeds_timing_and_dimensions_from_the_event_snapshot(self) -> None:
-        camera = CameraConfig(id="gate", name="Gate", stream_url="rtsp://example.invalid/main")
-        events = Mock()
-        events.add_event.return_value = {"id": 42}
-        frame = np.zeros((180, 320, 3), dtype=np.uint8)
-        seed = np.ones((180, 320, 3), dtype=np.uint8)
-        objects = [{"label": "person", "confidence": 0.9, "incident_eligible": True}]
-        with tempfile.TemporaryDirectory() as tmpdir:
-            worker = make_worker(camera, Path(tmpdir), events=events)
-            worker.tracking_lifecycle.current().config = ObjectTrackingConfig(
-                enabled=True,
-                reid_enabled=False,
-            )
-            with (
-                patch.object(worker.motion_object_detector, "detect", return_value=(frame, objects, "recording.mp4")),
-                patch.object(worker.motion_object_detector, "detect_initial", return_value=(frame, objects, "recording.mp4")),
-                patch.object(worker, "_write_snapshot", return_value="snapshot.jpg"),
-                patch("survng.app.camera_media.cv2.imread", return_value=seed) as imread,
-                patch.object(worker, "_get_latest_tracking_frame", return_value=None) as prewarm,
-                patch.object(worker.tracking_lifecycle.current(), "start", return_value=True) as start,
-            ):
-                worker.motion_incidents.process(
-                    "motion",
-                    "message",
-                    datetime.now(timezone.utc),
-                    {"effective_accepted": True},
-                )
-
-        imread.assert_called_once_with("snapshot.jpg")
-        prewarm.assert_called_once_with("main")
-        self.assertIs(start.call_args.args[3], seed)
 
     def test_borderline_candidate_without_object_remains_suppressed(self) -> None:
         camera = CameraConfig(id="gate", name="Gate", stream_url="rtsp://example.invalid/main")
@@ -1933,7 +1967,7 @@ class CameraWorkerTest(unittest.TestCase):
             worker.motion_analysis._preprocess_frame(
                 live,
                 100.0,
-                captured_at_monotonic=10.0,
+                received_at_monotonic=10.0,
                 capture_sequence=9,
                 capture_generation=4,
                 lifecycle_generation=generation,
@@ -2046,6 +2080,133 @@ class CameraWorkerTest(unittest.TestCase):
                 "noise",
             )
 
+    def test_continuous_analysis_failure_fails_open_only_for_affected_notices(self) -> None:
+        camera = CameraConfig(id="gate", name="Gate", stream_url="rtsp://example.invalid/main")
+        config = MotionQualificationConfig(mode="camera_rescue", post_trigger_seconds=0.5)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            worker = make_worker(camera, Path(tmpdir), motion_config=config)
+            worker._stop.clear()
+            analysis = worker.motion_analysis
+            qualification = worker.motion_qualification
+            received_at = time.time() - 1.0
+            event_at = datetime.fromtimestamp(received_at, timezone.utc)
+            for index in range(6):
+                at = received_at - 0.8 + index * 0.2
+                analysis._preprocess_frame(np.zeros((90, 160, 3), dtype=np.uint8), at)
+            failed_at = analysis.frames[-1][0]
+            with (
+                patch.object(qualification, "run_pipeline", side_effect=RuntimeError("failed")) as run,
+                patch.object(qualification.stop_event, "wait", wraps=qualification.stop_event.wait) as wait,
+                patch.object(analysis, "consider_visual_backup") as promote,
+            ):
+                analysis.analyze_continuous(failed_at)
+                result, diagnostics = qualification.qualify_burst(
+                    event_at, received_at, "balanced", analysis,
+                )
+                self.assertEqual(result.reason, "validation_unavailable_fail_open")
+                self.assertTrue(result.accepted)
+                self.assertEqual(result.features["validation_failure_type"], "RuntimeError")
+                self.assertEqual(diagnostics["windows_evaluated"], 0)
+                self.assertEqual(worker.motion_state._stats["validation_fail_opens"], 1)
+                wait.assert_not_called()
+                promote.assert_not_called()
+                run.assert_called_once()
+            self.assertTrue(worker.motion_events.queue.empty())
+            self.assertEqual(analysis.qualification_results_since(failed_at + 0.01), [])
+
+            recovered_at = failed_at + 0.2
+            analysis._preprocess_frame(np.zeros((90, 160, 3), dtype=np.uint8), recovered_at)
+            analysis.analyze_continuous(recovered_at)
+            self.assertEqual(
+                [ts for ts, _ in analysis.qualification_results_since(received_at)],
+                [recovered_at],
+            )
+            # A subsequent failed capture cannot override a valid decision
+            # already available for this notice.
+            with patch.object(qualification, "run_pipeline", side_effect=RuntimeError("failed")):
+                later = recovered_at + 0.2
+                analysis._preprocess_frame(np.zeros((90, 160, 3), dtype=np.uint8), later)
+                analysis.analyze_continuous(later)
+            self.assertEqual(
+                [ts for ts, _ in analysis.qualification_results_since(received_at)],
+                [recovered_at],
+            )
+            analysis._reset_for_clock_discontinuity(received_at - 10)
+            self.assertEqual(analysis.qualification_results_since(0.0), [])
+
+    def test_pending_persistent_motion_verifies_generic_notices_without_replay(self) -> None:
+        # Two categorical rejections like the garage and foyer replays. The
+        # decision ID samples 5% of suppressions independently of the score.
+        for score in (0.5307, 0.5125):
+            for timing in ("held", "pending", "ready"):
+                for decision_id in ("notice-0", "notice-39"):
+                    with self.subTest(score=score, timing=timing, decision_id=decision_id):
+                        self._check_persistent_notice(score, timing, decision_id)
+
+    def _check_persistent_notice(self, score: float, timing: str, decision_id: str) -> None:
+        config = MotionQualificationConfig(
+            mode="camera_rescue", suppression_verification_rate=0.05,
+        )
+        camera = CameraConfig(id="gate", name="Gate", stream_url="rtsp://example.invalid/main")
+        result = MotionQualificationResult(False, score, 0.48, "persistent_scene_motion", 6, {
+            "motion_progress": 0.2, "direction_consistency": 0.3, "containment_radius": 0.02,
+        })
+        received = time.time() - 1.0
+        trigger = MotionTrigger(
+            topic="onvif/motion", message="motion", decision_id=decision_id,
+            event_at=datetime.fromtimestamp(received, timezone.utc), received_at=received,
+            audit_snapshot_path="",
+        )
+        with tempfile.TemporaryDirectory() as tmpdir, ExitStack() as blockers:
+            worker = make_worker(camera, Path(tmpdir), motion_config=config)
+            worker._stop.clear()
+            analysis = worker.motion_analysis
+            for i in range(6):
+                analysis._preprocess_frame(np.zeros((90, 160, 3), np.uint8), received - 0.8 + i * 0.2)
+            analysis._pending_analysis_at = analysis.frames[-1][0]
+
+            def advance(_timeout: float) -> bool:
+                # Release the limiter after the first empty decision poll.
+                # End the wait once the decision thread has read the result.
+                if analysis.qualification_results_since(received):
+                    return True
+                blockers.close()
+                self.assertTrue(analysis._try_execute_pending_analysis())
+                return False
+
+            with (
+                patch.object(worker.motion_qualification, "run_pipeline", return_value=result) as run,
+                patch.object(worker.motion_qualification.stop_event, "wait", side_effect=advance),
+                patch.object(analysis, "samples_since", wraps=analysis.samples_since) as samples,
+                patch.object(worker.motion_incidents, "process", return_value=incident_outcome(
+                    event_id=None, snapshot_path="", object_detected=False,
+                )) as process,
+            ):
+                if timing == "held":
+                    for i in range(analysis.limiter.capacity):
+                        blockers.enter_context(analysis.limiter.acquire(f"other-{i}"))
+                    self.assertFalse(analysis._try_execute_pending_analysis())
+                    self.assertEqual(analysis.limiter.status()["pending"], 1)
+                elif timing == "ready":
+                    self.assertTrue(analysis._try_execute_pending_analysis())
+                worker.motion_decisions._process_batch(MotionTriggerBatch((trigger,)), worker._stop)
+
+            run.assert_called_once()
+            self.assertFalse(run.call_args.kwargs["isolated"])
+            samples.assert_not_called()
+            sampled = should_verify_suppression(decision_id, config.suppression_verification_rate)
+            self.assertEqual(sampled, decision_id == "notice-39")
+            if timing == "ready" and not sampled:
+                process.assert_not_called()
+                return
+            process.assert_called_once()
+            self.assertTrue(process.call_args.kwargs["require_eligible_object"])
+            qualification = process.call_args.args[3]
+            self.assertEqual(qualification["reason"], "persistent_scene_motion")
+            self.assertFalse(qualification["camera_notice_admission"]["motion_validated"])
+            self.assertEqual(qualification["camera_uncertainty_verification"], timing != "ready")
+            self.assertEqual(qualification["confident_nuisance"], timing == "ready")
+
     def test_camera_validation_pipeline_failure_fails_open(self) -> None:
         camera = CameraConfig(id="gate", name="Gate", stream_url="rtsp://example.invalid/main")
         config = MotionQualificationConfig(
@@ -2071,7 +2232,7 @@ class CameraWorkerTest(unittest.TestCase):
                     datetime.fromtimestamp(received_at, timezone.utc),
                     received_at,
                     "balanced",
-                    worker.motion_analysis,
+                    SimpleNamespace(samples_since=worker.motion_analysis.samples_since),
                 )
 
             self.assertTrue(result.accepted)
@@ -2387,16 +2548,25 @@ class CameraWorkerTest(unittest.TestCase):
             )
             worker._stop.clear()
             pressed_at = datetime(2026, 11, 22, 16, 45, 43, tzinfo=timezone.utc)
-            worker.handle_doorbell_press("tns1:RuleEngine/MyRuleDetector/Visitor", "<press/>", pressed_at)
-            # Inside the incident cooldown: no second incident check, but
-            # automations still hear the press.
-            worker.handle_doorbell_press("tns1:RuleEngine/MyRuleDetector/Visitor", "<press/>", pressed_at)
+            # Push notifications can be replayed after a worker reload.
+            worker.handle_doorbell_press(
+                "tns1:RuleEngine/MyRuleDetector/Visitor", "<press/>", pressed_at,
+                received_epoch=pressed_at.timestamp() + 0.4,
+            )
+            # Inside the incident cooldown, automations still hear the press.
+            received_epoch = pressed_at.timestamp() + 1
+            worker.handle_doorbell_press(
+                "tns1:RuleEngine/MyRuleDetector/Visitor", "<press/>", received_epoch=received_epoch,
+            )
 
         presses = [payload for event_type, payload in published if event_type == "doorbell"]
         self.assertEqual(len(presses), 2)
         self.assertEqual(presses[0]["camera_id"], "front-door")
         self.assertEqual(presses[0]["event_type"], "press")
         self.assertEqual(presses[0]["pressed_at"], pressed_at.isoformat())
+        received_at = datetime.fromtimestamp(received_epoch, timezone.utc).isoformat()
+        self.assertEqual(presses[1]["received_at"], received_at)
+        self.assertEqual(presses[1]["pressed_at"], received_at)
         self.assertEqual(presses[0]["source_topic"], "tns1:RuleEngine/MyRuleDetector/Visitor")
         self.assertEqual([item["incident_check_queued"] for item in presses], [True, False])
         self.assertNotIn("<press/>", json.dumps(presses))
@@ -2914,7 +3084,7 @@ class CameraWorkerTest(unittest.TestCase):
                 worker.capture._stop.clear()
                 worker.capture._threads["live"] = old_thread
                 worker.capture._source_stops["live"] = old_stop
-            with patch.object(worker.capture, "_run_source_when_released"):
+            with patch.object(worker.capture, "_run_source"):
                 self.assertTrue(worker.capture.ensure_source("live").running)
                 replacement = worker.capture.threads()["live"]
                 replacement.join(timeout=1)
@@ -2970,11 +3140,6 @@ class CameraWorkerTest(unittest.TestCase):
             worker = make_worker(camera, Path(tmpdir))
             with (
                 patch.object(
-                    worker.tracking_lifecycle,
-                    "sync_accepting",
-                    side_effect=lambda: order.append("tracking"),
-                ),
-                patch.object(
                     worker.motion_events,
                     "clear",
                     side_effect=lambda: order.append("clear"),
@@ -2993,24 +3158,7 @@ class CameraWorkerTest(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "camera source did not start"):
                     worker.start()
 
-        self.assertEqual(order[:4], ["tracking", "clear", "analysis", "capture"])
-
-    def test_start_rolls_back_when_tracking_eligibility_sync_fails(self) -> None:
-        camera = CameraConfig(id="gate", name="Gate", stream_url="rtsp://example.invalid/main")
-        with tempfile.TemporaryDirectory() as tmpdir:
-            worker = make_worker(camera, Path(tmpdir))
-            with patch.object(
-                worker.tracking_lifecycle,
-                "sync_accepting",
-                side_effect=RuntimeError("tracking unavailable"),
-            ):
-                with self.assertRaisesRegex(RuntimeError, "tracking unavailable"):
-                    worker.start()
-
-            self.assertFalse(worker.status()["running"])
-            self.assertTrue(worker._stop.is_set())
-            self.assertIsNone(worker.motion_analysis.thread)
-            self.assertIsNone(worker.motion_decisions._thread)
+        self.assertEqual(order[:3], ["clear", "analysis", "capture"])
 
     def test_start_preserves_original_error_when_rollback_raises_base_exception(self) -> None:
         camera = CameraConfig(id="gate", name="Gate", stream_url="rtsp://example.invalid/main")
@@ -3032,7 +3180,7 @@ class CameraWorkerTest(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "startup failed"):
                     worker.start()
 
-    def test_stop_releases_camera_io_before_waiting_for_tracking(self) -> None:
+    def test_stop_releases_camera_io_before_motion_workers(self) -> None:
         camera = CameraConfig(id="gate", name="Gate", stream_url="rtsp://example.invalid/main")
         order: list[str] = []
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -3049,33 +3197,28 @@ class CameraWorkerTest(unittest.TestCase):
                     side_effect=lambda: order.append("onvif"),
                 ),
                 patch.object(
-                    worker.tracking_lifecycle,
+                    worker.motion_analysis,
                     "request_stop",
-                    side_effect=lambda: order.append("tracking"),
+                    side_effect=lambda: order.append("analysis"),
                 ),
             ):
                 worker.stop()
 
-        self.assertEqual(order[:3], ["capture", "onvif", "tracking"])
+        self.assertEqual(order[:3], ["capture", "onvif", "analysis"])
 
-    def test_tracking_stop_failure_does_not_skip_remaining_camera_cleanup(self) -> None:
+    def test_onvif_stop_failure_does_not_skip_remaining_camera_cleanup(self) -> None:
         camera = CameraConfig(id="gate", name="Gate", stream_url="rtsp://example.invalid/main")
         order: list[str] = []
 
-        def fail_tracking_stop() -> None:
-            order.append("tracking")
-            raise RuntimeError("tracking stop failed")
+        def fail_onvif_stop() -> None:
+            order.append("onvif")
+            raise RuntimeError("ONVIF stop failed")
 
         with tempfile.TemporaryDirectory() as tmpdir:
             worker = make_worker(camera, Path(tmpdir))
             with (
                 patch.object(worker.capture, "request_stop", side_effect=lambda: order.append("capture")),
-                patch.object(worker.onvif, "request_stop", side_effect=lambda: order.append("onvif")),
-                patch.object(
-                    worker.tracking_lifecycle,
-                    "request_stop",
-                    side_effect=fail_tracking_stop,
-                ),
+                patch.object(worker.onvif, "request_stop", side_effect=fail_onvif_stop),
                 patch.object(
                     worker.motion_analysis,
                     "request_stop",
@@ -3086,12 +3229,11 @@ class CameraWorkerTest(unittest.TestCase):
                     "signal_stop",
                     side_effect=lambda: order.append("events"),
                 ),
-                patch.object(worker.tracking_lifecycle, "running", return_value=False),
             ):
-                with self.assertRaisesRegex(RuntimeError, "object tracking cleanup"):
+                with self.assertRaisesRegex(RuntimeError, "ONVIF cleanup"):
                     worker.stop()
 
-        self.assertEqual(order, ["capture", "onvif", "tracking", "analysis", "events"])
+        self.assertEqual(order, ["capture", "onvif", "analysis", "events"])
 
     def test_stop_continues_reset_after_capture_wait_raises(self) -> None:
         camera = CameraConfig(id="gate", name="Gate", stream_url="rtsp://example.invalid/main")
@@ -3103,14 +3245,12 @@ class CameraWorkerTest(unittest.TestCase):
                     "wait_stopped",
                     side_effect=RuntimeError("capture join failed"),
                 ),
-                patch.object(worker.tracking_frames, "clear") as clear_frames,
                 patch.object(worker.motion_analysis, "reset") as reset_analysis,
                 patch.object(worker.motion_events, "reset") as reset_events,
             ):
                 with self.assertRaisesRegex(RuntimeError, "capture wait cleanup"):
                     worker.stop()
 
-        clear_frames.assert_called_once_with()
         reset_analysis.assert_called_once_with()
         reset_events.assert_called_once_with()
 
@@ -3324,7 +3464,7 @@ class CameraWorkerTest(unittest.TestCase):
                 datetime.fromtimestamp(received_at, timezone.utc),
                 received_at,
                 "balanced",
-                worker.motion_analysis,
+                SimpleNamespace(samples_since=worker.motion_analysis.samples_since),
             )
 
             self.assertTrue(result.accepted)
@@ -3482,7 +3622,7 @@ class CameraWorkerTest(unittest.TestCase):
                 patch("survng.app.motion_pipeline.object_detection.RECORDED_EVENT_SETTLE_SECONDS", 0.0),
                 patch("survng.app.motion_pipeline.object_detection.RECORDED_EVENT_RETRY_SECONDS", 0.04),
                 patch(
-                    "survng.app.motion_pipeline.object_detection.subprocess.Popen",
+                    "survng.app.recorded_decoder.subprocess.Popen",
                     side_effect=lambda command, **kwargs: _TimeoutPopen(command, **kwargs),
                 ),
                 patch.object(worker, "_get_latest_frame", return_value=fallback.copy()),

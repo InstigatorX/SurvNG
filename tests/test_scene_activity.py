@@ -173,13 +173,11 @@ def test_recorded_confirmation_acquires_whole_plan_despite_semantic_consensus():
     detector._read_recorded_frames=Mock(side_effect=lambda path,offsets,**kwargs:(
         {t:_DecodedRecordedFrame(frame(20+round((t-9)*10)),t,True) for t in offsets},1))
     detector._detect_objects=Mock(side_effect=lambda image,**kwargs:[detection(int(np.flatnonzero(image[25,:,0]>200)[0]))])
-    detector._enrich_selected_faces=lambda image,objects,**kwargs:objects
     detector._enrich_depth=lambda image,objects,*args,**kwargs:objects
-    detector._refine_face_evidence=Mock()
     offsets=(-1,-.5,0,.5,1)
     with patch("survng.app.motion_pipeline.object_detection._refinement_early_exit_ready",side_effect=AssertionError("semantic early exit forbidden")):
-        result=detector._detect_with_budget(datetime.fromtimestamp(1000,timezone.utc),stages=(offsets,),
-            retry_seconds=1,allow_representative_refinement=False,refinement_pending=False,
+        result=detector._detect_with_budget(stages=(offsets,),
+            allow_representative_refinement=False,refinement_pending=False,
             workflow_started=time.monotonic(),timing=defaultdict(float),event_epoch=1000,
             deadline=time.monotonic()+1,planned_offsets=offsets,prefetched_rows=[],scene_confirmation=True,settle_seconds=0)
     batch=next(item for item in result.objects if item.get("status")=="scene_observations")
@@ -262,3 +260,79 @@ def test_empty_live_discovery_look_is_labelled_no_observations_but_stays_a_look(
 
     finished = evaluate_scene_activity([_discovery_sample("s4", finished=True)])
     assert (finished["status"], finished["reason"]) == ("incomplete", "insufficient_distinct_frames")
+
+
+def colour_frame(x=None):
+    result=frame(x)
+    result[...,2]=np.clip(result[...,2].astype(int)+40,0,255).astype(np.uint8)
+    return result
+
+
+def tracked_once(**extra):
+    # The tracker's enriched record of a subject it saw in one sample only,
+    # as on back-middle at night: an insect at the infrared lens named
+    # "person", undecided, never confirmed.
+    return detection(temporal_track_observations=1,temporal_consensus=False,
+                     activity_role="indeterminate",confidence=.777,**extra)
+
+
+def test_monochrome_frames_are_told_from_colour_ones():
+    from survng.app.scene_activity_evidence import frame_is_monochrome
+    assert frame_is_monochrome(frame(20)) is True
+    assert frame_is_monochrome(frame(20)[...,0]) is True
+    assert frame_is_monochrome(colour_frame(20)) is False
+    samples=records([frame(),colour_frame()],[[],[]])
+    assert [s["metadata"]["frame_monochrome"] for s in samples]==[True,False]
+
+
+def test_a_one_sample_undecided_subject_in_infrared_is_not_a_witness():
+    samples=records([frame(),frame(20),frame()],[[],[tracked_once()],[]])
+    assert any(s["metadata"]["activity_witnesses"] for s in samples)
+    decision=evaluate_scene_activity(samples)
+    assert decision["status"]=="unsupported"
+    assert decision["supporting_observation_ids"]==[]
+
+
+def test_the_same_one_sample_arrival_in_colour_is_still_activity():
+    samples=records([colour_frame(),colour_frame(20),colour_frame()],[[],[tracked_once()],[]])
+    assert evaluate_scene_activity(samples)["status"]=="supported"
+
+
+def test_an_infrared_subject_the_tracker_saw_twice_or_confirmed_is_a_witness():
+    for extra in ({"temporal_track_observations":2},
+                  {"temporal_consensus":True},
+                  {"activity_role":"active"}):
+        subject={**tracked_once(),**extra}
+        samples=records([frame(),frame(20),frame()],[[],[subject],[]])
+        assert evaluate_scene_activity(samples)["status"]=="supported",extra
+
+
+def test_an_infrared_witness_persisted_before_the_frame_colour_was_recorded_is_unchanged():
+    samples=records([frame(),frame(20),frame()],[[],[tracked_once()],[]])
+    for sample in samples:
+        sample["metadata"].pop("frame_monochrome",None)
+    assert evaluate_scene_activity(samples)["status"]=="supported"
+
+
+def test_a_tracked_subject_seen_again_in_a_later_frame_is_a_witness_in_infrared():
+    # Face capture stamps a new track's first frame with a count of one;
+    # the same track key in a later frame of the decision confirms it.
+    track={"scene_track_key":"face:1:run:7"}
+    first={**tracked_once(),**track}
+    later={**detection(20),**track,"temporal_track_observations":2,"temporal_consensus":True}
+    samples=records([frame(),frame(20),frame(20)],[[],[first],[later]])
+    witnessed=[s for s in samples if s["metadata"]["activity_witnesses"]]
+    assert witnessed and witnessed[0]["observations"][0]["temporal_track_observations"]==1
+    assert evaluate_scene_activity(samples)["status"]=="supported"
+    alone=records([frame(),frame(20),frame()],[[],[first],[]])
+    assert evaluate_scene_activity(alone)["status"]=="unsupported"
+
+
+def test_a_dim_colour_frame_with_a_small_lit_area_is_not_infrared():
+    from survng.app.scene_activity_evidence import frame_is_monochrome
+    rng=np.random.default_rng(1)
+    dark=np.clip(rng.normal(12,2,(200,320,3)),0,255).astype(np.uint8)
+    dark[:10]=(50,90,120)  # a warm porch-lit band, 5% of the frame
+    assert frame_is_monochrome(dark) is False
+    grey=np.repeat(np.clip(rng.normal(60,20,(200,320,1)),0,255).astype(np.uint8),3,axis=2)
+    assert frame_is_monochrome(grey) is True

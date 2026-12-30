@@ -6,40 +6,24 @@ export function sceneObjectLabel(object) {
 
 export function sceneObjectDetection(object) {
   const label = String(object?.label || "object").replaceAll("_", " ");
-  const direct = Number(object?.confidence);
-  const observed = (object?.observations || []).map((item) => Number(item?.confidence)).filter(Number.isFinite);
-  const confidence = Number.isFinite(direct) && direct > 0 ? direct : Math.max(0, ...observed);
-  return { label, confidence: Number.isFinite(confidence) ? confidence : 0 };
-}
-
-function median(values) {
-  const sorted = values.filter(Number.isFinite).sort((left, right) => left - right);
-  if (!sorted.length) return 0;
-  const middle = Math.floor(sorted.length / 2);
-  return sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
-}
-
-function detectionConfidences(object) {
-  const observed = (object?.observations || []).map((item) => Number(item?.confidence)).filter(Number.isFinite);
-  if (observed.length) return observed;
-  const direct = Number(object?.confidence);
-  return Number.isFinite(direct) ? [direct] : [];
-}
-
-export function observedObjectSummaries(objects) {
-  const groups = [];
-  const byLabel = new Map();
-  for (const object of objects || []) {
-    const label = String(object?.label || "object").replaceAll("_", " ");
-    let group = byLabel.get(label);
-    if (!group) {
-      group = { label, confidences: [] };
-      byLabel.set(label, group);
-      groups.push(group);
-    }
-    group.confidences.push(...detectionConfidences(object));
+  const score = (value) => {
+    if (typeof value !== "number" && !(typeof value === "string" && value.trim())) return null;
+    const numeric = Number(value);
+    return Number.isFinite(numeric) && numeric >= 0 && numeric <= 1 ? numeric : null;
+  };
+  const observations = object?.observations || [];
+  const sameLabel = (item) => String(item.label).replaceAll("_", " ").toLowerCase() === label.toLowerCase();
+  // The aggregate can describe a different detector label after an operator correction.
+  const mixedLabels = observations.some((item) => item?.label && !sameLabel(item));
+  let confidence = mixedLabels ? null : score(object?.confidence);
+  // The scene store initializes an unscored aggregate to zero. A recorded zero still counts below.
+  if (confidence === 0 && observations.length) confidence = null;
+  for (const item of observations) {
+    if (mixedLabels && (!item?.label || !sameLabel(item))) continue;
+    const observed = score(item?.confidence);
+    if (observed !== null && (confidence === null || observed > confidence)) confidence = observed;
   }
-  return groups.map((group) => ({ label: group.label, confidence: median(group.confidences) }));
+  return { label, confidence };
 }
 
 export function sceneEstablishmentText(establishment) {

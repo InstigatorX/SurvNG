@@ -1,3 +1,4 @@
+// browser-test: live-survng
 import assert from "node:assert/strict";
 import { chromium } from "playwright";
 
@@ -12,7 +13,7 @@ async function openWorkspace(page, path, readySelector) {
   await page.locator(readySelector).first().waitFor({ state: "visible", timeout: 30_000 });
 }
 
-const browser = await chromium.launch({ headless: true });
+const browser = await chromium.launch({ headless: true, executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH });
 try {
   const context = await browser.newContext({ viewport: DESKTOP });
   await context.addInitScript(() => localStorage.clear());
@@ -135,12 +136,6 @@ try {
     assert.match(await page.locator(".workspace-content > h1").textContent(), new RegExp(`SurvNG — ${title}`));
     assert.equal(await page.locator("h1").count(), 1);
   }
-
-  await openWorkspace(page, "incidents", ".incident-preview-media-action");
-  const incidentSurface = page.locator(".incident-preview-media-action").first();
-  await incidentSurface.waitFor({ state: "visible" });
-  await incidentSurface.hover();
-  assert.equal(await incidentSurface.evaluate((node) => getComputedStyle(node).backgroundColor), "rgba(0, 0, 0, 0)");
 
   await page.setViewportSize({ width: 900, height: 844 });
   await openWorkspace(page, "timeline", ".recordings-toolbar-day-controls .recordings-v2-date");

@@ -1,7 +1,8 @@
 # Training samples API
 
 SurvNG exposes original representative incident images and their matching
-model-generated object boxes through a read-only, cursor-paginated manifest:
+model-generated object boxes through a read-only, cursor-paginated manifest,
+for importing into an annotation or training tool:
 
 ```http
 GET /api/training/samples
@@ -24,8 +25,8 @@ curl --get 'http://survng.local:8088/api/training/samples' \
   --data-urlencode 'limit=100'
 ```
 
-When `base_path` is configured, returned image URLs include it. Unprefixed API
-requests remain available to local clients.
+When `base_path` is configured, returned image URLs include it. Requests work
+with or without the base path (see [HTTP API](http-api.md#conventions)).
 
 ## Query parameters
 
@@ -70,7 +71,7 @@ sample offset for the representative image. `sample_id` remains stable for an
 event, while `revision` changes if delayed refinement replaces its image or
 object evidence. Importers should use both fields when synchronizing updates.
 An event may begin with a provisional live/substream image and later promote a
-compatible main-recording or tracked cover. The image dimensions, annotations,
+compatible main-recording cover. The image dimensions, annotations,
 `captured_at`, and `revision` move together so a consumer never needs to map an
 old coordinate plane onto the new image. See [Incident evidence data
 path](incident-evidence-data-path.md) for the source and promotion rules.
@@ -132,7 +133,7 @@ All returned annotations are explicitly marked `model_generated`. They are
 pseudo-labels and should be reviewed before being promoted to ground truth,
 especially low-confidence, ineligible, or `include_empty` samples.
 
-The endpoint follows SurvNG's existing HTTP security boundary and does not add
-separate user authentication. Keep it on a trusted LAN/VPN or behind the same
-authenticated reverse proxy as the rest of SurvNG. An external importer must
-provide whatever proxy credentials that deployment requires.
+The endpoints need the read scope, like other `GET` routes: a signed-in
+session, or an API token from **Admin → Integrations** (see
+[HTTP API](http-api.md)). One request scans at most 5,000 events; when it
+stops there, the response sets `scan_limited` and a `next_cursor` to continue.

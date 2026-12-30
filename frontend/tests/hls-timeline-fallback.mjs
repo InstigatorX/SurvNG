@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
 import { clipPreviewReachedEnd } from "../src/recordingClipSelection.mjs";
-import { isChromiumBrowser, supportsNativeRecordingHls, recordingTransportOverride, RECORDING_TRANSPORT_STORAGE_KEY, recordingPlaybackTransport, seekVideoToTime, isRecordingCompatibilityError, describePlaybackError, recordingSegmentAt, recordingSegmentLocalTime, playbackRowsCoverEpoch, videoReachedSeekTarget, recordingSeekToleranceSeconds, nativePlaylistStart, nativePlaylistStartStep } from "../src/recordingPlayback.mjs";
+import { extendedPlaybackRows, isChromiumBrowser, supportsNativeRecordingHls, recordingTransportOverride, RECORDING_TRANSPORT_STORAGE_KEY, recordingPlaybackTransport, seekVideoToTime, isRecordingCompatibilityError, describePlaybackError, recordingSegmentAt, recordingSegmentLocalTime, playbackRowsCoverEpoch, videoReachedSeekTarget, recordingSeekToleranceSeconds, nativePlaylistStart, nativePlaylistStartStep } from "../src/recordingPlayback.mjs";
 
 for (const error of [{ code: 3 }, { code: 4 }, { code: 4032, category: 4 }, { code: 3014, data: [3] }, { code: 3015, data: [{ name: "NotSupportedError" }] }, { code: 3016, data: [3] }, { code: 3016, data: [4] }, new Error("This browser does not support Shaka Player")]) {
   assert.equal(isRecordingCompatibilityError(error), true, JSON.stringify(error));
@@ -373,11 +373,63 @@ for (const outcome of ["zero", "landed", "corrected", "user-paused", "unmute-pau
   assert.equal(playheads.at(-1), 1006.2, "playhead updates must resume after the gap seek");
 }
 
+// Growing playlist: the player appends recordings itself, so the page extends
+// its rows in place (same revision, so the same src) as playback nears the end.
+{
+  const loaded = [
+    { start_epoch: 1000, duration_seconds: 10 },
+    { start_epoch: 1010, duration_seconds: 10 },
+  ];
+  const clock = (rows) => rows.map((row, index) => ({
+    ...row, end_epoch: row.start_epoch + 10, media_start: index * 10, media_end: index * 10 + 10,
+  }));
+  const run = async ({ served, detail = {}, mediaTime }) => {
+    const video = { currentTime: mediaTime };
+    const requests = [];
+    const reloads = [];
+    let current = { scope: "gate", revision: 4, start: 900, end: 1800, rows: loaded, growing: true, ...detail };
+    const context = vm.createContext({
+      Number, Math, performance: { now: () => 10_000 }, videoRef: { current: video }, useSegmentPlayback: false,
+      transport: "hls", requestedTransport: "hls", originalFallbackRef: {}, transcodeFallbackRef: {}, nativeScope: "gate",
+      pendingSeekEpochRef: { current: null }, pendingSeekModeRef: { current: null }, desiredEpochRef: { current: null },
+      clipPreviewReachedEnd, clipPreviewEndRef: { current: null },
+      loadedPlaybackWindow: current, playbackTimeline: clock(current.rows),
+      playbackDetailRef: { get current() { return current; } }, growingRowsRef: { current: { at: 0, inFlight: false } },
+      activeCameraId: "gate", source: "main", extendedPlaybackRows,
+      recordingWindowUrl: (...args) => args.join("/"),
+      fetch: (url) => { requests.push(url); return Promise.resolve({ ok: true, json: async () => ({ recordings: served }) }); },
+      setPlaybackDetail: (update) => { current = update(current); },
+      requestPlaybackWindow: (window) => reloads.push(window),
+      setPlayhead() {},
+    });
+    const mappings = source.slice(source.indexOf("  function mediaTimeToEpoch("), source.indexOf("  function windowAround("));
+    const timeUpdate = source.slice(source.indexOf("  function handleRecordingTimeUpdate("), source.indexOf("  function handleRecordingSeeked("));
+    vm.runInContext(mappings + timeUpdate, context);
+    context.handleRecordingTimeUpdate({ currentTarget: video });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    return { requests, reloads, current };
+  };
+  const longer = [...loaded, { start_epoch: 1020, duration_seconds: 10 }];
+  const early = await run({ served: longer, mediaTime: 5 });
+  assert.equal(early.requests.length, 0, "no re-read while known rows are still ahead");
+  const finished = await run({ served: longer, mediaTime: 19, detail: { growing: false } });
+  assert.equal(finished.requests.length, 0, "a finished playlist is never re-read");
+  const extended = await run({ served: longer, mediaTime: 18 });
+  assert.deepEqual(extended.requests, ["gate/900/1800/main"]);
+  assert.equal(extended.current.rows.length, 3, "new rows extend the loaded window");
+  assert.equal(extended.current.revision, 4, "same load: the playlist URL must not change");
+  assert.equal(extended.reloads.length, 0);
+  const changed = await run({ served: [loaded[0], { start_epoch: 1010, duration_seconds: 9 }, longer[2]], mediaTime: 18 });
+  assert.equal(changed.current.rows.length, 2);
+  assert.equal(JSON.stringify(changed.reloads), JSON.stringify([{ start: 900, end: 1800 }]), "changed earlier rows reload the window once");
+}
+
 // Subsequent scrubs within the current native HLS playlist must also bypass
 // Safari fastSeek, not just the initial metadata/ready seek.
 {
   const video = { currentTime: 0, readyState: 4, paused: false, pause() {}, fastSeek() { throw new Error("Repeated native HLS scrub used fastSeek"); } };
   const context = vm.createContext({
+    frameStepSeekRef: { current: false }, frameStep: { leave() {} },
     Number, nativeHls: true, useSegmentPlayback: false, isAllCameras: false, activeCameraId: "gate",
     timelineView: { startEpoch: 1000, endEpoch: 1900 }, loadedPlaybackWindow: { start: 1000, end: 1900 },
     playbackTimeline: [{ start_epoch: 1000, end_epoch: 1010 }], playbackRowsCoverEpoch,
@@ -388,7 +440,7 @@ for (const outcome of ["zero", "landed", "corrected", "user-paused", "unmute-pau
     setHeroSeeking() {}, setFollowTarget() {}, setPlaybackError() {}, setPlaybackErrorStage() {}, setPlayhead() {},
     setPlaybackWindow() {}, setPlaybackNotice() {}, scheduleSeekWatchdog() {}, clearSeekWatchdog() {},
   });
-  const playAt = source.slice(source.indexOf("  function playAt("), source.indexOf("  function panTimelineViewport("));
+  const playAt = source.slice(source.indexOf("  function playAt("), source.indexOf("  function selectPlaybackCamera("));
   vm.runInContext(playAt, context);
   for (const target of [1002, 1008, 1004]) {
     context.playAt(target, true);
@@ -421,6 +473,7 @@ for (const outcome of ["zero", "landed", "corrected", "user-paused", "unmute-pau
     fastSeek() { throw new Error("Native HLS scrub used fastSeek"); },
   };
   const context = vm.createContext({
+    frameStepSeekRef: { current: false }, frameStep: { leave() {} },
     Number, nativeHls: true, useSegmentPlayback: false, isAllCameras: false, activeCameraId: "gate",
     timelineView: { startEpoch: 1000, endEpoch: 1900 }, loadedPlaybackWindow: { start: 1000, end: 1900 },
     playbackTimeline: [{ start_epoch: 1000, end_epoch: 1010 }], playbackRowsCoverEpoch,
@@ -431,7 +484,7 @@ for (const outcome of ["zero", "landed", "corrected", "user-paused", "unmute-pau
     setHeroSeeking() {}, setFollowTarget() {}, setPlaybackError() {}, setPlaybackErrorStage() {}, setPlayhead() {},
     setPlaybackWindow() {}, setPlaybackNotice() {}, scheduleSeekWatchdog() {}, clearSeekWatchdog() {},
   });
-  const playAt = source.slice(source.indexOf("  function playAt("), source.indexOf("  function panTimelineViewport("));
+  const playAt = source.slice(source.indexOf("  function playAt("), source.indexOf("  function selectPlaybackCamera("));
   vm.runInContext(playAt, context);
   context.playAt(1006, true);
   assert.deepEqual(order, ["pause", ["seek", 6], "play"], "a scrub pauses, seeks, then plays in the gesture");
@@ -458,6 +511,7 @@ for (const outcome of ["zero", "landed", "corrected", "user-paused", "unmute-pau
   };
   const segment = { start_epoch: 100, end_epoch: 110 };
   const context = vm.createContext({
+    frameStepSeekRef: { current: false }, frameStep: { leave() {} },
     Number, useSegmentPlayback: true, isAllCameras: false, activeCameraId: "gate",
     timelineView: { startEpoch: 0, endEpoch: 1000 },
     loadedPlaybackWindow: { start: 0, end: 900 },
@@ -470,7 +524,7 @@ for (const outcome of ["zero", "landed", "corrected", "user-paused", "unmute-pau
     setHeroSeeking() {}, setHeroPlaying() {}, setFollowTarget() {}, setPlaybackError() {}, setPlaybackErrorStage() {},
     setPlayhead() {}, setPlaybackWindow() {}, setPlaybackNotice() {}, setPlaybackDetail() {}, setNativeSegment() {},
   });
-  vm.runInContext(source.slice(source.indexOf("  function playAt("), source.indexOf("  function panTimelineViewport(")), context);
+  vm.runInContext(source.slice(source.indexOf("  function playAt("), source.indexOf("  function selectPlaybackCamera(")), context);
   context.playAt(104, true);
   assert.deepEqual(order, ["pause", ["seek", 4], "play"]);
   assert.equal(context.pendingSeekModeRef.current, "native-local");
@@ -557,11 +611,21 @@ const urls = readFileSync(new URL("../src/shared/mediaUrls.js", import.meta.url)
 const segmentUrlFunction = urls.slice(urls.indexOf("export function recordingSegmentUrl("), urls.indexOf("export function recordingGridDayUrl(")) .replaceAll("export ", "");
 const urlContext = vm.createContext({ URLSearchParams, appUrl: (value) => `/survng${value}` });
 vm.runInContext(segmentUrlFunction, urlContext);
+const clipName = "20261227-204512.485000+0000-approximate-" + "a".repeat(32) + "-000000000.mp4";
+const clipUrl = new URL(urlContext.recordingSegmentUrl("gate", 107.0004, "live", false, clipName), "http://nvr.test");
+assert.equal(clipUrl.searchParams.get("approximate"), clipName);
+assert.equal(clipUrl.searchParams.get("source"), "live");
 for (const transcode of [false, true]) {
   const url = new URL(urlContext.recordingSegmentUrl("gate", 107.25, "main", transcode), "http://nvr.test");
+  assert.equal(url.searchParams.has("approximate"), false);
   assert.equal(url.pathname, "/survng/api/cameras/gate/recordings/segment.mp4");
   assert.equal(url.searchParams.get("mobile"), String(transcode));
-  assert.equal(url.searchParams.get("epoch"), "107.250");
+  assert.equal(Number(url.searchParams.get("epoch")), 107.25);
+  // Millisecond rounding can move a measured cut into the previous file.
+  for (const epoch of [107.0004, 1735689600.8004003]) {
+    const precise = new URL(urlContext.recordingSegmentUrl("gate", epoch, "main", transcode), "http://nvr.test");
+    assert.equal(Number(precise.searchParams.get("epoch")), epoch);
+  }
 }
 
 // Timers from an outgoing HLS source cannot seek a replacement video or finish

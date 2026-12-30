@@ -83,7 +83,7 @@ function fixturePlugin() {
       }
       if (path === "/api/events/stream") { res.writeHead(200, { "Content-Type": "text/event-stream" }); res.write(": ok\n\n"); return; }
       if (path === "/api/cameras") { json(res, cameras); return; }
-      if (path === "/api/config") { json(res, { cameras, detector: { tracking: { camera_transition_routes: [{ from_camera: "gate", to_camera: "front-door", bidirectional: true }] } } }); return; }
+      if (path === "/api/config") { json(res, { cameras, detector: { camera_transition_routes: [{ from_camera: "gate", to_camera: "front-door", bidirectional: true }] } }); return; }
       if (path === "/api/semantic-search/status" || path === "/api/speech/status") { json(res, { enabled: false, ready: false }); return; }
       if (path === "/api/exports") { json(res, { exports: [] }); return; }
       if (path === "/api/system/status") { json(res, {}); return; }

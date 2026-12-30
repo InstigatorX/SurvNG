@@ -1,103 +1,119 @@
 # Motion triggers and validation
 
-SurvNG separates the signal that **starts** a motion event from the visual analysis that can **validate** it. Motion processing decides when the more expensive object detector should run; it does not classify people, vehicles, or animals.
+This page explains what starts object detection, how SurvNG's Enhanced Motion Analysis (EMA) validates or backs up camera notices, and the settings under **Admin → Detection → Motion Validation** and each camera's **Motion/Object** tab. It supports the [Motion & detection](guide/motion-detection.md) guide page. Motion processing only decides when the object detector runs; it never classifies objects.
 
-## Camera-triggered mode
+## Motion behaviors
+
+**What starts object detection?** sets `motion_qualification.mode` and the evidence-fusion stage in `motion_qualification.pipeline.fusion`. A camera's own value overrides the global one; `inherit` (**Use global setting**) follows it.
+
+| Interface label | `mode` | What can start detection | Extra CPU |
+| --- | --- | --- | --- |
+| **Camera only** | `camera` (fusion bypassed) | Every ordinary ONVIF notice, and manual tests | None |
+| **Camera + EMA validation** | `camera` (EMA validator) | ONVIF notices that EMA confirms, and manual tests | Continuous EMA plus a short wait |
+| **Camera + EMA backup** | `camera_rescue` (default) | ONVIF notices, and persistent EMA motion when the camera stays silent | Continuous EMA |
+| **EMA only** | `adaptive` | EMA motion, and manual tests | Continuous EMA |
+
+A fusion stage created outside the guided editor shows as **Advanced custom configuration**; choosing a standard behavior replaces its decision stages. **Defaults** on a camera restores all of its motion settings to inheritance.
+
+## Camera-triggered modes
 
 ```text
 ONVIF camera notice
-  → optional adaptive validation
+  → optional EMA validation
   → fresh live-frame object check
-  → durable high-resolution recorded-frame refinement
+  → high-resolution recorded-frame refinement
   → incident when an eligible object is found
 ```
 
-Only ONVIF camera notices and manual tests can start object detection. EMA is a validator, never an independent trigger in this mode.
+Only ONVIF notices and manual tests can start detection; EMA never triggers on its own. Affirmative person, vehicle, animal or face notices skip validation (see [Camera reports](cameras-and-onvif.md#camera-reports)). When a validator is unavailable, warming up, or has no temporal signal for the window, SurvNG fails open and runs detection.
 
-EMA validation may be enabled or disabled so every camera notice runs object detection.
-
-Semantic ONVIF notices naming a person, vehicle, animal, or face bypass ordinary visual validation. If a configured validator is unavailable or still warming up, SurvNG fails open and runs object detection rather than risking a missed event.
-
-## Camera + EMA backup mode (default)
+## Camera + EMA backup
 
 ```text
-ONVIF camera notice ───────────────────────────────┐
-                                                   ├→ object detection
-strong persistent EMA motion                       │
-  → conservative score and persistence safeguards │
-accepted lower-score persistent EMA                │
-  → slower security-verification lane              ┘
+ONVIF camera notice ──────────────────────────────┐
+strong persistent EMA motion (visual backup)      ├→ object detection
+lower-score persistent EMA (verification lane)    ┘
 ```
 
-This default mode keeps ONVIF as the primary trigger but covers a camera that occasionally fails to send a notice. Only affirmative semantic notices (person, vehicle, animal, face), manual tests and speech skip validation; generic camera motion notices are validated against EMA, and an incident they start needs temporal object confirmation. After a startup learning period lets the adaptive background stabilize, strong accepted motion uses the normal score and persistence safeguards. Accepted motion below that rescue score is not permanently discarded: a second, slower conditioner requests one security-verification pass when it persists longer. Known illumination, insect, persistent-scene, and stationary-foreground rejection reasons remain ineligible for either path.
+ONVIF stays the primary trigger. Affirmative semantic notices, manual tests and speech skip validation; generic camera notices are checked against EMA, and an incident they start needs temporal object confirmation.
 
-A confirmed eligible object can open a short verification window on the next camera in a configured camera-transition route. During that bounded window, one accepted non-nuisance EMA sample is enough to request analysis because the upstream object supplies the temporal prior. After ONVIF transport has repeatedly failed to correlate with qualified EMA evidence, the slower lane instead uses the normal persistence duration. These signals authorize object analysis only; they never create an incident or bypass object confidence, temporal confirmation, zones, activity attribution, or EMA/object correlation.
+When the camera stays silent:
 
-Camera notices and qualified EMA evidence enter one per-camera motion episode. An ONVIF notice suppresses duplicate EMA work only after an object-detection request for that episode was actually admitted; an observed notice whose work could not be queued cannot hide a later EMA rescue. A backup invocation does not create an empty incident: durable main-recording refinement must find an incident-eligible object that passes the required causal checks. Every completed backup attempt is stored under **Admin > Motion Audit > EMA backup**, including attempts where no object was found.
+- After **Scene learning time** and a quiet baseline, strong motion that passes the score and persistence safeguards (below) requests detection as a visual backup.
+- Accepted motion below that score is not discarded: a slower lane requests one verification pass if it persists longer.
+- Motion rejected as illumination, insects, persistent scene motion or stationary foreground is never eligible.
+- A confirmed object can open a short window on the next camera of a configured camera route (see [Camera routes](detection-settings.md#camera-routes)). In that window one accepted EMA sample is enough to request analysis. After ONVIF has repeatedly failed to match qualified EMA evidence, the slower lane uses the normal persistence duration.
 
-This is the recommended general-purpose behavior when ONVIF is normally reliable but an occasional missing camera notice is unacceptable. It costs more CPU than Camera-triggered mode because EMA must continuously inspect the live/substream feed. It remains more conservative than EMA-only mode.
+A route window stays open until it expires or the next camera confirms an incident. Each motion gets its own record. When several motions are waiting, the camera gives other notices a turn. After an empty live check, it samples unchanged motion on the same track once per second while behind and checks the last motion in the burst. Each skipped live check still goes to recorded review.
 
-## EMA-only mode
+A parked car can end a check without closing the route window. A later motion can still find a person. Only footage actually sampled under the same rules can answer another request. During a recording outage, requests share the wait for video, and each checks whether footage has appeared for its own time range. Missing footage stays unknown.
+
+These signals only authorize detection. A backup never creates an empty incident: recorded-frame refinement must find an eligible object that either moves across detector samples or explains the EMA motion region. Every completed backup attempt is listed in **Motion Audit** under the **Visual backup** category, including attempts that found nothing.
+
+## EMA only
 
 ```text
-live/substream video
-  → EMA visual trigger
-  → event state and cooldown
-  → fresh live-frame object check
-  → durable high-resolution recorded-frame refinement
+live/sub stream → EMA trigger → event state and cooldown
+  → fresh live-frame object check → recorded-frame refinement
 ```
 
-EMA visual motion is the only automatic trigger. Ordinary ONVIF notices are retained as diagnostic evidence but cannot start object detection. Manual tests remain available.
+EMA is the only automatic trigger. Ordinary ONVIF notices are kept as diagnostic evidence. If the live analysis feed fails, automatic triggering stops until it recovers.
 
-Use this mode only when ONVIF notifications are unavailable or unreliable. If the live analysis feed fails, automatic motion triggering is unavailable until that feed recovers.
+## Analyzed video
 
-## Which video feed is analyzed?
+EMA reads the camera's `live_stream_url`, or `stream_url` when there is no sub stream. Frames are scaled so the longer edge is at most **Analysis size** (`frame_width`, default 320) and converted to grayscale, at **Sample FPS** (default 5). When camera notices are the trigger, the visual background is maintained at the lower **ONVIF background upkeep** rate (`camera_mode_background_fps`, default 2), and validation still analyzes the full buffered window. Recording is stream copy and is unaffected. See [Incident evidence data path](incident-evidence-data-path.md) for frame provenance and refinement.
 
-Adaptive analysis reads the camera's live capture source:
+## Settings
 
-1. `live_stream_url` when a live/substream is configured.
-2. `stream_url` when no separate live stream exists.
+Global keys are under `motion_qualification`; per-camera overrides are under `cameras[].motion_qualification` (empty means inherit). Per-camera fields are in **Advanced camera tuning** on the camera's **Motion/Object** tab.
 
-The frame is downscaled to `motion_qualification.frame_width` and converted to
-grayscale. The default is 320 pixels wide at 5 samples per second. Continuous
-recording remains stream-copy based. After a trigger, object detection performs
-a strictly fresh live-frame check for low latency and always schedules the
-high-resolution main-recording temporal pass. The fast frame is provisional;
-main evidence supplies temporal confirmation and normally supplies the durable
-representative cover. See [Incident evidence data
-path](incident-evidence-data-path.md) for the complete frame provenance,
-geometry, correlation, refinement, and cover-selection contract.
+| Global label | Camera label | Key | Default | Meaning |
+| --- | --- | --- | --- | --- |
+| **Sensitivity** | **Sensitivity** | `sensitivity` | `balanced` | `high`, `balanced` or `low` |
+| **Stationary object policy** | **Stationary object policy** | `stationary_object_tolerance` | `balanced` | Light, Standard or Strong rejection of confined shimmer and slow persistent motion; see [Detection settings](detection-settings.md#stationary-objects-and-scene-context) |
+| **Light and shadow filtering** | **Light and shadow filtering** | `illumination_filter_enabled` | `false` | Ignore clear moving illumination; when off, evidence is still recorded |
+| **Analysis size** | **Analysis size** | `frame_width` | `320` | Longest analyzed edge in pixels |
+| **Sample FPS** | | `sample_fps` | `5` | EMA samples per second (2–10) |
+| **Simultaneous EMA cameras** | | `max_concurrent_analysis` | `2` | Cameras analyzed at the same instant |
+| **ONVIF background upkeep** | | `camera_mode_background_fps` | `2` | Background refresh rate in camera-triggered modes |
+| **Scene learning time** | | `visual_backup_warmup_seconds` | `10` | Startup period before visual backup |
+| **Wait for camera notice** | **Visual grace** | `visual_backup_grace_seconds` | `1.5` | Seconds strong motion must persist while waiting for ONVIF |
+| **Minimum visual confidence** | **Visual confidence** | `visual_backup_min_score` | `0.70` | Absolute adaptive score required |
+| **Confidence above normal** | | `visual_backup_score_margin` | `0.15` | Margin above the camera's adaptive threshold |
+| **Consecutive strong samples** | **Strong samples** | `visual_backup_min_consecutive` | `3` | Samples in a row required |
+| **Backup cooldown** | **Rescue cooldown** | `visual_backup_cooldown_seconds` | `20` | Minimum seconds between backups and after a camera notice |
+| **Maximum backups per 5 minutes** | **Rescues per 5 minutes** | `visual_backup_max_triggers_5m` | `3` | Per-camera limit |
+| **Window Seconds** | | `window_seconds` | `1.6` | Analysis window |
+| **Post-trigger Seconds** | | `post_trigger_seconds` | `2.5` | Frames kept after a trigger |
+| **Burst Quiet Seconds** | | `burst_quiet_seconds` | `0.5` | Quiet time that ends a burst |
+| **Save rejected motion images** | | `rejected_sample_rate` | `1.0` | Share of rejections saved for Motion Audit and the AI Advisor; the latest 100 per camera are kept |
+| **Double-check filtered motion** | **Double-check filtered motion** | `suppression_verification_rate` | `0.05` | Share of visual rejections that still run detection; a configured object found restores the incident |
+| **Borderline object rescue** | **Borderline Rescue** | `borderline_rescue_enabled` | `true` | Run detection on motion rejected only for a score just below the motion threshold |
+| **Rescue Margin** | **Rescue Margin** | `borderline_margin` | `0.03` | How far below the motion threshold counts as borderline |
+
+The visual backup safeguards appear in Admin only when the global behavior is **Camera + EMA backup**.
+
+Changing the behavior, the analysis pipeline, **Analysis size**, **Sample FPS**, **ONVIF background upkeep** or the window values restarts only the affected cameras' motion workers. The other values, including **Simultaneous EMA cameras**, apply live. See [Configuration application](configuration-application.md).
+
+**Motion analysis method** (`pipeline.qualification`) appears only when more than one qualification preset is available; the built-in preset is Enhanced Motion Analysis (EMA). In a custom graph, explicit `stationary_displacement_ratio` and `stationary_path_ratio` stage options override the named stationary policy.
 
 ## EMA exclusion zones
 
-Each detection zone can independently enable **Exclude from EMA**. Motion inside that polygon is removed after scene learning and adaptive thresholding but before morphology, connected-component extraction, tracking, and scoring. Background learning still covers the complete frame, so resizing or disabling the exclusion does not reveal a stale scene model.
+A zone with **Motion** set to **Ignore** (`exclude_from_ema`) removes its polygon from motion analysis after scene learning and adaptive thresholding, but before morphology, blob extraction, tracking and scoring. Background learning still covers the whole frame, so changing or removing the exclusion does not expose a stale scene model. Motion crossing out of an excluded polygon becomes eligible at its edge. The mask is cached per camera and resolution and rebuilt when the geometry changes.
 
-EMA exclusion does not change the zone's object behavior. An Incident zone can exclude nuisance motion while continuing to admit matching objects, and an Ignore zone suppresses matching object incidents without excluding EMA unless both settings are selected. For a dedicated EMA-only polygon, select **No object effect** and enable **Exclude from EMA**. Motion crossing out of an excluded polygon becomes eligible at the boundary. The rasterized mask is cached per camera and resolution and rebuilt automatically when zone geometry changes.
+Exclusion is independent of the zone's **Objects** switch: a zone can ignore nuisance motion and still count objects, and a zone that ignores objects does not exclude EMA unless its **Motion** is set to **Ignore** too. For a motion-only exclusion, set **Motion** to **Ignore** and **Objects** to **No Effect**. **Detect** (`motion_incidents: false`) does not exclude anything here: motion analysis sees the zone as usual, and only the incident decision stops its motion opening a motion incident by itself.
 
-## Stationary objects and scene context
+## CPU and queues
 
-SurvNG deliberately keeps two complementary controls separate:
-
-- **EMA stationary-motion filtering** runs on the low-resolution visual-analysis feed before object detection. It rejects confined outline shimmer, centroid oscillation, and persistent scene motion. Light, Standard, and Strong change how much movement may still be considered stationary; Strong can also reject unusually slow or distant travel.
-- **Repeated scene context** runs after high-resolution temporal object detection and again on recorded confirmation and tracking frames. It distinguishes an object that moved, appeared, or entered a zone from an object repeatedly observed at the same location across incidents. The memory is durable per camera, so a restart does not forget a parked subject. In enforcement mode, proven scene context remains stored as evidence but does not label the incident, establish it, or raise an alert. Uncertain evidence fails open.
-- **Stationary subject presence** chooses what that proven subject is allowed to do. **Only when it moves, arrives, or departs** (the default) means mere presence does not establish an incident or alert. **Presence can establish and alert** keeps the previous behavior for a camera where a stationary subject itself matters. Shadow mode records the counterfactual without changing the decision.
-
-The global controls live together under **Admin > General > Object Detection > Stationary objects & scene context**. Cameras can inherit or override each policy. Fixed zones remain explicit and independent: **Ignore** affects matching object classes, while **Exclude from EMA** affects all visual motion in the polygon because EMA has no object-class information.
-
-Object confidence and confirmation are separate from activity. They establish that a label is credible and repeatable; they do not establish that the object caused the event. Visual-backup correlation adds one further causal check by requiring an admitted object to move across detector samples or explain the EMA motion region.
-
-## CPU and queue behavior
-
-Only enabled visual processors consume analysis time. Camera + EMA backup and EMA-only modes continuously run EMA qualification. A shared fair limiter permits `motion_qualification.max_concurrent_analysis` cameras (default 2) to execute visual analysis at the same instant. Raise that ceiling on a larger NVR if backup coverage is falling behind. Cameras waiting for a slot retain recent frames, while their bounded latest-frame mailboxes replace stale pending requests with the newest request.
-
-The former `motion_qualification.temporal_filter_threshold` shortcut is retired. Existing configuration files containing it remain valid, but the value is ignored and its control no longer appears in Admin. Every cadence-due sample now reaches the scene-aware pipeline so quiet frames and small motion can update the adaptive background. Sampling rate, latest-frame mailboxes, and the shared concurrency limit still bound the work, though installations that previously skipped many quiet frames should expect higher EMA CPU use.
-
-Camera-event validation remains fail-open while no EMA result is available or the window has no temporal signal. The former fixed-threshold frame-difference scorer is retired; EMA is the only qualification graph. In custom EMA graphs, explicit `stationary_displacement_ratio` and `stationary_path_ratio` stage options override the named Light, Standard, or Strong stationary policy; omit those options to follow the named policy.
+Only enabled visual processors use analysis time; Camera + EMA validation, Camera + EMA backup and EMA only run EMA continuously. A shared fair limiter lets **Simultaneous EMA cameras** run visual analysis at once. Raise it on a larger recorder if backup coverage falls behind. Waiting cameras keep recent frames, and each camera's latest-frame mailbox replaces a stale pending request with the newest one. Every sample that is due reaches the scene-aware pipeline, so quiet frames keep the background current. Capture, recording and live view are not limited by this setting.
 
 ## Episode admission
 
-EMA scene learning and score persistence produce a single qualified edge rather than detector work for every sampled frame. A generation-tagged episode controller then merges that edge with camera notices and is the sole owner of detector reservation, admission, follow-up limits, completion, and incident linkage. Every controller incarnation has a random durable namespace, so restarting SurvNG or replacing a camera runtime cannot reuse an old episode, refinement-job, or event idempotency key. Exact retries still coalesce; a conflicting reuse is an explicit error instead of a silent drop.
+EMA produces one qualified edge per burst rather than detector work for every sample. A per-camera episode controller merges that edge with camera notices and owns detector reservation, admission, follow-up limits, completion and incident linkage. An ONVIF notice suppresses duplicate EMA work only after detection for that episode was actually admitted.
 
-A qualified edge is never passed through a second motion state machine. Queue pressure durably defers admitted work rather than discarding it. Ordinary and persistent nuisance protection still use cooldown and request budgets. Only a one-shot, confirmed route watch receives a stable route-specific intent that bypasses those two pre-detector limits; downstream eligibility remains unchanged. Compact accepted EMA route candidates are retained for ten minutes in a dedicated, bounded replay-cache database so a restart during delayed upstream confirmation does not erase downstream evidence or contend with incident writes. Detector retry exhaustion is recorded separately from nuisance rejection, and an old lifecycle generation cannot mutate the replacement camera runtime.
+- Each controller generation has its own durable namespace, so a restart or a replaced camera runtime cannot reuse an old episode, refinement job or event key. Exact retries coalesce; a conflicting reuse is an error.
+- Queue pressure defers admitted work durably instead of dropping it. Cooldowns and request budgets still protect against nuisance motion; only a confirmed route watch bypasses them during its active window.
+- Accepted EMA route candidates are kept for ten minutes in a separate bounded cache database, so a restart during delayed upstream confirmation keeps downstream evidence.
+- Detector retry exhaustion is recorded separately from nuisance rejection.
 
-Capture, recording, and live view are not limited to two cameras. Runtime camera status reports analyzed frames, accepted candidates, dropped scheduling requests, delivered triggers, pipeline failures, and per-stage timing.
+Runtime camera status reports analyzed frames, accepted candidates, dropped scheduling requests, delivered triggers, pipeline failures and per-stage timing.

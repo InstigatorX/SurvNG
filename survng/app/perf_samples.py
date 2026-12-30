@@ -67,6 +67,14 @@ class RollingLatencySamples:
         return float(sorted_values[index])
 
 
+# Static timings shared by scene writers and the host status allowlist.
+ACQUISITION_PROFILE_FIELDS = tuple(
+    f"acquire_{phase}_{suffix}"
+    for phase in ("measurements", "observations", "media", "readback")
+    for suffix in ("ms", "sql_ms")
+)
+
+
 # Frames inside these files are lock/connection plumbing, not the caller.
 _PLUMBING_FILES = ("perf_samples.py", "main_database.py", "contextlib.py", "threading.py")
 SLOW_SITE_LIMIT = 32
@@ -86,6 +94,10 @@ def caller_site(skip: int = 1) -> str:
         return "unknown"
     while frame is not None and (
         frame.f_code.co_filename.endswith(_PLUMBING_FILES)
+        # This context manager reserves media and opens the connection on
+        # behalf of the operation that owns the transaction and lock time.
+        or (frame.f_code.co_name == "_recording_write" and
+            frame.f_code.co_filename.endswith(("event_store/store.py", "event_store/scene_acquisition.py")))
         or "sqlite3" in frame.f_code.co_filename
     ):
         frame = frame.f_back
@@ -109,7 +121,8 @@ class SlowSiteTable:
     Each site logs at most one message per ``SLOW_SITE_LOG_INTERVAL_SECONDS``.
     It is a WARNING unless ``warn_when`` returns False for that record (for
     example a slow read that held no lock), in which case it is DEBUG; every
-    record is still kept for status either way.
+    record is still kept for status either way. Set ``log_interval_seconds``
+    to None for status only, suppressing even the first message at each site.
     """
 
     def __init__(
@@ -118,14 +131,14 @@ class SlowSiteTable:
         threshold_ms: float,
         *,
         limit: int = SLOW_SITE_LIMIT,
-        log_interval_seconds: float = SLOW_SITE_LOG_INTERVAL_SECONDS,
+        log_interval_seconds: float | None = SLOW_SITE_LOG_INTERVAL_SECONDS,
         warn_when: Callable[[float, dict[str, float]], bool] | None = None,
     ) -> None:
         self.name = name
         self._warn_when = warn_when
         self.threshold_ms = float(threshold_ms)
         self._limit = max(1, int(limit))
-        self._log_interval = float(log_interval_seconds)
+        self._log_interval = None if log_interval_seconds is None else float(log_interval_seconds)
         self._lock = threading.Lock()
         self._sites: dict[str, dict[str, float]] = {}
         self._dropped = 0
@@ -166,12 +179,13 @@ class SlowSiteTable:
                 entry["last_slowest_site"] = slowest_site  # type: ignore[assignment]
             else:
                 entry.pop("last_slowest_site", None)
-            if now - entry["last_logged_at"] >= self._log_interval:
+            if self._log_interval is not None and now - entry["last_logged_at"] >= self._log_interval:
                 entry["last_logged_at"] = now
                 log_entry = dict(entry)
         if log_entry is not None:
             details = "".join(
-                f", {key}={value:.0f} ms" for key, value in sorted(extra_ms.items())
+                f", {key}={value:.0f}" + ("" if key.endswith(("_calls", "_count")) else " ms")
+                for key, value in sorted(extra_ms.items())
             )
             if slowest_site:
                 details += f", slowest at {slowest_site}"

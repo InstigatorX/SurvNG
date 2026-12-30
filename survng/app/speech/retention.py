@@ -26,6 +26,7 @@ LOGGER = logging.getLogger("uvicorn.error")
 BATCH_SIZE = 1000
 
 Ranges = list[tuple[float, float]]
+RecordingWindows = Callable[[str, float, float, Ranges], Ranges]
 
 
 @dataclass(slots=True)
@@ -55,6 +56,7 @@ def apply_speech_retention(
     cutoff: float,
     episode_windows: Callable[[str, float, float], Ranges] | None,
     recording_ranges: Callable[[str, float, float], Ranges] | None,
+    recording_windows: RecordingWindows | None = None,
     batch_size: int = BATCH_SIZE,
 ) -> RetentionResult:
     result = RetentionResult()
@@ -74,7 +76,7 @@ def apply_speech_retention(
             high = max(row[2] for row in rows) + ATTACH_PAD_SECONDS
             windows = episode_windows(camera_id, low, high) if episode_windows else []
             padded_windows = [padded(start, end) for start, end in windows]
-            ranges: Ranges | None = None
+            attached = []
             for segment_id, start, end, conversation_chunk in rows:
                 if not attached_to_any(start, end, windows):
                     delete.append(segment_id)
@@ -84,14 +86,22 @@ def apply_speech_retention(
                 if conversation_chunk and not _fully_covered(start, end, padded_windows):
                     expire.append(segment_id)
                     continue
-                if ranges is None:
-                    try:
-                        ranges = recording_ranges(camera_id, low, high) if recording_ranges else []
-                    except Exception:
-                        # Unknown recording state must never destroy a
-                        # transcript an incident still points at.
-                        LOGGER.warning("Speech retention could not read recordings for %s", camera_id, exc_info=True)
-                        ranges = [(float("-inf"), float("inf"))]
+                attached.append((segment_id, start, end, conversation_chunk))
+            if not attached:
+                continue
+            try:
+                if recording_windows is not None:
+                    requested = [(start, end) for _, start, end, _ in attached]
+                    ranges = recording_windows(camera_id, low, high, requested)
+                else:
+                    ranges = recording_ranges(camera_id, low, high) if recording_ranges else []
+            except Exception:
+                # Unknown recording state must never destroy a transcript
+                # an incident still points at.
+                LOGGER.warning("Speech retention could not read recordings for %s", camera_id, exc_info=True)
+                result.kept += len(attached)
+                continue
+            for segment_id, start, end, conversation_chunk in attached:
                 covered = _fully_covered if conversation_chunk else _covered
                 if covered(start, end, ranges):
                     result.kept += 1

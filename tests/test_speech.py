@@ -183,6 +183,7 @@ def test_store_round_trip_search_and_retention(tmp_path: Path) -> None:
 def test_listener_command_extracts_mono_16k_audio_only() -> None:
     camera = _config().cameras[0]
     command = audio_listener_command(camera, "ffmpeg")
+    assert command[command.index("-allowed_media_types") + 1] == "audio"
     assert command[command.index("-map") + 1] == "0:a:0"
     assert command[command.index("-ar") + 1] == "16000"
     assert command[command.index("-ac") + 1] == "1"

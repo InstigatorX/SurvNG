@@ -5,20 +5,52 @@ import threading
 import tempfile
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.parse import quote
 from unittest.mock import Mock, patch
 
-from survng.app.config import AppConfig, CameraConfig, DetectionZone, MediaStorageConfig, MediaStorageLocationConfig
+from survng.app.config import (
+    AppConfig, CameraConfig, DetectionZone, MediaStorageConfig,
+    MediaStorageLocationConfig, primary_media_storage,
+)
 from survng.app.camera_fleet import CameraFleetLifecycle
 from survng.app.camera_control import CameraControlService
 from survng.app.camera_startup import CameraStartupCoordinator
 from survng.app.manager import AppManager
 from survng.app.detection_watch import RouteDetectionWatch
+from survng.app.event_store import EventStore
+from survng.app.incident_lifecycle import IncidentLifecycle
 from survng.app.mqtt_lifecycle import MqttLifecycle
 from survng.app.recording_lifecycle import RecordingLifecycle
 from survng.app.runtime_monitor import ApplicationRuntimeMonitor
+
+
+def person(**extra) -> dict:
+    """One detected subject as the motion pipeline stores it on an event."""
+    return {"label": "person", "confidence": 0.8, "incident_eligible": True,
+            "alert_eligible": True, "captured_at_epoch": 1000, "frame_source": "recorded_main",
+            "track_id": 7, "box": {"x1": 10, "y1": 10, "x2": 30, "y2": 70}, **extra}
+
+
+def published_incident(objects: list[dict], *, camera_id: str = "gate") -> dict:
+    """The payload production publishes for one event's incident.
+
+    A real EventStore builds the scene incident and its alert decisions, and
+    IncidentLifecycle replays it through canonical_incident_payload, exactly
+    as AppManager wires them.
+    """
+    with tempfile.TemporaryDirectory() as tmpdir:
+        store = EventStore(Path(tmpdir))
+        store.add_event(camera_id, "motion",
+                        created_at=datetime.fromtimestamp(1000, timezone.utc).isoformat(),
+                        objects_json=json.dumps(objects))
+        published: list[dict] = []
+        IncidentLifecycle(store, published.append).run_once()
+    assert len(published) == 1, published
+    return published[0]
 
 
 def manager_with_mocks() -> AppManager:
@@ -37,16 +69,9 @@ def manager_with_mocks() -> AppManager:
         poll_interval_seconds=0.01,
     )
     manager.detector = Mock()
-    manager.faces = Mock()
     manager.inference = Mock()
     manager.inference.detector = manager.detector
-    manager.inference.faces = manager.faces
-    manager.inference.face_recognizer = Mock()
-    manager.inference.person_reidentifier = Mock()
     manager.inference.semantic_search = Mock()
-    manager.inference.appearance_backfill = Mock()
-    manager.inference.tracking_limiter = Mock()
-    manager.inference.tracking_factory = Mock()
     manager.inference.status.return_value = {}
     manager._motion_analysis_limiter = Mock()
     manager.evidence_projection = Mock()
@@ -64,7 +89,6 @@ def manager_with_mocks() -> AppManager:
     )
     manager.mqtt = Mock()
     manager.incidents = Mock()
-    manager.faces.for_event_ids.return_value = []
     manager.state_events = Mock()
     manager.detection_watch = Mock()
     manager.detection_watch.observe_incident.return_value = ()
@@ -98,6 +122,97 @@ def manager_with_mocks() -> AppManager:
 
 
 class ManagerLifecycleTest(unittest.TestCase):
+    def test_reload_parks_only_active_detection_before_listener_release(self) -> None:
+        for enabled in (True, False):
+            with self.subTest(enabled=enabled):
+                manager = manager_with_mocks()
+                manager.camera_controls.apply({"detection_enabled": {"gate": enabled}})
+                manager.push_continuity = Mock()
+                worker = manager.workers["gate"]
+                order = []
+                manager.push_continuity.park.side_effect = lambda item: order.append(("park", item))
+                worker.request_onvif_stop.side_effect = lambda: order.append(("stop", worker))
+                manager.stop_all()
+                self.assertEqual(order, ([("park", worker)] if enabled else []) + [("stop", worker)])
+
+
+    def test_first_recording_plan_depends_on_admission_not_retention_state(self) -> None:
+        manager = manager_with_mocks()
+        manager.wait_for_camera_startup = Mock(return_value=False)
+        self.assertFalse(manager._startup_cameras_ready())
+        manager._startup_services_ready = True
+        self.assertFalse(manager._startup_cameras_ready())
+        manager.wait_for_camera_startup.assert_called_once_with(0)
+        manager.wait_for_camera_startup.return_value = True
+        self.assertTrue(manager._startup_cameras_ready())
+        manager.recorder.retention_status.assert_not_called()
+        manager._stopping = True
+        self.assertFalse(manager._startup_cameras_ready())
+
+    def test_startup_reads_follow_admission_and_first_cleanup_with_bounded_waits(self) -> None:
+        manager = manager_with_mocks()
+        manager.speech = Mock(initial_retention_pending=True)
+        manager.semantic_index = Mock(initial_warm_pending=True)
+        manager._startup_services_ready = True
+        manager._startup_read_deadline = 120.0
+        manager.wait_for_camera_startup = Mock(return_value=False)
+        manager.recorder.retention_status.return_value = {"state": "idle"}
+        with patch("survng.app.manager.time.monotonic", return_value=10.0) as clock:
+            self.assertFalse(manager._startup_retention_ready())
+            manager.wait_for_camera_startup.assert_called_once_with(0)
+            manager.wait_for_camera_startup.return_value = True
+            for state in ("queued", "planning", "cleaning", "waiting"):
+                manager.recorder.retention_status.return_value = {"state": state}
+                self.assertFalse(manager._startup_retention_ready())
+            manager.recorder.retention_status.return_value = {"state": "idle"}
+            self.assertTrue(manager._startup_retention_ready())
+            self.assertFalse(manager._startup_cache_ready())
+            manager.speech.initial_retention_pending = False
+            self.assertTrue(manager._startup_cache_ready())
+            self.assertFalse(manager._startup_prune_ready())
+            manager.semantic_index.initial_warm_pending = False
+            self.assertTrue(manager._startup_prune_ready())
+            # A busy recorder, absent listener or failed warm cannot starve the next job.
+            manager.wait_for_camera_startup.return_value = False
+            manager.speech.initial_retention_pending = True
+            manager.semantic_index.initial_warm_pending = True
+            clock.return_value = 120.0
+            self.assertTrue(manager._startup_retention_ready())
+            self.assertFalse(manager._startup_cache_ready())
+            clock.return_value = 150.0
+            self.assertTrue(manager._startup_cache_ready())
+            self.assertFalse(manager._startup_prune_ready())
+            clock.return_value = 210.0
+            self.assertTrue(manager._startup_prune_ready())
+
+    def test_startup_retention_keeps_reconciling_until_first_scheduled_read(self) -> None:
+        for state in ("running", "disabled"):
+            with self.subTest(state=state), tempfile.TemporaryDirectory() as directory:
+                manager = manager_with_mocks()
+                manager.database_dir = Path(directory)
+                manager._startup_retention_ready = Mock(side_effect=[False, False, True])
+                speech = manager._build_speech(manager.config)
+                speech._state = state
+                speech._reconcile = Mock()
+                speech.store = Mock()
+                reads = []
+                ticks = iter(range(5))
+
+                def wait(seconds):
+                    self.assertEqual(seconds, 5)
+                    return next(ticks) == 4
+
+                def candidates(*args, **kwargs):
+                    reads.append(speech._stop.wait.call_count)
+                    return []
+
+                speech.store.retention_candidates.side_effect = candidates
+                with patch.object(speech._stop, "wait", side_effect=wait):
+                    speech._run()
+                self.assertEqual(reads, [3])
+                self.assertEqual(speech._reconcile.call_count, 4 if state == "running" else 0)
+                self.assertEqual(manager._startup_retention_ready.call_count, 3)
+
     def test_restart_reconstructs_unexpired_route_watch_from_incident_store(self) -> None:
         now = datetime.now(timezone.utc)
         manager = object.__new__(AppManager)
@@ -110,13 +225,13 @@ class ManagerLifecycleTest(unittest.TestCase):
                     stream_url="rtsp://back-left/main",
                 ),
             ],
-            detector={"tracking": {"camera_transition_routes": [{
+            detector={"camera_transition_routes": [{
                 "from_camera": "gate",
                 "to_camera": "back-left",
                 "max_seconds": 30,
-            }]}},
+            }]},
         )
-        routes = manager.config.detector.tracking.camera_transition_routes
+        routes = manager.config.detector.camera_transition_routes
         manager.detection_watch = RouteDetectionWatch(routes)
         manager._restored_detection_watches = []
         manager.events = Mock()
@@ -147,14 +262,14 @@ class ManagerLifecycleTest(unittest.TestCase):
                     stream_url="rtsp://back-left/main",
                 ),
             ],
-            detector={"tracking": {"camera_transition_routes": [{
+            detector={"camera_transition_routes": [{
                 "from_camera": "gate",
                 "to_camera": "back-left",
                 "max_seconds": 30,
-            }]}},
+            }]},
         )
         manager.detection_watch = RouteDetectionWatch(
-            manager.config.detector.tracking.camera_transition_routes
+            manager.config.detector.camera_transition_routes
         )
         manager._restored_detection_watches = []
         manager.events = Mock()
@@ -185,14 +300,14 @@ class ManagerLifecycleTest(unittest.TestCase):
                     stream_url="rtsp://back-left/main",
                 ),
             ],
-            detector={"tracking": {"camera_transition_routes": [{
+            detector={"camera_transition_routes": [{
                 "from_camera": "gate",
                 "to_camera": "back-left",
                 "max_seconds": 30,
-            }]}},
+            }]},
         )
         manager.detection_watch = RouteDetectionWatch(
-            manager.config.detector.tracking.camera_transition_routes
+            manager.config.detector.camera_transition_routes
         )
         manager._restored_detection_watches = []
         manager.events = Mock()
@@ -232,7 +347,7 @@ class ManagerLifecycleTest(unittest.TestCase):
                     stream_url="rtsp://upper/main",
                 ),
             ],
-            detector={"tracking": {"camera_transition_routes": [
+            detector={"camera_transition_routes": [
                 {
                     "from_camera": "gate",
                     "to_camera": "lower-garage",
@@ -248,10 +363,10 @@ class ManagerLifecycleTest(unittest.TestCase):
                     "to_camera": "upper-garage",
                     "bidirectional": True,
                 },
-            ]}},
+            ]},
         )
         manager.detection_watch = RouteDetectionWatch(
-            manager.config.detector.tracking.camera_transition_routes
+            manager.config.detector.camera_transition_routes
         )
         manager._restored_detection_watches = []
         manager.events = Mock()
@@ -277,12 +392,43 @@ class ManagerLifecycleTest(unittest.TestCase):
 
         assert manager.detection_watch.status(now.timestamp())["active"] == 0
 
+    def _restored_route_watch(self, manager, *, delay=0):
+        from survng.app.config import CameraTransitionRoute
+        manager.detection_watch = RouteDetectionWatch([CameraTransitionRoute(
+            from_camera="gate", to_camera="back-left", min_seconds=delay, max_seconds=30,
+        )])
+        return manager.detection_watch.observe_incident(
+            camera_id="gate", event_id=88, event_at=time.time(), objects=[person()],
+        )[0]
+
+    def test_restored_route_stops_retrying_when_identity_is_inactive(self) -> None:
+        for action in ("consume", "reconfigure", "during_replay"):
+            with self.subTest(action=action):
+                manager = object.__new__(AppManager)
+                watch = self._restored_route_watch(manager)
+                manager._restored_detection_watches = [watch]
+                worker = Mock()
+                manager.workers = {"back-left": worker}
+                manager._schedule_restored_watch_retry = Mock()
+
+                def consume(*args):
+                    manager.detection_watch.consume_origin("back-left", "gate", 88)
+                    return False
+
+                if action == "consume":
+                    consume()
+                elif action == "reconfigure":
+                    manager.detection_watch.reconfigure([])
+                else:
+                    worker.consider_route_detection_watch.side_effect = consume
+                manager._replay_restored_detection_watches()
+                self.assertEqual(manager._restored_detection_watches, [])
+                manager._schedule_restored_watch_retry.assert_not_called()
+                self.assertEqual(worker.consider_route_detection_watch.call_count, int(action == "during_replay"))
+
     def test_startup_replays_restored_watch_into_target_worker(self) -> None:
         manager = object.__new__(AppManager)
-        watch = SimpleNamespace(
-            target_camera_id="back-left",
-            source_event_id=88,
-        )
+        watch = self._restored_route_watch(manager)
         target = Mock()
         target.consider_route_detection_watch.return_value = True
         manager._restored_detection_watches = [watch]
@@ -293,13 +439,150 @@ class ManagerLifecycleTest(unittest.TestCase):
         target.consider_route_detection_watch.assert_called_once_with(watch)
         assert manager._restored_detection_watches == []
 
+    def test_withdrawn_route_replays_the_original_watch_once(self) -> None:
+        manager = object.__new__(AppManager)
+        watch = self._restored_route_watch(manager)
+        manager._restored_detection_watches = []
+        manager._restored_watch_retry_lock = threading.Lock()
+        manager.events = Mock()
+        target = Mock()
+        target.consider_route_detection_watch.return_value = True
+        manager.workers = {"back-left": target}
+        manager.events.route_target_admitted.return_value = True
+        assert manager._route_target_admitted("back-left", "gate", 88)
+        manager.events.route_target_admitted.return_value = False
+        manager._route_target_released("back-left", "gate", 88)
+        manager._route_target_released("back-left", "gate", 88)
+        assert not manager._route_target_admitted("back-left", "gate", 88)
+        manager.events.mark_route_watch_consumed.assert_called_once()
+        target.consider_route_detection_watch.assert_called_once_with(watch)
+        assert manager.detection_watch.is_active(watch, time.time())
+
+    def test_withdrawal_retires_only_watches_from_the_rejected_hop(self) -> None:
+        from survng.app.config import CameraTransitionRoute
+
+        manager = manager_with_mocks()
+        watches = manager.detection_watch = RouteDetectionWatch([
+            CameraTransitionRoute(from_camera="front", to_camera="gate"),
+            CameraTransitionRoute(from_camera="front", to_camera="yard"),
+            CameraTransitionRoute(from_camera="gate", to_camera="yard"),
+            CameraTransitionRoute(from_camera="gate", to_camera="drive"),
+        ])
+        manager._restored_detection_watches = []
+        manager._restored_watch_retry_lock = threading.Lock()
+        with tempfile.TemporaryDirectory() as root:
+            store = manager.events = EventStore(Path(root), route_released=manager._route_target_released)
+            now = time.time()
+            inbound, direct = watches.observe_incident(
+                camera_id="front", event_id=88, event_at=now - 2, objects=[person()],
+            )
+            event = store.add_event(
+                "gate", "motion", detection_intent_id="route:gate:front:88",
+                route_origin_camera_id="front", route_origin_event_id=88,
+            )
+            assert manager._route_target_admitted("gate", "front", 88)
+            child, consumed = watches.observe_incident(
+                camera_id="gate", event_id=event["id"], event_at=now - 1, objects=[person()],
+                origin_camera_id="front", origin_event_id=88, route_path=inbound.route_path,
+            )
+            assert watches.match("yard", now) is child
+            assert watches.consume_origin("drive", "front", 88) == (consumed,)
+            with store._connect() as conn:
+                store._release_route_admission(conn, event["id"])
+            assert store.finish_released_route_watches() == 1
+            assert watches.match("gate", now) is inbound
+            assert watches.match("yard", now) is direct
+            assert not watches.is_active(child, now)
+            assert not watches.reopen_origin("drive", "front", 88, now=now)
+
+    def test_restart_preserves_next_hop_window_after_earlier_confirmation(self) -> None:
+        from survng.app.config import CameraTransitionRoute
+
+        manager = manager_with_mocks()
+        routes = [CameraTransitionRoute(from_camera="gate", to_camera="yard", max_seconds=10)]
+        manager.config.detector.camera_transition_routes = routes
+        manager.detection_watch = RouteDetectionWatch(routes)
+        manager._restored_detection_watches = []
+        manager._refresh_incident_notification = Mock()
+        with tempfile.TemporaryDirectory() as root:
+            store = manager.events = EventStore(Path(root))
+            at = datetime.now(timezone.utc) - timedelta(seconds=1)
+            obj = person(captured_at_epoch=at.timestamp())
+            origin = dict(camera_id="gate", kind="motion", route_origin_camera_id="front", route_origin_event_id=88)
+            watch = {"source_camera_id": "front", "source_event_id": 88, "route_path": ["front", "gate"]}
+            qualification = {"motion_qualification": {"features": {"route_detection_watch": watch}}}
+            event = store.add_event(**origin, created_at=at.isoformat(), objects_json=json.dumps([obj, qualification]))
+            manager.publish_event("object", {
+                "camera_id": "gate", "event_id": event["id"], "objects": [obj], "timestamp": at.isoformat(),
+            })
+            earlier = at - timedelta(seconds=11)
+            extension = store.add_event(**origin, created_at=earlier.isoformat(), route_confirmation=earlier)
+            assert extension["route_start_extended"]
+            live = manager.detection_watch.match("yard", time.time())
+            assert live is not None
+            manager.events = EventStore(Path(root))
+            manager.detection_watch = RouteDetectionWatch(routes)
+            manager._restore_detection_watches()
+            assert manager.detection_watch.match("yard", time.time()) == live
+
+    def test_late_consumption_cannot_recreate_a_released_watch_receipt(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            manager = object.__new__(AppManager)
+            watch = self._restored_route_watch(manager)
+            manager._restored_detection_watches = []
+            manager._restored_watch_retry_lock = threading.Lock()
+            manager.events = EventStore(Path(root))
+            manager.workers = {"back-left": Mock()}
+            other = EventStore(Path(root), route_released=manager._route_target_released)
+            event = manager.events.add_event(
+                "back-left", "motion", detection_intent_id="route:back-left:gate:88",
+                route_origin_camera_id="gate", route_origin_event_id=88,
+            )
+            consume = manager.detection_watch.consume_origin
+
+            def pause_before_consumption(*args):
+                with other._connect() as conn:
+                    other._release_route_admission(conn, event["id"])
+                assert other.finish_released_route_watches() == 1
+                return consume(*args)
+
+            with patch.object(manager.detection_watch, "consume_origin", pause_before_consumption):
+                assert not manager._route_target_admitted("back-left", "gate", 88)
+            assert not other.route_watch_consumed("back-left", 88)
+            assert manager.detection_watch.is_active(watch, time.time())
+
+    def test_rejected_route_observation_cannot_open_the_next_hop_on_restart(self) -> None:
+        from survng.app.config import CameraTransitionRoute
+
+        manager = object.__new__(AppManager)
+        routes = [CameraTransitionRoute(from_camera="gate", to_camera="back-left")]
+        manager.config = AppConfig(
+            cameras=[
+                CameraConfig(id="gate", name="Gate", stream_url="rtsp://gate/main"),
+                CameraConfig(id="back-left", name="Back left", stream_url="rtsp://back-left/main"),
+            ],
+            detector={"camera_transition_routes": routes},
+        )
+        manager.detection_watch = RouteDetectionWatch(routes)
+        manager._restored_detection_watches = []
+        manager.events = Mock()
+        manager.events.route_event_admitted.return_value = False
+        manager.events.between.return_value = [{
+            "id": event_id, "camera_id": "gate", "created_at": datetime.now(timezone.utc).isoformat(),
+            "objects_json": json.dumps([person(), {"status": "motion_qualification", "motion_qualification": {
+                "features": {"route_detection_watch": watch},
+            }}]),
+        } for event_id, watch in (
+            (90, {"route_path": ["front", "gate"]}), (91, {"source_camera_id": "front", "source_event_id": 22}),
+        )]
+        manager._restore_detection_watches()
+        assert [call.args[0] for call in manager.events.route_event_admitted.call_args_list] == [90, 91]
+        assert manager.detection_watch.status(time.time())["active"] == 0
+
     def test_startup_route_replay_retries_false_and_exception_until_success(self) -> None:
         manager = object.__new__(AppManager)
-        watch = SimpleNamespace(
-            target_camera_id="back-left",
-            source_event_id=88,
-            expires_at=time.time() + 30.0,
-        )
+        # A future eligibility window is still active and must remain retryable.
+        watch = self._restored_route_watch(manager, delay=5)
         target = Mock()
         target.consider_route_detection_watch.side_effect = [
             False,
@@ -331,33 +614,21 @@ class ManagerLifecycleTest(unittest.TestCase):
         manager.publish_event("object", {"camera_id": "gate", "event_id": 41, "objects": [], "incident_objects": []})
         manager._refresh_incident_notification.assert_called_once_with("gate", 41, allow_new=False)
 
-    def test_demand_tracking_updates_browser_and_cover_index_but_not_live_alerts(self):
-        manager = manager_with_mocks()
-        manager._refresh_incident_notification = Mock()
-        manager.events = Mock()
-        event = {"id": 41, "camera_id": "gate"}
-        manager.events.get.return_value = event
-        payload = {"camera_id": "gate", "event_id": 41, "state": "complete",
-                   "cover_promoted": True, "scene_analysis_job": {"admission": "demand"}}
-        manager.publish_event("object_tracking", payload)
-        manager.mqtt.publish.assert_not_called()
-        manager._refresh_incident_notification.assert_not_called()
-        manager.detection_watch.observe_incident.assert_not_called()
-        manager.semantic_search.refresh_event.assert_called_once_with(event)
-        self.assertEqual(manager.state_events.publish.call_count, 2)
-        manager.state_events.publish.assert_any_call("object_tracking", payload)
-
     def test_native_incident_publication_does_not_require_mqtt(self) -> None:
         manager = manager_with_mocks()
         manager.config.mqtt.enabled = False
-        payload = {"incident_id": "incident-gate-41", "state": "complete", "revision": 2}
+        payload = published_incident([person()])
+        incident_path = f"/incidents/{quote(payload['incident_id'], safe='')}"
+        expected = {**payload, "notifications_enabled": True, "camera_name": "Gate",
+                    "incident_path": incident_path,
+                    "event_url": f"{manager.config.base_path}{incident_path}"}
         manager._publish_incident_notification(payload)
-        manager.state_events.publish.assert_called_once_with("incident_lifecycle", {**payload, "notifications_enabled": True, "incident_path": "/incidents/incident-gate-41", "event_url": f"{manager.config.base_path}/incidents/incident-gate-41"})
+        manager.state_events.publish.assert_called_once_with("incident_lifecycle", expected)
         manager.mqtt.publish.assert_not_called()
         manager.config.mqtt.enabled = True
         manager.config.mqtt.incident_events_enabled = True
         manager._publish_incident_notification(payload)
-        manager.mqtt.publish.assert_called_once_with("events/incidents", {**payload, "notifications_enabled": True, "incident_path": "/incidents/incident-gate-41", "event_url": f"{manager.config.base_path}/incidents/incident-gate-41"}, retain=False, confirm=True)
+        manager.mqtt.publish.assert_called_once_with("events/incidents", expected, retain=False, confirm=True)
 
     def test_notification_link_stays_stable_when_representative_changes(self):
         manager = manager_with_mocks()
@@ -371,41 +642,73 @@ class ManagerLifecycleTest(unittest.TestCase):
 
     def test_public_notification_url_applies_to_mqtt_and_native_payloads(self):
         manager = manager_with_mocks()
-        manager.config.integration_notifications.base_url = "https://ha.loebees.com/survng"
+        base_url = "https://ha.loebees.com/survng"
+        manager.config.integration_notifications.base_url = base_url
         manager.config.mqtt.enabled = True
         manager.config.mqtt.incident_events_enabled = True
-        manager._publish_incident_notification({"camera_id": "gate", "representative_event_id": 41})
+        payload = {**published_incident([person()]), "image_available": True}
+        manager._publish_incident_notification(payload)
         native = manager.state_events.publish.call_args.args[1]
         mqtt = manager.mqtt.publish.call_args.args[1]
         self.assertEqual(native, mqtt)
-        self.assertEqual(native["event_url"], "https://ha.loebees.com/survng/incidents?event_ids=41")
-        self.assertEqual(native["snapshot_url"], "https://ha.loebees.com/survng/api/events/41/snapshot.jpg")
-        self.assertEqual(manager.incident_notification_payload({})["event_url"],
-                         "https://ha.loebees.com/survng/incidents")
+        self.assertEqual(native["event_url"], f"{base_url}/incidents/{quote(payload['incident_id'], safe='')}")
+        self.assertEqual(native["incidents_url"], f"{base_url}/incidents")
+        revision = payload.get("evidence_revision")
+        self.assertEqual(native["snapshot_url"],
+                         f"{base_url}/api/events/{payload['representative_event_id']}/snapshot.jpg"
+                         + (f"?v={int(revision)}" if revision is not None else ""))
+        # The public URL builder itself, for payloads without an incident id.
+        self.assertEqual(manager.incident_notification_payload({"representative_event_id": 41})["event_url"],
+                         f"{base_url}/incidents?event_ids=41")
+        self.assertEqual(manager.incident_notification_payload({"representative_event_id": 41})["snapshot_url"],
+                         f"{base_url}/api/events/41/snapshot.jpg")
+        self.assertEqual(manager.incident_notification_payload({})["event_url"], f"{base_url}/incidents")
+
+    def test_notification_keeps_the_selected_observation_and_no_image_state(self):
+        manager = manager_with_mocks()
+        manager.config.mqtt.enabled = True
+        manager.config.mqtt.incident_events_enabled = True
+        path = "/api/incidents/observations/observation-123/snapshot"
+        payload = {**published_incident([person()]), "image_available": True,
+                   "snapshot_observation_id": "observation-123", "snapshot_url": path}
+        self.assertEqual(manager.incident_notification_payload(payload)["snapshot_url"], path)
+        base_url = "https://example.test/cameras"
+        manager.config.integration_notifications.base_url = base_url
+        manager._publish_incident_notification(payload)
+        native = manager.state_events.publish.call_args.args[1]
+        self.assertEqual(native, manager.mqtt.publish.call_args.args[1])
+        self.assertEqual(native["snapshot_url"], base_url + path)
+        self.assertEqual(manager.incident_notification_payload(native)["snapshot_url"], base_url + path)
+        self.assertEqual(payload["snapshot_url"], path)
+        self.assertIsNone(manager.incident_notification_payload({**payload, "image_available": False})["snapshot_url"])
 
     def test_shared_motion_filter_gates_mqtt_without_disabling_object_updates(self):
         manager = manager_with_mocks()
         manager.config.mqtt.enabled = True
         manager.config.mqtt.incident_events_enabled = True
-        self.assertTrue(manager.incident_notification_allowed({}))
+        motion_only = published_incident([])
+        self.assertTrue(manager.incident_notification_allowed(motion_only))
         manager.config.integration_notifications.exclude_motion = True
-        for evidence, allowed in (({}, False), ({"classes": ["person"]}, True),
-                                  ({"objects": [{"label": "car"}]}, True), ({"has_objects": True}, True)):
+        for incident, allowed in ((motion_only, False), (published_incident([person()]), True),
+                                  (published_incident([person(label="car")]), True)):
             for state in ("new", "updated", "complete"):
+                manager.state_events.publish.reset_mock()
                 manager.mqtt.publish.reset_mock()
-                manager._publish_incident_notification({"camera_id": "gate", "state": state, **evidence})
+                manager._publish_incident_notification({**incident, "state": state})
+                self.assertTrue(manager.state_events.publish.called)
                 self.assertEqual(manager.mqtt.publish.called, allowed)
 
     def test_global_notification_switch_preserves_scene_updates(self):
         manager = manager_with_mocks()
         manager.config.mqtt.enabled = True
         manager.config.mqtt.incident_events_enabled = True
+        incident = published_incident([person()])
         for enabled in (False, True):
             manager.config.integration_notifications.enabled = enabled
             for state in ("new", "updated", "complete"):
                 manager.state_events.publish.reset_mock()
                 manager.mqtt.publish.reset_mock()
-                payload = {"camera_id": "gate", "state": state, "classes": ["person"]}
+                payload = {**incident, "state": state}
                 self.assertEqual(manager.incident_notification_allowed(payload), enabled)
                 self.assertEqual(manager.incident_notification_payload(payload)["notifications_enabled"], enabled)
                 manager._publish_incident_notification(payload)
@@ -417,12 +720,13 @@ class ManagerLifecycleTest(unittest.TestCase):
         manager.config.mqtt.enabled = True
         manager.config.mqtt.incident_events_enabled = True
         camera = manager.config.cameras[0]
+        incident = published_incident([person()], camera_id=camera.id)
         for enabled in (False, True):
             camera.incident_notifications_enabled = enabled
             for state in ("new", "updated", "complete"):
                 manager.state_events.publish.reset_mock()
                 manager.mqtt.publish.reset_mock()
-                payload = {"camera_id": camera.id, "state": state, "classes": ["person"]}
+                payload = {**incident, "state": state}
                 self.assertEqual(manager.incident_notification_allowed(payload), enabled)
                 manager._publish_incident_notification(payload)
                 self.assertTrue(manager.state_events.publish.called)
@@ -438,8 +742,10 @@ class ManagerLifecycleTest(unittest.TestCase):
         ]
         for zones, allowed in ((["Porch"], False), (["Porch", "Driveway"], True),
                                ([], True), (["unknown"], True)):
+            manager.state_events.publish.reset_mock()
             manager.mqtt.publish.reset_mock()
-            manager._publish_incident_notification({"camera_id": "gate", "zones": zones})
+            manager._publish_incident_notification(published_incident([person(zones=zones)]))
+            self.assertTrue(manager.state_events.publish.called)
             self.assertEqual(manager.state_events.publish.call_args.args[1]["notifications_enabled"], allowed)
             self.assertEqual(manager.mqtt.publish.called, allowed)
 
@@ -509,26 +815,13 @@ class ManagerLifecycleTest(unittest.TestCase):
         manager.mqtt.track_incident.assert_not_called()
         manager.mqtt.publish.assert_not_called()
 
-    def test_allocator_trim_ignores_ordinary_main_capture(self) -> None:
-        statuses = [{
-            "main_running": True,
-            "object_tracking": {"active": False, "worker_running": False},
-        }]
+    def test_allocator_trim_is_safe_while_inference_is_idle(self) -> None:
+        self.assertTrue(ApplicationRuntimeMonitor.allocator_trim_safe({}))
 
-        self.assertTrue(ApplicationRuntimeMonitor.allocator_trim_safe(statuses, {}))
-
-    def test_allocator_trim_waits_for_tracking_and_inference(self) -> None:
-        tracking = [{"object_tracking": {"worker_running": True}}]
-
-        self.assertFalse(ApplicationRuntimeMonitor.allocator_trim_safe(tracking, {}))
-        self.assertFalse(ApplicationRuntimeMonitor.allocator_trim_safe([], {"queue_depth": 1}))
-        self.assertFalse(ApplicationRuntimeMonitor.allocator_trim_safe([], {"pending_frames": 1}))
-        self.assertFalse(ApplicationRuntimeMonitor.allocator_trim_safe([], {"active_inferences": 1}))
-
-    def test_tracking_burst_guard_fails_closed_during_manager_construction(self) -> None:
-        manager = object.__new__(AppManager)
-
-        self.assertFalse(manager._tracking_burst_available())
+    def test_allocator_trim_waits_for_inference(self) -> None:
+        self.assertFalse(ApplicationRuntimeMonitor.allocator_trim_safe({"queue_depth": 1}))
+        self.assertFalse(ApplicationRuntimeMonitor.allocator_trim_safe({"pending_frames": 1}))
+        self.assertFalse(ApplicationRuntimeMonitor.allocator_trim_safe({"active_inferences": 1}))
 
     def test_detector_status_includes_inference_lifecycle_health(self) -> None:
         manager = manager_with_mocks()
@@ -683,24 +976,62 @@ class ManagerLifecycleTest(unittest.TestCase):
         manager.workers["gate"].stop.assert_not_called()
         manager.workers["gate"].start.assert_not_called()
 
-    def test_tracking_reconfiguration_keeps_camera_capture_and_recorders_running(self) -> None:
+    def test_inference_cutover_waits_for_detection_stop_without_blocking_status(self) -> None:
         manager = manager_with_mocks()
-        worker = manager.workers["gate"]
-        next_detector = manager.config.detector.model_copy(deep=True)
-        next_detector.tracking.sample_fps = 3.0
+        joining, release, replacing, replaced = (threading.Event() for _ in range(4))
 
-        manager.reconfigure_object_tracking(next_detector)
+        def stop(_enabled):
+            joining.set()
+            assert release.wait(2)
 
-        manager.inference.reconfigure_tracking.assert_called_once_with(next_detector)
-        worker.stop.assert_not_called()
-        worker.start.assert_not_called()
-        manager.recorder.stop_all.assert_not_called()
+        def reconfigure():
+            replacing.set()
+            manager.reconfigure_inference(manager.config.detector, {"face"})
+
+        manager.workers["gate"].set_detection_enabled.side_effect = stop
+        manager.inference.reconfigure_roles.side_effect = lambda *a, **k: replaced.set()
+        with ThreadPoolExecutor(2) as pool:
+            off = pool.submit(manager.set_detection, "gate", False)
+            try:
+                self.assertTrue(joining.wait(1))
+                change = pool.submit(reconfigure)
+                self.assertTrue(replacing.wait(1))
+                self.assertFalse(replaced.wait(0.05))
+                self.assertFalse(manager.detection_enabled("gate"))
+            finally:
+                release.set()
+            self.assertTrue(off.result(timeout=1))
+            change.result(timeout=1)
+            self.assertTrue(replaced.is_set())
+
+    def test_automatic_drain_waits_for_reconfiguration_without_blocking_monitor(self) -> None:
+        manager = manager_with_mocks()
+        reap = manager.workers["gate"].lifecycle.reap_detection_stop
+        entered, release = threading.Event(), threading.Event()
+
+        def replace(*args, **kwargs):
+            entered.set()
+            assert release.wait(2)
+
+        manager.inference.reconfigure_roles.side_effect = replace
+        with ThreadPoolExecutor(2) as pool:
+            change = pool.submit(manager.reconfigure_inference, manager.config.detector, {"face"})
+            try:
+                self.assertTrue(entered.wait(1))
+                pool.submit(manager._reap_detection_stops).result(timeout=0.5)
+                reap.assert_not_called()
+            finally:
+                release.set()
+            change.result(timeout=1)
+        manager._reap_detection_stops()
+        reap.assert_called_once_with()
+        manager._stopping = True
+        manager._reap_detection_stops()
+        reap.assert_called_once_with()
 
     def test_inference_reconfiguration_keeps_camera_capture_running(self) -> None:
         manager = manager_with_mocks()
         manager.detector.config = manager.config.detector
-        manager.face_recognizer = Mock()
-        manager.person_reidentifier = Mock()
         manager._mqtt_connected = Mock()
         next_detector = manager.config.detector.model_copy(deep=True)
         next_detector.device = "GPU"
@@ -710,70 +1041,26 @@ class ManagerLifecycleTest(unittest.TestCase):
         manager.inference.reconfigure_roles.assert_called_once_with(
             next_detector,
             {"object"},
-            refresh_tracking=False,
+            restore_degraded=False,
         )
-        manager.faces.close.assert_not_called()
         manager.workers["gate"].stop.assert_not_called()
         manager.workers["gate"].start.assert_not_called()
         manager.recorder.stop_all.assert_not_called()
         manager._mqtt_connected.assert_called_once_with()
 
-    def test_output_changing_inference_update_refreshes_tracking_sessions(self) -> None:
+    def test_failed_face_role_change_leaves_cameras_running(self) -> None:
         manager = manager_with_mocks()
-        manager.detector.config = manager.config.detector
-        manager.face_recognizer = Mock()
-        manager.person_reidentifier = Mock()
-        manager._mqtt_connected = Mock()
+        manager.inference.reconfigure_roles.side_effect = RuntimeError("face worker busy")
         next_detector = manager.config.detector.model_copy(deep=True)
-        next_detector.model_path = "/models/replacement.xml"
+        next_detector.face_capture_enabled = True
 
-        manager.reconfigure_inference(
-            next_detector,
-            {"object"},
-            refresh_tracking=True,
-        )
-
-        manager.inference.reconfigure_roles.assert_called_once_with(
-            next_detector,
-            {"object"},
-            refresh_tracking=True,
-        )
-        manager.workers["gate"].stop.assert_not_called()
-
-    def test_failed_tracking_refresh_restores_inference_before_resuming_tracking(self) -> None:
-        manager = manager_with_mocks()
-        next_detector = manager.config.detector.model_copy(deep=True)
-        next_detector.device = "GPU"
-        manager.inference.reconfigure_roles.side_effect = RuntimeError(
-            "tracking refresh failed"
-        )
-
-        with self.assertRaisesRegex(RuntimeError, "tracking refresh failed"):
-            manager.reconfigure_inference(
-                next_detector,
-                {"object"},
-                refresh_tracking=True,
-            )
-
-        manager.inference.reconfigure_roles.assert_called_once_with(
-            next_detector,
-            {"object"},
-            refresh_tracking=True,
-        )
-
-    def test_face_queue_is_restored_when_stopping_it_fails(self) -> None:
-        manager = manager_with_mocks()
-        manager.inference.reconfigure_roles.side_effect = RuntimeError("face queue busy")
-        next_detector = manager.config.detector.model_copy(deep=True)
-        next_detector.face_recognition_enabled = True
-
-        with self.assertRaisesRegex(RuntimeError, "face queue busy"):
+        with self.assertRaisesRegex(RuntimeError, "face worker busy"):
             manager.reconfigure_inference(next_detector, {"face"})
 
         manager.inference.reconfigure_roles.assert_called_once_with(
             next_detector,
             {"face"},
-            refresh_tracking=False,
+            restore_degraded=False,
         )
         manager.workers["gate"].stop.assert_not_called()
 
@@ -838,12 +1125,22 @@ class ManagerLifecycleTest(unittest.TestCase):
             finally:
                 manager.stop_all()
 
+    def test_incident_reads_check_recordings_against_the_recorders_index(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            manager = AppManager(AppConfig(storage_dir=tmpdir))
+            try:
+                self.assertEqual(manager.events.deleted_recordings, manager.recorder.deleted_recordings)
+            finally:
+                manager.stop_all()
+
     def test_real_empty_manager_starts_and_stops_all_background_threads(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             manager = AppManager(AppConfig(storage_dir=tmpdir))
             manager.start_all()
             self.assertTrue(manager._started)
             self.assertTrue(manager.runtime_monitor.running)
+            checkpoint = manager.database_checkpointer._thread
+            self.assertTrue(checkpoint.is_alive())
             server = manager._mqtt_server_status()
             self.assertEqual(server["state"]["health"], "ok")
             self.assertEqual(server["metrics"]["cameras_total"], 0)
@@ -853,6 +1150,7 @@ class ManagerLifecycleTest(unittest.TestCase):
 
         self.assertTrue(manager._closed)
         self.assertFalse(manager.runtime_monitor.running)
+        self.assertFalse(checkpoint.is_alive())
         self.assertIsNone(manager.recorder._index_thread)
         self.assertIsNone(manager.recorder._watchdog_thread)
 
@@ -866,6 +1164,7 @@ class ManagerLifecycleTest(unittest.TestCase):
             media.mkdir()
             manager = AppManager(AppConfig(
                 storage_dir=str(media),
+                media_storage=primary_media_storage(str(media)),
                 database_dir=str(root / "database"),
                 cameras=[CameraConfig(id="gate", name="Gate", stream_url="rtsp://camera/main", enabled=False)],
             ))
@@ -873,6 +1172,7 @@ class ManagerLifecycleTest(unittest.TestCase):
                 manager.start_all()
                 self.assertTrue(manager._started)
                 self.assertIn("gate", manager.workers)
+                self.assertEqual(manager.media_storage.status("primary").path, media.resolve())
                 self.assertEqual(manager.media_storage.status("primary").state, "low_space")
                 self.assertFalse((media / "snapshots").exists())
             finally:
@@ -913,10 +1213,6 @@ class ManagerLifecycleTest(unittest.TestCase):
     def test_constructor_failure_closes_services_created_before_workers(self) -> None:
         inference = Mock()
         inference.detector = Mock()
-        inference.faces = Mock()
-        inference.face_recognizer = Mock()
-        inference.person_reidentifier = Mock()
-        inference.tracking_factory = Mock()
         recorder = Mock()
         recording = Mock()
         recording.recorder = recorder
@@ -971,7 +1267,6 @@ class ManagerLifecycleTest(unittest.TestCase):
             ))
 
             self.assertEqual(manager.events.db_path, Path(database) / "survng.sqlite3")
-            self.assertEqual(manager.faces.db_path, Path(database) / "survng.sqlite3")
             self.assertEqual(manager.database_dir, Path(database))
             self.assertEqual(manager.workers["gate"].onvif._cache_dir, Path(database) / "onvif")
             self.assertEqual(manager._capture_open_limiter.capacity, 2)
@@ -995,6 +1290,18 @@ class ManagerLifecycleTest(unittest.TestCase):
 
         self.assertFalse(accepted)
         manager.recorder.start.assert_not_called()
+
+    def test_shutdown_transfers_command_accepted_while_homekit_is_closing(self) -> None:
+        manager = manager_with_mocks()
+        manager.homekit = Mock()
+        # The old generation still accepts MQTT commands before controls quiesce.
+        manager.homekit.close.side_effect = lambda: self.assertTrue(manager.set_detection("gate", False))
+
+        preferences = manager.stop_all_with_runtime_preferences()
+
+        self.assertEqual(preferences["detection_enabled"], {"gate": False})
+        self.assertFalse(manager.set_detection("gate", True))
+        self.assertEqual(manager.stop_all_with_runtime_preferences(), preferences)
 
     def test_camera_startup_failure_is_isolated_and_reported(self) -> None:
         manager = manager_with_mocks()
@@ -1365,7 +1672,6 @@ class ManagerLifecycleTest(unittest.TestCase):
             side_effect=[RuntimeError("fleet publication failed"), None]
         )
         manager.camera_controls.replace_worker = Mock()
-        manager.inference.replace_worker = Mock()
 
         with self.assertRaisesRegex(RuntimeError, "fleet publication failed"):
             manager.reconfigure_motion(
@@ -1385,11 +1691,78 @@ class ManagerLifecycleTest(unittest.TestCase):
             camera,
             previous,
         )
-        manager.inference.replace_worker.assert_called_once_with(
-            "gate",
-            previous,
-        )
+
+    def test_zone_update_reaches_worker_and_discovery_but_not_the_published_config(self) -> None:
+        def zone(name: str) -> DetectionZone:
+            return DetectionZone(name=name, points=[{"x": 0, "y": 0}, {"x": 1, "y": 0}, {"x": 1, "y": 1}])
+
+        def discovered_zones(mqtt: Mock) -> list[str]:
+            cameras = mqtt.publish_discovery.call_args.args[0]
+            return [item["name"] for camera in cameras if camera["id"] == "gate" for item in camera["zones"]]
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            loaded = AppConfig(storage_dir=tmpdir, cameras=[CameraConfig(
+                id="gate", name="Gate", stream_url="rtsp://camera/main", enabled=False, zones=[zone("Grass")],
+            )])
+            manager = AppManager(loaded)
+            try:
+                with patch.object(manager, "mqtt") as mqtt:
+                    # First save after start. The route publishes only after saving.
+                    manager.update_camera_zones("gate", [zone("Grass"), zone("Xmas Tree")], [zone("Grass").model_dump(mode="json")])
+                    first = discovered_zones(mqtt)
+                    published = loaded.model_copy(deep=True)
+                    published.cameras[0].zones = [zone("Grass"), zone("Xmas Tree")]
+                    manager.config = published
+                    manager.update_camera_zones("gate", [zone("Xmas Tree")], [item.model_dump(mode="json") for item in published.cameras[0].zones])
+                    second = discovered_zones(mqtt)
+
+                self.assertEqual(first, ["Grass", "Xmas Tree"])
+                self.assertEqual(second, ["Xmas Tree"])
+                self.assertEqual([item.name for item in manager.workers["gate"].camera.zones], ["Xmas Tree"])
+                self.assertEqual([item.name for item in loaded.cameras[0].zones], ["Grass"])
+                self.assertEqual([item.name for item in published.cameras[0].zones], ["Grass", "Xmas Tree"])
+            finally:
+                manager.stop_all()
 
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_structural_push_change_waits_for_startup_before_stopping_worker():
+    from survng.app.onvif_handoff import PushHandoffBusy
+
+    manager = manager_with_mocks()
+    camera = manager.config.cameras[0]
+    camera.onvif.transport = "push"
+    camera.onvif.enabled = True
+    manager.camera_fleet.status = Mock(return_value={"complete": False})
+    with unittest.TestCase().assertRaises(PushHandoffBusy):
+        manager.reconfigure_motion(manager.config, restart_camera_ids={"gate"}, hot_camera_ids=set())
+    manager.workers["gate"].stop.assert_not_called()
+
+
+def test_busy_rollback_keeps_live_replacement_reachable_by_shutdown():
+    from survng.app.manager import MotionReconfigurationIncompleteError
+    from survng.app.onvif_handoff import PushHandoffBusy
+
+    manager = manager_with_mocks()
+    old = manager.workers["gate"]
+    old.camera = manager.config.cameras[0]
+    replacement = Mock(camera=old.camera)
+    manager._create_camera_worker = Mock(return_value=replacement)
+    manager.motion_evidence = {"gate": object()}
+    manager.camera_fleet.status = Mock(return_value={"complete": True})
+    manager.camera_fleet.replace_worker = Mock(side_effect=[RuntimeError("publish"), None])
+    manager.camera_controls.replace_worker = Mock()
+    with (
+        patch("survng.app.manager.PushContinuity.park", side_effect=[None, PushHandoffBusy()]),
+        unittest.TestCase().assertRaises(MotionReconfigurationIncompleteError),
+    ):
+        manager.reconfigure_motion(manager.config, restart_camera_ids={"gate"}, hot_camera_ids=set())
+    assert manager.workers["gate"] is replacement
+    assert manager.camera_fleet.replace_worker.call_args.args[1] is replacement
+    manager.camera_controls.replace_worker.assert_called_once_with(old.camera, replacement)
+    old.start.assert_not_called()
+    old.close.assert_called_once_with()
+    replacement.close.assert_not_called()

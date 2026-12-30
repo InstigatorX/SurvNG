@@ -1,4 +1,5 @@
 import { resolveWorkspace } from "./workspaceNavigation.mjs";
+import { incidentKind } from "./incidentKind.mjs";
 
 function sameEventId(left, right) {
   if (left == null || right == null) return false;
@@ -39,29 +40,6 @@ export function incidentOpenedFromHref(eventId, returnPath = "") {
   return `/incidents?${params.toString()}`;
 }
 
-export function incidentSelectionHref(currentHref, eventId, basePath = "") {
-  const numericId = Number(eventId);
-  const current = String(currentHref || "");
-  if (!Number.isInteger(numericId) || numericId <= 0) return current;
-  const fallbackBase = "http://localhost";
-  let url;
-  try {
-    url = new URL(current || `${fallbackBase}/incidents`, fallbackBase);
-  } catch {
-    return current;
-  }
-  url.searchParams.set("event_ids", String(numericId));
-  const normalizedBase = String(basePath || "").replace(/\/+$/, "");
-  // Prefer an app-root-relative URL so embedded reverse proxies / HA ingress
-  // do not treat replaceState as a document navigation to an absolute origin URL.
-  const path = url.pathname.startsWith(normalizedBase + "/") || url.pathname === normalizedBase
-    ? url.pathname
-    : `${normalizedBase}${url.pathname.startsWith("/") ? url.pathname : `/${url.pathname}`}`;
-  const search = url.search || "";
-  const hash = url.hash || "";
-  return `${path}${search}${hash}`;
-}
-
 export function incidentDetectionFrameSize(event) {
   const detected = (Array.isArray(event?.objects) ? event.objects : []).find((object) => (
     Number(object?.detection_frame_width) > 0
@@ -71,16 +49,7 @@ export function incidentDetectionFrameSize(event) {
     width: Number(detected.detection_frame_width),
     height: Number(detected.detection_frame_height),
   };
-  return incidentTrackingFrameSize(event, false);
-}
-
-export function incidentTrackingFrameSize(event, fallbackToDetection = true) {
-  const trackedWidth = Number(event?.object_tracking?.frame_width);
-  const trackedHeight = Number(event?.object_tracking?.frame_height);
-  if (trackedWidth > 0 && trackedHeight > 0) {
-    return { width: trackedWidth, height: trackedHeight };
-  }
-  return fallbackToDetection ? incidentDetectionFrameSize(event) : null;
+  return null;
 }
 
 function incidentStartEpoch(incident) {
@@ -168,33 +137,14 @@ export function incidentDetailQuery(incident) {
   }).toString();
 }
 
+// The list filter that shows this incident. The server files incidents by
+// kind: only object incidents are "object"; motion, doorbell and speech are
+// "motion", even with objects seen. Payloads without a kind go by objects.
 export function linkedIncidentEventFilter(incident) {
-  return Number(incident?.object_event_count || 0) > 0 || incident?.has_objects || incident?.kind === "object"
+  if (incidentKind(incident)) return incidentKind(incident) === "object" ? "object" : "motion";
+  return Number(incident?.object_event_count || 0) > 0 || incident?.has_objects
     ? "object"
     : "motion";
-}
-
-export function incidentMosaicEvents(incident) {
-  if (!Array.isArray(incident?.events)) return [];
-  return incident.events
-    .map((event, index) => {
-      const parsedEpoch = new Date(event?.created_at || 0).getTime();
-      return { event, index, epoch: Number.isFinite(parsedEpoch) ? parsedEpoch : Number.POSITIVE_INFINITY };
-    })
-    .sort((left, right) => left.epoch - right.epoch || left.index - right.index)
-    .map(({ event }) => event);
-}
-
-export function incidentMosaicPage(events, page, pageSize = 6) {
-  const items = Array.isArray(events) ? events : [];
-  const size = Math.max(1, Math.floor(Number(pageSize) || 6));
-  const pageCount = Math.max(1, Math.ceil(items.length / size));
-  const pageIndex = Math.max(0, Math.min(pageCount - 1, Math.floor(Number(page) || 0)));
-  return {
-    items: items.slice(pageIndex * size, (pageIndex + 1) * size),
-    page: pageIndex,
-    pageCount,
-  };
 }
 
 function eventEpoch(event) {
@@ -214,29 +164,6 @@ export function eventCoverEpoch(event) {
   return Number.isFinite(captured) && captured > 0 ? captured : eventEpoch(event);
 }
 
-export function eventCoverTime(event, fallback = "") {
-  return event?.snapshot_captured_at || event?.created_at || fallback;
-}
-
-function largestTrackFrame(tracking) {
-  let best = null;
-  for (const track of Array.isArray(tracking?.tracks) ? tracking.tracks : []) {
-    for (const sample of Array.isArray(track?.box_history) ? track.box_history : []) {
-      const [capturedAt, x1, y1, x2, y2] = sample.map(Number);
-      const area = Math.max(0, x2 - x1) * Math.max(0, y2 - y1);
-      if (Number.isFinite(capturedAt) && capturedAt > 0 && (!best || area > best.area)) {
-        best = { epoch: capturedAt, area, label: track.label || "object" };
-      }
-    }
-  }
-  return best;
-}
-
-function positiveEpoch(value) {
-  const numeric = Number(value);
-  return Number.isFinite(numeric) && numeric > 0 ? numeric : 0;
-}
-
 export function incidentGalleryFrames(incident) {
   const events = Array.isArray(incident?.events) ? incident.events : [];
   const seen = new Set();
@@ -251,60 +178,10 @@ export function incidentGalleryFrames(incident) {
       snapshot_captured_at: image.captured_at, frame_captured_at_epoch: image.captured_epoch,
       captured_at_epoch: image.captured_epoch,
       snapshot_path: "available", snapshot_url: image.snapshot_url, snapshot_evidence_id: image.id,
-      evidence_image_id: image.id, objects, labels, scene_objects: undefined, object_tracking: null };
+      evidence_image_id: image.id, objects, labels, scene_objects: undefined };
     return [{ key: image.id, event, epoch: image.captured_epoch,
       label: labels.length ? `Evidence: ${labels.join(", ")}` : "Additional evidence", kind: "retained" }];
   });
-}
-
-export function incidentEvidenceTimeline(incident) {
-  const listed = incidentMosaicEvents(incident);
-  const events = listed.length
-    ? listed
-    : (incident && (incident.id || incident.created_at || incident.created_epoch) ? [incident] : []);
-  const frames = [...events
-    .map((event, index) => ({
-      key: `${event?.id ?? "event"}-${index}`,
-      event,
-      epoch: eventCoverEpoch(event),
-      index,
-    })), ...incidentGalleryFrames(incident).map((frame, index) => ({ ...frame, index: events.length + index }))]
-    .sort((left, right) => (left.epoch || Number.POSITIVE_INFINITY) - (right.epoch || Number.POSITIVE_INFINITY) || left.index - right.index)
-    .map(({ index, ...frame }) => frame);
-  const motionMarks = (Array.isArray(incident?.motion_observations) ? incident.motion_observations : []).flatMap((observation, index) => {
-    if (!observation || typeof observation !== "object") return [];
-    const epoch = eventEpoch(observation);
-    if (!epoch) return [];
-    return [{
-      key: `motion-${observation.id ?? index}`,
-      epoch,
-      label: "Continued motion",
-    }];
-  });
-  const bounds = [
-    positiveEpoch(incident?.start_epoch) || eventEpoch({ created_at: incident?.start_at }),
-    positiveEpoch(incident?.last_epoch) || eventEpoch({ created_at: incident?.end_at }),
-    ...frames.map((frame) => frame.epoch),
-    ...motionMarks.map((mark) => mark.epoch),
-  ].filter((epoch) => epoch > 0);
-  const startEpoch = bounds.length ? Math.min(...bounds) : 0;
-  const endEpoch = bounds.length ? Math.max(...bounds) : 0;
-  const durationSeconds = Math.max(0, endEpoch - startEpoch);
-  const position = (epoch) => (
-    epoch > 0 && durationSeconds > 0
-      ? Math.min(1, Math.max(0, (epoch - startEpoch) / durationSeconds))
-      : 0.5
-  );
-  return {
-    frames: frames.map((frame) => ({
-      ...frame,
-      position: frame.epoch ? position(frame.epoch) : 1,
-    })),
-    motionMarks: motionMarks.map((mark) => ({ ...mark, position: position(mark.epoch) })),
-    startEpoch,
-    endEpoch,
-    durationSeconds,
-  };
 }
 
 export function incidentEvidenceFrames(event) {
@@ -320,7 +197,6 @@ export function incidentEvidenceFrames(event) {
   const selectedEpoch = event?.snapshot_captured_at
     ? eventCoverEpoch(event)
     : (Number.isFinite(selectedOffset) ? epoch + selectedOffset : epoch);
-  const tracking = largestTrackFrame(event?.object_tracking);
   return [
     { key: "trigger", label: "Trigger", epoch, kind: "recording" },
     {
@@ -333,7 +209,6 @@ export function incidentEvidenceFrames(event) {
       confidence: Number(primary?.temporal_peak_confidence || primary?.confidence || 0),
     },
     { key: "selected", label: "Selected", epoch: selectedEpoch, kind: "snapshot" },
-    ...(tracking ? [{ key: "tracking", label: `Best ${tracking.label} track`, epoch: tracking.epoch, kind: "recording" }] : []),
   ];
 }
 
@@ -343,17 +218,6 @@ export function incidentIndexForEvent(incidents, event) {
     sameEventId(incident?.id, event.id)
     || (incident?.events || []).some((child) => sameEventId(child?.id, event.id))
   ));
-}
-
-export function incidentFocusStep({ index, count, page, pageCount, direction }) {
-  const step = direction < 0 ? -1 : 1;
-  if (!Number.isInteger(index) || index < 0 || !Number.isInteger(count) || count <= 0) return null;
-  const nextIndex = index + step;
-  if (nextIndex >= 0 && nextIndex < count) return { index: nextIndex };
-  if (!Number.isInteger(page) || !Number.isInteger(pageCount)) return null;
-  const nextPage = page + step;
-  if (nextPage < 0 || nextPage >= pageCount) return null;
-  return { page: nextPage, edge: step > 0 ? "start" : "end" };
 }
 
 export function adjacentIncident(incidents, event, direction) {
@@ -369,10 +233,6 @@ export function incidentArrowNavigationAllowed(target) {
   return !target.closest('button, a, input, select, textarea, video, audio, [contenteditable="true"], [role="slider"], [role="spinbutton"], [role="tablist"]');
 }
 
-export function showIncidentCardAnnotations(expanded, thumbnailAnnotations) {
-  return !expanded && Boolean(thumbnailAnnotations);
-}
-
 export const INCIDENT_THUMBNAIL_OBJECT_FOCUS_MODES = Object.freeze(["off", "auto", "button"]);
 
 export function normalizeIncidentThumbnailObjectFocus(mode) {
@@ -384,17 +244,6 @@ export function normalizeIncidentThumbnailObjectFocusZoom(zoom) {
   const value = Number(zoom);
   if (!Number.isFinite(value)) return 1;
   return Math.min(5.5, Math.max(0.25, value));
-}
-
-export function incidentObjectFocusAspect(aspect, serverCrop = false) {
-  const width = Number(aspect?.width);
-  const height = Number(aspect?.height);
-  if (Number.isFinite(width) && Number.isFinite(height) && width > 0 && height > 0) {
-    return { width, height };
-  }
-  // The thumbnail endpoint applies this same default when object_focus is
-  // enabled without aspect parameters. Keep the client crop plane identical.
-  return serverCrop ? { width: 16, height: 9 } : null;
 }
 
 export function incidentImageRenderRect(frameSize, imageSize, fit = "contain") {
@@ -519,8 +368,12 @@ export function incidentObjectFocusStyle(frameSize, renderedBoxes, zoom = 1, max
   const zoomFactor = normalizeIncidentThumbnailObjectFocusZoom(zoom);
   const scaleCap = Math.min(5.5, Math.max(1, Number(maxScale) || 5.5));
   const scale = Math.min(scaleCap, Math.max(1, fitScale * zoomFactor));
+  // Center on the subject, but never slide the picture past the frame edge:
+  // a subject near a corner would otherwise leave empty bands in the tile.
+  const translateX = Math.min(0, Math.max(frameSize.width * (1 - scale), frameSize.width / 2 - centerX * scale));
+  const translateY = Math.min(0, Math.max(frameSize.height * (1 - scale), frameSize.height / 2 - centerY * scale));
   return {
-    transform: `translate3d(${frameSize.width / 2 - centerX * scale}px, ${frameSize.height / 2 - centerY * scale}px, 0) scale(${scale})`,
+    transform: `translate3d(${translateX}px, ${translateY}px, 0) scale(${scale})`,
     transformOrigin: "0 0",
   };
 }
@@ -533,6 +386,45 @@ export function incidentProgressiveImageWidth(renderedWidth, devicePixelRatio = 
   if (requiredPixels <= 1280) return 1280;
   if (requiredPixels <= 1920) return 1920;
   return 2560;
+}
+
+// Wheel and drag zoom on an incident picture: 1x to 6x, never panned past its edges.
+export const PICTURE_ZOOM_RESET = Object.freeze({ scale: 1, x: 0, y: 0 });
+
+// The pan keeps the picture covering the view. A picture letterboxed inside
+// the view (pictureWidth/Height, by default the view's own size) may not be
+// moved beyond its own edges, nor at all along a side it does not yet fill.
+export function clampPictureZoom(zoom, width, height, pictureWidth = width, pictureHeight = height) {
+  const scale = Math.max(1, Math.min(6, Number(zoom?.scale) || 1));
+  if (scale === 1) return PICTURE_ZOOM_RESET;
+  const limit = (view, picture) => Math.max(0, (Math.max(0, Number(picture) || 0) * scale - Math.max(0, Number(view) || 0)) / 2);
+  const limitX = limit(width, pictureWidth);
+  const limitY = limit(height, pictureHeight);
+  return { scale, x: Math.max(-limitX, Math.min(limitX, Number(zoom.x) || 0)), y: Math.max(-limitY, Math.min(limitY, Number(zoom.y) || 0)) };
+}
+
+// One wheel step, keeping the point under the pointer (relative to the picture's centre) where it is.
+export function zoomPictureAt(current, deltaY, anchorX, anchorY) {
+  const delta = Math.max(-120, Math.min(120, Number(deltaY) || 0));
+  return zoomPictureBy(current, Math.exp(-delta * 0.0017), anchorX, anchorY);
+}
+
+// Scale by a factor (a pinch), keeping the point at the anchor where it is.
+export function zoomPictureBy(current, factor, anchorX, anchorY) {
+  const scale = Math.max(1, Math.min(6, current.scale * (Number(factor) || 1)));
+  if (scale === 1) return PICTURE_ZOOM_RESET;
+  const ratio = scale / current.scale;
+  return { scale, x: anchorX - (anchorX - current.x) * ratio, y: anchorY - (anchorY - current.y) * ratio };
+}
+
+// A two-finger pinch measured from its start: the picture point under the
+// starting midpoint follows the current midpoint, scaled by how far the
+// fingers have spread. Points are relative to the picture's unscaled centre.
+export function pinchPictureZoom(start, startDistance, distance, startMid, mid) {
+  const ratio = Number(startDistance) > 0 ? Number(distance) / Number(startDistance) : 1;
+  const zoomed = zoomPictureBy(start, Number.isFinite(ratio) ? ratio : 1, startMid.x, startMid.y);
+  if (zoomed.scale === 1) return PICTURE_ZOOM_RESET;
+  return { scale: zoomed.scale, x: zoomed.x + mid.x - startMid.x, y: zoomed.y + mid.y - startMid.y };
 }
 
 export function incidentZoomLayout(frameSize, zoom) {
@@ -591,7 +483,128 @@ export function incidentThumbnailPageSize({ width, height, density, columns: req
   return Math.max(1, Math.floor((safeHeight + gap) / (rowHeight + gap)));
 }
 
-export function incidentGalleryPageSize(value) {
-  const size = Number(value);
-  return [25, 50, 100].includes(size) ? size : 25;
+// The gallery loads this many incidents at a time as it is scrolled.
+export const INCIDENT_GALLERY_CHUNK = 60;
+
+// Incidents per gallery row. Storage and range inputs hand back strings.
+export function incidentGalleryColumns(value) {
+  const columns = Math.round(Number(value));
+  return Number.isFinite(columns) && columns >= 2 && columns <= 8 ? columns : 4;
+}
+
+// A multi-value filter is "all" or the chosen values joined by commas, the form the search endpoint reads.
+// A comma inside a value (a zone called "Driveway, left") travels as %2C so it is not taken for a
+// separator, and a percent sign as %25 so that reading it back gives the same value.
+export function encodeIncidentFilterValue(value) {
+  return String(value).replaceAll("%", "%25").replaceAll(",", "%2C");
+}
+
+export function incidentFilterValues(filter) {
+  return filter && filter !== "all"
+    ? [...new Set(String(filter).split(",").map((value) => value.trim().replaceAll("%2C", ",").replaceAll("%25", "%")).filter(Boolean))] : [];
+}
+
+const listValues = (values) => (Array.isArray(values) ? values : [values]).filter(Boolean).map(encodeIncidentFilterValue).join(",");
+
+// Address of one day's object incidents, narrowed as given. Every incident of the
+// day is listed, reviewed or not, unless ``review`` says otherwise.
+export function incidentListHref({ day, cameras = [], objects = [], priority = "", review = "all", activity = "", activityLabels = [] }) {
+  const params = new URLSearchParams({ day, review });
+  if (activity) params.set("activity", activity);
+  if (listValues(activityLabels)) params.set("activity_labels", listValues(activityLabels));
+  if (listValues(cameras)) params.set("camera", listValues(cameras));
+  if (listValues(objects)) params.set("object", listValues(objects));
+  if (priority) params.set("priority", priority);
+  return `/incidents?${params}`;
+}
+
+// The filters such an address carries, or null for any other address.
+export function linkedIncidentList(search = "") {
+  const params = new URLSearchParams(search);
+  const day = params.get("day") || "";
+  const epoch = Date.parse(`${day}T00:00:00Z`);
+  if (!Number.isFinite(epoch) || new Date(epoch).toISOString().slice(0, 10) !== day) return null;
+  if (["person_id", "incident_id", "event_ids"].some((name) => params.has(name))) return null;
+  const review = params.get("review");
+  const priority = params.get("priority");
+  const activity = params.get("activity");
+  const scope = ["day", "night"].includes(activity) ? { activity } : null;
+  if (scope && params.get("activity_labels")) scope.activity_labels = params.get("activity_labels");
+  return {
+    day,
+    ...(scope && { scope }),
+    camera: params.get("camera") || "all",
+    object: params.get("object") || "all",
+    priority: ["low", "normal", "high"].includes(priority) ? priority : "all",
+    review: ["reviewed", "unreviewed"].includes(review) ? review : "all",
+  };
+}
+
+export function toggleIncidentFilterValue(filter, value) {
+  const chosen = incidentFilterValues(filter);
+  const key = String(value);
+  const next = chosen.includes(key) ? chosen.filter((item) => item !== key) : [...chosen, key];
+  return next.length ? next.sort().map(encodeIncidentFilterValue).join(",") : "all";
+}
+
+// Keep the object already shown when a re-read returns the same incident
+// unchanged, so the list can tell which tiles need to be drawn again.
+export function keepIncidentIdentity(previous, items) {
+  const known = new Map((previous || []).map((item) => [String(item.id), item]));
+  return (items || []).map((item) => {
+    const shown = known.get(String(item.id));
+    return shown && JSON.stringify(shown) === JSON.stringify(item) ? shown : item;
+  });
+}
+
+// Fold a fresh read of the newest incidents into a longer list already shown.
+// Returns null when the two do not overlap: too much changed to merge, and the
+// whole list should be read again.
+export function mergeIncidentHead(previous, head, total = Infinity) {
+  const fresh = keepIncidentIdentity(previous, head);
+  if (!previous?.length) return fresh;
+  // The fresh read is the whole list: nothing older exists to keep.
+  if (fresh.length >= total) return fresh;
+  const ids = new Set(fresh.map((item) => String(item.id)));
+  if (!previous.some((item) => ids.has(String(item.id)))) return null;
+  // Everything newer than the oldest incident in the fresh read comes from it;
+  // older incidents were not re-read and stay as they are.
+  const oldest = previous.findLastIndex((item) => ids.has(String(item.id)));
+  return [...fresh, ...previous.slice(oldest + 1).filter((item) => !ids.has(String(item.id)))];
+}
+
+// The Class filter: values are "classifier:class". With objects chosen, only
+// classes of classifiers that work on one of those objects apply. A classifier
+// the page knows nothing about (its list failed to load) always applies.
+function incidentClassApplies(value, classifiers, objects) {
+  if (!objects.length) return true;
+  const classifier = classifiers.get(String(value).split(":")[0]);
+  return !classifier || (classifier.labels || []).some((label) => objects.includes(String(label).toLowerCase()));
+}
+
+// Options for the Class filter: the day's classes, narrowed by the chosen objects,
+// named as the classifier names them ("UPS"; "UPS · Delivery vehicle" when
+// several classifiers appear).
+export function incidentClassOptions(values, classifiers, objectFilter) {
+  const byKey = new Map((classifiers || []).map((item) => [item.key, item]));
+  const objects = incidentFilterValues(objectFilter).map((label) => label.toLowerCase());
+  const several = new Set((values || []).map((value) => String(value).split(":")[0])).size > 1;
+  return (values || []).filter((value) => incidentClassApplies(value, byKey, objects)).map((value) => {
+    const text = String(value);
+    const split = text.indexOf(":");
+    const classifierKey = split < 0 ? text : text.slice(0, split);
+    const classKey = split < 0 ? "" : text.slice(split + 1);
+    const classifier = byKey.get(classifierKey);
+    const label = classifier?.classes?.find((item) => item.key === classKey)?.label || (classKey || text).replaceAll("_", " ");
+    return { value: text, label: several && classifier?.name ? `${label} · ${classifier.name}` : label };
+  });
+}
+
+// The Class filter after the objects change: a class that no longer applies is dropped,
+// since no incident could match both.
+export function pruneIncidentClassFilter(classFilter, classifiers, objectFilter) {
+  const byKey = new Map((classifiers || []).map((item) => [item.key, item]));
+  const objects = incidentFilterValues(objectFilter).map((label) => label.toLowerCase());
+  const kept = incidentFilterValues(classFilter).filter((value) => incidentClassApplies(value, byKey, objects));
+  return kept.length ? kept.sort().map(encodeIncidentFilterValue).join(",") : "all";
 }

@@ -1,7 +1,6 @@
 /* SurvNG mobile final: unified selectors + single-camera Timeline */
 .mobile-camera-select,
-.recordings-mobile-date,
-.recordings-mobile-time-navigation {
+.recordings-mobile-date {
   display: none;
 }
 
@@ -12,9 +11,7 @@
   }
 
   .mobile-camera-picker,
-  .recordings-v2-cameras,
-  .timeline-camera-picker,
-  .search-camera-list {
+  .timeline-camera-picker {
     display: none !important;
   }
 
@@ -79,42 +76,195 @@
     display: none !important;
   }
 
-  .search-scope-panel {
-    display: block;
-    overflow: hidden;
-  }
-
-  .search-scope-heading {
-    display: none !important;
-  }
-
-  .search-scope-panel:not(:has(.search-history-panel)) {
-    display: none !important;
-  }
-
-  /* The camera row is gone. Keep recent searches, then the query field, with no empty track. */
+  /* Like Admin and Incidents: one slim bar above the query. Cameras, search
+     type, period, person attributes and recent searches slide in as a side
+     menu, so the results get the screen. */
   .search-page {
     align-content: start !important;
-  }
-
-  .search-page {
     grid-template-rows: auto minmax(0, 1fr) !important;
+    gap: 0 !important;
+    padding: 0 !important;
   }
 
-  .search-scope-panel {
-    grid-row: 1 !important;
+  /* In the menu, recent searches are a plain list with their heading. */
+  .search-scope-panel .search-history-panel {
+    display: grid !important;
+    grid-auto-flow: row !important;
+    overflow: visible !important;
+    border-top: 1px solid var(--line) !important;
+    padding: 0 !important;
+  }
+
+  .search-scope-panel .search-history-panel>div {
+    display: flex !important;
+  }
+
+  .search-mobile-toolbar {
+    grid-column: 1;
+    grid-row: 1;
+    display: flex;
+    min-height: 45px;
+    align-items: center;
+    gap: 10px;
+    border-bottom: 1px solid var(--line);
+    background: var(--topbar);
+    padding: 0 8px;
+  }
+
+  .search-mobile-toolbar button {
+    display: inline-flex;
+    min-height: 36px;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+  }
+
+  .search-mobile-toolbar>span {
+    display: flex;
+    min-width: 0;
+    align-items: baseline;
+    gap: 8px;
+  }
+
+  .search-mobile-toolbar strong {
+    font-size: var(--text-base);
+    font-weight: 650;
+  }
+
+  .search-mobile-toolbar small {
+    overflow: hidden;
+    color: var(--muted);
+    font-size: var(--text-xs);
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .semantic-search-workspace {
     grid-row: 2 !important;
   }
 
-  .search-page:not(:has(.search-history-panel)) {
-    grid-template-rows: minmax(0, 1fr) !important;
+  .search-scope-panel {
+    position: fixed !important;
+    z-index: 61;
+    top: var(--topbar-height, 50px);
+    bottom: var(--mobile-nav-height, 62px);
+    left: 0;
+    display: flex !important;
+    width: min(92vw, 400px);
+    flex-direction: column;
+    overflow-y: auto !important;
+    overscroll-behavior: contain;
+    border-right: 1px solid var(--line) !important;
+    border-bottom: 0 !important;
+    box-shadow: 18px 0 44px rgba(0, 0, 0, .32);
+    transform: translateX(-102%);
+    visibility: hidden;
+    transition: transform .18s ease, visibility .18s ease;
   }
 
-  .search-page:not(:has(.search-history-panel)) .semantic-search-workspace {
-    grid-row: 1 !important;
+  .search-scope-panel.open {
+    transform: translateX(0);
+    visibility: visible;
+  }
+
+  .search-scope-panel>* {
+    flex-shrink: 0;
+  }
+
+  .search-drawer-head {
+    position: sticky;
+    z-index: 1;
+    top: 0;
+    display: flex;
+    min-height: 52px;
+    align-items: center;
+    justify-content: space-between;
+    border-bottom: 1px solid var(--line);
+    background: var(--panel-solid);
+    padding: 6px 8px 6px 14px;
+  }
+
+  .search-drawer-head button {
+    display: grid;
+    width: 40px;
+    min-width: 40px;
+    padding: 0;
+    place-items: center;
+  }
+
+  .search-drawer-options {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 8px;
+    border-bottom: 1px solid var(--line);
+    padding: 10px 12px;
+  }
+
+  .search-drawer-options .search-mode-switch {
+    grid-column: 1 / -1;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .search-drawer-options .search-mode-switch button {
+    justify-content: center;
+  }
+
+  .search-drawer-options:empty {
+    display: none;
+  }
+
+  .search-scope-panel .search-camera-list {
+    display: grid !important;
+  }
+
+  .search-scope-heading {
+    display: none !important;
+  }
+
+  /* The attribute heading explains how ticks combine, so it stays, compactly. */
+  .search-attribute-panel>.search-attribute-heading {
+    display: grid !important;
+    min-height: 0;
+    padding: 8px 12px 4px;
+  }
+
+  .search-scope-backdrop {
+    position: fixed;
+    z-index: 60;
+    inset: var(--topbar-height, 50px) 0 var(--mobile-nav-height, 62px);
+    display: block;
+    visibility: hidden;
+    border: 0;
+    border-radius: 0;
+    background: rgba(2, 8, 9, .52);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity .18s ease, visibility .18s ease;
+  }
+
+  .search-scope-backdrop.open {
+    visibility: visible;
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  body:has(.search-scope-panel.open) .assistant-launcher-wrap {
+    display: none;
+  }
+
+  /* Period and Reset moved to the menu: the query and Search share one row. */
+  .semantic-search-workspace:not(.speech-search-workspace) .semantic-search-form {
+    grid-template-columns: 20px minmax(0, 1fr) auto !important;
+  }
+
+  .semantic-search-workspace:not(.speech-search-workspace) .semantic-search-actions {
+    grid-column: auto !important;
+    display: flex !important;
+  }
+
+  .semantic-search-workspace:not(.speech-search-workspace) .semantic-search-actions> :is(.semantic-search-period, .secondary) {
+    display: none !important;
   }
 
   .camera-tile,
@@ -277,8 +427,7 @@
   }
 
   .recordings-tabs.recordings-commandbar .recordings-commandbar-live,
-  .recordings-commandbar-day-controls .recordings-playback-rate,
-  .recordings-commandbar-export {
+  .recordings-commandbar-day-controls .recordings-playback-rate {
     display: none !important;
   }
 
@@ -288,10 +437,6 @@
 
   .recordings-commandbar-day-controls {
     display: contents !important;
-  }
-
-  .recordings-toolbar-day-controls {
-    display: none !important;
   }
 
   .recordings-commandbar-day-controls .recordings-v2-date {
@@ -348,10 +493,7 @@
   .recordings-v2-incidents,
   .recordings-v2-investigation,
   .recordings-related-events,
-  .recordings-v2-events,
-  .recordings-event-inspector,
-  .recordings-inspector-toggle,
-  .recording-stage-pagination {
+  .recordings-v2-events {
     display: none !important;
   }
 
@@ -414,11 +556,6 @@
     bottom: calc(86px + 8px) !important;
   }
 
-  .recordings-v2-timeline-toolbar,
-  .recordings-timeline-display-controls {
-    display: none !important;
-  }
-
   .recordings-v2-date-toggle,
   .recordings-v2-date-calendar {
     display: none !important;
@@ -460,65 +597,6 @@
     align-items: center;
   }
 
-  .recordings-playhead::after {
-    content: "";
-    position: absolute;
-    top: 0;
-    left: -9px;
-    width: 20px;
-    height: 28px;
-    border-radius: 6px;
-    border: 2px solid white;
-    background: var(--accent, #38bdf8);
-    box-shadow: 0 1px 6px #0008;
-  }
-
-  .recordings-mobile-time-navigation {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    height: 44px;
-    padding: 0 6px;
-  }
-
-  .recordings-mobile-time-navigation button,
-  .recordings-mobile-time-navigation select {
-    height: 44px;
-    min-height: 44px;
-    font-size: var(--text-sm);
-  }
-
-  .recordings-mobile-time-navigation select {
-    flex: 1;
-    min-width: 0;
-  }
-
-  .recordings-v2-controls {
-    height: 136px !important;
-    min-height: 136px !important;
-    overflow: hidden !important;
-    border-top: 1px solid var(--line) !important;
-    border-bottom: 0 !important;
-  }
-
-  .recordings-v2-timeline {
-    height: 104px !important;
-    min-height: 104px !important;
-    padding: 3px 6px !important;
-  }
-
-  .recordings-v2-track {
-    height: 66px !important;
-  }
-
-  .recordings-v2-event-lane.object {
-    top: 28px !important;
-  }
-
-  .recordings-v2-event-lane.motion {
-    top: 46px !important;
-  }
-
   body:has(.recordings-v2-page) {
     overflow: hidden !important;
   }
@@ -535,46 +613,8 @@
   }
 }
 
-/* SurvNG mobile final v1.0.1: hide Timeline evidence thumbnails */
+/* SurvNG mobile player stacking fix */
 @media (max-width: 760px) {
-
-  /*
-   * RecordingTimeline renders its own event/evidence filmstrip inside the
-   * scrubber when showThumbnails is true. This is the "Objects / Motion only"
-   * legend plus thumbnail row visible at the bottom of mobile Timeline.
-   */
-  .recordings-timeline-evidence {
-    display: none !important;
-  }
-
-  /*
-   * Reclaim the space that evidence thumbnails previously occupied.
-   * Keep the track below the mobile navigation row.
-   */
-  .recordings-v2-timeline {
-    height: 92px !important;
-    min-height: 92px !important;
-    overflow: hidden !important;
-  }
-}
-
-/* SurvNG mobile scrub preview stacking fix */
-@media (max-width: 760px) {
-  .recordings-v2-controls {
-    position: relative !important;
-    z-index: 30 !important;
-    overflow: visible !important;
-  }
-
-  .recordings-v2-timeline {
-    position: relative !important;
-    overflow: visible !important;
-  }
-
-  .recordings-v2-scrub-preview {
-    z-index: 100 !important;
-  }
-
   .recordings-v2-player {
     position: relative !important;
     z-index: 1 !important;
@@ -587,22 +627,6 @@
 
   .recordings-v2-player.selected-camera-stage:has(.recording-selected-companions) .recording-hero-controls {
     bottom: calc(86px + 8px);
-  }
-}
-
-@media (max-width: 760px) {
-
-  .recordings-v2-timeline,
-  .recordings-v2-track,
-  .recordings-v2-track input,
-  .recordings-v2-scrub-preview {
-    -webkit-user-select: none !important;
-    user-select: none !important;
-    -webkit-touch-callout: none !important;
-  }
-
-  .recordings-v2-track {
-    touch-action: none;
   }
 }
 

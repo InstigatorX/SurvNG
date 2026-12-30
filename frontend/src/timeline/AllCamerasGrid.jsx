@@ -7,6 +7,7 @@ import { uniformLiveGridLayout } from "../liveWorkspace.mjs";
 import { fetch } from "../shared/api.js";
 import { recordingDayHlsUrl, recordingPreviewUrl, recordingWindowUrl } from "../shared/mediaUrls.js";
 import { RecordingHlsVideo } from "../shared/RecordingHlsVideo.jsx";
+import { FisheyeView } from "../shared/FisheyeView.jsx";
 
 // Each tile plays one 15-minute window playlist (ALL_CAMERAS_WINDOW_SECONDS).
 // A window this recent may still be growing; a tile nearing the end of what
@@ -233,6 +234,7 @@ function CameraGridTile({ camera, source, epoch, playing, rate, primary, canFocu
       ) : null}
       {/* After the video: while a tile reloads, its held frame covers the player. */}
       <canvas ref={holdRef} className="all-cameras-still all-cameras-hold" hidden={!holding || showingVideo} aria-hidden="true" />
+      <FisheyeView camera={camera} />
       {status ? <span className="all-cameras-status">{status}</span> : null}
       <button
         type="button"

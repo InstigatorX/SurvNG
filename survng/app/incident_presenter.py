@@ -13,11 +13,13 @@ import math
 import re
 from datetime import datetime, timezone
 from pathlib import PurePath
-from typing import Any
 
 from .motion_topics import DOORBELL_TOPIC, SPEECH_TOPIC
+from .scene_sample_refs import expand_scene_samples
 from .incident_utils import (
+    display_confidence,
     event_epoch,
+    incident_subject,
     stable_incident_id,
     stable_incident_key,
 )
@@ -85,6 +87,7 @@ def snapshot_captured_epoch(
 def _event_row(row: dict) -> dict:
     event = dict(row)
     event["evidence_revision"] = int(event.get("evidence_revision") or 0)
+    evidence_at = event.pop("evidence_at", None) or event.get("created_at")
     stored_snapshot_path = event.get("snapshot_path")
     event["snapshot_path"] = "available" if event.get("snapshot_path") else ""
     event["recording_path"] = "available" if event.get("recording_path") else ""
@@ -94,7 +97,10 @@ def _event_row(row: dict) -> dict:
         objects = []
     if not isinstance(objects, list):
         objects = []
-    objects = [item for item in objects if isinstance(item, dict)]
+    # Clients keep seeing each scene sample's observations, as stored before
+    # samples kept ids instead of copies. The samples share the batch's
+    # observation dicts, so callers must not change them in place.
+    objects = expand_scene_samples([item for item in objects if isinstance(item, dict)], share=True)
     qualification_entry = next(
         (
             item.get("motion_qualification")
@@ -118,16 +124,6 @@ def _event_row(row: dict) -> dict:
         if raw_trigger_source in {"doorbell", DOORBELL_TOPIC}
         else "camera"
     )
-    tracking_entry = next(
-        (
-            item.get("object_tracking")
-            for item in reversed(objects)
-            if item.get("status") == "object_tracking"
-            and isinstance(item.get("object_tracking"), dict)
-        ),
-        None,
-    )
-    event["object_tracking"] = tracking_entry
     event["camera_semantics"] = (
         qualification_entry.get("camera_semantics")
         if isinstance((qualification_entry or {}).get("camera_semantics"), dict)
@@ -146,14 +142,9 @@ def _event_row(row: dict) -> dict:
         if item.get("label")
         and positive_confidence(item)
     ]
-    tracked_objects = (
-        [item for item in tracking_entry.get("tracks", []) if isinstance(item, dict)]
-        if isinstance(tracking_entry, dict)
-        else []
-    )
     event["objects"] = objects
     captured_epoch = (
-        snapshot_captured_epoch(event.get("created_at"), objects, stored_snapshot_path)
+        snapshot_captured_epoch(evidence_at, objects, stored_snapshot_path)
         if stored_snapshot_path else None
     )
     if captured_epoch is not None:
@@ -164,12 +155,11 @@ def _event_row(row: dict) -> dict:
     event["has_objects"] = bool(detected_objects)
     event["labels"] = sorted({
         str(item["label"])
-        for item in [*detected_objects, *tracked_objects]
-        if item.get("label")
+        for item in detected_objects
     })
     event["zones"] = sorted({
         str(zone_name)
-        for item in [*detected_objects, *tracked_objects]
+        for item in detected_objects
         for zone_name in (
             item.get("zones", [])
             if isinstance(item.get("zones", []), list)
@@ -180,14 +170,58 @@ def _event_row(row: dict) -> dict:
     return event
 
 
-def _best_incident_event(events: list[dict]) -> dict:
+def _cover_detections(event: dict) -> list[dict]:
+    """Detections a viewer sees on the event's own picture.
+
+    An event also stores detections from frames other than its cover
+    (``snapshot_visible`` false) and candidates below the display threshold.
+    Neither is drawn, so a cover holding only those looks empty.
+    """
+    if not event.get("snapshot_path"):
+        return []
+    return [
+        item for item in event.get("objects") or []
+        if isinstance(item, dict)
+        and item.get("label")
+        and item.get("snapshot_visible") is not False
+        and display_confidence(item)
+    ]
+
+
+def _event_cover_rank(event_id, shown, cover_priorities):
+    if not shown:
+        return -1
+    rank = (cover_priorities or {}).get(event_id, -1)
+    for item in shown:
+        if item.get("snapshot_presentation_only") or item.get("snapshot_source") == "best_cover":
+            promoted = item.get("snapshot_priority_rank")
+            if isinstance(promoted, int) and incident_subject(item):
+                rank = max(rank, promoted)
+    return rank
+
+
+def _best_incident_event(events: list[dict], *, cover_priorities=None) -> dict:
     object_events = [event for event in events if event.get("has_objects")]
     candidates = object_events or events
 
     def score(
         event: dict,
-    ) -> tuple[int, int, float, float, int, float, int, float, int]:
-        objects = event.get("objects") or []
+    ) -> tuple[int, int, int, int, int, int, int, float, float, int, float, int, float, int]:
+        # Framing and quality describe the frame a detection was made on, so
+        # only detections on the cover may rank the cover. An event whose
+        # cover shows an incident subject ranks first, and an event with no
+        # picture last. Between them, one that detected a subject on another
+        # frame comes first, so a retained image of it can be the cover rather
+        # than a picture of a bystander (such as a parked car); then a cover
+        # showing any detection; then an empty cover, ranked by all its
+        # detections.
+        shown = _cover_detections(event)
+        subject_shown = any(incident_subject(item) for item in shown)
+        subject_detected = any(
+            isinstance(item, dict) and item.get("label") and incident_subject(item)
+            for item in event.get("objects") or []
+        )
+        objects = shown or event.get("objects") or []
         confidences: list[float] = []
         quality_scores: list[float] = []
         primary_clearances: list[float] = []
@@ -230,6 +264,11 @@ def _best_incident_event(events: list[dict]) -> dict:
             clearance >= 0.01 for clearance in primary_clearances
         )
         return (
+            _event_cover_rank(event.get("id"), shown, cover_priorities),
+            int(subject_shown),
+            int(bool(event.get("snapshot_path"))),
+            int(subject_detected),
+            int(bool(shown)),
             int(primary_objects > 0),
             int(fully_framed_primary),
             max(primary_areas, default=0.0),
@@ -295,25 +334,20 @@ def _incident_event_payload(event: dict) -> dict:
                 "motion_correlation",
                 "motion_correlation_threshold",
                 "motion_temporal_evidence_available",
-                "track_id",
-                "track_state",
-                "track_observations",
             )
             if key in item
         }
         for item in payload.get("objects", [])
         if isinstance(item, dict) and item.get("label")
     ]
-    payload["object_tracking"] = event.get("object_tracking")
     return payload
 
 
 def _incident_list_payload(incident: dict) -> dict:
     """Return the media-card data without expensive investigation details."""
     payload = dict(incident)
+    payload.pop("priority_candidates", None)
     representative_id = int(payload.get("representative_event_id") or 0)
-    representative_tracking = payload.get("object_tracking")
-    payload.pop("object_tracking", None)
     payload.pop("motion_observations", None)
     payload.pop("faces", None)
 
@@ -332,8 +366,6 @@ def _incident_list_payload(incident: dict) -> dict:
                     "detection_frame_width",
                     "detection_frame_height",
                     "incident_eligible",
-                    "track_id",
-                    "track_state",
                     "snapshot_visible",
                 )
                 if key in item
@@ -344,25 +376,6 @@ def _incident_list_payload(incident: dict) -> dict:
 
     payload["objects"] = compact_objects(payload.get("objects"))
 
-    def compact_tracking_dimensions(tracking: object) -> dict[str, Any] | None:
-        if not isinstance(tracking, dict):
-            return None
-        try:
-            width = int(tracking.get("frame_width") or 0)
-            height = int(tracking.get("frame_height") or 0)
-        except (TypeError, ValueError, OverflowError):
-            return None
-        if width <= 0 or height <= 0:
-            return None
-        return {"frame_width": width, "frame_height": height,
-                **{key: tracking[key] for key in ("window_start_epoch", "window_end_epoch") if key in tracking}}
-
-    tracking_dimensions = compact_tracking_dimensions(representative_tracking)
-    if tracking_dimensions:
-        # The list view needs only the coordinate plane, not tracks or samples.
-        # Supplying it with the first payload prevents annotations from briefly
-        # scaling against the progressively resized thumbnail dimensions.
-        payload["object_tracking"] = tracking_dimensions
     compact_events: list[dict] = []
     for event in payload.get("events", []):
         event_id = int(event.get("id") or 0)
@@ -387,9 +400,6 @@ def _incident_list_payload(incident: dict) -> dict:
         compact_event["objects"] = (
             compact_objects(event.get("objects")) if event_id == representative_id else []
         )
-        event_tracking_dimensions = compact_tracking_dimensions(event.get("object_tracking"))
-        if event_tracking_dimensions:
-            compact_event["object_tracking"] = event_tracking_dimensions
         compact_events.append(compact_event)
     payload["events"] = compact_events
     return payload
@@ -419,11 +429,11 @@ def _recording_grid_incident_payload(incident: dict) -> dict:
     }
 
 
-def _incident_row(camera_id: str, events: list[dict]) -> dict:
+def _incident_row(camera_id: str, events: list[dict], *, cover_priorities=None) -> dict:
     ordered = sorted(events, key=event_epoch)
     first = ordered[0]
     last = ordered[-1]
-    representative = _best_incident_event(ordered)
+    representative = _best_incident_event(ordered, cover_priorities=cover_priorities)
     representative_payload = _incident_event_payload(representative)
     labels = sorted({label for event in ordered for label in event.get("labels", [])})
     zones = sorted({zone for event in ordered for zone in event.get("zones", [])})
@@ -437,14 +447,7 @@ def _incident_row(camera_id: str, events: list[dict]) -> dict:
         ],
         key=event_epoch,
     )
-    tracking_updates = [
-        {"created_at": str(tracking.get("updated_at") or "")}
-        for event in ordered
-        if isinstance((tracking := event.get("object_tracking")), dict)
-        and tracking.get("updated_at")
-        and tracking.get("tracks")
-    ]
-    final_item = max([last, *motion_observations, *tracking_updates], key=event_epoch)
+    final_item = max([last, *motion_observations], key=event_epoch)
     last_epoch = event_epoch(final_item)
     object_count = sum(1 for event in ordered if event.get("has_objects"))
     semantic_reports = [
@@ -485,9 +488,6 @@ def _incident_row(camera_id: str, events: list[dict]) -> dict:
         "zones": zones,
         "events": [_incident_event_payload(event) for event in reversed(ordered)],
         "motion_observations": list(reversed(motion_observations)),
-        # Top-level incident media and objects come from the representative
-        # event, so its tracking metadata must use the same temporal context.
-        "object_tracking": representative.get("object_tracking"),
         "camera_semantics": {"reports": semantic_reports},
     }
     return incident

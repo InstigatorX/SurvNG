@@ -11,6 +11,7 @@ import time
 from typing import Any
 
 from ..database_polling import polling_connection
+from ..incident_utils import display_confidence
 
 
 class EventSnapshotChangedError(RuntimeError):
@@ -65,9 +66,6 @@ class EventStoreEvidenceMixin:
                 );
                 create index if not exists idx_event_evidence_attempts on event_evidence_attempts(event_id,id);
             """)
-            outbox_columns = {row["name"] for row in conn.execute("pragma table_info(event_evidence_outbox)")}
-            if "publication_done" not in outbox_columns:
-                conn.execute("alter table event_evidence_outbox add column publication_done integer not null default 0")
 
     @staticmethod
     def _check_evidence_revision(row: sqlite3.Row, expected_revision: int | None) -> None:
@@ -75,7 +73,7 @@ class EventStoreEvidenceMixin:
             raise EventSnapshotChangedError("event evidence revision changed")
 
 
-    def _evidence_outbox(self, conn, row, kind, **extra) -> None:
+    def _evidence_outbox(self, conn, row, kind, *, publish=True, **extra) -> None:
         payload = {"event_id": int(row["id"]), "camera_id": row["camera_id"],
                    "evidence_revision": int(row["evidence_revision"]),
                    "scene_media_revision": int(row["scene_media_revision"] or 0),
@@ -83,8 +81,8 @@ class EventStoreEvidenceMixin:
                    **extra}
         inserted = conn.execute(
             "insert or ignore into event_evidence_outbox "
-            "(event_id,evidence_revision,kind,payload_json,created_at) values(?,?,?,?,?)",
-            (row["id"], row["evidence_revision"], kind, json.dumps(payload), time.time()),
+            "(event_id,evidence_revision,kind,payload_json,created_at,publication_done) values(?,?,?,?,?,?)",
+            (row["id"], row["evidence_revision"], kind, json.dumps(payload), time.time(), int(not publish)),
         )
         if not inserted.rowcount and kind in {"evidence_updated", "gallery_updated"}:
             # Scene media can advance without changing the event evidence
@@ -101,11 +99,17 @@ class EventStoreEvidenceMixin:
                  kind, int(row["scene_media_revision"] or 0), bool(payload["notify"])),
             )
 
-    def _admit_event_evidence(self, conn, event_id: int) -> None:
+    def _admit_event_evidence(self, conn, event_id: int, *, route: bool = False) -> None:
         conn.execute("update events set evidence_revision=1 where id=?", (event_id,))
         row = conn.execute("select * from events where id=?", (event_id,)).fetchone()
         objects = _objects(row["objects_json"])
-        self._scene_ingest(conn, row)
+        incident = self._scene_ingest(conn, row, objects=objects, zone_alert_objects=objects)
+        if route and incident is None:
+            # The acquisition remains available to scene context and search.
+            # It did not establish an incident or a cover obligation.
+            self._evidence_outbox(conn, row, "evidence_updated", reason="route_observation",
+                                  notify=False, publish=False)
+            return
         # Initial callbacks are best effort too. The projection obligation is
         # durable even if the process stops immediately after event admission.
         self._evidence_outbox(conn, row, "evidence_updated", reason="incident_admitted")
@@ -137,41 +141,30 @@ class EventStoreEvidenceMixin:
         self._evidence_outbox(conn, row, "cover_required", policy_version=1, deadline_epoch=now + 300)
 
     def _finish_evidence_commit(self, conn, event_id, before, *, reason, cover_satisfied=False,
-                                notify=True, activity=True):
-        """Finish a writer's transaction; bytes/annotations/revision advance together."""
+                                notify=True, activity=True, zone_alert_objects=None,
+                                before_objects=None, after_objects=None):
+        """Finish a writer's transaction; bytes/annotations/revision advance together.
+
+        A writer that already decoded the stored and replacement objects passes
+        them, so large events are not decoded again under the shared writer.
+        """
         row = conn.execute("select * from events where id=?", (event_id,)).fetchone()
         if row is None:
             return None
-        before_objects = _objects(before["objects_json"])
-        after_objects = _objects(row["objects_json"])
+        before_objects = _objects(before["objects_json"]) if before_objects is None else before_objects
+        after_objects = _objects(row["objects_json"]) if after_objects is None else after_objects
         changed = (before["snapshot_path"] or "") != (row["snapshot_path"] or "") or (
             self._presentation_evidence(before_objects) != self._presentation_evidence(after_objects)
         )
-        if reason == "tracking_updated":
-            tracking = next((item.get("object_tracking") for item in after_objects if item.get("status") == "object_tracking"), {})
-            # Only a current persisted demand lease grants retrospective work
-            # its non-alerting semantics. Capture it before checkpointing can
-            # release that lease, and use it for both projection passes.
-            demand = self.is_demand_scene_tracking(tracking.get("scene_analysis_job"), conn=conn)
-            notify = activity = not demand
-            self._scene_ingest(conn, row, force_revision=True, objects=after_objects,
-                               notify=notify, activity=activity)
-            # An extended episode window can now contain acquired context.
-            if self._checkpoint_scene_tracking(conn, event_id, tracking):
-                self._scene_ingest(conn, row, objects=after_objects,
-                                   notify=notify, activity=activity)
-        else:
-            self._scene_ingest(conn, row, force_revision=changed, objects=after_objects,
-                               notify=notify, activity=activity)
+        self._scene_ingest(conn, row, force_revision=changed, objects=after_objects,
+                           notify=notify, activity=activity, zone_alert_objects=zone_alert_objects)
         if changed:
             conn.execute("update events set evidence_revision=evidence_revision+1 where id=?", (event_id,))
             row = conn.execute("select * from events where id=?", (event_id,)).fetchone()
             self._evidence_outbox(conn, row, "evidence_updated", reason=reason, notify=notify)
-        elif reason != "tracking_updated" and (
-            before_objects != after_objects or before["recording_path"] != row["recording_path"]
-        ):
-            # Tracking progress already has its own callback. Metadata updates
-            # reach clients without re-encoding unchanged image embeddings.
+        elif before_objects != after_objects or before["recording_path"] != row["recording_path"]:
+            # Metadata updates reach clients without re-encoding unchanged
+            # image embeddings.
             self._evidence_outbox(conn, row, "incident_metadata_updated", reason=reason, notify=notify)
         if cover_satisfied:
             settled = conn.execute("update event_cover_requirements set state='satisfied', reason=?, "
@@ -228,12 +221,21 @@ class EventStoreEvidenceMixin:
             if row is None:
                 return None
             conn.execute("update event_cover_requirements set attempts=attempts+1,lease_owner=?, "
-                         "lease_expires_at_epoch=?,updated_at=? where event_id=?",
+                         "lease_expires_at_epoch=min(deadline_epoch,?),updated_at=? where event_id=?",
                          (lease_owner, now + max(1, lease_seconds), now, row["event_id"]))
             result = self._decode_requirement(conn.execute("select * from event_cover_requirements where event_id=?",
                                                            (row["event_id"],)).fetchone())
             result["latest_event"] = dict(conn.execute("select * from events where id=?", (row["event_id"],)).fetchone())
             return result
+
+    def renew_cover_requirement(self, event_id: int, *, lease_owner: str, lease_seconds: float = 60) -> bool:
+        """Keep a claim that is still being worked on. A claim someone else took stays theirs."""
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            return conn.execute(
+                "update event_cover_requirements set lease_expires_at_epoch=min(deadline_epoch,?),updated_at=? "
+                "where event_id=? and state='pending' and lease_owner=? and deadline_epoch>?",
+                (now + max(1, lease_seconds), now, event_id, lease_owner, now)).rowcount == 1
 
     def finish_cover_attempt(self, event_id: int, *, lease_owner: str, reason: str,
                              retry_delay_seconds: float = 15, maximum_attempts: int = 3) -> bool:
@@ -330,9 +332,17 @@ class EventStoreEvidenceMixin:
         if row is None:
             raise EventSnapshotChangedError("cover requirement lease changed or expired")
 
+    @staticmethod
+    def _event_record(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+        # A separate snapshot time origin exists only on backdated events.
+        event = dict(row)
+        if event.get("evidence_at") is None:
+            event.pop("evidence_at", None)
+        return event
+
     def _event_views(self, rows) -> list[dict[str, Any]]:
         """Expose bounded operational state, never frozen private job payloads."""
-        result = [dict(row) for row in rows]
+        result = [self._event_record(row) for row in rows]
         by_id = {int(row["id"]): row for row in result}
         ids = list(by_id)
         if not ids:
@@ -379,6 +389,17 @@ class EventStoreEvidenceMixin:
             if width > 0 and height > 0:
                 areas.append(width * height)
         return max(areas, default=0)
+
+    @staticmethod
+    def _cover_labels(objects: Any) -> set[str]:
+        """Labels drawn on the event's picture."""
+        if not isinstance(objects, list):
+            return set()
+        return {
+            str(item["label"]) for item in objects
+            if isinstance(item, dict) and item.get("label")
+            and item.get("snapshot_visible") is not False and display_confidence(item)
+        }
 
     def mark_evidence_publication(
         self, outbox_ids: list[int], *,

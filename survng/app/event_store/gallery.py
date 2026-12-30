@@ -7,7 +7,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 
-from ..evidence_gallery import MAX_DETECTION_IMAGES, MAX_GALLERY_IMAGES, MAX_IMAGE_BYTES, TRACKING_SOURCE
+from ..evidence_gallery import MAX_GALLERY_IMAGES, MAX_IMAGE_BYTES, MAX_SHOWN_IMAGES
 
 
 class EventStoreGalleryMixin:
@@ -43,20 +43,16 @@ class EventStoreGalleryMixin:
             'order by g.captured_epoch,g.id', (incident_id,)).fetchall()
 
     @staticmethod
-    def _gallery_remaining(payloads, source):
-        """Free slots for one source. Detection may not use tracking's share."""
-        remaining = MAX_GALLERY_IMAGES - len(payloads)
-        if source != TRACKING_SOURCE:
-            detection = sum(payload.get('source') != TRACKING_SOURCE for payload in payloads)
-            remaining = min(remaining, MAX_DETECTION_IMAGES - detection)
-        return max(0, remaining)
+    def _gallery_remaining(payloads):
+        """Free slots in one incident's gallery."""
+        return max(0, MAX_GALLERY_IMAGES - len(payloads))
 
-    def reserve_scene_evidence_slots(self, event_id, count, *, source='detection'):
-        """Occupy slots before a caller encodes, so tracking cannot take them.
+    def reserve_scene_evidence_slots(self, event_id, count):
+        """Occupy slots before a caller encodes, so no other pass can take them.
 
         The returned pending rows are the caller's capacity. Success converts
         those rows; failure, cancellation, and expiry release only the unused
-        ones. Tracking may use whatever this reservation does not hold.
+        ones. Other passes may use whatever this reservation does not hold.
         """
         count = max(0, int(count or 0))
         if count <= 0 or event_id is None:
@@ -75,10 +71,10 @@ class EventStoreGalleryMixin:
             rows = [row for row in rows if row['state'] != 'pending' or row['lease_until'] > now]
             payloads = [json.loads(row['payload_json']) for row in rows]
             for index in range(count):
-                if self._gallery_remaining(payloads, source) <= 0:
+                if self._gallery_remaining(payloads) <= 0:
                     break
                 image_id = 'gallery-' + uuid.uuid4().hex
-                payload = {'source': source, 'reservation': True, 'camera_id': ''}
+                payload = {'reservation': True, 'camera_id': ''}
                 conn.execute(
                     'insert into scene_evidence_images '
                     '(id,event_id,frame_key,captured_epoch,payload_json,state,lease_token,lease_until) '
@@ -158,9 +154,9 @@ class EventStoreGalleryMixin:
             self.release_scene_evidence_reservation({'token': token, 'ids': unused})
         return saved
 
-    def scene_evidence_capacity(self, event_id=None, *, source='detection'):
+    def scene_evidence_capacity(self, event_id=None):
         if event_id is None:
-            return {'remaining':self._gallery_remaining([], source), 'frames':[]}
+            return {'remaining':self._gallery_remaining([]), 'frames':[]}
         with self._connect() as conn:
             incident = self._gallery_incident(conn, event_id)
             if not incident:
@@ -168,7 +164,7 @@ class EventStoreGalleryMixin:
             rows = self._gallery_rows(conn, incident)
             retained = [json.loads(r['payload_json']) for r in rows
                         if r['state'] != 'pending' or r['lease_until'] > time.time()]
-            return {'remaining':self._gallery_remaining(retained, source), 'frames':retained}
+            return {'remaining':self._gallery_remaining(retained), 'frames':retained}
 
     def retain_scene_evidence_images(self, event_id, images, snapshot_writer):
         """Reserve a durable slot before I/O; finish only our own reservation.
@@ -191,8 +187,7 @@ class EventStoreGalleryMixin:
                     if row['state'] == 'pending' and row['lease_until'] <= now:
                         conn.execute('delete from scene_evidence_images where id=?', (row['id'],))
                 rows = [r for r in rows if r['state'] != 'pending' or r['lease_until'] > now]
-                if not self._gallery_remaining([json.loads(r['payload_json']) for r in rows],
-                                               image.metadata.get('source')):
+                if not self._gallery_remaining(rows):
                     break
                 if any(r['frame_key'] == image.key for r in rows):
                     continue
@@ -254,4 +249,4 @@ class EventStoreGalleryMixin:
                 'frame_timestamp_exact':metadata.get('frame_timestamp_exact', False),
                 'snapshot_url':f'/api/incidents/evidence/{row["id"]}/snapshot', 'objects':objects,
                 'role':'gallery'})
-        return images[:MAX_GALLERY_IMAGES]
+        return images[:MAX_SHOWN_IMAGES]

@@ -92,15 +92,6 @@
     min-height: 44px;
   }
 
-  .incidents-page-zone .event-count.incident-source-dot {
-    width: 44px;
-    min-width: 44px;
-    height: 44px;
-    min-height: 44px;
-    padding: 0;
-    background: transparent;
-  }
-
   .faces-page {
     grid-template-columns: minmax(0, 1fr);
     grid-template-rows: auto minmax(0, 1fr);
@@ -140,10 +131,6 @@
     min-height: 44px;
   }
 
-  .recordings-v2-timeline-toolbar .recordings-v2-date > button,
-  .recordings-v2-timeline-toolbar .recordings-v2-date-toggle,
-  .recordings-v2-timeline-toolbar .recordings-v2-player-source button,
-  .recordings-event-inspector-tabs button,
   .search-camera-list button,
   .settings-section-tree .tree-list button {
     min-height: 44px;
@@ -158,10 +145,6 @@
   .recordings-v2-incidents {
     min-height: 510px;
     overflow: visible;
-  }
-
-  .recordings-v2-incidents.collapsed {
-    min-height: 0;
   }
 
   .recordings-v2-investigation {
@@ -204,8 +187,6 @@
   .incident-semantic-search button,
   .incident-filter-selects select,
   .density-control button,
-  .incident-focus-nav .incident-inspector-toggle,
-  .incident-workspace-view-toggle button,
   .faces-filter-group button,
   .faces-toolbar select,
   .settings-section-tree .tree-list button {

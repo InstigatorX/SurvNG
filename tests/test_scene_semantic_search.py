@@ -1,8 +1,10 @@
 """Retained observations stay searchable independently of an event cover."""
 import json
+from unittest.mock import patch
 
 import cv2
 import numpy as np
+import pytest
 
 from survng.app.config import SemanticSearchConfig
 from survng.app.events import EventStore
@@ -30,6 +32,15 @@ def make_service(tmp_path):
     service._storage_dir = tmp_path
     service.encoder = Encoder()
     return store, event, service
+
+
+def replace_cover_with_empty_frame(store, event_id):
+    """The row an empty refinement wrote before it kept the picture of a detection."""
+    store.refine_event_evidence(event_id, snapshot_path="new.png", recording_path="", objects_json="[]")
+    assert cv2.imwrite(str(store.storage_dir / "new.png"), np.full((20, 20, 3), 255, dtype=np.uint8))
+    with store._connect() as connection:
+        connection.execute("update events set snapshot_path='new.png',objects_json='[]' where id=?", (event_id,))
+    return store.get(event_id)
 
 
 class RecordingEncoder(Encoder):
@@ -75,6 +86,72 @@ def test_ollama_indexes_scene_crops_together(tmp_path):
     assert encoder.batches == [6, 5]
 
 
+def test_missing_scene_image_keeps_healthy_crops_and_recovers_only_the_missing_one(tmp_path):
+    from survng.app.semantic_search import SemanticMediaUnavailable
+
+    store, event, service, encoder = _multi_object_service(tmp_path, "ollama")
+    observations = store.scene_search_observations(event_id=event["id"])
+    missing = observations[2]["id"]
+    with store._connect() as conn:
+        conn.execute("update scene_observations set snapshot_path='absent.png' where id=?", (missing,))
+    queued = service._revision_event(event)
+    queued["_semantic_revision"].historical = True
+    with pytest.raises(SemanticMediaUnavailable, match=missing) as failure:
+        service.index_event(queued)
+    assert encoder.batches == [6, 4]
+    assert not service.projection_current(queued)
+    assert service.index.indexed_observation_keys(event["id"], encoder.identity) == {
+        (row["id"], "frame.png") for row in observations if row["id"] != missing
+    }
+    with patch("survng.app.semantic_search.time.time", return_value=1000) as clock:
+        for _ in range(3):
+            service.index.record_media_failure(encoder.identity, event["id"], failure.value, event=queued)
+        (tmp_path / "absent.png").write_bytes((tmp_path / "frame.png").read_bytes())
+        clock.return_value += 900
+        service._retry_quarantined_media(store)
+    assert encoder.batches == [6, 4, 1]
+    assert service.projection_current(queued)
+    assert not service.index.has_media_failures(encoder.identity)
+
+
+def test_missing_image_cannot_inherit_a_skip_from_older_scene_media(tmp_path):
+    from survng.app.semantic_search import SemanticMediaUnavailable
+
+    store, event, service, encoder = _multi_object_service(tmp_path, "ollama")
+    first, second, *_ = store.scene_search_observations(event_id=event["id"])
+    with store._connect() as conn:
+        conn.execute("update scene_observations set snapshot_path='lost.png' where id=?", (first["id"],))
+    service.index.record_skipped_observations(
+        store.get(event["id"]), encoder.identity, {(first["id"], "lost.png")},
+    )
+    with store._connect() as conn:
+        conn.execute("update events set scene_media_revision=scene_media_revision+1 where id=?", (event["id"],))
+        conn.execute("update scene_observations set payload_json=json_set(payload_json, '$.box.x1', 95, "
+                     "'$.box.x2', 100) where id=?", (second["id"],))
+    current = store.get(event["id"])
+    with pytest.raises(SemanticMediaUnavailable):
+        service._index_scene_observations(current, historical=True)
+    assert service.index.skipped_observation_keys(event["id"], encoder.identity, current["scene_media_revision"]) == {
+        (second["id"], "frame.png")
+    }
+    assert service._scene_projection_missing(event["id"], encoder.identity, current)
+
+
+def test_live_scene_miss_enters_the_same_durable_retry_schedule(tmp_path):
+    store, event, service, encoder = _multi_object_service(tmp_path, "ollama")
+    observation = store.scene_search_observations(event_id=event["id"])[0]
+    with store._connect() as conn:
+        conn.execute("update scene_observations set snapshot_path='absent.png' where id=?", (observation["id"],))
+    with patch("survng.app.semantic_search.time.time", return_value=1000):
+        for _ in range(3):
+            assert service.queue_event(event)
+            service._queue.put_nowait((1, next(service._queue_sequence), None))
+            service._run()
+        assert service.index.media_retry_at(encoder.identity, store.get(event["id"])) == 1900
+        assert not service.queue_event(event)
+    assert encoder.batches == [6, 4]
+
+
 def test_siglip2_indexes_scene_crops_together(tmp_path):
     _store, event, service, encoder = _multi_object_service(tmp_path, "siglip2")
     assert service.index_event(event) == 11
@@ -91,7 +168,7 @@ def test_retained_object_search_survives_cover_replacement_and_empty_current_det
     store, event, service = make_service(tmp_path)
     assert service.index_event(event) == 3
     observation = store.scene_search_observations(event_id=event["id"])[0]
-    changed = store.refine_event_evidence(event["id"], snapshot_path="new.png", recording_path="", objects_json="[]")
+    changed = replace_cover_with_empty_frame(store, event["id"])
     assert service.semantic_searchable(changed)
     assert service.index_event(changed) == 0
     hits = service.index.search([1., 0.], service.encoder.identity)
@@ -101,9 +178,36 @@ def test_retained_object_search_survives_cover_replacement_and_empty_current_det
     assert (tmp_path / "old.png").exists()
 
 
+def test_retained_object_search_survives_a_refinement_that_replaces_the_cover(tmp_path):
+    store, event, service = make_service(tmp_path)
+    assert service.index_event(event) == 3
+    observation = store.scene_search_observations(event_id=event["id"])[0]
+    changed = store.refine_event_evidence(event["id"], snapshot_path="new.png", recording_path="", objects_json=json.dumps([{
+        "label": "car", "confidence": .8, "incident_eligible": False, "box": {"x1": 2, "y1": 2, "x2": 18, "y2": 18},
+    }]))
+    assert "cover_kept" not in changed
+    assert changed["snapshot_path"] == "new.png"
+    service.index_event(changed)
+    hits = service.index.search([1., 0.], service.encoder.identity)
+    assert any(hit.observation_id == observation["id"] and hit.image_path == "old.png" for hit in hits)
+    assert (tmp_path / "old.png").exists()
+
+
+def test_kept_cover_after_an_empty_refinement_stays_indexed_once(tmp_path):
+    store, event, service = make_service(tmp_path)
+    assert service.index_event(event) == 3
+    before = {(hit.image_path, hit.observation_id) for hit in service.index.search([1., 0.], service.encoder.identity)}
+    changed = store.refine_event_evidence(event["id"], snapshot_path="new.png", recording_path="", objects_json="[]")
+    assert changed["cover_kept"]
+    assert service.index_event(changed) == 0
+    after = {(hit.image_path, hit.observation_id) for hit in service.index.search([1., 0.], service.encoder.identity)}
+    assert after == before
+    assert all(path == "old.png" for path, _ in after)
+
+
 def test_new_index_backfills_old_observation_even_when_current_cover_has_no_objects(tmp_path):
     store, event, service = make_service(tmp_path)
-    changed = store.refine_event_evidence(event["id"], snapshot_path="new.png", recording_path="", objects_json="[]")
+    changed = replace_cover_with_empty_frame(store, event["id"])
     service._backfill(store)
     _, _, queued = service._queue.get_nowait()
     assert queued["id"] == event["id"]
@@ -168,14 +272,51 @@ def test_missing_observation_image_does_not_claim_searchable_vector(tmp_path):
     assert not service.projection_current(event)
 
 
-def test_scene_label_correction_changes_search_filter_without_reencoding(tmp_path):
+@pytest.mark.parametrize("cached", [True, False])
+def test_scene_label_correction_changes_search_filter_without_reencoding(tmp_path, cached):
     store, event, service = make_service(tmp_path)
     service.index_event(event)
     observation = store.scene_search_observations(event_id=event["id"])[0]
     with store._connect() as connection:
         connection.execute("update scene_objects set label_override='dog' where id=?", (observation["object_id"],))
-    hits = service.index.search([1., 0.], service.encoder.identity, object_labels=["dog"])
+
+    def search(labels):
+        if cached:
+            return service.index.search([1., 0.], service.encoder.identity, object_labels=labels)
+        with patch.object(service.index, "_vector_cache_locked", return_value=None):
+            return service.index.search([1., 0.], service.encoder.identity, object_labels=labels)
+
+    hits = search(["dog"])
     assert len(hits) == 1
     assert hits[0].object_label == "dog"
     assert hits[0].observation_id == observation["id"]
-    assert service.index.search([1., 0.], service.encoder.identity, object_labels=["person"]) == []
+    # The stored label no longer matches once corrected, without the cache too.
+    assert search(["person"]) == []
+
+
+def test_search_without_the_cache_reads_vectors_without_per_row_lookups(tmp_path):
+    store, event, service = make_service(tmp_path)
+    service.index_event(event)
+    observation = store.scene_search_observations(event_id=event["id"])[0]
+    with store._connect() as connection:
+        connection.execute("update scene_objects set label_override='dog' where id=?", (observation["object_id"],))
+    executed = []
+    connect = service.index._connect
+
+    def traced():
+        connection = connect()
+        connection.set_trace_callback(executed.append)
+        return connection
+
+    with patch.object(service.index, "_vector_cache_locked", return_value=None), \
+            patch.object(service.index, "_connect", traced):
+        hits = service.index.search([1., 0.], service.encoder.identity, object_labels=["dog"])
+    assert [hit.observation_id for hit in hits] == [observation["id"]]
+    scans = [
+        sql for sql in executed
+        if sql.startswith("select id, embedding_size, embedding_blob from semantic_embeddings where model_fingerprint")
+    ]
+    assert len(scans) == 1
+    # Label corrections and current-evidence checks are left to the ranked candidates.
+    assert "exists(" not in scans[0]
+    assert "semantic_embeddings.observation_id" not in scans[0]

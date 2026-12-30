@@ -28,7 +28,6 @@ from survng.app.config_routes import (
     _restore_camera_secrets as restore_camera_secrets,
     restore_config_secrets,
 )
-from survng.app.face_routes import _public_face_observation
 from survng.app.incident_presenter import _event_row
 from survng.app.recording_routes import _public_recording_row
 from survng.app.security import (
@@ -59,7 +58,7 @@ def camera(camera_id: str = "gate", name: str = "Gate") -> CameraConfig:
 
 class ApiSecretBoundaryTest(unittest.TestCase):
     def test_health_response_is_minimal_and_does_not_probe_runtime(self) -> None:
-        self.assertEqual(main.health(), {"status": "ok"})
+        self.assertEqual(main._frontend_route_bundle.handlers["health"](), {"status": "ok"})
 
     def test_config_payload_masks_and_round_trips_every_secret(self) -> None:
         current = AppConfig(
@@ -174,12 +173,10 @@ class ApiSecretBoundaryTest(unittest.TestCase):
             }
         )
         recording = _public_recording_row({"path": "/srv/private/clip.mp4", "name": "clip.mp4"})
-        face = _public_face_observation({"snapshot_path": "/srv/private/face.jpg", "id": 3})
 
         self.assertEqual(event["snapshot_path"], "available")
         self.assertEqual(event["recording_path"], "available")
         self.assertNotIn("path", recording)
-        self.assertNotIn("snapshot_path", face)
 
     def test_recording_paths_must_resolve_inside_recording_storage(self) -> None:
         with tempfile.TemporaryDirectory() as storage, tempfile.TemporaryDirectory() as outside:
@@ -360,7 +357,7 @@ class SameOriginMiddlewareTest(unittest.IsolatedAsyncioTestCase):
                 messages = []
                 with patch.object(main.config, "web_auth", auth):
                     await middleware({"type": "http", "scheme": "http", "method": "POST",
-                                      "path": "/api/incidents/example/analysis", "headers": headers},
+                                      "path": "/api/incidents/example/ai-review", "headers": headers},
                                      self._receive, self._collector(messages))
                 self.assertEqual(messages[0]["status"], expected)
 
@@ -483,23 +480,24 @@ class SameOriginMiddlewareTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(messages[0]["status"], 403)
 
-    async def test_read_token_cannot_access_operator_logs(self) -> None:
+    async def test_read_token_cannot_access_operator_diagnostics(self) -> None:
         async def inner(_scope, _receive, _send) -> None:
-            self.fail("read-scoped request reached the operator log route")
+            self.fail("read-scoped request reached an operator diagnostics route")
 
         middleware = main.SecurityBoundaryMiddleware(inner)
-        messages: list[dict] = []
         auth = ApiAuthConfig(enabled=True, tokens=[ApiTokenConfig(
             id="reader", name="Reader", token_hash=hash_api_token("read-token"), scopes=["read"],
         )])
         with patch.object(main.config, "api_auth", auth):
-            await middleware({
-                "type": "http", "scheme": "http", "method": "GET",
-                "path": "/api/logs",
-                "headers": [(b"host", b"survng.local"), (b"authorization", b"Bearer read-token")],
-            }, self._receive, self._collector(messages))
-
-        self.assertEqual(messages[0]["status"], 403)
+            for path in ("/api/logs", "/api/maintenance/databases"):
+                with self.subTest(path=path):
+                    messages: list[dict] = []
+                    await middleware({
+                        "type": "http", "scheme": "http", "method": "GET",
+                        "path": path,
+                        "headers": [(b"host", b"survng.local"), (b"authorization", b"Bearer read-token")],
+                    }, self._receive, self._collector(messages))
+                    self.assertEqual(messages[0]["status"], 403)
 
     async def test_camera_control_token_reaches_camera_control_route(self) -> None:
         called = False

@@ -109,6 +109,14 @@ def _inspect_openvino_model(path_text: str) -> dict[str, Any]:
             "error": "OpenVINO model inspection failed.",
         }
 
+def _face_worker_status(capture_engine: Any) -> dict[str, Any]:
+    """The face worker's status: its capture engine's, under ``capture``."""
+    if capture_engine is None:
+        return {"ready": False, "error": "Face capture is disabled."}
+    capture = capture_engine.status()
+    return {"ready": bool(capture.get("ready")), "error": capture.get("error") or "", "capture": capture}
+
+
 def _inference_worker_main(
     connection,
     frame_buffer,
@@ -126,29 +134,25 @@ def _inference_worker_main(
             role=role,
             object_worker_count=config.effective_object_worker_count(),
         )
+        capture_engine = None
         if role == "object":
             from ..detector import OpenVinoDetector
 
             engine = OpenVinoDetector(config)
         elif role == "face":
-            from ..face_detection import OpenVinoFaceDetector
-            from ..face_recognition import OpenVinoFaceRecognizer
+            # The face worker hosts face capture only.
+            if config.face_capture_enabled:
+                from ..face_capture.engine import FaceCaptureEngine
 
-            engine = OpenVinoFaceRecognizer(config)
-            face_detector = OpenVinoFaceDetector(config)
-        elif role == "reid":
-            from ..person_reidentification import OpenVinoAppearanceReidentifier
-
-            engine = OpenVinoAppearanceReidentifier(config)
+                capture_engine = FaceCaptureEngine(config)
+            engine = None
         elif role == "depth":
             from ..depth_estimation import OpenVinoDepthEstimator
 
             engine = OpenVinoDepthEstimator(config)
         else:
             raise ValueError(f"unknown inference worker role: {role}")
-        engine_status = engine.status()
-        if role == "face":
-            engine_status["detector"] = face_detector.status()
+        engine_status = _face_worker_status(capture_engine) if role == "face" else engine.status()
         connection.send({
             "type": "ready",
             "pid": os.getpid(),
@@ -184,10 +188,7 @@ def _inference_worker_main(
             try:
                 if operation in {
                     "detect",
-                    "detect_faces",
-                    "embed",
-                    "embed_person",
-                    "embed_reid",
+                    "capture_faces",
                     "estimate_depth",
                 }:
                     shape = tuple(int(value) for value in request.get("shape") or ())
@@ -209,20 +210,10 @@ def _inference_worker_main(
                             frame,
                             confidence_threshold=request.get("confidence_threshold"),
                         )
-                    elif operation == "embed" and role == "face":
-                        result = engine.embed(frame).astype(np.float32).tolist()
-                    elif operation == "detect_faces" and role == "face":
-                        result = face_detector.detect(
-                            frame,
-                            threshold=request.get("confidence_threshold"),
-                        )
-                    elif operation == "embed_person" and role == "reid":
-                        result = engine.embed(frame).astype(np.float32).tolist()
-                    elif operation == "embed_reid" and role == "reid":
-                        result = engine.embed_for_label(
-                            str(request.get("label") or ""),
-                            frame,
-                        ).astype(np.float32).tolist()
+                    elif operation == "capture_faces" and role == "face":
+                        if capture_engine is None:
+                            raise ValueError("face capture is disabled in the face worker")
+                        result = capture_engine.capture(frame, embed=bool(request.get("embed", True)))
                     elif operation == "estimate_depth" and role == "depth":
                         objects = request.get("objects") or []
                         frame_offset_s = request.get("frame_offset_s")
@@ -244,9 +235,7 @@ def _inference_worker_main(
                     else:
                         raise ValueError(f"{operation} is unavailable in the {role} worker")
                 elif operation == "status":
-                    result = engine.status()
-                    if role == "face":
-                        result["detector"] = face_detector.status()
+                    result = _face_worker_status(capture_engine) if role == "face" else engine.status()
                 elif operation == "probe_devices" and role == "object":
                     result = _openvino_devices()
                 elif operation == "inspect_model" and role == "object":

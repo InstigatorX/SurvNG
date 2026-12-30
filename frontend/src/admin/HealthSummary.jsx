@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { fetch } from "../shared/api.js";
 import { formatBytes } from "../shared/format.js";
-import { healthCameraRows, healthFindings, latestValue, memoryTrendBytesPerHour, seriesValues, trackingCapacitySummary } from "../healthSummary.mjs";
+import { healthCameraRows, healthFindings, latestValue, memoryTrendBytesPerHour, seriesValues } from "../healthSummary.mjs";
 import { Sparkline, UptimeStrip } from "./healthVisuals.jsx";
 import "./overview.css";
 
@@ -33,11 +33,10 @@ export function HealthSummary({ data, cameraId = "", onAction }) {
   }, [generatedAt]);
 
   const rows = useMemo(() => healthCameraRows(data, availability?.cameras, cameraId), [data, availability, cameraId]);
-  const findings = useMemo(() => healthFindings({ data: cameraId ? { ...data, interruption_summary: null, detector: null, tracking_capacity_history: null } : data, rows }), [data, rows, cameraId]);
+  const findings = useMemo(() => healthFindings({ data: cameraId ? { ...data, interruption_summary: null, detector: null } : data, rows }), [data, rows, cameraId]);
   if (!data) return null;
 
   const history = data.runtime_history?.[range] || [];
-  const tracking = data.tracking_capacity_history?.[range] || [];
   const memoryHistory = data.process_memory_history?.long || [];
   const known = rows.map((row) => row.uptimePercent).filter((value) => value !== null);
   const reliability = known.length ? known.reduce((total, value) => total + value, 0) / known.length : null;
@@ -51,14 +50,13 @@ export function HealthSummary({ data, cameraId = "", onAction }) {
   const lastDay = activity.last_24h || {};
   const events = Number(lastDay.events || 0);
   const incidents = Number(lastDay.object_incidents || 0);
+  const objectEvents = Math.min(events, Number(lastDay.object_events || 0));
   const runtime = data.detector?.runtime || {};
   const semantic = data.semantic_search || {};
   const coverage = latestValue(history, "analysis_coverage_percent");
   const inferenceMs = Number(runtime.average_inference_ms) || 0;
   const detectorLabel = [data.detector?.loaded_backend, data.detector?.loaded_device].filter(Boolean).join(" on ") || "Object detector";
   const semanticState = String(semantic.state || (semantic.enabled ? "starting" : "disabled"));
-  const trackingCapacity = trackingCapacitySummary(tracking);
-  const onTimePercent = trackingCapacity.onTimePercent;
   const rangeLabel = range === "short" ? "last 2 hours" : "last 7 days";
   const offline = rows.filter((row) => row.offlineNow);
   const summary = !rows.length
@@ -98,7 +96,7 @@ export function HealthSummary({ data, cameraId = "", onAction }) {
         <article>
           <span className="label">Events · 24 h</span>
           <strong>{incidents.toLocaleString()}<small> incidents</small></strong>
-          <span className="admin-overview-muted">from {events.toLocaleString()} motion events{events ? ` · ${Math.round(((events - Math.min(incidents, events)) / events) * 100)}% filtered` : ""}</span>
+          <span className="admin-overview-muted">from {events.toLocaleString()} motion events{events ? ` · ${Math.round(((events - objectEvents) / events) * 100)}% without an object` : ""}</span>
         </article>
         {cameraId ? null : <>
           <article title={detectorLabel}>
@@ -110,12 +108,6 @@ export function HealthSummary({ data, cameraId = "", onAction }) {
             <span className="label">Motion analysis</span>
             <strong>{coverage === null ? "Off" : <>{Math.round(coverage)}<small>% analyzed</small></>}</strong>
             <Sparkline values={seriesValues(history, "analysis_coverage_percent")} label={`Analysis coverage, ${rangeLabel}`} emptyText="Not active" />
-          </article>
-          <article title={trackingCapacity.requests ? `${trackingCapacity.requests.toLocaleString()} tracking requests · ${trackingCapacity.waited.toLocaleString()} waited for a free slot${trackingCapacity.waited ? ` (longest ${trackingCapacity.longestWaitSeconds.toFixed(1)} s)` : ""} · ${trackingCapacity.skipped.toLocaleString()} skipped` : undefined}>
-            <span className="label">Object tracking</span>
-            <strong>{onTimePercent === null ? "—" : <>{onTimePercent >= 99.95 ? "100" : onTimePercent.toFixed(1).replace(/\.0$/, "")}<small>% on time</small></>}</strong>
-            {trackingCapacity.skipped ? <span className="admin-overview-chip bad"><i />{trackingCapacity.skipped.toLocaleString()} skipped</span> : null}
-            <Sparkline values={trackingCapacity.lateSeries} label={`Tracking requests that waited or were skipped, ${rangeLabel}`} emptyText="No requests yet" />
           </article>
           <article>
             <span className="label">Semantic search index</span>

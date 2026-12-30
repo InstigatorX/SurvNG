@@ -11,7 +11,14 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Mapping
 
-from .main_database import closing_connection_factory
+from .main_database import connect_database
+from .schema_bootstrap import schema_bootstrap
+from .schema_migrations import (
+    MIGRATIONS,
+    abandoned_bucket_scratch,
+    migrate_schema,
+    preflight_schema,
+)
 from .telemetry_contract import TelemetryRetentionPolicy
 
 
@@ -51,9 +58,6 @@ class CameraTelemetryBucket:
     object_checks_admitted: int = 0
     object_checks_completed: int = 0
     object_check_failures: int = 0
-    tracking_requested: int = 0
-    tracking_delayed: int = 0
-    tracking_skipped: int = 0
 
 
 SYSTEM_COLUMNS = tuple(
@@ -66,6 +70,9 @@ CAMERA_COLUMNS = tuple(
     for field in CameraTelemetryBucket.__dataclass_fields__
     if field not in {"sampled_at", "camera_id", "resolution_minutes"}
 )
+# Nothing writes or reads these counters any more. The released v2.1 baseline
+# requires the columns, so new files still have them, at their default of 0.
+RETIRED_CAMERA_COLUMNS = ("tracking_requested", "tracking_delayed", "tracking_skipped")
 
 
 class TelemetryStore:
@@ -86,17 +93,7 @@ class TelemetryStore:
         self._initialize()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(
-            self.path,
-            timeout=2.0,
-            factory=closing_connection_factory("telemetry"),
-        )
-        conn.row_factory = sqlite3.Row
-        conn.execute("pragma journal_mode=wal")
-        conn.execute("pragma synchronous=normal")
-        conn.execute("pragma busy_timeout=2000")
-        conn.execute("pragma foreign_keys=on")
-        return conn
+        return connect_database(self.path, "telemetry")
 
     def _initialize(self) -> None:
         system_fields = ",\n".join(
@@ -105,11 +102,17 @@ class TelemetryStore:
         )
         camera_fields = ",\n".join(
             f"{name} {'integer' if name not in {'expected', 'available', 'live_fps', 'main_fps'} else 'real'} not null default 0"
-            for name in CAMERA_COLUMNS
+            for name in (*CAMERA_COLUMNS, *RETIRED_CAMERA_COLUMNS)
         )
-        with self._lock, self._connect() as conn:
+        with schema_bootstrap(self.path), self._lock, self._connect() as conn:
+            preflight_schema(conn, "telemetry")
+            conn.execute("pragma journal_mode=wal")
+            # executescript implicitly commits a pending transaction. Start
+            # inside the script so bootstrap, both bucket upgrades and the
+            # legacy metadata stamp roll back together on any interruption.
             conn.executescript(
                 f"""
+                begin immediate;
                 create table if not exists telemetry_metadata (
                     key text primary key,
                     value text not null
@@ -182,6 +185,23 @@ class TelemetryStore:
                 "insert or replace into telemetry_metadata (key, value) values ('schema_version', ?)",
                 (str(self.SCHEMA_VERSION),),
             )
+            conn.commit()
+            migrate_schema(conn, "telemetry")
+
+    def record_database_sizes(self, hour: int, sizes: Mapping[str, int]) -> None:
+        """Keep the first measurement in each UTC hour for eight days."""
+        if type(hour) is not int or hour < 0 or any(
+            domain not in MIGRATIONS or type(size) is not int or not 0 <= size < 2**63
+            for domain, size in sizes.items()
+        ):
+            raise ValueError("Invalid hourly database measurement")
+        with self._lock, self._connect() as conn:
+            conn.executemany(
+                "insert into database_file_sizes(hour, domain, size_bytes) values (?, ?, ?) "
+                "on conflict(hour, domain) do nothing",
+                [(hour, domain, size) for domain, size in sizes.items()],
+            )
+            conn.execute("delete from database_file_sizes where hour <= ?", (hour - 192,))
 
     @staticmethod
     def _schema_version(conn: sqlite3.Connection) -> int:
@@ -244,6 +264,7 @@ class TelemetryStore:
                 "camera_id",
                 "resolution_minutes",
                 *CAMERA_COLUMNS,
+                *RETIRED_CAMERA_COLUMNS,
             },
         }
         definitions = {
@@ -256,6 +277,10 @@ class TelemetryStore:
                 "primary key (resolution_minutes,camera_id,sampled_at)"
             ),
         }
+        # Checked again under the writer: only an empty scratch table left by
+        # an interrupted earlier rebuild is discarded. Anything else raises.
+        for abandoned in abandoned_bucket_scratch(conn):
+            conn.execute(f"drop table {abandoned}")
         for table, desired in expected.items():
             existing = {
                 str(row["name"]) for row in conn.execute(f"pragma table_info({table})")
@@ -272,7 +297,6 @@ class TelemetryStore:
                 SYSTEM_COLUMNS if table == "system_metric_buckets" else CAMERA_COLUMNS
             )
             columns = [*keys, *(name for name in metric_columns if name in columns)]
-            conn.execute(f"drop table if exists {replacement}")
             conn.execute(f"create table {replacement} ({definitions[table]}) without rowid")
             names = ",".join(columns)
             conn.execute(f"insert into {replacement} ({names}) select {names} from {table}")
@@ -345,63 +369,6 @@ class TelemetryStore:
                     f"insert or replace into camera_metric_buckets ({camera_names}) values ({','.join('?' for _ in range(3 + len(CAMERA_COLUMNS)))})",
                     camera_values,
                 )
-
-    def rebuild_rollups(self) -> None:
-        """Rebuild compact 15-minute and hourly summaries in set-based SQL."""
-        system_gauges = {
-            "cpu_load_percent",
-            "memory_used_percent",
-            "application_rss_bytes",
-            "worker_rss_bytes",
-            "inference_ms",
-            "detection_fps",
-        }
-        camera_gauges = {"expected", "available", "live_fps", "main_fps"}
-        with self._lock, self._connect() as conn:
-            conn.execute("delete from system_metric_buckets where resolution_minutes in (15,60)")
-            conn.execute("delete from camera_metric_buckets where resolution_minutes in (15,60)")
-            for resolution in (15, 60):
-                seconds = resolution * 60
-                bucket = (
-                    f"strftime('%Y-%m-%dT%H:%M:00+00:00',"
-                    f"(unixepoch(sampled_at)/{seconds})*{seconds},'unixepoch')"
-                )
-                system_select = ",".join(
-                    f"avg({name})" if name in system_gauges else f"sum({name})"
-                    for name in SYSTEM_COLUMNS
-                )
-                conn.execute(
-                    f"insert into system_metric_buckets "
-                    f"(sampled_at,resolution_minutes,{','.join(SYSTEM_COLUMNS)}) "
-                    f"select {bucket},?,{system_select} from system_metric_buckets "
-                    "where resolution_minutes=1 group by 1",
-                    (resolution,),
-                )
-                camera_select = ",".join(
-                    f"avg({name})" if name in camera_gauges else f"sum({name})"
-                    for name in CAMERA_COLUMNS
-                )
-                conn.execute(
-                    f"insert into camera_metric_buckets "
-                    f"(sampled_at,camera_id,resolution_minutes,{','.join(CAMERA_COLUMNS)}) "
-                    f"select {bucket},camera_id,?,{camera_select} from camera_metric_buckets "
-                    "where resolution_minutes=1 group by 1,camera_id",
-                    (resolution,),
-                )
-
-    def metadata_value(self, key: str) -> str | None:
-        with self._connect() as conn:
-            row = conn.execute(
-                "select value from telemetry_metadata where key=?", (key,)
-            ).fetchone()
-        return str(row["value"]) if row is not None else None
-
-    def set_metadata_value(self, key: str, value: str) -> None:
-        with self._lock, self._connect() as conn:
-            conn.execute(
-                "insert or replace into telemetry_metadata (key,value) values (?,?)",
-                (key, value),
-            )
 
     @staticmethod
     def _bucket_start(value: datetime, resolution_minutes: int) -> datetime:
@@ -644,9 +611,6 @@ class TelemetryStore:
                     "object_checks_admitted": sum(int(row.get("object_checks_admitted") or 0) for row in selected),
                     "object_checks_completed": sum(int(row.get("object_checks_completed") or 0) for row in selected),
                     "object_check_failures": sum(int(row.get("object_check_failures") or 0) for row in selected),
-                    "tracking_requested": sum(int(row.get("tracking_requested") or 0) for row in selected),
-                    "tracking_delayed": sum(int(row.get("tracking_delayed") or 0) for row in selected),
-                    "tracking_skipped": sum(int(row.get("tracking_skipped") or 0) for row in selected),
                     "cpu_load_percent": system.get("cpu_load_percent"),
                     "memory_used_percent": system.get("memory_used_percent"),
                     "inference_ms": system.get("inference_ms"),
@@ -762,25 +726,6 @@ class TelemetryStore:
                 }
             )
         return result
-
-    def import_lifecycle_events(self, rows: Iterable[Mapping[str, Any]]) -> int:
-        values = [
-            (
-                str(row.get("instance_id") or ""),
-                str(row.get("kind") or ""),
-                str(row.get("occurred_at") or ""),
-                str(row.get("details_json") or "{}"),
-            )
-            for row in rows
-            if row.get("instance_id") and row.get("kind") and row.get("occurred_at")
-        ]
-        with self._lock, self._connect() as conn:
-            conn.executemany(
-                "insert or ignore into system_lifecycle_events "
-                "(instance_id,kind,occurred_at,details_json) values (?,?,?,?)",
-                values,
-            )
-        return len(values)
 
     def record_or_coalesce_operational_event(
         self,
@@ -977,18 +922,24 @@ class TelemetryStore:
 
     def enforce_diagnostic_budget(self) -> int:
         """Bound logical diagnostic payload storage, oldest samples first."""
+        # SQLite 3.43+ can read the encoded size from the record header
+        # without fetching the overflow pages of each retained JSON payload.
+        size_sql = (
+            "octet_length(payload_json)" if sqlite3.sqlite_version_info >= (3, 43, 0)
+            else "length(cast(payload_json as blob))"
+        )
         budget = max(0, int(self.retention.diagnostic_budget_bytes))
         removed = 0
         with self._lock, self._connect() as conn:
             total = int(
                 conn.execute(
-                    "select coalesce(sum(length(payload_json)),0) from diagnostic_samples"
+                    f"select coalesce(sum({size_sql}),0) from diagnostic_samples"
                 ).fetchone()[0]
                 or 0
             )
             while total > budget:
                 rows = conn.execute(
-                    "select session_id,sampled_at,length(payload_json) as bytes "
+                    f"select session_id,sampled_at,{size_sql} as bytes "
                     "from diagnostic_samples order by sampled_at limit 500"
                 ).fetchall()
                 if not rows:

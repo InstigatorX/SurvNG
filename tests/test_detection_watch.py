@@ -198,3 +198,20 @@ def test_active_watch_overflow_is_visible_in_status() -> None:
     status = watches.status(100.0)
     assert status["active"] == 16
     assert status["overflowed"] == 1
+
+
+def test_withdrawal_restores_only_unexpired_paths_without_extending_or_reopening_twice():
+    watches = RouteDetectionWatch([
+        CameraTransitionRoute(from_camera="gate", to_camera="back", max_seconds=5),
+        CameraTransitionRoute(from_camera="side", to_camera="back", max_seconds=10),
+    ])
+    watches.observe_incident(camera_id="gate", event_id=10, event_at=100.0, objects=_objects())
+    alternate, = watches.observe_incident(
+        camera_id="side", event_id=11, event_at=101.0, objects=_objects(),
+        route_path=("gate", "side"), origin_camera_id="gate", origin_event_id=10,
+    )
+    assert len(watches.consume_origin("back", "gate", 10)) == 2
+    assert watches.reopen_origin("back", "gate", 10, now=106) == (alternate,)
+    assert watches.reopen_origin("back", "gate", 10, now=106) == ()
+    assert watches.match("back", 110) is alternate
+    assert watches.match("back", 112) is None

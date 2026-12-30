@@ -30,7 +30,6 @@ export function normalizeTrailHit(value) {
     : (createdAt ? new Date(createdAt).getTime() / 1000 : NaN);
   const snapshotPath = String(event.snapshot_path || value?.snapshot_path || "").trim();
   return {
-    query_mode: value?.query_mode === "appearance" ? "appearance" : "visual",
     event: {
       id: eventId,
       camera_id: String(event.camera_id || value?.camera_id || ""),
@@ -46,7 +45,6 @@ export function normalizeTrailHit(value) {
 export function writeVisualSearchTrail(storage, {
   eventIds = [],
   hits = [],
-  queryMode = null,
 } = {}) {
   const normalizedIds = normalizeTrailEventIds(eventIds);
   const normalizedHits = (Array.isArray(hits) ? hits : [])
@@ -55,7 +53,6 @@ export function writeVisualSearchTrail(storage, {
     .filter((hit) => normalizedIds.includes(hit.event.id));
   const payload = {
     eventIds: normalizedIds,
-    queryMode: queryMode === "appearance" || queryMode === "visual" ? queryMode : null,
     hits: normalizedHits,
     savedAt: new Date().toISOString(),
   };
@@ -75,9 +72,6 @@ export function readVisualSearchTrail(storage) {
     if (!eventIds.length) return null;
     return {
       eventIds,
-      queryMode: parsed.queryMode === "appearance" || parsed.queryMode === "visual"
-        ? parsed.queryMode
-        : null,
       hits: (Array.isArray(parsed.hits) ? parsed.hits : [])
         .map(normalizeTrailHit)
         .filter(Boolean)

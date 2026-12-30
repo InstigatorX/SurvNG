@@ -21,6 +21,13 @@ RECENT_MEDIA_SECONDS = 60.0
 # Age gate for opt-in orphan reclaim (crash debris between write and DB commit).
 DEFAULT_ORPHAN_MIN_AGE_SECONDS = 86400 * 7
 QUICK_MEDIA_REFERENCE_LIMIT = 500
+# Location states in which the configured directory exists, any required
+# mount is present, the location is enabled, and the service can write it.
+# "unavailable" (disabled, missing directory, stat failure) and "not_mounted"
+# block repair, and so does "read_only": the mountpoint an absent disk leaves
+# behind is typically a directory the service cannot write, and a filesystem
+# remounted read-only after errors is no basis for destructive repair.
+VOLUME_CONFIRMED_LOCATION_STATES = frozenset({"online", "low_space", "full"})
 # Owners of snapshot files that are not always copied onto events.snapshot_path.
 # This matches EventStore._delete_snapshot_if_unreferenced, plus the retention
 # registry (scene_snapshot_assets), which can be the only row for a supporting
@@ -32,7 +39,6 @@ _DURABLE_SNAPSHOT_TABLES = (
     "acquired_samples",
     "scene_snapshot_assets",
 )
-HEALTHY_MEDIA_LOCATION_STATES = frozenset({"online", "full", "read_only"})
 
 
 def _utc_now() -> str:
@@ -93,7 +99,6 @@ class StorageReconciler:
             "recording_fingerprints_added": 0,
             "event_media_references_cleared": 0,
             "motion_sample_references_cleared": 0,
-            "face_media_references_cleared": 0,
             "media_references_skipped": 0,
             "orphan_media_reclaim_candidates": 0,
             "orphan_media_reclaim_candidate_bytes": 0,
@@ -227,7 +232,6 @@ class StorageReconciler:
             self.database_path, timeout=10.0, write_lock=self._database_write_lock
         )
         connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA busy_timeout = 10000")
         return connection
 
     def _media_path(self, path_value: object) -> Path:
@@ -251,9 +255,43 @@ class StorageReconciler:
         raw_path = str(path_value or "").strip()
         return bool(raw_path) and self._media_verdict(raw_path) == "confirmed_absent"
 
-    def _media_location_blocks_clear(self, path_value: object) -> bool:
-        """Refuse to clear references when the expected volume cannot be confirmed."""
-        return self._media_verdict(path_value) not in {"present", "confirmed_absent"}
+    def _media_location_blocks(self, path_value: object, *, expected: str) -> bool:
+        """Refuse a destructive step unless the expected volume confirms *expected*.
+
+        ``expected`` is "confirmed_absent" before clearing a reference and
+        "present" before deleting a file, so a file that reappears (or a
+        verdict that disagrees with the earlier stat) is never acted on.
+        Both checks must pass. The volume gate confirms the file against the
+        expected disk; the registry state covers what the gate does not judge
+        (a disabled location, a required mount that is absent) and keeps
+        repair from acting where every other media writer already refuses.
+        """
+        if self._media_verdict(path_value) != expected:
+            return True
+        return not self._media_location_confirmed(path_value)
+
+    def _media_location_confirmed(self, path_value: object) -> bool:
+        """Return whether every location containing the path reports its volume present.
+
+        Every containing location is checked, so a nested root on a disk that
+        is absent is not masked by an online parent location. A path outside
+        every location is left to the volume gate, which refuses it when the
+        recorder has the registry.
+        """
+        if self.media_storage is None:
+            return True
+        try:
+            resolved = self._media_path(path_value).resolve(strict=False)
+            for location_id, root in self.media_storage._roots.items():
+                try:
+                    resolved.relative_to(root)
+                except ValueError:
+                    continue
+                if self.media_storage.status(location_id).state not in VOLUME_CONFIRMED_LOCATION_STATES:
+                    return False
+        except OSError:
+            return False
+        return True
 
     def _display_path(self, path_value: object) -> str:
         path = self._media_path(path_value)
@@ -303,20 +341,6 @@ class StorageReconciler:
                     "table": "motion_audits", "id": int(row["id"]), "camera_id": str(row["camera_id"]),
                     "kind": "motion_snapshot", "column": "snapshot_path", "path": path,
                 })
-            face_table = connection.execute(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'face_observations'"
-            ).fetchone()
-            if face_table:
-                for row in connection.execute(
-                    f"SELECT id, camera_id, snapshot_path FROM face_observations WHERE snapshot_path != ''{suffix}"
-                ):
-                    self._raise_if_cancelled()
-                    path = str(row["snapshot_path"] or "")
-                    known_paths.add(self._path_key(path))
-                    references.append({
-                        "table": "face_observations", "id": int(row["id"]), "camera_id": str(row["camera_id"]),
-                        "kind": "face_snapshot", "column": "snapshot_path", "path": path,
-                    })
             self._add_durable_snapshot_paths(connection, known_paths)
         return references, known_paths
 
@@ -327,8 +351,8 @@ class StorageReconciler:
     ) -> None:
         """Keep scene, gallery, and acquisition images out of orphan reclaim.
 
-        Repair candidate lists stay limited to events, motion audits, and
-        faces. These extra tables only protect files from deletion.
+        Repair candidate lists stay limited to events and motion audits.
+        These extra tables only protect files from deletion.
         """
         existing = {
             str(row[0])
@@ -429,7 +453,6 @@ class StorageReconciler:
             "event_snapshot": 0,
             "event_recording": 0,
             "motion_snapshot": 0,
-            "face_snapshot": 0,
         }
         for reference in references:
             kind = str(reference["kind"])
@@ -476,7 +499,6 @@ class StorageReconciler:
             "missing_event_snapshots": counts["event_snapshot"],
             "missing_event_recordings": counts["event_recording"],
             "missing_motion_snapshots": counts["motion_snapshot"],
-            "missing_face_snapshots": counts["face_snapshot"],
             "orphan_media_files": len(orphan_files),
             "orphan_media_bytes": orphan_bytes,
             "regenerable_cache_bytes": cache_bytes,
@@ -564,7 +586,7 @@ class StorageReconciler:
             if index % 100 == 0:
                 self._report("Reclaiming orphan incident media", index, len(candidates))
             presence = path_presence(path)
-            if presence != "present" or self._media_location_blocks_clear(path):
+            if presence != "present" or self._media_location_blocks(path, expected="present"):
                 skipped += 1
                 continue
             size = self._file_size(path)
@@ -573,7 +595,10 @@ class StorageReconciler:
             if dry_run:
                 continue
             try:
-                path.unlink(missing_ok=True)
+                if self.media_storage is not None:
+                    self.media_storage.volume_gate().unlink(path, missing_ok=True)
+                else:
+                    path.unlink(missing_ok=True)
             except OSError:
                 skipped += 1
                 continue
@@ -595,7 +620,7 @@ class StorageReconciler:
             self._raise_if_cancelled()
             presence = path_presence(self._media_path(reference["path"]))
             if presence == "missing":
-                if self._media_location_blocks_clear(reference["path"]):
+                if self._media_location_blocks(reference["path"], expected="confirmed_absent"):
                     skipped += 1
                 else:
                     missing.append(reference)
@@ -603,7 +628,7 @@ class StorageReconciler:
                 skipped += 1
             if index % 100 == 0:
                 self._report("Checking repair candidates", index, len(references))
-        counts = {"events": 0, "motion_audits": 0, "face_observations": 0}
+        counts = {"events": 0, "motion_audits": 0}
         with self._connect() as connection:
             for reference in missing:
                 self._raise_if_cancelled()
@@ -619,7 +644,6 @@ class StorageReconciler:
         return {
             "event_media_references_cleared": counts["events"],
             "motion_sample_references_cleared": counts["motion_audits"],
-            "face_media_references_cleared": counts["face_observations"],
             "media_references_skipped": skipped,
         }
 

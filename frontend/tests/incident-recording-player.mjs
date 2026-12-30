@@ -13,7 +13,14 @@ try {
   const clip = join(temporary, "segment.mp4");
   execFileSync(process.env.FFMPEG_PATH || "ffmpeg", ["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
     "color=c=blue:s=160x90:r=10:d=2", "-c:v", "libx264", "-threads", "1", "-pix_fmt", "yuv420p", "-movflags", "+faststart", clip]);
-  const bytes = readFileSync(clip);
+  const plain = readFileSync(clip);
+  const delayed = join(temporary, "delayed.mp4");
+  execFileSync(process.env.FFMPEG_PATH || "ffmpeg", ["-hide_banner", "-loglevel", "error",
+    "-f", "lavfi", "-i", "color=c=blue:s=160x90:r=10:d=2",
+    "-f", "lavfi", "-i", "sine=frequency=440:duration=4",
+    "-vf", "setpts=PTS+0.2/TB", "-fps_mode", "passthrough", "-c:v", "libx264",
+    "-threads", "1", "-bf", "0", "-pix_fmt", "yuv420p", "-c:a", "aac", "-movflags", "+faststart", delayed]);
+  const delayedBytes = readFileSync(delayed);
   server = await createServer({
     root: join(dirname(fileURLToPath(import.meta.url)), ".."), configFile: false, logLevel: "error",
     cacheDir: join(temporary, "vite-cache"), server: { host: "127.0.0.1", port: 0 },
@@ -37,6 +44,7 @@ try {
   const errors = [], requests = [], playlists = [], sequence = [];
   await page.setViewportSize({ width: 390, height: 844 });
   let rows = [900, 902, 904], failOriginal = false, failTranscode = false, missingSub = false;
+  let firstCut = null;
   page.on("pageerror", error => errors.push(error.message));
   await page.route("**/api/**", async route => {
     const url = new URL(route.request().url());
@@ -44,7 +52,8 @@ try {
       const start = Number(url.searchParams.get("start_epoch"));
       return route.fulfill({ json: { camera_id: "fixture", source: url.searchParams.get("source"), start_epoch: start, end_epoch: start + 900,
         recordings: (missingSub && url.searchParams.get("source") === "live" ? [] : rows).filter(epoch => epoch >= start && epoch < start + 900)
-          .map(epoch => ({ start_epoch: epoch, end_epoch: epoch + 2, duration_seconds: 2 })) } });
+          .map(epoch => ({ start_epoch: epoch, end_epoch: epoch + 2, duration_seconds: 2,
+            ...(epoch === firstCut ? { video_lead_seconds: .2 } : {}) })) } });
     }
     if (url.pathname.endsWith("/day.m3u8")) { playlists.push(Object.fromEntries(url.searchParams)); sequence.push("playlist"); }
     if (url.pathname.endsWith("/segment.mp4")) sequence.push("segment");
@@ -52,6 +61,8 @@ try {
     requests.push({ source: url.searchParams.get("source"), epoch: Number(url.searchParams.get("epoch")), transcode: url.searchParams.get("mobile") === "true" });
     if (url.searchParams.get("mobile") === "true" ? failTranscode : failOriginal)
       return route.fulfill({ contentType: "video/mp4", body: "unsupported media fixture" });
+    const bytes = Number(url.searchParams.get("epoch")) === firstCut && url.searchParams.get("mobile") !== "true"
+      ? delayedBytes : plain;
     const range = /^bytes=(\d+)-(\d*)$/.exec(route.request().headers().range || "");
     const headers = { "Accept-Ranges": "bytes" };
     if (range) {
@@ -154,6 +165,31 @@ try {
   await seek(1802.5);
   await waitPlaying(1802);
   assert.deepEqual([...new Set(requests.map(row => row.epoch))], [1798, 1802], "cross-window seek must load only the requested segment");
+
+  // A short lead is smaller than the ordinary scrub tolerance. Skip it
+  // even on a paused load, and hand off before the audio-only tail.
+  firstCut = 900.0004;
+  rows = [firstCut, firstCut + 2];
+  await open("?autoplay=false&end=904");
+  await page.waitForFunction(() => document.querySelector("video.active")?.readyState >= 2);
+  assert.equal(requests[0].epoch, firstCut);
+  const initial = await page.locator("video.active").evaluate(video => {
+    window.firstTimes = [];
+    video.addEventListener("timeupdate", () => window.firstTimes.push(video.currentTime));
+    return video.currentTime;
+  });
+  assert.ok(Math.abs(initial - .2) < .01, `expected original clock at .2, saw ${initial}`);
+  await page.getByRole("button", { name: "Play recording", exact: true }).click();
+  await waitPlaying(firstCut + 2);
+  const last = await page.evaluate(() => Math.max(...window.firstTimes));
+  assert.ok(last > 1 && last < 2.6, `audio tail played until ${last}`);
+  failOriginal = true;
+  await open("?autoplay=false&end=904");
+  await page.waitForFunction(() => document.querySelector("video.active")?.readyState >= 2);
+  assert.ok(requests.some(row => row.transcode && row.epoch === firstCut));
+  assert.equal(await page.locator("video.active").evaluate(video => video.currentTime), 0,
+    "transcoded fallback is already on the video clock");
+  firstCut = null;
 
   rows = [900, 902, 904]; failOriginal = true;
   await open();

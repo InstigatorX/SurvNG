@@ -168,7 +168,29 @@ class ConfigRoutesTest(unittest.TestCase):
         self.assertEqual(payload["cameras"][0]["live_view"], {
             "main": {"fit": "cover", "focal_x": 50.0, "focal_y": 50.0, "zoom": 1.0},
             "live": {"fit": "cover", "focal_x": 50.0, "focal_y": 50.0, "zoom": 1.0},
+            "lens": {"projection": "standard", "fov_degrees": 180.0, "center_x": 50.0, "center_y": 50.0, "radius": 50.0, "vertical_fov_degrees": None},
         })
+
+    def test_onvif_transport_is_opt_in_and_survives_camera_save(self) -> None:
+        from pydantic import ValidationError
+        from survng.app.config_application import manager_owned_config
+
+        self.config.cameras[0].onvif = OnvifConfig(enabled=True, password="saved-password")
+        camera = self.endpoint("/api/config", "GET")()["cameras"][0]
+        self.assertEqual(camera["onvif"]["transport"], "pullpoint")
+        camera["onvif"]["transport"] = "push"
+        result = self.endpoint("/api/config/cameras/{camera_id}", "PUT")(
+            "gate", CameraConfig.model_validate(camera),
+        )
+        applied = self.apply.call_args.args[0]
+        self.assertEqual(applied.cameras[0].onvif.transport, "push")
+        self.assertEqual(applied.cameras[0].onvif.password, "saved-password")
+        self.assertNotEqual(manager_owned_config(self.config), manager_owned_config(applied))
+        self.assertEqual(result["camera"]["onvif"]["transport"], "push")
+        self.assertEqual(result["camera"]["onvif"]["password"], SECRET_PLACEHOLDER)
+        camera["onvif"]["transport"] = "auto"
+        with self.assertRaises(ValidationError):
+            CameraConfig.model_validate(camera)
 
     def test_multiple_masked_api_tokens_round_trip_through_config_put(self) -> None:
         self.config.api_auth.tokens = [
@@ -214,6 +236,47 @@ class ConfigRoutesTest(unittest.TestCase):
         body.id = "gate"
         with self.assertRaises(HTTPException):
             self.endpoint("/api/config/cameras/{camera_id}", "PUT")("gate", body)
+
+    def test_unresolved_placeholder_is_rejected_instead_of_saved(self) -> None:
+        """Placeholder text left after restoration would stop the next startup."""
+        from survng.app.config_routes import CameraBatchUpdate
+
+        camera = self.endpoint("/api/config", "GET")()["cameras"][0]
+        partial = CameraConfig.model_validate({
+            **camera, "stream_url": f"rtsp://admin:{SECRET_PLACEHOLDER}x@gate/main",
+        })
+        with self.assertRaises(HTTPException) as raised:
+            self.endpoint("/api/config/cameras/{camera_id}", "PUT")("gate", partial)
+        self.assertEqual(raised.exception.status_code, 422)
+        self.assertIn("cameras.gate.stream_url", raised.exception.detail)
+        self.assertNotIn("camera-secret", raised.exception.detail)
+
+        payload = self.endpoint("/api/config", "GET")()
+        payload["cameras"][0]["live_stream_url"] = f"http://gate/sub?password={SECRET_PLACEHOLDER}z"
+        with self.assertRaises(HTTPException) as raised:
+            self.endpoint("/api/config", "PUT")(AppConfig.model_validate(payload))
+        self.assertEqual(raised.exception.status_code, 422)
+        self.assertIn("cameras.gate.live_stream_url", raised.exception.detail)
+
+        in_path = CameraConfig.model_validate({
+            **camera, "stream_url": f"rtsp://admin:new-secret@gate/{SECRET_PLACEHOLDER}",
+        })
+        with self.assertRaises(HTTPException) as raised:
+            self.endpoint("/api/config/cameras", "PUT")(CameraBatchUpdate(cameras=[in_path]))
+        self.assertEqual(raised.exception.status_code, 422)
+        self.apply.assert_not_called()
+
+        # An untouched masked URL, or one edited elsewhere, still saves.
+        edited = CameraConfig.model_validate({
+            **camera, "stream_url": camera["stream_url"].replace("/main", "/main2"),
+        })
+        self.endpoint("/api/config/cameras", "PUT")(CameraBatchUpdate(cameras=[edited]))
+        self.assertEqual(
+            self.apply.call_args.args[0].cameras[0].stream_url,
+            "rtsp://admin:camera-secret@gate/main2",
+        )
+        self.endpoint("/api/config", "PUT")(AppConfig.model_validate(self.endpoint("/api/config", "GET")()))
+        self.assertEqual(self.apply.call_count, 2)
 
     def test_config_cannot_expose_or_clear_persisted_revocations(self) -> None:
         self.config.web_auth.revoked_sessions = {"a" * 64: 2_000_000_000}
@@ -290,6 +353,93 @@ class ConfigRoutesTest(unittest.TestCase):
         result = endpoint("gate", CameraConfig(id="front-gate", name="Front Gate", stream_url="rtsp://gate/main"))
         self.assertEqual(result["camera"]["id"], "gate")
         self.assertEqual(self.apply.call_args.args[0].cameras[0].id, "gate")
+
+    def test_camera_batch_applies_every_camera_in_one_configuration_change(self) -> None:
+        self.config.cameras.append(
+            CameraConfig(id="yard", name="Yard", stream_url="rtsp://admin:yard-secret@yard/main")
+        )
+        payload = self.endpoint("/api/config", "GET")()
+        gate, yard = (CameraConfig.model_validate(camera) for camera in payload["cameras"])
+        gate.recording_fragmented = True
+        yard.recording_fragmented = True
+        yard.name = "Back Yard"
+        added = CameraConfig(id="new-camera", name="Porch", stream_url="rtsp://porch/main")
+
+        from survng.app.config_routes import CameraBatchUpdate
+
+        result = self.endpoint("/api/config/cameras", "PUT")(
+            CameraBatchUpdate(cameras=[gate, yard, added])
+        )
+
+        self.apply.assert_called_once()
+        applied = {camera.id: camera for camera in self.apply.call_args.args[0].cameras}
+        self.assertEqual(list(applied), ["gate", "yard", "porch"])
+        self.assertTrue(applied["gate"].recording_fragmented)
+        self.assertTrue(applied["yard"].recording_fragmented)
+        self.assertEqual(applied["yard"].name, "Back Yard")
+        # Redacted credentials come back as the stored ones.
+        self.assertEqual(applied["gate"].stream_url, "rtsp://admin:camera-secret@gate/main")
+        self.assertEqual(applied["yard"].stream_url, "rtsp://admin:yard-secret@yard/main")
+        self.assertEqual([camera["id"] for camera in result["cameras"]], ["gate", "yard", "porch"])
+        self.assertNotIn("camera-secret", str(result))
+
+    def test_new_cameras_in_one_batch_never_replace_each_other(self) -> None:
+        from survng.app.config_routes import CameraBatchUpdate
+
+        first = CameraConfig(id="camera", name="Camera 2", stream_url="rtsp://one/main")
+        second = CameraConfig(id="camera-2", name="Porch", stream_url="rtsp://two/main")
+
+        result = self.endpoint("/api/config/cameras", "PUT")(
+            CameraBatchUpdate(cameras=[first, second])
+        )
+
+        applied = self.apply.call_args.args[0].cameras
+        self.assertEqual([camera.id for camera in applied], ["gate", "camera-2", "porch"])
+        self.assertEqual([camera.name for camera in applied], ["Gate", "Camera 2", "Porch"])
+        self.assertEqual([camera["id"] for camera in result["cameras"]], ["camera-2", "porch"])
+
+    def test_new_cameras_with_the_same_name_in_one_batch_get_distinct_ids(self) -> None:
+        from survng.app.config_routes import CameraBatchUpdate
+
+        first = CameraConfig(id="camera", name="Camera 2", stream_url="rtsp://one/main")
+        second = CameraConfig(id="camera-2", name="Camera 2", stream_url="rtsp://two/main")
+
+        self.endpoint("/api/config/cameras", "PUT")(CameraBatchUpdate(cameras=[first, second]))
+
+        ids = [camera.id for camera in self.apply.call_args.args[0].cameras]
+        self.assertEqual(ids, ["gate", "camera-2", "camera-2-2"])
+
+    def test_a_configuration_with_duplicate_camera_ids_is_never_applied(self) -> None:
+        self.config.cameras.append(self.config.cameras[0].model_copy(deep=True))
+        with self.assertRaises(HTTPException) as raised:
+            self.endpoint("/api/config/cameras/{camera_id}", "PUT")(
+                "new", CameraConfig(id="new", name="New", stream_url="rtsp://new/main"),
+            )
+        self.assertEqual(raised.exception.status_code, 422)
+        self.apply.assert_not_called()
+
+    def test_camera_batch_rejects_empty_and_duplicate_lists(self) -> None:
+        from survng.app.config_routes import CameraBatchUpdate
+
+        endpoint = self.endpoint("/api/config/cameras", "PUT")
+        gate = self.config.cameras[0].model_copy(deep=True)
+        for cameras in ([], [gate, gate.model_copy(deep=True)]):
+            with self.subTest(count=len(cameras)):
+                with self.assertRaises(HTTPException) as raised:
+                    endpoint(CameraBatchUpdate(cameras=cameras))
+                self.assertEqual(raised.exception.status_code, 400)
+        self.apply.assert_not_called()
+
+    def test_camera_batch_validation_failure_applies_nothing(self) -> None:
+        from survng.app.config_routes import CameraBatchUpdate
+
+        body = CameraConfig(id="new", name="New", stream_url=f"http://new/live?password={SECRET_PLACEHOLDER}")
+        with self.assertRaises(HTTPException) as raised:
+            self.endpoint("/api/config/cameras", "PUT")(
+                CameraBatchUpdate(cameras=[self.config.cameras[0].model_copy(deep=True), body])
+            )
+        self.assertEqual(raised.exception.status_code, 422)
+        self.apply.assert_not_called()
 
     def test_full_config_save_preserves_existing_camera_ids(self) -> None:
         edited = self.config.model_copy(deep=True)

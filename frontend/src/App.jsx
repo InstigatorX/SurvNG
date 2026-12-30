@@ -1,8 +1,10 @@
 import React, { lazy, Suspense, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
+import { flushSync } from "react-dom";
 import { CircleAlert } from "lucide-react";
 
 import "./typeScale.css";
+import "./fonts.css";
 import "./styles.css";
 import "./shell/shell.css";
 import "./timeline/timeline.css";
@@ -12,10 +14,12 @@ import "./timeline/investigation.css";
 import "./incidents/incidents.css";
 import "./search/search.css";
 import "./people/people.css";
+import "./classifier/classifier.css";
 import "./property/property.css";
 import "./admin/admin.css";
 import "./shell/responsive.css";
 import "./admin/workspace.css";
+import "./admin/settings-system.css";
 import "./shell/mobile.css";
 
 import "./auth/login.css";
@@ -31,21 +35,49 @@ import { canonicalWorkspaceUrl, resolveWorkspace } from "./workspaceNavigation.m
 import { registerSurvngServiceWorker } from "./registerServiceWorker.mjs";
 import { applyBrowserAppearance } from "./browserAppearance.mjs";
 import { applyTextSize, TEXT_SIZE_STORAGE_KEY } from "./textSize.mjs";
+import { applyInterfaceFont, INTERFACE_FONT_STORAGE_KEY } from "./interfaceFont.mjs";
+import { apiErrorDetail } from "./shared/apiErrors.mjs";
 
 function lazyExport(importer, exportName) {
   return lazy(() => importer().then((module) => ({ default: module[exportName] })));
 }
 
-const LivePage = lazyExport(() => import("./live/LivePage.jsx"), "LivePage");
-const IncidentDetailPage = lazyExport(() => import("./incidents/IncidentDetailPage.jsx"), "IncidentDetailPage");
-const ObservationsPage = lazyExport(() => import("./incidents/ObservationsPage.jsx"), "ObservationsPage");
-const IncidentsPage = lazyExport(() => import("./incidents/IncidentsPage.jsx"), "IncidentsPage");
-const ExportCenterPage = lazyExport(() => import("./timeline/TimelinePages.jsx"), "ExportCenterPage");
-const RecordingsPage = lazyExport(() => import("./timeline/TimelinePages.jsx"), "RecordingsPage");
-const SemanticSearchPage = lazyExport(() => import("./timeline/TimelinePages.jsx"), "SemanticSearchPage");
-const ConfigPage = lazyExport(() => import("./admin/ConfigPage.jsx"), "ConfigPage");
-const FacesPage = lazyExport(() => import("./people/FacesPage.jsx"), "FacesPage");
-const PropertyPage = lazyExport(() => import("./property/PropertyPage.jsx"), "PropertyPage");
+// One importer per page, so the page for the current address can start
+// loading before the app has rendered anything.
+const pageImporters = {
+  live: () => import("./live/LivePage.jsx"),
+  incident: () => import("./incidents/IncidentDetailPage.jsx"),
+  observations: () => import("./incidents/ObservationsPage.jsx"),
+  incidents: () => import("./incidents/IncidentsPage.jsx"),
+  timelinePages: () => import("./timeline/TimelinePages.jsx"),
+  admin: () => import("./admin/ConfigPage.jsx"),
+  people: () => import("./people/PeoplePage.jsx"),
+  classifier: () => import("./classifier/ClassifierPage.jsx"),
+  property: () => import("./property/PropertyPage.jsx"),
+};
+const LivePage = lazyExport(pageImporters.live, "LivePage");
+const IncidentDetailPage = lazyExport(pageImporters.incident, "IncidentDetailPage");
+const ObservationsPage = lazyExport(pageImporters.observations, "ObservationsPage");
+const IncidentsPage = lazyExport(pageImporters.incidents, "IncidentsPage");
+const ExportCenterPage = lazyExport(pageImporters.timelinePages, "ExportCenterPage");
+const RecordingsPage = lazyExport(pageImporters.timelinePages, "RecordingsPage");
+const SemanticSearchPage = lazyExport(pageImporters.timelinePages, "SemanticSearchPage");
+const ConfigPage = lazyExport(pageImporters.admin, "ConfigPage");
+const PeoplePage = lazyExport(pageImporters.people, "PeoplePage");
+const ClassifierPage = lazyExport(pageImporters.classifier, "ClassifierPage");
+const PropertyPage = lazyExport(pageImporters.property, "PropertyPage");
+
+// The page's code used to be requested only after the session check came
+// back. Ask for it at once; the import is shared with the lazy component, and
+// a failure here is reported when that component loads.
+function preloadCurrentPage() {
+  try {
+    const pathname = appPathname();
+    const page = /^\/incidents\/incident-[^/]+\/?$/.test(pathname) ? "incident" : resolveWorkspace(pathname)?.id;
+    const importer = pageImporters[{ exports: "timelinePages", timeline: "timelinePages", search: "timelinePages" }[page] || page];
+    importer?.().catch(() => {});
+  } catch { /* the app renders its own error for an unusable address */ }
+}
 
 function WorkspaceFallback() {
   return <main className="workspace-not-found" aria-busy="true"><p>Loading workspace…</p></main>;
@@ -55,6 +87,7 @@ function App() {
   const [timeZone, setTimeZone] = useStoredState("survng.timeZone", DEFAULT_TIME_ZONE);
   const [theme, setTheme] = useStoredState("survng.theme", "dark");
   const [textSize, setTextSize] = useStoredState(TEXT_SIZE_STORAGE_KEY, "default");
+  const [interfaceFont, setInterfaceFont] = useStoredState(INTERFACE_FONT_STORAGE_KEY, "inter");
   const [recordingContext, setRecordingContext] = useState(null);
   const [assistantAsk, setAssistantAsk] = useState(null);
   const [session, setSession] = useState(null);
@@ -63,6 +96,7 @@ function App() {
   const page = workspace?.id || "not-found";
   const canonicalPath = canonicalWorkspaceUrl(pathname, window.location.search, window.location.hash);
   const [assistantContext, setAssistantContext] = useState({ page });
+  const [incidentAssistantContext, setIncidentAssistantContext] = useState({ page: "incidents" });
   const viewer = session?.user?.role === "viewer";
   function askAssistant(prompt) {
     setAssistantAsk({ id: Date.now(), prompt: String(prompt || "").trim() || "Analyze this incident" });
@@ -71,15 +105,29 @@ function App() {
     try {
       const response = await fetch("/api/auth/session");
       const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(payload.detail || "Could not read session");
+      if (!response.ok) throw new Error(apiErrorDetail(payload, "Could not read session"));
       setSession(payload);
     } catch {
       setSession({ enabled: false, bootstrap_required: false, user: null });
     }
   }
   async function signOut() {
-    await fetch("/api/auth/logout", { method: "POST" });
-    setSession((current) => ({ ...(current || {}), user: null, enabled: true, bootstrap_required: false }));
+    // Leave the signed-in page first (committed now, not on the next render)
+    // and stop what it is still loading, so no picture answered after logout
+    // can go back into the browser cache that the logout response empties.
+    flushSync(() => setSession((current) => ({ ...(current || {}), user: null, enabled: true, bootstrap_required: false })));
+    window.stop();
+    let answered = false;
+    try {
+      await fetch("/api/auth/logout", { method: "POST" });
+      answered = true;
+    } catch {
+      // Unreachable server: the session could not be ended here. Stay on the
+      // sign-in screen, as before; a reload would show the browser's error page.
+    }
+    // A fresh page drops everything the old one held. If logout was refused,
+    // it shows that the session is still open.
+    if (answered) window.location.reload();
   }
   useEffect(() => {
     void loadSession();
@@ -112,6 +160,10 @@ function App() {
   useEffect(() => {
     applyTextSize(textSize);
   }, [textSize]);
+
+  useEffect(() => {
+    applyInterfaceFont(interfaceFont);
+  }, [interfaceFont]);
   if (!session) {
     return <main className="workspace-not-found" aria-busy="true"><p>Loading SurvNG…</p></main>;
   }
@@ -120,18 +172,22 @@ function App() {
   }
   const detailMatch = pathname.match(/^\/incidents\/(incident-[^/]+)\/?$/);
   if (detailMatch) {
-    return <Suspense fallback={<WorkspaceFallback />}><IncidentDetailPage incidentId={detailMatch[1]} timeZone={timeZone} canCorrectIncident={!viewer} /></Suspense>;
+    return <RuntimeStateProvider><Shell page="incidents" theme={theme} setTheme={setTheme} textSize={textSize} interfaceFont={interfaceFont} recordingContext={recordingContext} session={session} onSignOut={() => void signOut()}>
+      <Suspense fallback={<WorkspaceFallback />}><IncidentDetailPage incidentId={(() => { try { return decodeURIComponent(detailMatch[1]); } catch { return detailMatch[1]; } })()} timeZone={timeZone} canCorrectIncident={!viewer}
+        onAssistantContextChange={setIncidentAssistantContext} /></Suspense>
+      {!viewer ? <AssistantPanel pageContext={incidentAssistantContext} timeZone={timeZone} showLauncherTip={false} /> : null}
+    </Shell></RuntimeStateProvider>;
   }
   const workspacePage = viewer && page === "admin" ? "live" : page;
   return (
-    <RuntimeStateProvider><Shell page={workspacePage} theme={theme} textSize={textSize} recordingContext={recordingContext} session={session} onSignOut={() => void signOut()}>
+    <RuntimeStateProvider><Shell page={workspacePage} theme={theme} setTheme={setTheme} textSize={textSize} interfaceFont={interfaceFont} recordingContext={recordingContext} session={session} onSignOut={() => void signOut()}>
       <Suspense fallback={<WorkspaceFallback />}>
         {workspacePage === "admin"
-          ? <ConfigPage timeZone={timeZone} setTimeZone={setTimeZone} theme={theme} setTheme={setTheme} textSize={textSize} setTextSize={setTextSize} onAssistantContextChange={setAssistantContext} />
+          ? <ConfigPage timeZone={timeZone} setTimeZone={setTimeZone} theme={theme} setTheme={setTheme} textSize={textSize} setTextSize={setTextSize} interfaceFont={interfaceFont} setInterfaceFont={setInterfaceFont} onAssistantContextChange={setAssistantContext} />
           : workspacePage === "exports"
             ? <ExportCenterPage timeZone={timeZone} onAssistantContextChange={setAssistantContext} />
             : workspacePage === "timeline"
-              ? <RecordingsPage timeZone={timeZone} onAssistantContextChange={setAssistantContext} onAskAssistant={askAssistant} />
+              ? <RecordingsPage timeZone={timeZone} onAssistantContextChange={setAssistantContext} />
               : workspacePage === "search"
                 ? <SemanticSearchPage timeZone={timeZone} onAssistantContextChange={setAssistantContext} />
                 : workspacePage === "observations"
@@ -139,11 +195,13 @@ function App() {
                   : workspacePage === "incidents"
                   ? <IncidentsPage timeZone={timeZone} canCorrectIncident={!viewer} onRecordingContextChange={setRecordingContext} onAssistantContextChange={setAssistantContext} onAskAssistant={askAssistant} />
                   : workspacePage === "people"
-                    ? <FacesPage timeZone={timeZone} onAssistantContextChange={setAssistantContext} />
+                    ? <PeoplePage timeZone={timeZone} />
+                    : workspacePage === "classifier"
+                    ? <ClassifierPage timeZone={timeZone} canEdit={!viewer} />
                     : workspacePage === "property"
                       ? <PropertyPage canEdit={!viewer} />
                       : workspacePage === "live"
-                      ? <LivePage timeZone={timeZone} canCorrectIncident={!viewer} onRecordingContextChange={setRecordingContext} onAssistantContextChange={setAssistantContext} />
+                      ? <LivePage timeZone={timeZone} onRecordingContextChange={setRecordingContext} onAssistantContextChange={setAssistantContext} />
                       : <main className="workspace-not-found"><CircleAlert size={30} /><h2>Page not found</h2><p>This SurvNG workspace does not exist.</p><a className="nav-button" href={appUrl("/")}>Return to Live</a></main>}
       </Suspense>
       {viewer ? null : <AssistantPanel pageContext={{ ...assistantContext, page: workspacePage }} timeZone={timeZone} askRequest={assistantAsk} onAskRequestHandled={() => setAssistantAsk(null)} />}
@@ -151,5 +209,6 @@ function App() {
   );
 }
 
+preloadCurrentPage();
 createRoot(document.getElementById("root")).render(<App />);
 registerSurvngServiceWorker();

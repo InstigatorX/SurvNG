@@ -117,7 +117,7 @@ class EvidenceProjection:
                     self._log_failure()
             if now >= self._next_expiry:
                 self._next_expiry = now + 30.0
-                for name in ("expire_cover_requirements",):
+                for name in ("expire_cover_requirements", "finish_released_route_watches", "reconcile_motion_audits"):
                     expire = getattr(self.events, name, None)
                     if callable(expire):
                         try:

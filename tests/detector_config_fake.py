@@ -26,16 +26,11 @@ DIRECT_FIELDS = (
     "event_refinement_stages",
     "recorded_adaptive_sampling",
     "require_incident_zone",
+    "scene_confirmation_confidence_threshold",
     "object_activity_attribution",
-    "face_recognition_enabled",
-    "face_evidence_enabled",
-    "face_evidence_max_extra_frames",
-    "face_evidence_timeout_seconds",
-    "face_enrich_max_people",
     "scene_discovery_enabled",
     "scene_discovery_interval_seconds",
     "scene_discovery_heartbeat_seconds",
-    "tracking",
     "depth",
 )
 

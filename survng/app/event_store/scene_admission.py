@@ -7,18 +7,114 @@ from __future__ import annotations
 
 import hashlib
 import time
+from itertools import batched
 
-from .scenes import _epoch, _json, _objects
+from .incident_priority import IncidentPriorityEvidenceMixin, record_priority
+from .scenes import (
+    CONTEXT_SPAN_SECONDS, LONG_CONTEXT_EPISODE, MAX_SCENE_EPISODE_SECONDS, SCENE_PROFILE_FIELDS,
+    _display_confidence, _epoch, _evidence_epoch, _json, _objects, timed_scene_phase,
+)
+from .scene_acquisition import SampleBatch, insert_rows, packed_rows
 from ..incident_utils import DEFAULT_INCIDENT_GAP_SECONDS
 from ..scene_identity import analysis_observation_ids, observation_identity
-from ..scene_zone_admission import evaluate_scene_establishment
+from ..scene_zone_admission import (
+    PARKED_DOUBLE_CHECK_WITHDRAWN,
+    evaluate_scene_establishment,
+    incident_kind,
+    resolve_provisional_support,
+    withdrawn_provisional_result,
+)
+
+
+# The two start ranges are disjoint. An episode starting before the
+# ordinary window can match only if it is in the long-episode index.
+# Preserve the original start-index traversal order for overlapping matches.
+_EPISODE_CONTEXT_SQL = f"""
+    select p.* from scene_episodes p join scene_incidents i on i.id=p.incident_id
+    where p.rowid in (
+        select rowid from scene_episodes
+        where camera_id=:camera and start_epoch between :earliest and :captured
+        union all
+        select rowid from scene_episodes
+        where camera_id=:camera and start_epoch<:earliest and {LONG_CONTEXT_EPISODE}
+    ) and (:include_locked or p.boundary_locked=0) and i.state!='unconfirmed'
+      and p.last_activity_epoch+:gap>=:captured
+    order by p.start_epoch,p.end_epoch,p.rowid
+"""
+
+
+def _context_episodes(conn, camera_id, captured, *, include_locked):
+    return conn.profiled_fetchall(
+        "association_lookup" if include_locked else "episode_lookup",
+        _EPISODE_CONTEXT_SQL,
+        {
+            "camera": camera_id, "captured": captured, "include_locked": include_locked,
+            "gap": DEFAULT_INCIDENT_GAP_SECONDS,
+            # Round the search window outward. The activity predicate above
+            # decides the exact (including fractional) boundaries.
+            "earliest": captured - DEFAULT_INCIDENT_GAP_SECONDS - CONTEXT_SPAN_SECONDS - 1,
+        },
+    )
+
+
+def _overlapping_activity(conn, episode, decision):
+    """Compare confirmed sample windows, even when the later event was admitted first.
+
+    A qualifying sequence can start during the previous quiet interval and finish
+    after it. Recording padding and context projections never supply these times.
+    """
+    end = decision["activity_epoch"]
+    if end is None or episode["boundary_locked"]:
+        return None
+    start = decision["evidence"].get("start_epoch") or end
+    gap = DEFAULT_INCIDENT_GAP_SECONDS
+    rows = conn.execute("""
+        select distinct p.incident_id
+        from scene_episodes p
+        join scene_incidents i on i.id=p.incident_id
+        join scene_event_membership m on m.episode_id=p.id
+        join scene_event_establishment e on e.event_id=m.event_id
+        join scene_activity_decisions d on d.id=e.decision_id
+        where p.camera_id=:camera and p.incident_id!=:current
+          and p.start_epoch between :earliest and :latest and p.last_activity_epoch>=:minimum
+          and i.state in ('active','complete') and i.historical=0
+          and d.verdict='supported' and d.activity_epoch>=:minimum
+          and coalesce(json_extract(d.evidence_json,'$.start_epoch'),d.activity_epoch)<=:latest
+          and not exists (select 1 from scene_provisional_establishments v
+                          where v.decision_id in (:decision,d.id))
+          and p.boundary_locked=0
+        limit 2
+    """, {"camera": episode["camera_id"], "current": episode["incident_id"], "decision": decision["id"],
+          "earliest": start - gap - MAX_SCENE_EPISODE_SECONDS, "latest": end + gap, "minimum": start - gap}).fetchall()
+    if len(rows) != 1:
+        return None
+    # Refinement can extend the older incident past the newer one's last activity.
+    # Use the incident start across all its episodes, with a stable tie-break.
+    return tuple(row[0] for row in conn.execute(
+        "select id from scene_incidents where id in (?,?) order by start_epoch, id",
+        (episode["incident_id"], rows[0]["incident_id"]),
+    ))
 
 
 def _identity(value):
     return hashlib.sha256(_json(value).encode()).hexdigest()[:32]
 
 
-class EventStoreSceneAdmissionMixin:
+def _event_observation_epoch(item, event_epoch):
+    absolute = item.get("captured_at_epoch", item.get("frame_captured_at_epoch", item.get("captured_at", item.get("snapshot_captured_at"))))
+    if absolute is None:
+        time_offset = item.get("offset_seconds", item.get("temporal_sample_offset_seconds", 0))
+        return event_epoch + float(time_offset or 0)
+    return _epoch(absolute, event_epoch)
+
+
+def _presentation_sources(camera_id, at, item):
+    """Off-cover detections lack an image index. Acquisition rounds to microseconds."""
+    captured = _event_observation_epoch(item, at)
+    return {observation_identity(camera_id, epoch, item) for epoch in {captured, round(captured, 6)}}
+
+
+class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
     def _init_scene_admission_schema(self, conn):
         conn.executescript("""
             create table if not exists acquired_sample_episodes (
@@ -32,6 +128,40 @@ class EventStoreSceneAdmissionMixin:
             -- Foreign-key checks on database-retention deletes look this up.
             create index if not exists scene_event_establishment_decision
                 on scene_event_establishment(decision_id);
+            create table if not exists scene_priority_observations (
+                episode_id text not null references scene_episodes(id) on delete cascade,
+                observation_id text not null,
+                priority_rank integer,
+                primary key(episode_id, observation_id)
+            ) without rowid;
+            create table if not exists scene_episode_priorities (
+                episode_id text primary key references scene_episodes(id) on delete cascade,
+                priority_rank integer not null check(priority_rank between 0 and 2),
+                priority_reason text not null
+            );
+            create table if not exists scene_zone_alerts (
+                episode_id text not null references scene_episodes(id) on delete cascade,
+                zone text not null,
+                label text not null,
+                alert_id text not null unique,
+                observed_epoch real not null,
+                confirmed_epoch real not null,
+                notifications_enabled integer not null,
+                published integer not null default 0,
+                primary key(episode_id, zone, label)
+            );
+            -- Supported decisions that rest only on a remembered parked
+            -- subject looking different: held until a later look settles them
+            -- or their deadline passes (see _settle_provisional_establishments).
+            create table if not exists scene_provisional_establishments (
+                decision_id text primary key references scene_activity_decisions(id) on delete cascade,
+                event_id integer not null references events(id) on delete cascade,
+                deadline_epoch real not null
+            );
+            create index if not exists scene_provisional_establishments_deadline
+                on scene_provisional_establishments(deadline_epoch);
+            create index if not exists scene_provisional_establishments_event
+                on scene_provisional_establishments(event_id);
             create table if not exists scene_context_projection_jobs (
                 episode_id text primary key references scene_episodes(id) on delete cascade,
                 anchor_event_id integer not null references events(id) on delete cascade,
@@ -42,17 +172,89 @@ class EventStoreSceneAdmissionMixin:
         columns = {row[1] for row in conn.execute("pragma table_info(scene_context_projection_jobs)")}
         if "notify" not in columns:
             conn.execute("alter table scene_context_projection_jobs add column notify integer not null default 1")
+        # Older sightings have a recorded episode peak but no individual rank.
+        # Leave them NULL rather than replaying today's rules on old evidence.
+        if "priority_rank" not in {r[1] for r in conn.execute("pragma table_info(scene_priority_observations)")}:
+            conn.execute("alter table scene_priority_observations add column priority_rank integer")
+
+    def _preserve_cover_priority(self, conn, row, objects, target):
+        """Carry a verified promotion's own rank across the change of frame and box."""
+        if "snapshot_priority_rank" in target:
+            return
+        # Resolve the old geometry before the writer replaces it. Another
+        # subject in this event may have earned a different priority.
+        index = next(i for i, item in enumerate(objects) if item is target)
+        _, candidates, _ = self._scene_candidates(row, objects)
+        at = _evidence_epoch(row)
+        sources = {observation_identity(row["camera_id"], _event_observation_epoch(item, at), item)
+                   for position, item in candidates if position == index}
+        if not sources:
+            expected = _presentation_sources(row["camera_id"], at, target)
+            sources = expected.intersection(
+                observation_identity(row["camera_id"], _event_observation_epoch(item, at), item)
+                for _, item in candidates)
+        if len(sources) != 1:
+            return
+        rank = conn.execute(
+            "select r.priority_rank from scene_event_membership m "
+            "join scene_priority_observations r on r.episode_id=m.episode_id "
+            "where m.event_id=? and r.observation_id=? and r.priority_rank>=0",
+            (row["id"], sources.pop()),
+        ).fetchone()
+        if rank is not None:
+            target["snapshot_priority_rank"] = rank[0]
+
+    def _rejected_priority_sources(self, row, objects):
+        """Resolve final detector vetoes back to the raw observations of this pass."""
+        def rejected_detection(item):
+            if item.get("snapshot_presentation_only"):
+                return False
+            # Alert settings and a single ineligible frame on a confirmed
+            # track are independent of the detector's final decision.
+            return item.get("semantic_final_admission") == "rejected" or (
+                item.get("incident_eligible") is False and item.get("temporal_consensus") is False
+                and "temporal_unconfirmed" in (item.get("incident_ineligible_reasons") or []))
+
+        rejected = {i for i, item in enumerate(objects) if rejected_detection(item)}
+        if not rejected:
+            return set()
+        _, candidates, _ = self._scene_candidates(row, objects)
+        at = _evidence_epoch(row)
+        vetoes = set()
+        for index in rejected:
+            vetoes.update(_presentation_sources(row["camera_id"], at, objects[index]))
+        # Consensus can relabel an outlier and reject that frame while
+        # confirming the same track on another, off-cover frame.
+        confirmed = set()
+        for item in objects:
+            if (item.get("temporal_consensus") is True and item.get("incident_eligible") is True
+                    and not item.get("snapshot_presentation_only")):
+                confirmed.update(_presentation_sources(row["camera_id"], at, item))
+        rejected_tracks, confirmed_tracks = set(), set()
+        sources = []
+        for index, item in candidates:
+            source = observation_identity(row["camera_id"], _event_observation_epoch(item, at), item)
+            track = item.get("scene_track_key")
+            if index in rejected or source in vetoes:
+                vetoes.add(source)
+                if track:
+                    rejected_tracks.add(track)
+            elif source in confirmed and track:
+                confirmed_tracks.add(track)
+            sources.append((source, track))
+        rejected_tracks.difference_update(confirmed_tracks)
+        vetoes.update(source for source, track in sources if track in rejected_tracks)
+        return vetoes
 
     def _acquire_event_samples(self, conn, row, objects=None):
         """Compatibility sources also acquire before incident projection."""
         row = dict(row)
-        at = _epoch(row["created_at"])
+        at = _evidence_epoch(row)
         objects, candidates, _ = self._scene_candidates(row, objects)
         groups = {}
         for index, original in candidates:
             item = dict(original)
-            absolute = item.get("captured_at_epoch", item.get("frame_captured_at_epoch", item.get("captured_at", item.get("snapshot_captured_at"))))
-            captured = _epoch(absolute, at) if absolute is not None else at + float(item.get("offset_seconds", item.get("temporal_sample_offset_seconds", 0)) or 0)
+            captured = _event_observation_epoch(item, at)
             item["captured_at_epoch"] = captured
             if index is not None and item.get("snapshot_visible") is not False:
                 item.setdefault("snapshot_path", row.get("snapshot_path") or "")
@@ -63,16 +265,28 @@ class EventStoreSceneAdmissionMixin:
             groups[(at, "event_notice")] = []
         samples = []
         frame_metadata = {}
+        # Saved scene_observations samples carry observation_refs instead of
+        # copies (scene_sample_refs); from any sample, only identity, time,
+        # source, status and metadata are read here.
         for item in objects:
-            batches = item.get("samples", []) if item.get("status") == "scene_observations" else item.get("object_tracking", {}).get("scene_samples", []) if item.get("status") == "object_tracking" else []
+            batches = item.get("samples", []) if item.get("status") == "scene_observations" else []
             for sample in batches:
                 metadata = dict(sample.get("metadata") or {})
                 source = str(metadata.get("source") or sample.get("source") or "recorded_main")
                 frame_metadata[(float(sample["captured_epoch"]), source)] = (sample, metadata)
                 groups.setdefault((float(sample["captured_epoch"]), source), [])
+        planned = []
         for (captured, source), observations in groups.items():
             batch, metadata = frame_metadata.get((captured, source), ({}, {}))
             sample_id = batch.get("id") or "sample-event-" + _identity([row["id"], captured, source, observations])
+            identities = tuple(observation_identity(row["camera_id"], captured, item) for item in observations)
+            planned.append((sample_id, captured, source, observations, batch, metadata, identities))
+        # An event replays every look it has had. Most are already stored.
+        stored = SampleBatch(
+            self, conn, [plan[0] for plan in planned], row.get("recording_path") or "",
+            {key for *_, identities in planned for key in identities},
+        )
+        for sample_id, captured, source, observations, batch, metadata, identities in planned:
             # A failed retry must not inherit detections from earlier successful
             # analyses. Retain those separately below without erasing the failure.
             sample = self._acquire_scene_sample(
@@ -80,17 +294,15 @@ class EventStoreSceneAdmissionMixin:
                 source=source, status=batch.get("status", "complete"),
                 observations=[] if batch.get("status") == "failed" else observations,
                 metadata={"legacy_event_id": row["id"], "analysis_unknown": source in {"legacy", "event_notice"}, **metadata},
-                recording_path=row.get("recording_path") or "",
+                recording_path=row.get("recording_path") or "", recording_event_id=row["id"], batch=stored,
             )
-            self._link_scene_acquisition(conn, sample_id=sample_id, event_id=row["id"])
             samples.append(sample)
             # Retained events can reference an earlier analysis of this capture
-            # while later tracking contributes more detections. Preserve the
+            # while a later analysis contributes more detections. Preserve the
             # original acquisition and append the extra analysis explicitly.
             # This also supports replay of sample IDs persisted by older code.
             retained = set(sample["observation_ids"])
-            additional = [item for item in observations
-                          if observation_identity(row["camera_id"], captured, item) not in retained]
+            additional = [item for key, item in zip(identities, observations) if key not in retained]
             if additional:
                 variant_id = "sample-analysis-" + _identity([
                     sample_id, analysis_observation_ids(row["camera_id"], captured, additional)])
@@ -98,10 +310,17 @@ class EventStoreSceneAdmissionMixin:
                     conn, sample_id=variant_id, camera_id=row["camera_id"], captured_epoch=captured,
                     source=source, status="complete", observations=additional,
                     metadata={"source":source,"analysis_of_sample_id":sample_id},
-                    recording_path=row.get("recording_path") or "",
+                    recording_path=row.get("recording_path") or "", recording_event_id=row["id"], batch=stored,
                 )
-                self._link_scene_acquisition(conn, sample_id=variant_id, event_id=row["id"])
                 samples.append(variant)
+        stored.write()
+        stale = [sample["id"] for sample in samples if sample.get("stale")]
+        with conn.time_phase("acquire_readback_ms", sql_field="acquire_readback_sql_ms"):
+            written = {sample["id"]: sample for sample in self._sample_payloads(conn, stale)}
+        samples = [{**written[sample["id"]], "created": sample["created"]} if sample.get("stale") else sample
+                   for sample in samples]
+        # Even an event that never establishes an episode owns its acquisitions.
+        self._link_scene_acquisitions(conn, sample_ids=(s["id"] for s in samples), event_id=row["id"])
         return samples
 
     def _mark_pending_look(self, samples, objects):
@@ -204,7 +423,155 @@ class EventStoreSceneAdmissionMixin:
             marked.append(sample)
         return marked
 
-    def _scene_ingest(self, conn, row, *, historical=False, notify=True, activity=True, force_revision=False, objects=None):
+    def _record_scene_zone_alerts(self, conn, row, episode_id, objects, evidence):
+        """Freeze alert facts from the detector input that supported this admission."""
+        supporting = set(evidence.get("supporting_observation_ids") or [])
+        if not supporting or self._zone_alert_rules is None:
+            return False
+        camera_id = row["camera_id"]
+        rules = self._zone_alert_rules(camera_id)
+        if not rules:
+            return False
+        _, candidates, presentation = self._scene_candidates(row, objects)
+        at = _evidence_epoch(row)
+        eligible = {}
+        for index, item in (*candidates, *presentation):
+            explicit = "alert_eligible" in item
+            if not explicit and (index is None or "incident_eligible" not in item):
+                continue
+            captured = _event_observation_epoch(item, at)
+            source_id = observation_identity(camera_id, captured, item)
+            if source_id not in supporting:
+                continue
+            previous = eligible.get(source_id)
+            if previous is None or explicit:
+                eligible[source_id] = (item, captured)
+
+        confirmed = time.time()
+        changed = False
+        for item, captured in sorted(eligible.values(), key=lambda hit: hit[1]):
+            if item.get("alert_eligible", item.get("incident_eligible")) is not True or not _display_confidence(item):
+                continue
+            for zone in item.get("zones") or []:
+                if isinstance(zone, str) and zone in rules:
+                    alert_id = "zone-alert-" + _identity([episode_id, zone, item["label"]])
+                    inserted = conn.execute(
+                        "insert into scene_zone_alerts "
+                        "(episode_id,zone,label,alert_id,observed_epoch,confirmed_epoch,notifications_enabled) "
+                        "values(?,?,?,?,?,?,?) "
+                        "on conflict(episode_id,zone,label) do nothing",
+                        (episode_id, zone, item["label"], alert_id, captured, confirmed, int(rules[zone])),
+                    )
+                    changed = bool(inserted.rowcount) or changed
+        return changed
+
+    def _ordered_scene_samples(self, conn, sample_ids):
+        # Batch immutable payloads only. Each projection can change the episode
+        # bounds for the next input, even for a repeated sample ID.
+        for page in batched(sample_ids, 200):
+            with conn.time_phase("sample_load_ms", sql_field="sample_load_sql_ms"):
+                loaded = {sample["id"]: sample for sample in self._sample_payloads(conn, page)}
+            for key in page:
+                sample = loaded.get(str(key)) if key else None
+                if sample is not None:
+                    yield sample
+
+    def _assess_scene_samples(self, conn, row, objects, qualification, samples):
+        at = _epoch(row["created_at"])
+        policy = qualification.get("establishment_zone_policy")
+        notice = None
+        if not qualification.get("scene_discovery") and not qualification.get("scene_confirmation"):
+            trigger_source = qualification.get("trigger_source", "camera")
+            notice = {"source": trigger_source if trigger_source in {"camera", "speech", "doorbell"} else "motion", "epoch": at}
+            # Motion regions place an unexplained notice against the zones
+            # even when no motion-correlation policy was recorded.
+            notice["features"] = qualification.get("features") if isinstance(qualification.get("features"), dict) else {}
+            if isinstance(qualification.get("notice_activity_policy"), dict):
+                notice["activity_policy"] = qualification["notice_activity_policy"]
+            if isinstance(qualification.get("camera_semantics"), dict):
+                notice["camera_semantics"] = qualification["camera_semantics"]
+            if isinstance(qualification.get("camera_notice_admission"), dict):
+                notice["camera_admission"] = qualification["camera_notice_admission"]
+
+        memory = None
+        if callable(getattr(type(self), "scene_context_snapshot", None)):
+            memory = self.scene_context_snapshot(conn, str(row.get("camera_id") or ""))
+        created = row.get("created_at")
+        event_key = created.isoformat() if hasattr(created, "isoformat") else str(created or "")
+        samples = self._mark_pending_look(samples, objects)
+        samples = self._mark_pending_confirmation(conn, samples)
+        assessment = evaluate_scene_establishment(
+            samples,
+            policy=policy if isinstance(policy, dict) else None,
+            notice=notice,
+            scene_context_memory=memory,
+            event_key=event_key,
+            observed_at_epoch=at,
+        )
+        return assessment, samples, notice
+
+    def _route_confirmation_epoch(self, conn, candidate, proposed):
+        """An earlier check must establish activity under its own frozen policy."""
+        objects = _objects(candidate["objects_json"])
+        saved = next((o for o in objects
+                      if "motion_qualification" in o or o.get("status") == "motion_qualification"), None)
+        if saved is None:
+            # Legacy store callers pass an already verified instant directly.
+            return proposed
+        qualification = saved.get("motion_qualification")
+        if not isinstance(qualification, dict):
+            return None
+        trigger = _epoch(candidate["created_at"])
+        acquired = self._acquire_event_samples(conn, candidate, objects)
+        # The acquisition key identifies a box, independent of score and
+        # timing quality. A previous analysis of the same box cannot supply
+        # those facts for the check being assessed.
+        _, candidates, _ = self._scene_candidates(candidate, objects)
+        current = {}
+        for _, item in candidates:
+            at = _event_observation_epoch(item, trigger)
+            key = observation_identity(candidate["camera_id"], at, item)
+            current[key] = {**item, "id": key, "captured_at_epoch": at}
+        # Acquisition retains even failed slots and their extra analyses.
+        # Neither those frames nor detections at a nominal seek offset are
+        # evidence of an earlier sighting.
+        failed = {s["id"] for s in acquired
+                  if s["status"] == "failed" or s["metadata"].get("decoder_damage")}
+        # A localized arrival references its empty comparison frame. Sample
+        # IDs do not encode timing quality, so verify it on this pass too.
+        baselines = set()
+        if isinstance(qualification.get("establishment_zone_policy"), dict):
+            for batch in objects:
+                if batch.get("status") != "scene_observations":
+                    continue
+                for frame in batch.get("samples") or ():
+                    metadata = frame.get("metadata") or {}
+                    if (frame.get("status") == "complete" and metadata.get("frame_timestamp_exact") is True
+                            and not metadata.get("decoder_damage")
+                            and not frame.get("observations") and not frame.get("observation_refs")):
+                        baselines.add(frame.get("id"))
+        samples = []
+        for sample in acquired:
+            if sample["id"] in failed or sample["metadata"].get("analysis_of_sample_id") in failed:
+                continue
+            clean = [current[key] for key in sample["observation_ids"] if key in current
+                     and not current[key].get("decoder_damage") and current[key].get("frame_timestamp_exact") is True]
+            if clean or (sample["id"] in baselines and sample["source"] == "recorded_main"
+                         and not sample["observation_ids"]):
+                samples.append({**sample, "observations": clean, "observation_ids": [o["id"] for o in clean]})
+        if not samples:
+            return None
+        assessment, samples, _ = self._assess_scene_samples(conn, candidate, objects, qualification, samples)
+        if assessment["status"] != "supported":
+            return None
+        supporting = set(assessment.get("supporting_observation_ids") or ())
+        instants = (max(trigger, sample["captured_epoch"]) for sample in samples
+                    if supporting.intersection(sample["observation_ids"]))
+        return min((at for at in instants if at >= proposed), default=None)
+
+    @timed_scene_phase("scene_ingest_ms", "scene_ingest_sql_ms")
+    def _scene_ingest(self, conn, row, *, historical=False, notify=True, activity=True, force_revision=False,
+                      objects=None, zone_alert_objects=None):
         """``objects`` is the decoded ``row["objects_json"]`` when the caller has it; it is only read."""
         from ..scene_activity import evaluate_scene_activity
 
@@ -212,9 +579,10 @@ class EventStoreSceneAdmissionMixin:
         objects = _objects(row.get("objects_json")) if objects is None else objects
         qualification = next((o.get("motion_qualification", {}) for o in objects if o.get("status") == "motion_qualification"), {})
         sample_ids = qualification.get("scene_sample_ids") or []
-        samples = [self._scene_sample(conn, key) for key in sample_ids]
-        samples = [s for s in samples if s is not None]
-        samples.extend(self._acquire_event_samples(conn, row, objects))
+        samples = list(self._ordered_scene_samples(conn, sample_ids))
+        with conn.time_phase("sample_load_ms", sql_field="sample_load_sql_ms"):
+            samples.extend(self._acquire_event_samples(conn, row, objects))
+        conn.count_phase_items("loaded_samples_count", len(samples))
         sample_ids = list(dict.fromkeys(s["id"] for s in samples))
         at = _epoch(row["created_at"])
         decision_id = qualification.get("scene_activity_decision_id")
@@ -225,7 +593,6 @@ class EventStoreSceneAdmissionMixin:
         if previous and (decision is None or (previous.get("activity_epoch") or 0) >= (decision.get("activity_epoch") or 0)):
             decision = previous
             decision_id = decision["id"]
-        policy = qualification.get("establishment_zone_policy")
         notice = None
         if historical:
             # Historical import keeps the decision recorded with the evidence.
@@ -240,36 +607,81 @@ class EventStoreSceneAdmissionMixin:
                 assessment.update(status="incomplete", reason="historical_activity_unverified",
                                   summary="Activity could not be established from retained historical observations.")
         else:
-            if not qualification.get("scene_discovery") and not qualification.get("scene_confirmation"):
-                trigger_source = qualification.get("trigger_source", "camera")
-                notice = {"source": trigger_source if trigger_source in {"camera", "speech", "doorbell"} else "motion", "epoch": at}
-                # Motion regions place an unexplained notice against the zones
-                # even when no motion-correlation policy was recorded.
-                notice["features"] = qualification.get("features") if isinstance(qualification.get("features"), dict) else {}
-                if isinstance(qualification.get("notice_activity_policy"), dict):
-                    notice["activity_policy"] = qualification["notice_activity_policy"]
-                if isinstance(qualification.get("camera_semantics"), dict):
-                    notice["camera_semantics"] = qualification["camera_semantics"]
-                if isinstance(qualification.get("camera_notice_admission"), dict):
-                    notice["camera_admission"] = qualification["camera_notice_admission"]
-
-            memory = None
-            if callable(getattr(type(self), "scene_context_snapshot", None)):
-                memory = self.scene_context_snapshot(conn, str(row.get("camera_id") or ""))
-            created = row.get("created_at")
-            event_key = created.isoformat() if hasattr(created, "isoformat") else str(created or "")
-            samples = self._mark_pending_look(samples, objects)
-            samples = self._mark_pending_confirmation(conn, samples)
-            assessment = evaluate_scene_establishment(
-                samples,
-                policy=policy if isinstance(policy, dict) else None,
-                notice=notice,
-                scene_context_memory=memory,
-                event_key=event_key,
-                observed_at_epoch=at,
-            )
+            assessment, samples, notice = self._assess_scene_samples(conn, row, objects, qualification, samples)
+        # A qualifying object found after motion established the event makes
+        # it an object incident, whatever the times of the two looks: motion
+        # is often placed before the recorded pass finds who moved.
+        kind_upgrade = bool(
+            assessment["status"] == "supported" and decision is not None and decision["verdict"] == "supported"
+            and incident_kind(str(assessment.get("reason") or ""), assessment) == "object"
+            and incident_kind(str(decision.get("reason") or ""), decision.get("evidence")) == "motion"
+        )
         newer_activity = assessment["status"] == "supported" and (
-            decision is None or decision["verdict"] != "supported" or (assessment.get("activity_epoch") or 0) > (decision.get("activity_epoch") or 0))
+            decision is None or decision["verdict"] != "supported" or kind_upgrade
+            or (assessment.get("activity_epoch") or 0) > (decision.get("activity_epoch") or 0))
+        # A neighboring incident may arrive after this refinement. Preserve both
+        # ends of overlapping confirmed sequences, keeping the latest activity's
+        # supporting observations and the samples that establish the wider span.
+        # Each decision carries only the capture at its start forward. The ones
+        # in between stay linked to the event and to their own decisions.
+        # Repeating them here made every decision link the whole incident.
+        decision_samples = sample_ids
+        earlier_start = False
+        if (activity and not historical and decision and decision["verdict"] == "supported"
+                and assessment["status"] == "supported" and not kind_upgrade
+                and not self._held_provisional(decision) and not assessment.get("provisional")):
+            old_start = decision["evidence"].get("start_epoch") or decision["activity_epoch"]
+            new_start = assessment.get("start_epoch") or assessment["activity_epoch"]
+            earlier_start = new_start < old_start
+            if earlier_start and old_start <= assessment["activity_epoch"] <= decision["activity_epoch"]:
+                if assessment["activity_epoch"] < decision["activity_epoch"]:
+                    assessment = dict(decision["evidence"], start_epoch=new_start)
+                newer_activity = True
+                decision_samples = sorted(set(sample_ids + decision["sample_ids"]))
+            elif newer_activity and old_start < new_start <= decision["activity_epoch"]:
+                assessment = dict(assessment, start_epoch=old_start)
+                # One moment can hold several captures, such as another model's
+                # or a read that failed. A failed one is evidence of nothing.
+                captures = conn.execute(
+                    "select id,captured_epoch from acquired_samples "
+                    "where status='complete' and id in (select value from json_each(?)) "
+                    "order by abs(captured_epoch-?),captured_epoch", (_json(decision["sample_ids"]), old_start),
+                ).fetchall()
+                decision_samples = sorted({*sample_ids, *(
+                    row["id"] for row in captures if row["captured_epoch"] == captures[0]["captured_epoch"])})
+        # A provisional decision still waiting for a clearer look, and one a
+        # clearer look already withdrew. The same shaky look again does not
+        # bring a withdrawn decision back: only support beyond its hold does.
+        # On first ingest the held decision may be the qualification's own.
+        held_source = previous if previous is not None else decision
+        held = None if historical or not activity else self._held_provisional(held_source)
+        withdrawn = (decision or {}).get("evidence", {}).get("provisional") if (
+            decision is not None and decision["verdict"] != "supported"
+            and decision.get("reason") == PARKED_DOUBLE_CHECK_WITHDRAWN) else None
+        provisional = assessment.get("provisional") if isinstance(assessment.get("provisional"), dict) else None
+        # A look at the subject leaving, seen in this pass's own frames.
+        departed = provisional is not None and provisional.get("resolution") == "confirmed"
+        if held is None and provisional is not None and not departed and decision is not None and decision["verdict"] == "supported":
+            # A shaky look never replaces a decision already established
+            # without one (nor one already confirmed); it adds no activity.
+            newer_activity = False
+        if held is not None:
+            if isinstance(assessment.get("provisional"), dict):
+                # More shaky looks at the same parked subject settle the held
+                # decision below; they do not restart its hold.
+                newer_activity = False
+            elif assessment["status"] == "supported":
+                # Real activity replaces the hold at once.
+                newer_activity = True
+            if not newer_activity:
+                # The held decision stays the event's decision until settled.
+                decision = held_source
+        if newer_activity and isinstance(withdrawn, dict) and provisional is not None and not departed:
+            try:
+                ended = float(withdrawn["support_epoch"]) + float(withdrawn["hold_seconds"])
+                newer_activity = float(assessment["provisional"]["support_epoch"]) > ended
+            except (KeyError, TypeError, ValueError):
+                pass
         # Speech waits while refinement runs. A finished pass, including one
         # that attributes the speech to an ignored person, replaces that wait.
         # A supported decision is never replaced by a later rejection.
@@ -281,12 +693,30 @@ class EventStoreSceneAdmissionMixin:
             and assessment["status"] in {"supported", "unsupported"}
         )
         if decision is None or ((newer_activity or speech_finished) and activity and not historical):
-            decision_id = "activity-event-" + _identity([row["id"], assessment, sample_ids])
+            decision_id = "activity-event-" + _identity([row["id"], assessment, decision_samples])
             decision = self._record_scene_activity_decision(
-                conn, decision_id=decision_id, sample_ids=sample_ids, verdict=assessment["status"],
+                conn, decision_id=decision_id, sample_ids=decision_samples, verdict=assessment["status"],
                 activity_epoch=assessment.get("activity_epoch"), reason=assessment["reason"],
                 policy_version=assessment.get("policy_version", 1), evidence=assessment,
             )
+        elif held is not None:
+            # A later pass of the same event: settle the held decision from
+            # the frames after its support. This is the one case where a
+            # supported decision is replaced by a rejection.
+            # This pass's own frames may already show the subject leaving.
+            outcome = "confirm" if departed else resolve_provisional_support(held, samples)
+            if outcome == "withdraw":
+                evidence = withdrawn_provisional_result(decision["evidence"], held)
+                decision = self._record_scene_activity_decision(
+                    conn, decision_id="activity-event-" + _identity([row["id"], evidence, sample_ids]),
+                    sample_ids=sample_ids, verdict="unsupported", activity_epoch=None,
+                    reason=PARKED_DOUBLE_CHECK_WITHDRAWN, policy_version=decision["policy_version"], evidence=evidence,
+                )
+            elif outcome == "confirm":
+                decision = self._confirm_provisional(conn, decision, resolved_by="later_pass")
+        decision_id = decision["id"]
+        if not historical:
+            self._track_provisional(conn, row["id"], decision)
         if decision["camera_id"] != row["camera_id"]:
             raise ValueError("activity decision belongs to another camera")
         candidate = None
@@ -294,6 +724,8 @@ class EventStoreSceneAdmissionMixin:
             candidate = self.assert_scene_candidate_lease(conn, qualification["scene_candidate_id"],
                 lease_owner=qualification["scene_candidate_lease_owner"], lease_token=qualification["scene_candidate_lease_token"])
         supported = decision["verdict"] == "supported"
+        if not supported and previous is not None and previous["verdict"] == "supported":
+            self._release_route_admission(conn, row["id"])
         if membership is None and not supported:
             # Existing raw event links may exist from older deployments; they
             # remain queryable acquisitions without manufacturing an episode.
@@ -316,30 +748,43 @@ class EventStoreSceneAdmissionMixin:
         alerts_pending = force_revision
         episode = conn.execute("select p.* from scene_episodes p join scene_event_membership m on m.episode_id=p.id where m.event_id=?", (row["id"],)).fetchone()
         conn.execute("insert into scene_event_establishment values(?,?) on conflict(event_id) do update set decision_id=excluded.decision_id", (row["id"], decision_id))
+        priority_changed = False
         if supported:
             self._admit_scene_activity(conn, decision_id=decision_id, event_id=row["id"], episode_id=episode["id"])
+            if not historical and activity and (prior is None or held is not None):
+                detector_objects = zone_alert_objects if zone_alert_objects is not None else objects
+                priority_changed = record_priority(
+                    conn, episode["id"], decision, self._rejected_priority_sources(row, detector_objects))
             if candidate:
                 conn.execute("insert into scene_candidate_admissions values(?,?,?,?)",
                              (candidate["id"],candidate["lease_generation"],decision_id,row["id"]))
                 conn.execute("update scene_candidate_jobs set decision_id=? where id=?", (decision_id,candidate["id"]))
-        for key in sample_ids:
-            self._link_scene_acquisition(conn, sample_id=key, event_id=row["id"])
+        self._link_scene_acquisitions(conn, sample_ids=sample_ids, event_id=row["id"])
         # The complete bounded scene joins the episode, regardless of whether
         # these observations helped establish it or qualify for an alert.
         context_start = min(episode["start_epoch"], min(s["captured_epoch"] for s in samples))
         context_end = max(episode["end_epoch"], max(s["captured_epoch"] for s in samples))
-        ids = conn.execute("select s.id from acquired_samples s where s.camera_id=? and s.captured_epoch>=? and s.captured_epoch<=? "
-                           "and not exists(select 1 from acquired_sample_episodes a where a.sample_id=s.id and a.episode_id=?) "
-                           "order by s.captured_epoch,s.id limit 200", (row["camera_id"],context_start,context_end,episode["id"])).fetchall()
+        with conn.time_phase("sample_load_ms", sql_field="sample_load_sql_ms"):
+            ids = [key for key, in packed_rows(
+                conn, "id",
+                "acquired_samples s where s.camera_id=? and s.captured_epoch>=? and s.captured_epoch<=? "
+                "and not exists(select 1 from acquired_sample_episodes a where a.sample_id=s.id and a.episode_id=?) "
+                "order by s.captured_epoch,s.id limit 200", (row["camera_id"],context_start,context_end,episode["id"]),
+            )]
+            # This event's own looks are already in memory.
+            loaded = {sample["id"]: sample for sample in samples}
+            loaded.update((sample["id"], sample) for sample in self._sample_payloads(
+                conn, [key for key in ids if key not in loaded]))
+            context_samples = [loaded[key] for key in ids]
+        conn.count_phase_items("loaded_samples_count", len(context_samples))
         if ids:
-            if self._project_acquired_context(
-                conn, episode, row, self._sample_payloads(conn, [key[0] for key in ids]), notify=notify
-            ):
+            if self._project_acquired_context(conn, episode, row, context_samples, notify=notify):
                 alerts_pending = False
         if len(ids) == 200:
             conn.execute(
                 "insert into scene_context_projection_jobs "
-                "(episode_id,anchor_event_id,context_start,context_end,created_at,notify) values(?,?,?,?,?,?) "
+                "(episode_id,anchor_event_id,context_start,context_end,created_at,notify) "
+                "values(?,?,?,?,?,?) "
                 "on conflict(episode_id) do update set "
                 "context_start=min(context_start,excluded.context_start),"
                 "context_end=max(context_end,excluded.context_end),"
@@ -349,10 +794,62 @@ class EventStoreSceneAdmissionMixin:
             )
         if alerts_pending:
             self._scene_refresh_alerts(conn, row["id"])
+        zone_alerts_added = False
+        if zone_alert_objects and supported and activity and notify and not historical and not qualification.get("historical"):
+            evidence = assessment if assessment["status"] == "supported" else decision["evidence"]
+            zone_alerts_added = self._record_scene_zone_alerts(conn, row, episode["id"], zone_alert_objects, evidence)
+        state_before = conn.execute("select state from scene_incidents where id=?", (incident_id,)).fetchone()
         self._refresh_scene_establishment(conn, incident_id)
+        if (
+            isinstance(withdrawn, dict) and state_before is not None and state_before[0] == "unconfirmed"
+            and supported and activity and not historical
+            and (decision.get("activity_epoch") or 0) >= time.time() - 45
+        ):
+            # Fresh activity re-established an incident only the double-check
+            # had made unconfirmed (it was held, never published): it is
+            # ongoing, as _scene_project reopens a settled one. Other
+            # unconfirmed incidents are restored only to complete.
+            conn.execute("update scene_incidents set state='active',historical=0 where id=? and state='complete'",
+                         (incident_id,))
+        if decision["verdict"] != "supported" and decision.get("reason") == PARKED_DOUBLE_CHECK_WITHDRAWN:
+            # Nothing else established the incident: the alerts the shaky look
+            # recorded were never sent and must not be sent with later activity.
+            state = conn.execute("select state from scene_incidents where id=?", (incident_id,)).fetchone()
+            if state is not None and state[0] == "unconfirmed":
+                conn.execute(
+                    "delete from scene_zone_alerts where published=0 and episode_id in "
+                    "(select id from scene_episodes where incident_id=?)", (incident_id,))
         revision = conn.execute("select revision from scene_incidents where id=?", (incident_id,)).fetchone()[0]
-        if revision != previous_revision:
+        if priority_changed or zone_alerts_added or revision != previous_revision:
             self._scene_changed(conn, incident_id, notify=notify and supported)
+        if supported and activity and not historical:
+            if prior is None or held is not None:
+                return self._reconcile_activity_overlap(conn, episode, decision, row["id"], time.time(), notify)
+            # Refinement may reveal an earlier start without advancing the
+            # activity clock. Check that sequence without replacing the latest decision.
+            if earlier_start:
+                earlier = dict(decision, evidence=assessment, activity_epoch=assessment["activity_epoch"])
+                return self._reconcile_activity_overlap(conn, episode, earlier, row["id"], time.time(), notify)
+        return incident_id
+
+    def _reconcile_activity_overlap(self, conn, episode, decision, event_id, now, notify):
+        pair = _overlapping_activity(conn, episode, decision)
+        if not pair:
+            return episode["incident_id"]
+        incident_id, source = pair
+        self._connect_scene_incidents(conn, incident_id, source)
+        # Keep the episodes and their existing clocks. Late processing must
+        # never grant another 45 seconds to activity that already expired.
+        conn.execute("""
+            update scene_incidents set state=case when exists (
+                select 1 from scene_episodes where incident_id=? and last_activity_epoch>?
+            ) then 'active' else 'complete' end where id=?
+        """, (incident_id, now - DEFAULT_INCIDENT_GAP_SECONDS, incident_id))
+        conn.execute("insert into scene_corrections(incident_id,revision,payload_json,created_at) values(?,0,?,?)",
+                     (incident_id, _json({"operation": "activity_overlap", "source_incident_id": source,
+                                          "event_id": event_id}), now))
+        self._scene_recalculate(conn, incident_id)
+        self._scene_changed(conn, incident_id, notify=notify)
         return incident_id
 
     def project_pending_scene_context(self) -> int:
@@ -407,11 +904,17 @@ class EventStoreSceneAdmissionMixin:
 
     def _project_acquired_context(self, conn, episode, anchor, samples, *, notify=True):
         evidence = []
+        identifiers = _json([sample["id"] for sample in samples])
+        joined = {row[0] for row in conn.execute(
+            "select sample_id from acquired_sample_episodes "
+            "where episode_id=? and sample_id in (select value from json_each(?))", (episode["id"], identifiers))}
+        # Keep the first of a repeated sample, in input order.
+        samples = list({sample["id"]: sample for sample in samples if sample["id"] not in joined}.values())
+        if not samples:
+            return False
+        insert_rows(conn, "insert into acquired_sample_episodes", [(sample["id"], episode["id"]) for sample in samples])
+        self._link_scene_acquisitions(conn, sample_ids=(s["id"] for s in samples), event_id=anchor["id"])
         for sample in samples:
-            if conn.execute("select 1 from acquired_sample_episodes where sample_id=? and episode_id=?", (sample["id"],episode["id"])).fetchone():
-                continue
-            conn.execute("insert into acquired_sample_episodes values(?,?)", (sample["id"],episode["id"]))
-            self._link_scene_acquisition(conn, sample_id=sample["id"], event_id=anchor["id"])
             for observation in sample["observations"]:
                 # Capture clocks may retain more precision than a detector's
                 # timestamp. Source identity belongs to the retained observation;
@@ -420,54 +923,147 @@ class EventStoreSceneAdmissionMixin:
                                  observation.get("frame_captured_at_epoch", sample["captured_epoch"])),
                                  "image": sample.get("metadata", {}).get("image")})
         if evidence:
-            projected = dict(anchor)
-            projected["objects_json"] = _json([{"status": "scene_observations", "observations": evidence}])
-            self._scene_project(conn, projected, activity=False, notify=False, target_episode_id=episode["id"], context_only=True,
-                                evidence_notify=notify)
+            self._scene_project(conn, anchor, activity=False, notify=False, target_episode_id=episode["id"], context_only=True,
+                                evidence_notify=notify, objects=[{"status": "scene_observations", "observations": evidence}])
         return bool(evidence)
 
-    def _attach_open_episode_context(self, conn, row, samples):
-        """Keep in-window observations without prolonging the episode."""
+    @staticmethod
+    def _context_runs(conn, samples, *, include_locked, camera_id=""):
+        """Yield consecutive samples of the same episodes, with each episode's anchor event.
+
+        Projecting a run together reads and settles its episode once. The
+        caller projects each run before the next lookup: evidence older than
+        an episode moves that episode's start, which can admit the next sample.
+        """
+        anchors = {}
+        keys, episodes, members = [], [], []
+
+        def run():
+            for episode in episodes:
+                if episode["id"] not in anchors:
+                    # Membership and the anchor's source media stay fixed for this transaction.
+                    anchors[episode["id"]] = conn.execute(
+                        "select e.id,e.camera_id,e.created_at,e.recording_path,e.snapshot_path,e.snapshot_size_bytes "
+                        "from scene_event_membership m join events e on e.id=m.event_id "
+                        "where m.episode_id=? order by m.event_id limit 1", (episode["id"],),
+                    ).fetchone()
+                if anchors[episode["id"]]:
+                    yield episode, anchors[episode["id"]], members
+
         for sample in samples:
             captured = sample.get("captured_epoch")
             if captured is None:
                 continue
-            episodes = conn.execute(
-                "select p.* from scene_episodes p join scene_incidents i on i.id=p.incident_id "
-                "where i.state!='unconfirmed' and p.camera_id=? and p.boundary_locked=0 "
-                "and p.start_epoch<=? and p.last_activity_epoch+?>=?",
-                (row["camera_id"], captured, DEFAULT_INCIDENT_GAP_SECONDS, captured),
-            ).fetchall()
-            for episode in episodes:
-                anchor = conn.execute(
-                    "select e.* from events e join scene_event_membership m on m.event_id=e.id "
-                    "where m.episode_id=? order by e.id limit 1",
-                    (episode["id"],),
-                ).fetchone()
-                if anchor:
-                    self._project_acquired_context(conn, episode, anchor, [sample])
+            found = _context_episodes(conn, sample.get("camera_id") or camera_id, captured, include_locked=include_locked)
+            if members and [episode["id"] for episode in found] != keys:
+                yield from run()
+                members = []
+            if not found:
+                continue
+            keys, episodes = [episode["id"] for episode in found], found
+            members.append(sample)
+            start = max(episode["start_epoch"] for episode in found)
+            if any(_event_observation_epoch(item, captured) < start for item in sample.get("observations", ())):
+                yield from run()
+                members = []
+        if members:
+            yield from run()
+
+    def _attach_open_episode_context(self, conn, row, samples):
+        """Keep in-window observations without prolonging the episode."""
+        for episode, anchor, members in self._context_runs(
+            conn, samples, include_locked=False, camera_id=row["camera_id"],
+        ):
+            self._project_acquired_context(conn, episode, anchor, members)
 
     def associate_scene_samples(self, sample_ids):
         """Attach context to existing bounds; never create or extend activity."""
         updates = {}
         with self._lock, self._connect() as conn:
+            conn.profile_lookup("association_lookup", phases=SCENE_PROFILE_FIELDS)
             conn.execute("begin immediate")
-            for sample_id in sample_ids:
-                sample = self._scene_sample(conn, sample_id)
-                if not sample:
-                    continue
-                episodes = conn.execute("select p.* from scene_episodes p join scene_incidents i on i.id=p.incident_id "
-                                        "where i.state!='unconfirmed' and p.camera_id=? and p.start_epoch<=? "
-                                        "and p.last_activity_epoch+45>=?", (sample["camera_id"], sample["captured_epoch"], sample["captured_epoch"])).fetchall()
-                for episode in episodes:
-                    anchor = conn.execute("select e.* from events e join scene_event_membership m on m.event_id=e.id where m.episode_id=? order by e.id limit 1", (episode["id"],)).fetchone()
-                    if anchor:
-                        before = conn.execute("select revision from scene_incidents where id=?", (episode["incident_id"],)).fetchone()[0]
-                        self._project_acquired_context(conn, episode, anchor, [sample])
-                        revision = conn.execute("select revision from scene_incidents where id=?", (episode["incident_id"],)).fetchone()[0]
-                        if revision != before:
-                            updates[episode["incident_id"]] = {"incident_id":episode["incident_id"], "revision":revision, "event_id":anchor["id"], "camera_id":sample["camera_id"]}
+            samples = list(self._ordered_scene_samples(conn, sample_ids))
+            conn.count_phase_items("loaded_samples_count", len(samples))
+            for episode, anchor, members in self._context_runs(conn, samples, include_locked=True):
+                revision = "select revision from scene_incidents where id=?"
+                before = conn.execute(revision, (episode["incident_id"],)).fetchone()[0]
+                self._project_acquired_context(conn, episode, anchor, members)
+                after = conn.execute(revision, (episode["incident_id"],)).fetchone()[0]
+                if after != before:
+                    updates[episode["incident_id"]] = {
+                        "incident_id": episode["incident_id"], "revision": after,
+                        "event_id": anchor["id"], "camera_id": episode["camera_id"],
+                    }
         return list(updates.values())
+
+    @staticmethod
+    def _held_provisional(decision):
+        """The provisional part of a supported decision still waiting to be settled."""
+        if decision is None or decision.get("verdict") != "supported":
+            return None
+        provisional = (decision.get("evidence") or {}).get("provisional")
+        if isinstance(provisional, dict) and not provisional.get("resolution"):
+            return provisional
+        return None
+
+    def _track_provisional(self, conn, event_id, decision):
+        """Keep the held-decision index in step with the event's current decision."""
+        conn.execute("delete from scene_provisional_establishments where event_id=?", (event_id,))
+        held = self._held_provisional(decision)
+        if held is not None:
+            conn.execute(
+                "insert or replace into scene_provisional_establishments(decision_id,event_id,deadline_epoch) values(?,?,?)",
+                (decision["id"], event_id, float(held.get("deadline_epoch") or 0.0)),
+            )
+
+    def _confirm_provisional(self, conn, decision, *, resolved_by):
+        """The held decision stands: no clearer look showed the subject still in its place."""
+        evidence = dict(decision.get("evidence") or {})
+        evidence["provisional"] = {**(evidence.get("provisional") or {}), "resolution": "confirmed", "resolved_by": resolved_by}
+        conn.execute("update scene_activity_decisions set evidence_json=? where id=?", (_json(evidence), decision["id"]))
+        conn.execute("delete from scene_provisional_establishments where decision_id=?", (decision["id"],))
+        return self._activity_payload(conn.execute("select * from scene_activity_decisions where id=?", (decision["id"],)).fetchone())
+
+    def _settle_provisional_establishments(self, conn, now):
+        """Confirm held decisions whose deadline passed with no clearer look.
+
+        Their incidents were kept from publishing (_scene_establishment_held);
+        a new revision lets them notify now.
+        """
+        rows = conn.execute(
+            "select decision_id, event_id from scene_provisional_establishments where deadline_epoch<=? order by deadline_epoch",
+            (now,),
+        ).fetchall()
+        for decision_id, event_id in rows:
+            decision = self._activity_payload(
+                conn.execute("select * from scene_activity_decisions where id=?", (decision_id,)).fetchone())
+            if decision is None:
+                conn.execute("delete from scene_provisional_establishments where decision_id=?", (decision_id,))
+                continue
+            decision = self._confirm_provisional(conn, decision, resolved_by="deadline")
+            episode = conn.execute(
+                "select p.* from scene_event_membership m join scene_episodes p on p.id=m.episode_id "
+                "where m.event_id=?", (event_id,)).fetchone()
+            if episode is not None:
+                self._scene_changed(conn, episode["incident_id"], notify=True)
+                self._reconcile_activity_overlap(conn, episode, decision, event_id, now, notify=True)
+        return len(rows)
+
+    @staticmethod
+    def _scene_establishment_held(conn, incident_id):
+        """An incident established only by decisions still waiting for a clearer look."""
+        return conn.execute(
+            "select 1 from scene_provisional_establishments v "
+            "join scene_event_membership m on m.event_id=v.event_id "
+            "join scene_episodes p on p.id=m.episode_id where p.incident_id=? "
+            "and not exists(select 1 from scene_event_establishment x "
+            "join scene_event_membership m2 on m2.event_id=x.event_id "
+            "join scene_episodes p2 on p2.id=m2.episode_id "
+            "join scene_activity_decisions d on d.id=x.decision_id "
+            "where p2.incident_id=? and d.verdict='supported' "
+            "and not exists(select 1 from scene_provisional_establishments w where w.decision_id=d.id)) limit 1",
+            (incident_id, incident_id),
+        ).fetchone() is not None
 
     def _refresh_scene_establishment(self, conn, incident_id):
         supported = conn.execute("select 1 from scene_event_establishment x join scene_event_membership m on m.event_id=x.event_id "

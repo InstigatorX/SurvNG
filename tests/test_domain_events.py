@@ -6,7 +6,6 @@ from survng.app.domain_events import (
     IncidentCreated,
     MotionObserved,
     ObjectDetected,
-    TrackingCompleted,
 )
 
 
@@ -40,18 +39,3 @@ def test_object_detected_copies_mutable_objects_at_boundary() -> None:
         {"label": "person", "score": 0.9, "box": {"x1": 1}}
     ]
     assert "incident_objects" not in event.to_payload()
-
-
-def test_tracking_completed_reserves_identity_fields_from_details() -> None:
-    event = TrackingCompleted(
-        event_id=7,
-        camera_id="gate",
-        state="complete",
-        details={"event_id": 99, "camera_id": "wrong", "state": "failed", "tracks": []},
-    )
-    assert event.to_payload() == {
-        "event_id": 7,
-        "camera_id": "gate",
-        "state": "complete",
-        "tracks": [],
-    }

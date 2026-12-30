@@ -6,6 +6,7 @@ import { createPortal } from "react-dom";
 import {
   Activity,
   ArrowUpDown,
+  ChartColumn,
   Camera,
   Check,
   CircleAlert,
@@ -38,6 +39,7 @@ import {
   Radio,
   RefreshCcw,
   RotateCcw,
+  Route,
   Save,
   ScanFace,
   ShieldCheck,
@@ -50,6 +52,10 @@ import {
   ZoomOut,
   X,
   Mic,
+  Bell,
+  Film,
+  Folder,
+  Image as ImageIcon,
 } from "lucide-react";
 import { buildMotionDecisionFusion, MOTION_BEHAVIOR_OPTIONS, motionBehaviorOption, motionBehaviorSettings, motionBehaviorValue, motionModeInfo, readMotionDecisionFusion } from "../motionDecisionConfig.mjs";
 import { availableQualificationPresets, motionAnalysisPresetSelectionUseful, presetQualificationGraph, readMotionAnalysisPreset } from "../motionAnalysisConfig.mjs";
@@ -60,7 +66,8 @@ import { logPayloadSignature } from "../pollingPolicy.mjs";
 import { useVisiblePolling } from "../visibilityPolling.mjs";
 import { motionAuditRegions } from "../motionAudit.mjs";
 import { clampZoneView, insertZonePointWithIndex, zoomZoneView } from "../zoneGeometry.mjs";
-import { ADMIN_NAV_GROUPS, GENERAL_SECTION_LABELS, adminDestination, adminWorkspaceSearch, cameraConfigDirtyState, cameraSpeechDirty, comparableCameraSettings, comparableSystemConfig, configValuesEqual, dirtyCameraCount, nextTabId, normalizeTelemetrySection, perCameraDirtyState, readAdminSubsection, resolveAdminWorkspace, telemetryLocationOptions } from "../adminWorkspace.mjs";
+import { ZONE_MOTION_OPTIONS, ZONE_OBJECT_OPTIONS, zoneObjectFieldsApply, zoneSummary, zoneSwitchPatch, zoneSwitches } from "../zoneSwitches.mjs";
+import { ADMIN_NAV_GROUPS, GENERAL_SECTION_LABELS, adminDestination, adminWorkspaceSearch, baselineCamerasAfterSave, cameraConfigDirtyState, cameraSpeechDirty, comparableCameraSettings, comparableSystemConfig, configValuesEqual, dirtyCameraCount, nextTabId, normalizeTelemetrySection, perCameraDirtyState, readAdminSubsection, resolveAdminWorkspace, saveFailureMessage, telemetryDestinationGroup, telemetryLocationOptions } from "../adminWorkspace.mjs";
 import { appUrl, mediaUrl, fetch } from "../shared/api.js";
 import { MEDIA_STORAGE_ROLES, CAMERA_ADMIN_SECTIONS, TELEMETRY_ADMIN_SECTIONS, HEALTH_TELEMETRY_SECTIONS, GENERAL_ADMIN_SECTIONS, US_TIME_ZONES, THEMES } from "../shared/constants.js";
 import { CameraScopePicker } from "../shared/CameraScopePicker.jsx";
@@ -68,11 +75,14 @@ import { secretInputValue, secretInputHint } from "../shared/secrets.js";
 import { formatDateTime, formatTimeOnly, formatBytes, formatMilliseconds, formatAge, formatDuration, formatCompactDuration } from "../shared/format.js";
 import { useStoredState, useModalFocus } from "../shared/hooks.js";
 import { mediaStorageConfigurationError, slugify, inferredBackendLabel, cameraWithDerivedConnection, camerasWithGeneratedIds } from "../shared/cameras.js";
+import { apiErrorDetail } from "../shared/apiErrors.mjs";
 import { defaultCamera, CameraStreamsEditor, CameraOnvifEditor, LiveViewFramingEditor, defaultCameraMotionQualification, cameraMotionQualificationInherited } from "./cameraEditors.jsx";
+import { StationarySettingsFields } from "./StationarySettingsFields.jsx";
 import { AccessSettings } from "./AccessSettings.jsx";
 import { ModelsAndHardwarePanel } from "./ModelsAndHardwarePanel.jsx";
 import { AdminOverview } from "./AdminOverview.jsx";
 import { normalizeTextSize, TEXT_SIZE_META, TEXT_SIZES } from "../textSize.mjs";
+import { INTERFACE_FONT_META, INTERFACE_FONTS, normalizeInterfaceFont } from "../interfaceFont.mjs";
 import { HealthSummary } from "./HealthSummary.jsx";
 import { ChangeReviewPanel } from "./ChangeReview.jsx";
 import { CameraStudioList } from "./CameraStudioList.jsx";
@@ -80,8 +90,13 @@ import { describeConfigChanges, revertConfigChange, scopeConfigReview } from "..
 import { recordingHealth } from "../recordingHealth.mjs";
 import { cameraStatusSummary, formatStreamInfo } from "../adminOverview.mjs";
 import { AdminCommandBar, AdminCommandLabel } from "./AdminCommandBar.jsx";
+import { useMotionEffectiveness } from "./useMotionEffectiveness.mjs";
 import { DetectionOccupancyCard } from "./DetectionOccupancyCard.jsx";
+import { ActivityAnalytics } from "./ActivityAnalytics.jsx";
+import { DatabaseHealth } from "./DatabaseHealth.jsx";
 import { SpeechSettings } from "./SpeechSettings.jsx";
+import { SettingsCard, SettingsGroupTitle } from "./SettingsCard.jsx";
+import { FaceCaptureSettings } from "./FaceCaptureSettings.jsx";
 
 export const ADMIN_DESTINATION_ICONS = {
   home: LayoutDashboard,
@@ -223,7 +238,6 @@ export function MotionDecisionEditor({
       <div className="motion-decision-heading">
         <div>
           <strong>Motion behavior</strong>
-          <span>{cameraName ? `Choose what can start object detection for ${cameraName}.` : "Choose what can start object detection."}</span>
         </div>
         <div className="motion-decision-status-actions">
           <span className="motion-decision-status">{statusLabel}</span>
@@ -454,6 +468,8 @@ export function formatRecorderTimestampHealth(sources) {
       `${Number(health.discontinuities || 0)} jump${Number(health.discontinuities || 0) === 1 ? "" : "s"}`,
       `${Number(health.epoch_rollovers || 0)} recovered`,
     ];
+    if (health.clock_warning === "local_estimate") details.push("local clock estimate");
+    if (health.clock_warning === "incomplete_reports") details.push("final cut unverified");
     if (health.rollover_pending) details.push("recovery pending");
     if (Number(health.rollover_failures || 0)) details.push(`${health.rollover_failures} failed`);
     if (Number(health.rate_limited || 0)) details.push(`${health.rate_limited} rate-limited`);
@@ -480,7 +496,8 @@ export function TelemetryContinuity({ data }) {
 export function TelemetryViewer({ data, cameraId, timeZone }) {
   if (!data) return <div className="empty-state">Waiting for telemetry...</div>;
   const selected = cameraId ? data.cameras?.find((camera) => camera.id === cameraId) : null;
-  const activity = selected?.activity || data.activity;
+  if (cameraId && !selected) return <div className="empty-state" role="status">Waiting for camera telemetry…</div>;
+  const activity = selected ? selected.activity : data.activity;
   const lastHour = activity?.last_hour || {};
   const lastDay = activity?.last_24h || {};
   const runtime = data.detector?.runtime || {};
@@ -498,23 +515,13 @@ export function TelemetryViewer({ data, cameraId, timeZone }) {
   const hourly = activity?.hourly || [];
   const runtimeShort = data.runtime_history?.short || [];
   const runtimeLong = data.runtime_history?.long || [];
-  const capacityShort = data.tracking_capacity_history?.short || [];
-  const capacityLong = data.tracking_capacity_history?.long || [];
   const memoryShort = data.process_memory_history?.short || [];
   const memoryLong = data.process_memory_history?.long || [];
-  const appearanceBackfill = data.appearance_backfill || {};
-  const backfillCounts = appearanceBackfill.counts || {};
-  const capacityTotals = capacityShort.reduce((total, point) => ({
-    attempts: total.attempts + Number(point.attempts || 0),
-    waited: total.waited + Number(point.waited || 0),
-    skipped: total.skipped + Number(point.skipped || 0),
-    waitMax: Math.max(total.waitMax, Number(point.wait_seconds_max || 0)),
-  }), { attempts: 0, waited: 0, skipped: 0, waitMax: 0 });
   const maxHourly = Math.max(1, ...hourly.map((item) => Number(item.events) || 0));
   const topLabels = Object.entries(lastDay.labels || {}).sort((left, right) => right[1] - left[1]).slice(0, 5);
   const shownCameras = selected ? [selected] : (data.cameras || []);
   const activityAttribution = shownCameras.reduce((total, camera) => {
-    const status = camera.object_tracking?.object_activity_attribution || {};
+    const status = camera.incidents?.object_activity_attribution || {};
     total.evaluated += Number(status.evaluated || 0);
     total.active += Number(status.active || 0);
     total.sceneContext += Number(status.scene_context || 0);
@@ -571,7 +578,6 @@ export function TelemetryViewer({ data, cameraId, timeZone }) {
           {selected ? <>
             <article><span>Live video</span><strong>{cameraConnectivityLabel(cameraCaptureConnectivity(selected))}</strong><small>Last frame {formatAge(selected.last_frame_age_seconds)}{Number(selected.capture_reconnects || 0) ? ` · ${Number(selected.capture_reconnects).toLocaleString()} reconnects since restart` : ""}{selected.last_error ? ` · ${selected.last_error}` : ""}</small></article>
             <article><span>Stream interruptions · since restart</span><strong>{(selectedReadFailures + selectedOpenFailures).toLocaleString()}</strong><small>{selectedReadFailures.toLocaleString()} interrupted reads · {selectedOpenFailures.toLocaleString()} failed connections</small></article>
-            <article><span>Tracking · 2h</span><strong>{capacityTotals.skipped ? `${capacityTotals.skipped} skipped` : "No skips"}</strong><small>{capacityTotals.attempts} sessions · {capacityTotals.waited} waited · longest {capacityTotals.waitMax.toFixed(1)}s</small></article>
             <article><span>EMA coverage · 2h</span><strong>{analysisTotal ? formatCoverage(analysisCoverage) : "Not active"}</strong><small>{runtimeTotals.eventLoss ? `${runtimeTotals.eventLoss} events lost` : "No events lost"}</small></article>
             <article className="telemetry-memory-card"><span>Recorded decode memory</span><strong>{formatBytes(selected.recorded_decode?.reserved_bytes)}</strong><small>{selected.recorded_decode?.active_workflows ? `${selected.recorded_decode.active_workflows} active refinement${selected.recorded_decode.active_workflows === 1 ? "" : "s"}` : "No active refinement"}{selected.recorded_decoder_errors?.hevc_error_lines ? ` · ${selected.recorded_decoder_errors.hevc_error_lines} HEVC decode lines` : ""}</small></article>
           </> : <>
@@ -580,7 +586,6 @@ export function TelemetryViewer({ data, cameraId, timeZone }) {
             <article><span>Detector response</span><strong>{formatMilliseconds(runtime.average_inference_ms)}</strong><small>{objectWorkers.alive_workers || (objectWorkers.worker_alive ? 1 : 0)}/{objectWorkers.configured_workers || 1} workers online · {Number(runtime.failed_inferences || 0) ? `${Number(runtime.failed_inferences).toLocaleString()} failures` : "no failures"}</small></article>
             <article><span>GPU</span><strong>{gpu.available ? "Available" : "Unavailable"}</strong><small>{Number.isFinite(gpu.utilization_percent) ? `${gpu.utilization_percent}% busy now` : "Collecting activity"}</small></article>
             <article><span>Storage free</span><strong>{formatBytes(storage.free_bytes)}</strong><small>{storage.used_percent || 0}% used of {formatBytes(storage.total_bytes)}</small></article>
-            <article><span>Tracking · 2h</span><strong>{capacityTotals.skipped ? `${capacityTotals.skipped} skipped` : "No skips"}</strong><small>{capacityTotals.waited} delayed · {Number(backfillCounts.completed || 0).toLocaleString()} recovered · {Number(backfillCounts.queued || 0).toLocaleString()} waiting</small></article>
             <article><span>SurvNG uptime</span><strong>{formatServerUptime(Number(data.system?.uptime_seconds || 0))}</strong><small>Since the last service start</small></article>
             <article><span>CPU demand</span><strong>{data.system?.load_average?.one ?? "--"}</strong><small>Across {data.system?.cpu_count || 1} cores</small></article>
             <article className="telemetry-memory-card"><span>Host memory</span><strong>{formatBytes(memory.available_bytes)}</strong><small>{memory.used_percent || 0}% currently used</small></article>
@@ -621,14 +626,6 @@ export function TelemetryViewer({ data, cameraId, timeZone }) {
             ))}
           </div>
           <div className="telemetry-legend"><span><i /> Events</span><span><i className="objects" /> Object incidents</span></div>
-        </section>
-
-        <section className="telemetry-section">
-          <div className="telemetry-section-head"><div><h3>{selected ? `${selected.name} object tracking` : "Object tracking"}</h3></div></div>
-          <div className="telemetry-trend-grid two-column">
-            <TelemetryTrend title="Tracking · 2 hours" history={capacityShort} timeZone={timeZone} valueFormatter={(value) => Math.round(value).toLocaleString()} series={[{ key: "attempts", label: "Requested", className: "rate" }, { key: "waited", label: "Delayed", className: "warning" }, { key: "skipped", label: "Skipped", className: "danger" }]} />
-            <TelemetryTrend title="Tracking · 7 days" history={capacityLong} timeZone={timeZone} valueFormatter={(value) => Math.round(value).toLocaleString()} series={[{ key: "attempts", label: "Requested", className: "rate" }, { key: "waited", label: "Delayed", className: "warning" }, { key: "skipped", label: "Skipped", className: "danger" }]} />
-          </div>
         </section>
 
         <section className="telemetry-section">
@@ -677,7 +674,7 @@ export function TelemetryViewer({ data, cameraId, timeZone }) {
               <div><dt>Activity attribution · since restart</dt><dd>{activityAttribution.evaluated.toLocaleString()} checked <small>{activityAttribution.active.toLocaleString()} active · {activityAttribution.sceneContext.toLocaleString()} scene context · {activityAttribution.indeterminate.toLocaleString()} uncertain</small></dd></div>
               <div><dt>Context prevented from labeling incidents</dt><dd>{activityAttribution.enforced.toLocaleString()} <small>{activityAttribution.modes.size ? [...activityAttribution.modes].join(" / ").replaceAll("_", " ") : "waiting for detections"}</small></dd></div>
               <div><dt>Object admission · since restart</dt><dd>{activityAttribution.detectorAdmissions.toLocaleString()} detector-eligible <small>{activityAttribution.confidenceRejections.toLocaleString()} low confidence · {activityAttribution.zoneRejections.toLocaleString()} zone-rejected · {activityAttribution.temporalRejections.toLocaleString()} unconfirmed · {activityAttribution.enforced.toLocaleString()} scene context</small></dd></div>
-              <div><dt>Depth-shadow health · 24h</dt><dd><DepthShadowPerformance cameraId={selected?.id || ""} label={selected ? "Depth shadow · this camera · last 24 hours" : "Depth shadow · all cameras · last 24 hours"} /></dd></div>
+              <div><dt>Depth-shadow health · 24h</dt><dd><DepthShadowPerformance cameraId={cameraId} label={selected ? "Depth shadow · this camera · last 24 hours" : "Depth shadow · all cameras · last 24 hours"} /></dd></div>
             </dl>
           </section>
           {!selected ? <section className="telemetry-section">
@@ -700,7 +697,7 @@ export function TelemetryViewer({ data, cameraId, timeZone }) {
               const performance = camera.performance || {};
               const analyzed = Number(analysisRuntime.frames_sampled || 0);
               const superseded = Number(analysisRuntime.mailbox_replacements || camera.motion?.analysis_frames_dropped || 0);
-              const objectActivity = camera.object_tracking?.object_activity_attribution || {};
+              const objectActivity = camera.incidents?.object_activity_attribution || {};
               const onvifIssues = Number(camera.onvif?.poll_errors || 0) + Number(camera.onvif?.poll_timeouts || 0) + Number(camera.onvif?.renewal_errors || 0);
               const expected = camera.expected_enabled ?? (camera.lifecycle?.enabled !== false);
               const connectivity = cameraCaptureConnectivity(camera);
@@ -740,15 +737,13 @@ export function TelemetryViewer({ data, cameraId, timeZone }) {
                     <div><dt>Event queue peak / evicted / rejected / retry lost</dt><dd>{camera.motion?.event_runtime?.queue_high_water || 0} / {camera.motion?.event_runtime?.evicted || 0} / {camera.motion?.event_runtime?.rejected || 0} / {camera.motion?.event_runtime?.retries_dropped || 0}</dd></div>
                     <div><dt>EMA requests · admitted / merged / failed</dt><dd>{camera.motion?.event_runtime?.episode?.decision_counts?.request_admitted || 0} / {camera.motion?.event_runtime?.episode?.decision_counts?.merged_with_request || 0} / {camera.motion?.event_runtime?.episode?.decision_counts?.detector_failed || 0}</dd></div>
                     <div><dt>ONVIF notices / renewals / issues</dt><dd>{camera.onvif?.notifications || 0} / {camera.onvif?.renewals || 0} / {onvifIssues}</dd></div>
-                    <div><dt>Tracking waits / longest / timeouts</dt><dd>{camera.tracking?.capacity_waits || 0} / {Number(camera.tracking?.capacity_wait_seconds_max || 0).toFixed(1)}s / {camera.tracking?.capacity_timeouts || 0}</dd></div>
-                    <div><dt>ReID checks / recoveries / failures</dt><dd>{camera.tracking?.reid_attempts || 0} / {camera.tracking?.reid_recoveries || 0} / {camera.tracking?.reid_failures || 0}</dd></div>
                   </dl>
                 </details>
               </article>
             })}
           </div>
         </section> : null}
-        <p className="telemetry-footnote">Availability, interruptions, EMA coverage, event delivery, and tracking capacity are the primary health signals. “Stale skipped” means a newer frame replaced an older pending sample so analysis stayed current; it matters only when coverage drops persistently. One-minute detail is retained for 48 hours, with compact summaries retained longer.</p>
+        <p className="telemetry-footnote">Availability, interruptions, EMA coverage, and event delivery are the primary health signals. “Stale skipped” means a newer frame replaced an older pending sample so analysis stayed current; it matters only when coverage drops persistently. One-minute detail is retained for 48 hours, with compact summaries retained longer.</p>
       </div>
     </TelemetryInterruptionsContext.Provider>
   );
@@ -772,7 +767,7 @@ export function MaintenanceViewer({ state }) {
   const result = state.result || {};
   const summary = result.summary || {};
   const repairs = result.repairs || {};
-  const missingReferences = (summary.missing_event_snapshots || 0) + (summary.missing_event_recordings || 0) + (summary.missing_motion_snapshots || 0) + (summary.missing_face_snapshots || 0);
+  const missingReferences = (summary.missing_event_snapshots || 0) + (summary.missing_event_recordings || 0) + (summary.missing_motion_snapshots || 0);
   const databaseIssues = (summary.missing_index_rows || 0) + (summary.unindexed_recording_files || 0) + missingReferences;
   const fullScan = result.full === true;
   const cameraRows = Object.entries(summary.per_camera || {});
@@ -786,12 +781,12 @@ export function MaintenanceViewer({ state }) {
       <div className="telemetry-summary-grid maintenance-summary-grid">
         <article><span>{fullScan ? "Recording files" : "Recent files checked"}</span><strong>{Number(summary.recording_files || 0).toLocaleString()}</strong><small>{Number(summary.indexed_recordings || 0).toLocaleString()} total indexed · {Number(summary.recent_recording_files || 0).toLocaleString()} active/recent protected</small></article>
         <article><span>Recording index</span><strong>{Number(summary.missing_index_rows || 0).toLocaleString()} missing</strong><small>{Number(summary.unindexed_recording_files || 0).toLocaleString()} files need indexing</small></article>
-        <article><span>Missing incident media</span><strong>{missingReferences.toLocaleString()}</strong><small>{summary.missing_event_snapshots || 0} incident · {summary.missing_motion_snapshots || 0} motion · {summary.missing_face_snapshots || 0} face images</small></article>
+        <article><span>Missing incident media</span><strong>{missingReferences.toLocaleString()}</strong><small>{summary.missing_event_snapshots || 0} incident · {summary.missing_motion_snapshots || 0} motion images</small></article>
         <article><span>Unlinked media</span><strong>{fullScan ? Number(summary.orphan_media_files || 0).toLocaleString() : "Full scan"}</strong><small>{fullScan ? `${formatBytes(summary.orphan_media_bytes)} reported only; never auto-deleted` : "Not walked during the bounded quick check"}</small></article>
         <article><span>Regenerable cache</span><strong>{fullScan ? formatBytes(summary.regenerable_cache_bytes) : "Full scan"}</strong><small>Playback, event clip, and HLS working files</small></article>
         <article><span>Storage free</span><strong>{formatBytes(summary.storage_free_bytes)}</strong><small>{formatBytes(summary.storage_used_bytes)} used of {formatBytes(summary.storage_total_bytes)}</small></article>
       </div>
-      {result.mode === "repair" ? <section className="telemetry-section"><div className="telemetry-section-head"><div><h3>Last repair</h3><p>{repaired.toLocaleString()} records updated; no incidents or media files were deleted.</p></div></div><dl className="telemetry-details maintenance-repair-details"><div><dt>Recording rows removed / added</dt><dd>{repairs.stale_index_rows_removed || 0} / {repairs.recordings_reindexed || 0}</dd></div><div><dt>Recordings validated / fingerprinted</dt><dd>{repairs.recordings_validated || 0} / {repairs.recording_fingerprints_added || 0}</dd></div><div><dt>Incident media links cleared</dt><dd>{repairs.event_media_references_cleared || 0}</dd></div><div><dt>Motion / face links cleared</dt><dd>{repairs.motion_sample_references_cleared || 0} / {repairs.face_media_references_cleared || 0}</dd></div></dl></section> : null}
+      {result.mode === "repair" ? <section className="telemetry-section"><div className="telemetry-section-head"><div><h3>Last repair</h3><p>{repaired.toLocaleString()} records updated; no incidents or media files were deleted.</p></div></div><dl className="telemetry-details maintenance-repair-details"><div><dt>Recording rows removed / added</dt><dd>{repairs.stale_index_rows_removed || 0} / {repairs.recordings_reindexed || 0}</dd></div><div><dt>Recordings validated / fingerprinted</dt><dd>{repairs.recordings_validated || 0} / {repairs.recording_fingerprints_added || 0}</dd></div><div><dt>Incident media links cleared</dt><dd>{repairs.event_media_references_cleared || 0}</dd></div><div><dt>Motion sample links cleared</dt><dd>{repairs.motion_sample_references_cleared || 0}</dd></div></dl></section> : null}
       {cameraRows.length ? <section className="telemetry-section"><div className="telemetry-section-head"><div><h3>Affected cameras</h3><p>Missing media references grouped by camera.</p></div></div><div className="maintenance-camera-list">{cameraRows.map(([cameraId, counts]) => <div key={cameraId}><strong>{cameraId}</strong><span>{Object.entries(counts).map(([kind, count]) => `${String(kind).replaceAll("_", " ")} ${count}`).join(" · ")}</span></div>)}</div></section> : null}
       {(summary.missing_reference_samples?.length || summary.orphan_media_samples?.length || summary.missing_index_samples?.length || summary.unindexed_samples?.length) ? <details className="maintenance-details"><summary>Technical details and sample paths</summary><div>{summary.missing_reference_samples?.length ? <><h4>Missing media references</h4><pre>{summary.missing_reference_samples.map((item) => `${item.camera_id} · ${item.kind} · ${item.path}`).join("\n")}</pre></> : null}{summary.missing_index_samples?.length ? <><h4>Missing recording files still indexed</h4><pre>{summary.missing_index_samples.join("\n")}</pre></> : null}{summary.unindexed_samples?.length ? <><h4>Recording files not indexed</h4><pre>{summary.unindexed_samples.join("\n")}</pre></> : null}{summary.orphan_media_samples?.length ? <><h4>Unlinked media (report only)</h4><pre>{summary.orphan_media_samples.join("\n")}</pre></> : null}</div></details> : null}
     </div>
@@ -802,7 +797,42 @@ export function CalibrationLab(props) {
   return <SystemReviewPanel {...props} />;
 }
 
-export function ConfigPage({ timeZone, setTimeZone, theme, setTheme, textSize = "default", setTextSize = null, onAssistantContextChange }) {
+// A save the running process could not apply is on disk and applies at the
+// next start. Returns true when it handled such a result.
+async function handleUnappliedSave(payload, saved, setNotice) {
+  if (payload.apply_mode === "restart_pending") {
+    setNotice({ state: "saving", text: `${saved}. SurvNG is restarting to apply it...` });
+    await reloadAfterServerRestart(payload.instance_id, setNotice);
+    return true;
+  }
+  if (payload.apply_mode === "restart_required") {
+    setNotice({ state: "error", text: `${saved}, but SurvNG could not apply it while running. Restart SurvNG to apply it.` });
+    return true;
+  }
+  return false;
+}
+
+// The supervisor is restarting SurvNG: wait for a new process, then reload.
+async function reloadAfterServerRestart(previousInstance, setNotice) {
+  const previous = String(previousInstance || "");
+  const deadline = Date.now() + 120_000;
+  while (Date.now() < deadline) {
+    await new Promise((resolve) => window.setTimeout(resolve, 1_500));
+    try {
+      const response = await fetch(`/api/system/status?restart_check=${Date.now()}`, { cache: "no-store" });
+      if (!response.ok) continue;
+      const status = await response.json();
+      if (previous && String(status.instance_id || "") === previous) continue;
+      window.location.reload();
+      return;
+    } catch {
+      // Expected while the service restarts.
+    }
+  }
+  setNotice({ state: "error", text: "Saved, but SurvNG is taking longer than expected to restart. Refresh this page shortly." });
+}
+
+export function ConfigPage({ timeZone, setTimeZone, theme, setTheme, textSize = "default", setTextSize = null, interfaceFont = "inter", setInterfaceFont = null, onAssistantContextChange }) {
   const initialAdminSearch = useMemo(() => window.location.search, []);
   const initialAdminParams = useMemo(() => new URLSearchParams(initialAdminSearch), [initialAdminSearch]);
   const initialAdminWorkspace = useMemo(() => resolveAdminWorkspace(
@@ -862,7 +892,8 @@ export function ConfigPage({ timeZone, setTimeZone, theme, setTheme, textSize = 
   const [telemetrySection, setTelemetrySection] = useStoredState("survng.telemetrySection.v1", normalizeTelemetrySection(readAdminSubsection(
     initialAdminSearch,
     TELEMETRY_ADMIN_SECTIONS,
-    "health",
+    // Older Health links name a camera and no subsection.
+    initialAdminParams.has("camera") ? "health" : "activity",
   )), { preferInitial: initialAdminWorkspace === "telemetry" && (initialAdminParams.has("subsection") || initialAdminParams.has("camera")) });
   const [telemetryCamera, setTelemetryCamera] = useStoredState("survng.telemetryCamera.v1", initialAdminParams.get("camera") || "", { preferInitial: initialAdminWorkspace === "telemetry" && initialAdminParams.has("camera") });
   const [diagnosticScope, setDiagnosticScope] = useState("system");
@@ -948,7 +979,8 @@ export function ConfigPage({ timeZone, setTimeZone, theme, setTheme, textSize = 
         setSelectedId(new URLSearchParams(window.location.search).get("camera") || selectedId);
       }
       if (nextSection === "telemetry") {
-        setTelemetrySection(normalizeTelemetrySection(readAdminSubsection(window.location.search, TELEMETRY_ADMIN_SECTIONS, telemetrySection)));
+        const telemetryParams = new URLSearchParams(window.location.search);
+        setTelemetrySection(normalizeTelemetrySection(readAdminSubsection(window.location.search, TELEMETRY_ADMIN_SECTIONS, telemetryParams.has("camera") ? "health" : telemetrySection)));
         setTelemetryCamera(new URLSearchParams(window.location.search).get("camera") || telemetryCamera);
       }
       if (nextSection === "audit") {
@@ -1018,8 +1050,8 @@ export function ConfigPage({ timeZone, setTimeZone, theme, setTheme, textSize = 
         : nextWorkspace === "cameras"
           ? cameraSection === "settings" && selectedId === targetCamera
         : nextWorkspace === "telemetry"
-          ? (nextSubsection === "diagnostics") === (normalizeTelemetrySection(telemetrySection) === "diagnostics")
-            && (normalizeTelemetrySection(nextSubsection || "health") !== "health" || !telemetryCamera)
+          ? telemetryDestinationGroup(nextSubsection) === telemetryDestinationGroup(telemetrySection)
+            && (telemetryDestinationGroup(nextSubsection) === "diagnostics" || !telemetryCamera)
         : nextWorkspace === "calibration"
           ? false
           : nextWorkspace === "audit"
@@ -1046,7 +1078,7 @@ export function ConfigPage({ timeZone, setTimeZone, theme, setTheme, textSize = 
     if (nextWorkspace === "telemetry") {
       const telemetryDestination = normalizeTelemetrySection(nextSubsection || "health");
       setTelemetrySection(telemetryDestination);
-      if (telemetryDestination === "health") setTelemetryCamera("");
+      if (telemetryDestination === "health" || telemetryDestination === "activity") setTelemetryCamera("");
       if (telemetryDestination === "diagnostics") {
         setDiagnosticScope(camera ? "camera" : "system");
         if (camera) setTelemetryCamera(targetCamera);
@@ -1219,7 +1251,7 @@ export function ConfigPage({ timeZone, setTimeZone, theme, setTheme, textSize = 
   }
 
   async function runRetention(apply = false) {
-    if (apply && !window.confirm("Apply the current retention plan? This deletes eligible continuous recordings and incident snapshots older than their configured retention. Pinned face references, databases, motion-audit evidence, and the newest five minutes of recordings remain protected.")) return;
+    if (apply && !window.confirm("Apply the current retention plan? This deletes eligible continuous recordings and incident snapshots older than their configured retention. People-page face pictures, databases, motion-audit evidence, and the newest five minutes of recordings remain protected.")) return;
     setRetentionError("");
     try {
       const response = await fetch("/api/retention/run", {
@@ -1356,7 +1388,7 @@ export function ConfigPage({ timeZone, setTimeZone, theme, setTheme, textSize = 
     });
     if (!response.ok) {
       const payload = await response.json().catch(() => ({}));
-      setTelemetryError(payload.detail || `Unable to start diagnostics (${response.status})`);
+      setTelemetryError(apiErrorDetail(payload, `Unable to start diagnostics (${response.status})`));
       return;
     }
     await loadTelemetry();
@@ -1374,7 +1406,7 @@ export function ConfigPage({ timeZone, setTimeZone, theme, setTheme, textSize = 
   useVisiblePolling(
     loadTelemetry,
     10000,
-    settingsTab === "telemetry",
+    settingsTab === "telemetry" && telemetrySection !== "activity",
     { restartKey: `${telemetrySection}\u0000${telemetryCamera}` },
   );
 
@@ -1401,7 +1433,7 @@ export function ConfigPage({ timeZone, setTimeZone, theme, setTheme, textSize = 
       });
       if (!response.ok) {
         const payload = await response.json().catch(() => ({}));
-        throw new Error(payload.detail || `Maintenance could not start (${response.status})`);
+        throw new Error(apiErrorDetail(payload, `Maintenance could not start (${response.status})`));
       }
       setMaintenance(await response.json());
     } catch (error) {
@@ -1414,7 +1446,7 @@ export function ConfigPage({ timeZone, setTimeZone, theme, setTheme, textSize = 
       const response = await fetch("/api/maintenance/storage", { method: "DELETE" });
       if (!response.ok) {
         const payload = await response.json().catch(() => ({}));
-        throw new Error(payload.detail || `Maintenance could not be cancelled (${response.status})`);
+        throw new Error(apiErrorDetail(payload, `Maintenance could not be cancelled (${response.status})`));
       }
       setMaintenance(await response.json());
     } catch (error) {
@@ -1453,6 +1485,7 @@ export function ConfigPage({ timeZone, setTimeZone, theme, setTheme, textSize = 
   );
   const adminDirty = generalDirty || cameraSettingsDirty || zonesDirty || cameraOrderDirty;
   const activeAdminDestination = adminDestination(settingsTab, { generalSection, telemetrySection });
+  const healthTab = telemetrySection === "occupancy" || telemetrySection === "activity" ? telemetrySection : "health";
   const currentAdminDirty = settingsTab === "general"
     ? generalDirty
     : settingsTab === "cameras"
@@ -1504,7 +1537,9 @@ export function ConfigPage({ timeZone, setTimeZone, theme, setTheme, textSize = 
     : reviewCameraNames.length === 2
       ? `on ${reviewCameraNames[0]} and ${reviewCameraNames[1]}`
       : reviewCameraNames.length > 2 ? `on ${reviewCameraNames.length} cameras` : "";
-  const adminRailCollapsed = settingsTab === "cameras" && adminRailExpanded !== "true";
+  // "true": expanded everywhere; "collapsed": icons only everywhere; otherwise (the
+  // default) icons only on Cameras, where the camera list needs the room.
+  const adminRailCollapsed = adminRailExpanded === "collapsed" || (settingsTab === "cameras" && adminRailExpanded !== "true");
   adminDirtyRef.current = adminDirty;
   apiTokenSecretVisibleRef.current = apiTokenSecretVisible;
   const selectedRuntimeStatus = runtimeStatus.find((camera) => camera.id === selectedCamera?.id);
@@ -1718,7 +1753,7 @@ export function ConfigPage({ timeZone, setTimeZone, theme, setTheme, textSize = 
     setSaveNotice({ state: "pending", text: `${selectedCamera.name || selectedCamera.id} moved to position ${targetIndex + 1}. Save order to apply.` });
   }
 
-  async function saveCameraOrder() {
+  async function saveCameraOrder(orderIds = cameras.map((camera) => camera.id)) {
     if (cameraOrderSaving) return false;
     setCameraOrderSaving(true);
     setSaveNotice({ state: "saving", text: "Saving default camera order..." });
@@ -1726,13 +1761,13 @@ export function ConfigPage({ timeZone, setTimeZone, theme, setTheme, textSize = 
       const response = await fetch("/api/config/cameras/order", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(cameras.map((camera) => camera.id)),
+        body: JSON.stringify(orderIds),
       });
       if (!response.ok) throw new Error(await response.text());
-      cameraOrderOriginalRef.current = cameras.map((camera) => camera.id);
+      cameraOrderOriginalRef.current = [...orderIds];
       if (baselineConfigRef.current) {
         const byId = new Map((baselineConfigRef.current.cameras || []).map((camera) => [camera.id, camera]));
-        baselineConfigRef.current.cameras = cameras.map((camera) => structuredClone(byId.get(camera.id) || camera));
+        baselineConfigRef.current.cameras = orderIds.map((id, index) => structuredClone(byId.get(id) || cameras[index]));
         setBaselineRevision((current) => current + 1);
       }
       setCameraOrderEditing(false);
@@ -1777,12 +1812,16 @@ export function ConfigPage({ timeZone, setTimeZone, theme, setTheme, textSize = 
       });
       if (!response.ok) {
         const payload = await response.json().catch(() => ({}));
-        const detail = typeof payload.detail === "string"
-          ? payload.detail
-          : `Configuration could not be saved (${response.status}).`;
-        throw new Error(detail);
+        throw new Error(apiErrorDetail(payload, `Configuration could not be saved (${response.status}).`));
       }
       const payload = await response.json();
+      if (payload.apply_mode === "restart_pending" || payload.apply_mode === "restart_required") {
+        // Saved on disk; the running process still serves the old values.
+        baselineConfigRef.current = structuredClone(configToSave);
+        setBaselineRevision((current) => current + 1);
+        setConfig(structuredClone(configToSave));
+      }
+      if (await handleUnappliedSave(payload, "Saved", setSaveNotice)) return true;
       const reloaded = await load();
       setSaveNotice(reloaded
         ? {
@@ -1797,9 +1836,7 @@ export function ConfigPage({ timeZone, setTimeZone, theme, setTheme, textSize = 
                 ? "Saved. Recorder processes restarted; cameras kept running."
                 : payload.subsystems_restarted?.includes("mqtt")
                   ? "Saved. MQTT reconnected; cameras kept running."
-                  : payload.subsystems_restarted?.some((name) => (
-                    name === "tracking_sessions" || name.endsWith("_inference")
-                  ))
+                  : payload.subsystems_restarted?.some((name) => name.endsWith("_inference"))
                     ? "Saved. Detection services refreshed; camera streams kept running."
                     : "Saved without interrupting cameras.",
         }
@@ -1843,50 +1880,58 @@ export function ConfigPage({ timeZone, setTimeZone, theme, setTheme, textSize = 
     }
   }
 
-  async function saveCamera(camera) {
-    if (!camera || cameraSaving) return false;
+  // Returns the saved cameras keyed by the id each was sent with (a new
+  // camera's id can change on save), or null when nothing was saved.
+  async function saveCameras(cameras) {
+    if (!cameras.length || cameraSaving) return null;
     setCameraSaving(true);
-    setSaveNotice({ state: "saving", text: "Saving camera settings..." });
+    setSaveNotice({
+      state: "saving",
+      text: cameras.length > 1 ? `Saving ${cameras.length} cameras...` : "Saving camera settings...",
+    });
     try {
-      const response = await fetch(`/api/config/cameras/${encodeURIComponent(camera.id)}`, {
+      // One request for every changed camera: a change that reloads the
+      // manager restarts all cameras, so per-camera saves restarted them
+      // once per camera.
+      const response = await fetch("/api/config/cameras", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(camera),
+        body: JSON.stringify({ cameras }),
       });
-      if (!response.ok) throw new Error(await response.text());
+      if (!response.ok) throw new Error(await saveFailureMessage(response, "Unable to save camera settings."));
       const payload = await response.json();
-      const savedCamera = payload.camera;
+      const savedById = new Map(cameras.map((camera, index) => [camera.id, payload.cameras[index]]));
       setConfig((current) => ({
         ...current,
-        cameras: current.cameras.map((item) => item.id === camera.id
-          ? { ...savedCamera, zones: item.zones || [] }
+        cameras: current.cameras.map((item) => savedById.has(item.id)
+          ? { ...savedById.get(item.id), zones: item.zones || [] }
           : item),
       }));
-      setSelectedId(savedCamera.id);
+      setSelectedId((current) => savedById.get(current)?.id ?? current);
       if (baselineConfigRef.current) {
-        const baselineCameras = baselineConfigRef.current.cameras || [];
-        const baselineMatch = baselineCameras.find((item) => item.id === camera.id);
-        const savedBaselineCamera = {
-          ...structuredClone(savedCamera),
-          zones: structuredClone(baselineMatch?.zones || camera.zones || []),
-        };
-        baselineConfigRef.current.cameras = baselineMatch
-          ? baselineCameras.map((item) => item.id === camera.id ? savedBaselineCamera : item)
-          : [...baselineCameras, savedBaselineCamera];
+        baselineConfigRef.current.cameras = baselineCamerasAfterSave(
+          baselineConfigRef.current.cameras || [], cameras, savedById,
+        );
         setBaselineRevision((current) => current + 1);
       }
+      const saved = cameras.length > 1 ? `${cameras.length} cameras saved` : "Camera settings saved";
+      // Not applied: stop here so zone and order saves do not write the
+      // running (old) configuration over the change saved for the restart.
+      if (await handleUnappliedSave(payload, saved, setSaveNotice)) return null;
       setSaveNotice({
         state: "saved",
-        text: payload.camera_workers_restarted
-          ? `${savedCamera.name || savedCamera.id} motion runtime reloaded; other cameras kept running.`
-          : "Camera settings saved without interrupting camera streams.",
+        text: payload.apply_mode === "manager_reload"
+          ? `${saved}; all cameras restarted once to apply them.`
+          : payload.camera_workers_restarted
+            ? `${saved}; affected camera runtimes reloaded.`
+            : `${saved} without interrupting camera streams.`,
       });
       const statusResponse = await fetch("/api/cameras");
       if (statusResponse.ok) setRuntimeStatus(await statusResponse.json());
-      return true;
+      return savedById;
     } catch (error) {
       setSaveNotice({ state: "error", text: error.message || "Unable to save camera settings." });
-      return false;
+      return null;
     } finally {
       setCameraSaving(false);
     }
@@ -1899,13 +1944,24 @@ export function ConfigPage({ timeZone, setTimeZone, theme, setTheme, textSize = 
     }
     if (settingsTab !== "cameras") return;
     const dirtyMap = perCameraDirtyState(config?.cameras || [], baselineConfigRef.current?.cameras || []);
-    for (const camera of config?.cameras || []) {
-      const dirty = dirtyMap[camera.id];
-      if (!dirty) continue;
-      if (dirty.settings && !await saveCamera(camera)) return;
-      if (dirty.zones && !await saveZones(camera)) return;
+    const cameras = config?.cameras || [];
+    const changedSettings = cameras.filter((camera) => dirtyMap[camera.id]?.settings);
+    let savedById = new Map();
+    if (changedSettings.length) {
+      savedById = await saveCameras(changedSettings);
+      if (!savedById) return;
     }
-    if (cameraOrderDirty) await saveCameraOrder();
+    for (const camera of cameras) {
+      if (!dirtyMap[camera.id]?.zones) continue;
+      // Zones go to the camera's saved id, which changes for a new camera.
+      const id = savedById.get(camera.id)?.id ?? camera.id;
+      if (!await saveZones({ ...camera, id })) return;
+    }
+    // Order uses the saved ids (a new camera's id changes on save), and only
+    // when it still differs from the baseline the camera save left behind.
+    const orderIds = cameras.map((camera) => savedById.get(camera.id)?.id ?? camera.id);
+    const savedOrder = (baselineConfigRef.current?.cameras || []).map((camera) => camera.id);
+    if (!configValuesEqual(orderIds, savedOrder)) await saveCameraOrder(orderIds);
   }
 
   async function deleteCamera(camera) {
@@ -1920,12 +1976,14 @@ export function ConfigPage({ timeZone, setTimeZone, theme, setTheme, textSize = 
     setSaveNotice({ state: "saving", text: "Removing camera..." });
     try {
       const response = await fetch(`/api/config/cameras/${encodeURIComponent(camera.id)}`, { method: "DELETE" });
-      if (!response.ok) throw new Error(await response.text());
+      if (!response.ok) throw new Error(await saveFailureMessage(response, "Unable to remove camera."));
+      const payload = await response.json().catch(() => ({}));
       removeCamera(camera.id);
       if (baselineConfigRef.current) {
         baselineConfigRef.current.cameras = (baselineConfigRef.current.cameras || []).filter((item) => item.id !== camera.id);
         setBaselineRevision((current) => current + 1);
       }
+      if (await handleUnappliedSave(payload, "Camera removed", setSaveNotice)) return;
       setSaveNotice({ state: "saved", text: "Camera removed. Workers reloaded." });
       const statusResponse = await fetch("/api/cameras");
       if (statusResponse.ok) setRuntimeStatus(await statusResponse.json());
@@ -2012,14 +2070,14 @@ export function ConfigPage({ timeZone, setTimeZone, theme, setTheme, textSize = 
               </>
             ) : (
               <>
-                <button type="button" onClick={startCameraOrderEdit}><GripVertical size={16} /> Edit Order</button>
-                <button type="button" onClick={() => addCamera()}><Plus size={16} /> Add</button>
+                <button type="button" onClick={startCameraOrderEdit} aria-label="Edit camera order" title="Edit camera order"><GripVertical size={16} aria-hidden="true" /><span className="camera-command-label">Edit Order</span></button>
+                <button type="button" onClick={() => addCamera()} aria-label="Add camera" title="Add camera"><Plus size={16} aria-hidden="true" /><span className="camera-command-label">Add</span></button>
               </>
             )}
             {selectedCamera ? <>
-              <button type="button" onClick={() => cloneCamera(selectedCamera)} disabled={cameraSaving}><Copy size={16} /> Clone</button>
-              <button type="button" onClick={() => probeCamera(selectedCamera)} disabled={cameraSaving}><Radar size={16} /> Auto-detect</button>
-              <button type="button" className="danger" onClick={() => deleteCamera(selectedCamera)} disabled={cameraSaving}><Trash2 size={16} /> Remove</button>
+              <button type="button" onClick={() => cloneCamera(selectedCamera)} disabled={cameraSaving} aria-label="Clone camera" title="Clone camera"><Copy size={16} aria-hidden="true" /><span className="camera-command-label">Clone</span></button>
+              <button type="button" onClick={() => probeCamera(selectedCamera)} disabled={cameraSaving} aria-label="Auto-detect camera settings" title="Auto-detect camera settings"><Radar size={16} aria-hidden="true" /><span className="camera-command-label">Auto-detect</span></button>
+              <button type="button" className="danger" onClick={() => deleteCamera(selectedCamera)} disabled={cameraSaving} aria-label="Remove camera" title="Remove camera"><Trash2 size={16} aria-hidden="true" /><span className="camera-command-label">Remove</span></button>
             </> : null}
           </div>
         ),
@@ -2032,18 +2090,21 @@ export function ConfigPage({ timeZone, setTimeZone, theme, setTheme, textSize = 
           actions: <button type="button" onClick={() => void loadTelemetry()} disabled={telemetryLoading}><RefreshCcw className={telemetryLoading ? "spin" : ""} size={16} /> Refresh</button>,
         };
       }
+      const telemetryScope = (
+        <CameraScopePicker
+          className="section-title-picker"
+          cameras={cameras}
+          runtimeStatus={runtimeStatus}
+          value={telemetryCamera}
+          onChange={selectTelemetryCamera}
+          allOption={{ value: "", label: "All cameras" }}
+          ariaLabel={telemetrySection === "activity" ? "Activity camera scope" : "Health camera scope"}
+        />
+      );
+      // Activity refreshes itself and shows its own freshness.
+      if (telemetrySection === "activity") return { scope: telemetryScope };
       return {
-        scope: (
-          <CameraScopePicker
-            className="section-title-picker"
-            cameras={cameras}
-            runtimeStatus={runtimeStatus}
-            value={telemetryCamera}
-            onChange={selectTelemetryCamera}
-            allOption={{ value: "", label: "All cameras" }}
-            ariaLabel="Health camera scope"
-          />
-        ),
+        scope: telemetryScope,
         meta: <TelemetryContinuity data={telemetry} />,
         actions: <button type="button" onClick={() => void loadTelemetry()} disabled={telemetryLoading}><RefreshCcw className={telemetryLoading ? "spin" : ""} size={16} /> Refresh</button>,
       };
@@ -2162,14 +2223,14 @@ export function ConfigPage({ timeZone, setTimeZone, theme, setTheme, textSize = 
             })}
           </section>)}
         </nav>
-        {settingsTab === "cameras" ? <button type="button" className="admin-rail-toggle" onClick={() => setAdminRailExpanded(adminRailCollapsed ? "true" : "false")} aria-label={adminRailCollapsed ? "Expand Admin menu" : "Collapse Admin menu"} title={adminRailCollapsed ? "Expand Admin menu" : "Collapse Admin menu"}>{adminRailCollapsed ? <PanelLeftOpen size={17} aria-hidden="true" /> : <PanelLeftClose size={17} aria-hidden="true" />}</button> : null}
+        <button type="button" className="admin-rail-toggle" onClick={() => setAdminRailExpanded(adminRailCollapsed ? "true" : "collapsed")} aria-label={adminRailCollapsed ? "Expand Admin menu" : "Collapse Admin menu"} aria-expanded={!adminRailCollapsed} title={adminRailCollapsed ? "Expand Admin menu" : "Collapse Admin menu"}>{adminRailCollapsed ? <PanelLeftOpen size={20} aria-hidden="true" /> : <><PanelLeftClose size={20} aria-hidden="true" /><span>Collapse</span></>}</button>
       </aside>
       <header className="admin-mobile-toolbar">
         <button type="button" aria-controls="admin-navigation" aria-expanded={adminNavOpen} onClick={() => setAdminNavOpen(true)}><PanelLeftOpen size={18} />Menu</button>
         <span><small>Admin</small><strong>{activeAdminDestination.label}</strong></span>
         {currentAdminDirty ? <em>Unsaved</em> : null}
       </header>
-      <AdminCommandBar className={settingsTab === "telemetry" ? "admin-command-inline" : ""} scope={adminCommandBar?.scope} meta={adminCommandBar?.meta} actions={adminCommandBar?.actions} />
+      <AdminCommandBar className={settingsTab === "telemetry" ? "admin-command-inline" : settingsTab === "cameras" ? "admin-command-cameras" : ""} scope={adminCommandBar?.scope} meta={adminCommandBar?.meta} actions={adminCommandBar?.actions} />
 
       <div className={`admin-workspace-surface admin-workspace-${settingsTab}`}>
 
@@ -2203,6 +2264,8 @@ export function ConfigPage({ timeZone, setTimeZone, theme, setTheme, textSize = 
                 setTheme={setTheme}
                 textSize={textSize}
                 setTextSize={setTextSize}
+                interfaceFont={interfaceFont}
+                setInterfaceFont={setInterfaceFont}
                 accelerator={accelerator}
                 detectorModels={detectorModels}
                 recordingCache={recordingCache}
@@ -2242,15 +2305,15 @@ export function ConfigPage({ timeZone, setTimeZone, theme, setTheme, textSize = 
         ) : settingsTab === "telemetry" ? (
           <>
             <section id="admin-panel-telemetry" className="bento-card config-editor settings-panel telemetry-panel settings-panel-wide subsection-workspace" aria-labelledby={`admin-destination-${activeAdminDestination.id}`}>
-              {telemetryError ? <div className="error-banner telemetry-error">{telemetryError}</div> : null}
+              {telemetryError && telemetrySection !== "activity" ? <div className="error-banner telemetry-error">{telemetryError}</div> : null}
               {telemetrySection === "diagnostics" ? <div id="telemetry-view-panel" className="telemetry-tab-panel" role="tabpanel"><div className="telemetry-diagnostics">
                 <ModelsAndHardwarePanel config={config} updateConfig={updateConfig} detectorModels={detectorModels} accelerator={accelerator} />
-                <section className="telemetry-section support-bundle-section">
-                  <div className="telemetry-section-head"><div><h3>Support bundle</h3><p>Download one redacted system report to share when you need help troubleshooting. It includes software and runtime status, safe configuration, recent health events, diagnostics, and logs—never video, images, passwords, tokens, cookies, private keys, or camera stream URLs.</p></div><a className="button primary" href={appUrl("/api/support-bundle")} download="survng-support-bundle.json"><Download size={15} />Download support bundle</a></div>
-                </section>
-                <section className="telemetry-section">
-                  <div className="telemetry-section-head"><div><h3>Temporary diagnostics</h3><p>Capture detailed troubleshooting data for a limited time. Sessions stop automatically and never include images, video, or credentials.</p></div></div>
-                  <div className="telemetry-diagnostic-controls">
+                <SettingsCard icon={Download} title="Support bundle" className="support-bundle-section" aside={<a className="button primary" href={appUrl("/api/support-bundle")} download="survng-support-bundle.json"><Download size={15} />Download support bundle</a>}>
+                  <p className="settings-note">One redacted report to share when you need help: software and runtime status, safe configuration, recent health events, diagnostics and logs. Never video, images, passwords, tokens, cookies, private keys or camera stream URLs.</p>
+                </SettingsCard>
+                <SettingsCard icon={Activity} title="Temporary diagnostics">
+                  <p className="settings-note">Captures detailed troubleshooting data for a limited time. Sessions stop automatically and never include images, video or credentials.</p>
+                  <div className="settings-fields">
                     <label><span>Scope</span><select value={diagnosticScope} onChange={(event) => setDiagnosticScope(event.target.value)}><option value="system">Entire system</option><option value="detector">Object detector</option><option value="storage">Storage</option><option value="camera">One camera</option></select></label>
                     {diagnosticScope === "camera" ? (
                       <CameraScopePicker
@@ -2262,23 +2325,39 @@ export function ConfigPage({ timeZone, setTimeZone, theme, setTheme, textSize = 
                       />
                     ) : null}
                     <label><span>Duration</span><select value={diagnosticDuration} onChange={(event) => setDiagnosticDuration(event.target.value)}><option value="900">15 minutes</option><option value="3600">1 hour</option><option value="21600">6 hours</option><option value="86400">24 hours</option></select></label>
+                  </div>
+                  <div className="settings-actions">
                     <button type="button" className="primary" onClick={() => void startTelemetryDiagnostics()} disabled={diagnosticScope === "camera" && !selectedTelemetryCamera}>Start diagnostics</button>
                   </div>
                   {(telemetry?.diagnostics?.active || []).length ? <div className="telemetry-diagnostic-list">{telemetry.diagnostics.active.map((session) => {
                     const camera = cameras.find((item) => item.id === session.camera_id);
                     return <article className="telemetry-diagnostic-card" key={session.id}><div><strong>{session.scope === "camera" ? camera?.name || session.camera_id : String(session.scope).replaceAll("_", " ")} diagnostics</strong><span>Active until {formatDateTime(session.expires_at, timeZone)}</span></div><div className="button-row"><a className="button" href={appUrl(`/api/telemetry/diagnostics/${encodeURIComponent(session.id)}`)} download={`survng-diagnostics-${session.id}.json`}><Download size={14} />Download</a><button type="button" onClick={() => void stopTelemetryDiagnostics(session.id)}>Stop</button></div></article>;
-                  })}</div> : <p className="telemetry-diagnostic-empty">No diagnostic capture is active.</p>}
-                </section>
-                {(telemetry?.diagnostics?.recent || []).some((session) => session.stopped_at || new Date(session.expires_at).getTime() <= Date.now()) ? <section className="telemetry-section"><details className="telemetry-technical"><summary>Recent diagnostic reports</summary><div className="telemetry-diagnostic-list">{telemetry.diagnostics.recent.filter((session) => session.stopped_at || new Date(session.expires_at).getTime() <= Date.now()).map((session) => <article className="telemetry-diagnostic-card" key={session.id}><div><strong>{session.scope === "camera" ? cameras.find((camera) => camera.id === session.camera_id)?.name || session.camera_id : String(session.scope).replaceAll("_", " ")} diagnostics</strong><span>{formatDateTime(session.started_at, timeZone)}</span></div><a className="button" href={appUrl(`/api/telemetry/diagnostics/${encodeURIComponent(session.id)}`)} download={`survng-diagnostics-${session.id}.json`}><Download size={14} />Download</a></article>)}</div></details></section> : null}
-                {(telemetry?.operational_events || []).length ? <section className="telemetry-section"><details className="telemetry-technical"><summary>Recent health events</summary><div className="telemetry-health-event-list">{telemetry.operational_events.slice(0, 10).map((event) => <div key={event.id}><span>{event.summary}{Number(event.count || 1) > 1 ? ` · ${event.count} occurrences` : ""}</span><time>{formatDateTime(event.occurred_at, timeZone)}</time></div>)}</div></details></section> : null}
+                  })}</div> : <p className="settings-note">No diagnostic capture is active.</p>}
+                {(telemetry?.diagnostics?.recent || []).some((session) => session.stopped_at || new Date(session.expires_at).getTime() <= Date.now()) ? <details className="telemetry-technical"><summary>Recent diagnostic reports</summary><div className="telemetry-diagnostic-list">{telemetry.diagnostics.recent.filter((session) => session.stopped_at || new Date(session.expires_at).getTime() <= Date.now()).map((session) => <article className="telemetry-diagnostic-card" key={session.id}><div><strong>{session.scope === "camera" ? cameras.find((camera) => camera.id === session.camera_id)?.name || session.camera_id : String(session.scope).replaceAll("_", " ")} diagnostics</strong><span>{formatDateTime(session.started_at, timeZone)}</span></div><a className="button" href={appUrl(`/api/telemetry/diagnostics/${encodeURIComponent(session.id)}`)} download={`survng-diagnostics-${session.id}.json`}><Download size={14} />Download</a></article>)}</div></details> : null}
+                </SettingsCard>
+                {(telemetry?.operational_events || []).length ? <SettingsCard icon={CircleAlert} title="Recent health events"><div className="telemetry-health-event-list">{telemetry.operational_events.slice(0, 10).map((event) => <div key={event.id}><span>{event.summary}{Number(event.count || 1) > 1 ? ` · ${event.count} occurrences` : ""}</span><time>{formatDateTime(event.occurred_at, timeZone)}</time></div>)}</div></SettingsCard> : null}
               </div></div> : (
                 <div className="detection-settings subsection-workspace health-subsection-workspace">
-                  <nav id="health-section-tabs" className="admin-section-tabs camera-section-tabs detection-subsection-tabs" role="tablist" aria-label="Health sections" onKeyDown={(event) => moveTabFocus(event, HEALTH_TELEMETRY_SECTIONS, telemetrySection === "occupancy" ? "occupancy" : "health", (next) => selectAdminSubsection(next, setTelemetrySection, "telemetry"))}>
-                    <button id="health-tab-health" data-tab-id="health" type="button" tabIndex={telemetrySection === "occupancy" ? -1 : 0} aria-controls="telemetry-view-panel" className={telemetrySection === "occupancy" ? "" : "active"} onClick={() => selectAdminSubsection("health", setTelemetrySection, "telemetry")} role="tab" aria-selected={telemetrySection !== "occupancy"}><Gauge size={15} />Telemetry</button>
-                    <button id="health-tab-occupancy" data-tab-id="occupancy" type="button" tabIndex={telemetrySection === "occupancy" ? 0 : -1} aria-controls="telemetry-view-panel" className={telemetrySection === "occupancy" ? "active" : ""} onClick={() => selectAdminSubsection("occupancy", setTelemetrySection, "telemetry")} role="tab" aria-selected={telemetrySection === "occupancy"}><Cpu size={15} />Detection at a glance</button>
+                  <nav id="health-section-tabs" className="admin-section-tabs camera-section-tabs detection-subsection-tabs" role="tablist" aria-label="Health sections" onKeyDown={(event) => moveTabFocus(event, HEALTH_TELEMETRY_SECTIONS, healthTab, (next) => selectAdminSubsection(next, setTelemetrySection, "telemetry"))}>
+                    {[
+                      ["activity", ChartColumn, "Activity"],
+                      ["health", Gauge, "Telemetry"],
+                      ["occupancy", Cpu, "Detection at a glance"],
+                    ].map(([tab, TabIcon, tabLabel]) => <button key={tab} id={`health-tab-${tab}`} data-tab-id={tab} type="button" tabIndex={healthTab === tab ? 0 : -1} aria-controls="telemetry-view-panel" className={healthTab === tab ? "active" : ""} onClick={() => selectAdminSubsection(tab, setTelemetrySection, "telemetry")} role="tab" aria-selected={healthTab === tab}><TabIcon size={15} />{tabLabel}</button>)}
                   </nav>
-                  <div id="telemetry-view-panel" className="detection-settings-content health-subsection-content telemetry-tab-panel" role="tabpanel" aria-labelledby={telemetrySection === "occupancy" ? "health-tab-occupancy" : "health-tab-health"}>
-                    {telemetrySection === "occupancy" ? (
+                  <div id="telemetry-view-panel" className="detection-settings-content health-subsection-content telemetry-tab-panel" role="tabpanel" aria-labelledby={`health-tab-${healthTab}`}>
+                    {healthTab === "activity" ? (
+                      <ActivityAnalytics
+                        cameras={cameras}
+                        timeZone={timeZone}
+                        cameraId={telemetryCamera}
+                        onCameraChange={selectTelemetryCamera}
+                        onOpenCameraHealth={(cameraId) => {
+                          setTelemetryCamera(cameraId);
+                          selectAdminSubsection("health", setTelemetrySection, "telemetry", cameraId);
+                        }}
+                      />
+                    ) : telemetrySection === "occupancy" ? (
                       <DetectionOccupancyCard telemetry={telemetry} cameraId={telemetryCamera} config={config} onOpenSetting={openOccupancySetting} />
                     ) : (
                       <>
@@ -2296,9 +2375,11 @@ export function ConfigPage({ timeZone, setTimeZone, theme, setTheme, textSize = 
           </>
         ) : settingsTab === "maintenance" ? (
           <section id="admin-panel-maintenance" className="bento-card config-editor settings-panel settings-panel-wide maintenance-panel" aria-labelledby="admin-destination-maintenance">
-            <details className="maintenance-explanation"><summary>What these checks do</summary><div><p>Quick Check is bounded to recent media and the newest index rows, so it will not saturate network storage. Repeated quick repairs can still leave older index batches for a later check.</p><p>Full Scan checks the entire library, reports progress, and can be cancelled. Repair only clears confirmed-missing index rows and media links; flaky or offline storage never deletes valid records. Repair also checks a small bounded batch of older recording metadata. Repairs never delete media or incident history.</p></div></details>
+            <div className="settings-section-body">
+            <details className="settings-card settings-disclosure maintenance-explanation"><summary>What these checks do</summary><div><p>Quick Check is bounded to recent media and the newest index rows, so it will not saturate network storage. Repeated quick repairs can still leave older index batches for a later check.</p><p>Full Scan checks the entire library, reports progress, and can be cancelled. Repair only clears confirmed-missing index rows and media links; flaky or offline storage never deletes valid records. Repair also checks a small bounded batch of older recording metadata. Repairs never delete media or incident history.</p></div></details>
             {maintenanceError ? <div className="error-banner">{maintenanceError}</div> : null}
             <MaintenanceViewer state={maintenance} />
+            </div>
           </section>
         ) : settingsTab === "logs" ? (
           <section id="admin-panel-logs" className="bento-card config-editor settings-panel settings-panel-wide log-panel" aria-labelledby="admin-destination-logs">
@@ -2402,18 +2483,8 @@ export function ConfigPage({ timeZone, setTimeZone, theme, setTheme, textSize = 
                         <option value="">Use global ({(config.detector?.require_incident_zone ?? true) ? "Zones" : "Zones + Full Frame"})</option>
                         <option value="true">Zones</option>
                         <option value="false">Zones + Full Frame</option>
-                      </select><small>Ignore zones always suppress their matching object classes.</small></label>
-                      <label>Repeated scene context<select value={selectedCamera.object_activity_attribution || "inherit"} onChange={(event) => updateCamera(selectedCamera.id, ["object_activity_attribution"], event.target.value)}>
-                        <option value="inherit">Use global ({config.detector?.object_activity_attribution === "shadow" ? "Observe" : config.detector?.object_activity_attribution === "off" ? "Off" : "Prevent labels"})</option>
-                        <option value="enforce">Prevent false incident labels</option>
-                        <option value="shadow">Observe only</option>
-                        <option value="off">Off</option>
-                      </select><small>Controls whether a repeated stationary subject can establish an incident or raise an alert. Evidence is still stored. Moving and uncertain objects stay eligible.</small></label>
-                      <label>Stationary subject presence<select value={selectedCamera.stationary_subject_presence || "inherit"} onChange={(event) => updateCamera(selectedCamera.id, ["stationary_subject_presence"], event.target.value)}>
-                        <option value="inherit">Use global ({config.detector?.stationary_subject_presence === "activity" ? "Presence counts" : "Only on movement"})</option>
-                        <option value="ignore">Only when it moves, arrives, or departs</option>
-                        <option value="activity">Presence can establish and alert</option>
-                      </select><small>Applies to incident establishment and alerts on this camera, not only live labels.</small></label>
+                      </select><small>Zones that ignore objects or motion apply in either mode.</small></label>
+                      <StationarySettingsFields detector={config.detector} camera={selectedCamera} onChange={(field, value) => updateCamera(selectedCamera.id, [field], value)} />
                     </div> : null}
 
                     {cameraSection === "info" ? <div className="field-row camera-info-fields">
@@ -2430,7 +2501,7 @@ export function ConfigPage({ timeZone, setTimeZone, theme, setTheme, textSize = 
                         <LiveViewFramingEditor camera={selectedCamera} onChange={(path, value) => updateCamera(selectedCamera.id, path, value)} />
                         <CameraHomeKitSettings camera={selectedCamera} enabled={config.homekit?.enabled ?? false} onChange={(path, value) => updateCamera(selectedCamera.id, path, value)} />
                       </div>
-                      <details className="camera-retention-details">
+                      <details className="settings-card settings-disclosure camera-retention-details">
                         <summary>Camera recording retention</summary>
                         <div className="field-row">
                           <label>Main stream history<input type="number" min="1" max="3650" step="1" placeholder={`Global: ${config.retention?.main_days ?? 7} days`} value={selectedCamera.retention?.main_days ?? ""} onChange={(event) => updateCamera(selectedCamera.id, ["retention", "main_days"], event.target.value === "" ? null : Number(event.target.value))} /><small>Leave blank to inherit the global policy.</small></label>
@@ -2601,6 +2672,8 @@ export function ZoneEditor({ camera, classOptions = [], onChange }) {
   const gestureRef = useRef(null);
   const snapshotUrl = useMemo(() => appUrl(`/api/cameras/${camera.id}/zone-snapshot.jpg?source=live&t=${Date.now()}`), [camera.id]);
   const selectedZone = zones[selectedIndex] || null;
+  const selectedSwitches = zoneSwitches(selectedZone);
+  const objectFieldsApply = zoneObjectFieldsApply(selectedZone);
   viewRef.current = view;
 
   useEffect(() => {
@@ -2678,6 +2751,7 @@ export function ZoneEditor({ camera, classOptions = [], onChange }) {
       confidence_threshold: null,
       behavior: "incident",
       exclude_from_ema: false,
+      motion_incidents: true,
       notifications_enabled: true,
       trigger: "bottom_center",
     }];
@@ -2861,7 +2935,7 @@ export function ZoneEditor({ camera, classOptions = [], onChange }) {
                 <button type="button" key={`${zone.name}-${index}`} className={index === selectedIndex ? "active" : ""} onClick={() => setSelectedIndex(index)}>
                   <span className="zone-swatch" style={{ background: zone.color || "#22c55e" }} />
                   <span>{zone.name || `Zone ${index + 1}`}</span>
-                  <small>{zone.behavior === "none" ? "no object effect" : zone.behavior}{zone.exclude_from_ema ? " · EMA excluded" : ""}</small>
+                  <small>{zoneSummary(zone)}</small>
                 </button>
               ))}
               {!zones.length ? <div className="empty-state compact">No zones configured.</div> : null}
@@ -2873,11 +2947,12 @@ export function ZoneEditor({ camera, classOptions = [], onChange }) {
               <div className="zone-fields">
                 <label className="zone-field-name">Name<input value={selectedZone.name || ""} onChange={(event) => replaceZone(selectedIndex, { name: event.target.value })} /></label>
                 <label className="zone-field-color">Color<input className="zone-color-input" type="color" value={selectedZone.color || "#22c55e"} onChange={(event) => replaceZone(selectedIndex, { color: event.target.value })} /></label>
-                <label className="zone-field-behavior">Behavior<select value={selectedZone.behavior || "incident"} onChange={(event) => replaceZone(selectedIndex, { behavior: event.target.value })}><option value="incident">Incident</option><option value="ignore">Ignore</option><option value="none">No object effect</option></select></label>
+                <label className="zone-field-motion" title="Report: validated motion here can make a motion incident when no object qualifies (with Incident eligibility set to Zones, only in zones that report objects). Detect: motion here still triggers detection and helps find objects, but never makes a motion incident by itself; use it where motion is noisy, like a lawn in wind or snow. Ignore: motion here never validates, triggers EMA or makes a motion incident, so objects here are found only through motion elsewhere; use it for a spot that should never trigger, like a pulsing light. Objects here always follow Objects.">Motion<select value={selectedSwitches.motion} onChange={(event) => replaceZone(selectedIndex, zoneSwitchPatch({ motion: event.target.value }))}>{ZONE_MOTION_OPTIONS.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
+                <label className="zone-field-objects" title="Report: the chosen classes here can make an object incident. Ignore: objects here never make an incident, even where another zone reports them; their movement can still count as motion. No Effect: this zone doesn't judge objects; other zones, or the rest of the picture, decide.">Objects<select value={selectedSwitches.objects} onChange={(event) => replaceZone(selectedIndex, zoneSwitchPatch({ objects: event.target.value }))}>{ZONE_OBJECT_OPTIONS.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
                 <div className="zone-class-field">
                   <span>Object Classes</span>
-                  <details className={`zone-class-dropdown${selectedZone.behavior === "none" ? " disabled" : ""}`}>
-                    <summary>{selectedZone.behavior === "none" ? "Not used" : selectedZone.object_classes?.length ? selectedZone.object_classes.join(", ") : "All classes"}</summary>
+                  <details className={`zone-class-dropdown${objectFieldsApply ? "" : " disabled"}`}>
+                    <summary>{!objectFieldsApply ? "Not used" : selectedZone.object_classes?.length ? selectedZone.object_classes.join(", ") : "All classes"}</summary>
                     <div className="zone-class-menu">
                       <label>
                         <input type="checkbox" checked={!selectedZone.object_classes?.length} onChange={() => replaceZone(selectedIndex, { object_classes: [] })} />
@@ -2905,9 +2980,8 @@ export function ZoneEditor({ camera, classOptions = [], onChange }) {
                     </div>
                   </details>
                 </div>
-                <label className="zone-field-confidence">Confidence<input type="number" min="0.01" max="0.99" step="0.01" placeholder={selectedZone.behavior === "none" ? "N/A" : "Global"} disabled={selectedZone.behavior === "none"} value={selectedZone.confidence_threshold ?? ""} onChange={(event) => replaceZone(selectedIndex, { confidence_threshold: event.target.value === "" ? null : Number(event.target.value) })} /></label>
+                <label className="zone-field-confidence">Confidence<input type="number" min="0.01" max="0.99" step="0.01" placeholder={objectFieldsApply ? "Global" : "N/A"} disabled={!objectFieldsApply} value={selectedZone.confidence_threshold ?? ""} onChange={(event) => replaceZone(selectedIndex, { confidence_threshold: event.target.value === "" ? null : Number(event.target.value) })} /></label>
                 <div className="zone-toggle-stack">
-                  <label title="Motion inside this zone will not validate or trigger EMA activity. Object incident rules remain unchanged."><input type="checkbox" checked={selectedZone.exclude_from_ema === true} onChange={(event) => replaceZone(selectedIndex, { exclude_from_ema: event.target.checked })} /> Exclude from EMA</label>
                   <label title="Allow Home Assistant and MQTT incident notifications for this zone."><input type="checkbox" checked={selectedZone.notifications_enabled !== false} onChange={(event) => replaceZone(selectedIndex, { notifications_enabled: event.target.checked })} /> HA/MQTT Notifications</label>
                   <label><input type="checkbox" checked={selectedZone.enabled !== false} onChange={(event) => replaceZone(selectedIndex, { enabled: event.target.checked })} /> Enabled</label>
                 </div>
@@ -2964,6 +3038,7 @@ export function motionAuditOutcome(item) {
   if (item.interpretation?.category === "visual_backup_scene_learning") return { label: "Visual backup · scene learning", className: "not-run" };
   if (item.interpretation?.category === "visual_backup_below_threshold") return { label: "Credible EMA motion · below backup threshold", className: "not-run" };
   if (item.interpretation?.category === "object_not_motion_correlated") return { label: "Motion confirmed · detected object outside motion area", className: "clear" };
+  if (item.interpretation?.category === "route_target_already_admitted") return { label: "Already covered by an incident", className: "not-run" };
   if (item.interpretation?.category === "filtered_before_object_detection") return { label: "Filtered before detection", className: "not-run" };
   if (item.object_detected === true) return { label: visualBackup ? "Visual backup · object found" : activeFollowup ? "Active follow-up · object found" : "Object found", className: "object" };
   if (item.object_detected === false) return { label: visualBackup ? "Visual backup · no object" : activeFollowup ? "Active follow-up · no object" : "No object", className: "clear" };
@@ -3702,7 +3777,7 @@ export function RetentionSummary({ status }) {
   );
 }
 
-export function GeneralSettings({ config, updateConfig, commitImmediateConfig, onTokenSecretVisibleChange, onOpenApiTokens = null, timeZone, setTimeZone, theme, setTheme, textSize = "default", setTextSize = null, accelerator, detectorModels, recordingCache, retentionStatus, retentionError, runRetention, mqttStatus, detectorStatus, motionCatalog, runtimeStatus = [], advisorCameraId = "", onAdvisorCameraIdChange = null, section, detectionSection = "object", onDetectionSectionChange = null }) {
+export function GeneralSettings({ config, updateConfig, commitImmediateConfig, onTokenSecretVisibleChange, onOpenApiTokens = null, timeZone, setTimeZone, theme, setTheme, textSize = "default", setTextSize = null, interfaceFont = "inter", setInterfaceFont = null, accelerator, detectorModels, recordingCache, retentionStatus, retentionError, runRetention, mqttStatus, detectorStatus, motionCatalog, runtimeStatus = [], advisorCameraId = "", onAdvisorCameraIdChange = null, section, detectionSection = "object", onDetectionSectionChange = null }) {
   const [liveOrderReset, setLiveOrderReset] = useState(false);
   const [serverRestart, setServerRestart] = useState({ state: "idle", text: "" });
   const [productUpdate, setProductUpdate] = useState(null);
@@ -3719,11 +3794,10 @@ export function GeneralSettings({ config, updateConfig, commitImmediateConfig, o
   const [storageSection, setStorageSection] = useState("locations");
   const [apiSection, setApiSection] = useState("tokens");
   const mediaLocations = config.media_storage?.locations || [];
-  const reidStatus = detectorStatus?.reid || null;
-  const cameraTransitionRoutes = config.detector?.tracking?.camera_transition_routes || [];
+  const cameraTransitionRoutes = config.detector?.camera_transition_routes || [];
   const routeCameras = config.cameras || [];
   const updateCameraRoute = (index, field, value) => updateConfig(
-    ["detector", "tracking", "camera_transition_routes"],
+    ["detector", "camera_transition_routes"],
     cameraTransitionRoutes.map((route, routeIndex) => routeIndex === index ? { ...route, [field]: value } : route),
   );
   const addCameraRoute = () => {
@@ -3740,7 +3814,7 @@ export function GeneralSettings({ config, updateConfig, commitImmediateConfig, o
       if (pair) break;
     }
     if (!pair) return;
-    updateConfig(["detector", "tracking", "camera_transition_routes"], [
+    updateConfig(["detector", "camera_transition_routes"], [
       ...cameraTransitionRoutes,
       { from_camera: pair[0], to_camera: pair[1], min_seconds: 0, max_seconds: 30, bidirectional: false, enabled: true, name: "" },
     ]);
@@ -3762,12 +3836,6 @@ export function GeneralSettings({ config, updateConfig, commitImmediateConfig, o
     ...(activeModel?.classes || []),
     ...Object.keys(eventClassConfirmations),
     ...Object.keys(eventClassConfidences),
-  ].map((label) => String(label).trim().toLowerCase()).filter(Boolean))]
-    .sort((left, right) => left.localeCompare(right));
-  const trackingExcludedLabels = config.detector?.tracking?.excluded_labels || ["face"];
-  const trackingClassOptions = [...new Set([
-    ...(activeModel?.classes || []),
-    ...trackingExcludedLabels,
   ].map((label) => String(label).trim().toLowerCase()).filter(Boolean))]
     .sort((left, right) => left.localeCompare(right));
   const refinementStagePresets = {
@@ -3837,7 +3905,7 @@ export function GeneralSettings({ config, updateConfig, commitImmediateConfig, o
     try {
       const response = await fetch("/api/system/restart", { method: "POST" });
       const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(payload.detail || "Unable to restart SurvNG.");
+      if (!response.ok) throw new Error(apiErrorDetail(payload, "Unable to restart SurvNG."));
       const previousInstance = String(payload.instance_id || "");
       setServerRestart({ state: "waiting", text: "Restarting SurvNG..." });
       const deadline = Date.now() + 90_000;
@@ -3870,7 +3938,7 @@ export function GeneralSettings({ config, updateConfig, commitImmediateConfig, o
       if (selectedBranch) params.set("branch", selectedBranch);
       const response = await fetch(`/api/system/update?${params.toString()}`, { cache: "no-store" });
       const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(payload.detail || "Unable to load update status.");
+      if (!response.ok) throw new Error(apiErrorDetail(payload, "Unable to load update status."));
       setProductUpdate(payload);
       const nextBranch = String(payload.target_branch || payload.branch || selectedBranch || "").trim();
       if (nextBranch && nextBranch !== productUpdateBranch) {
@@ -3883,7 +3951,10 @@ export function GeneralSettings({ config, updateConfig, commitImmediateConfig, o
     }
   }
 
-  async function waitForUpdatedInstance(previousInstance) {
+  // Resolves to { restarted: true } once a new process answers (the page
+  // reloads), { error } when the job ends without a restart, or
+  // { restarted: false } after the deadline.
+  async function waitForUpdatedInstance(previousInstance, branch) {
     const deadline = Date.now() + 180_000;
     while (Date.now() < deadline) {
       await new Promise((resolve) => window.setTimeout(resolve, 2_000));
@@ -3891,14 +3962,32 @@ export function GeneralSettings({ config, updateConfig, commitImmediateConfig, o
         const statusResponse = await fetch(`/api/system/status?update_check=${Date.now()}`, { cache: "no-store" });
         if (!statusResponse.ok) continue;
         const status = await statusResponse.json();
-        if (previousInstance && String(status.instance_id || "") === previousInstance) continue;
+        if (previousInstance && String(status.instance_id || "") === previousInstance) {
+          // The old process still answers. "restarting" is published just
+          // before the restart is requested, and the request can still be
+          // refused or abandoned; the job then says what to do instead.
+          const params = new URLSearchParams({ refresh_remote: "false" });
+          if (branch) params.set("branch", branch);
+          const jobResponse = await fetch(`/api/system/update?${params.toString()}`, { cache: "no-store" });
+          if (!jobResponse.ok) continue;
+          const latest = await jobResponse.json();
+          const jobStatus = latest?.status || latest?.job?.status;
+          if (jobStatus === "restart_required" || jobStatus === "failed") {
+            setProductUpdate(latest);
+            return {
+              error: latest?.job?.error
+                || (jobStatus === "failed" ? "Product update failed." : "Update installed. Restart SurvNG to finish."),
+            };
+          }
+          continue;
+        }
         window.location.reload();
-        return true;
+        return { restarted: true };
       } catch {
         // Expected while SurvNG restarts after applying the update.
       }
     }
-    return false;
+    return { restarted: false };
   }
 
   async function applyProductUpdate() {
@@ -3927,7 +4016,7 @@ export function GeneralSettings({ config, updateConfig, commitImmediateConfig, o
         body: JSON.stringify(targetBranch ? { branch: targetBranch } : {}),
       });
       const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(payload.detail || "Unable to start product update.");
+      if (!response.ok) throw new Error(apiErrorDetail(payload, "Unable to start product update."));
       setProductUpdate(payload);
       const deadline = Date.now() + 900_000;
       while (Date.now() < deadline) {
@@ -3935,8 +4024,9 @@ export function GeneralSettings({ config, updateConfig, commitImmediateConfig, o
         const latest = await loadProductUpdate(false, targetBranch);
         const jobStatus = latest?.status || latest?.job?.status;
         if (jobStatus === "restarting") {
-          const restarted = await waitForUpdatedInstance(previousInstance);
-          if (!restarted) setProductUpdateError("Update applied, but SurvNG is taking longer than expected to come back. Refresh this page shortly.");
+          const outcome = await waitForUpdatedInstance(previousInstance, targetBranch);
+          if (outcome.error) setProductUpdateError(outcome.error);
+          else if (!outcome.restarted) setProductUpdateError("Update applied, but SurvNG is taking longer than expected to come back. Refresh this page shortly.");
           return;
         }
         if (jobStatus === "complete") {
@@ -3945,6 +4035,11 @@ export function GeneralSettings({ config, updateConfig, commitImmediateConfig, o
         }
         if (jobStatus === "failed") {
           throw new Error(latest?.job?.error || latest?.message || "Product update failed.");
+        }
+        if (jobStatus === "restart_required") {
+          // Installed, but SurvNG could not restart itself; reloading would show the old version.
+          setProductUpdateError(latest?.job?.error || "Update installed. Restart SurvNG to finish.");
+          return;
         }
       }
       setProductUpdateError("Update is taking longer than expected. Check Admin → Logs, then refresh.");
@@ -3990,7 +4085,7 @@ export function GeneralSettings({ config, updateConfig, commitImmediateConfig, o
         }),
       });
       const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(payload.detail || "Could not create API token");
+      if (!response.ok) throw new Error(apiErrorDetail(payload, "Could not create API token"));
       commitImmediateConfig(["api_auth", "tokens"], [
         ...(config.api_auth?.tokens || []),
         { ...payload.credential, token_hash: "__SURVNG_SECRET_SET__" },
@@ -4012,7 +4107,7 @@ export function GeneralSettings({ config, updateConfig, commitImmediateConfig, o
     try {
       const response = await fetch(`/api/config/api-tokens/${encodeURIComponent(tokenId)}`, { method: "DELETE" });
       const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(payload.detail || "Could not delete API token");
+      if (!response.ok) throw new Error(apiErrorDetail(payload, "Could not delete API token"));
       commitImmediateConfig(["api_auth", "tokens"], (config.api_auth?.tokens || []).filter((token) => token.id !== tokenId));
       if (!payload.enabled) commitImmediateConfig(["api_auth", "enabled"], false);
       setApiTokenSecret("");
@@ -4025,41 +4120,43 @@ export function GeneralSettings({ config, updateConfig, commitImmediateConfig, o
   }
 
   return (
-    <div className={`general-settings-content config-form${section === "detection" ? " detection-settings-content" : ""}${["storage", "access", "mqtt"].includes(section) ? " subsection-settings-content" : ""}`}>
+    <div className="general-settings-content config-form subsection-settings-content">
       {section === "general" ? (
-        <>
+        <div className="sub-panel subsection-workspace">
         <nav className="admin-section-tabs camera-section-tabs detection-subsection-tabs" aria-label="Server preferences settings">
-          {[["general", "General", Cog], ["custom", "Custom", Wrench]].map(([value, label, Icon]) => <button type="button" className={serverPreferencesSection === value ? "active" : ""} aria-pressed={serverPreferencesSection === value} onClick={() => setServerPreferencesSection(value)} key={value}><Icon size={15} />{label}</button>)}
+          {[["general", "General", Cog], ["custom", "Capture", Wrench]].map(([value, label, Icon]) => <button type="button" className={serverPreferencesSection === value ? "active" : ""} aria-pressed={serverPreferencesSection === value} onClick={() => setServerPreferencesSection(value)} key={value}><Icon size={15} />{label}</button>)}
         </nav>
-        {serverPreferencesSection === "general" ? (
-        <div className="sub-panel general-preferences-panel">
-          <h3>Server Preferences</h3>
+        <div className="subsection-workspace-content">
+        {serverPreferencesSection === "general" ? <>
+          <SettingsCard icon={Monitor} title="This browser">
+            <div className="settings-fields">
+              <label>Theme<select value={theme} onChange={(event) => setTheme(event.target.value)}>
+                {THEMES.map((value) => <option key={value} value={value}>{THEME_META[value].label}</option>)}
+              </select></label>
+              {setTextSize ? <label>Text size<select value={normalizeTextSize(textSize)} onChange={(event) => setTextSize(event.target.value)}>
+                {TEXT_SIZES.map((value) => <option key={value} value={value}>{TEXT_SIZE_META[value].label}</option>)}
+              </select></label> : null}
+              {setInterfaceFont ? <label>Font<select value={normalizeInterfaceFont(interfaceFont)} onChange={(event) => setInterfaceFont(event.target.value)}>
+                {INTERFACE_FONTS.map((value) => <option key={value} value={value}>{INTERFACE_FONT_META[value].label}</option>)}
+              </select></label> : null}
+              <label>Timezone<select value={timeZone} onChange={(event) => setTimeZone(event.target.value)}>
+                {US_TIME_ZONES.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+              </select></label>
+            </div>
+            <div className="settings-actions">
+              <button type="button" onClick={resetLiveCameraOrder}><RotateCcw size={15} /> Reset Live camera order</button>
+              {liveOrderReset ? <span className="preference-status"><CircleDot size={13} /> Reset for this browser</span> : null}
+            </div>
+          </SettingsCard>
           <WeatherSettings value={config.weather} onChange={(value) => updateConfig(["weather"], value)} />
-          <label>Timezone<select value={timeZone} onChange={(event) => setTimeZone(event.target.value)}>
-            {US_TIME_ZONES.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-          </select></label>
-          <label>Theme<select value={theme} onChange={(event) => setTheme(event.target.value)}>
-            {THEMES.map((value) => <option key={value} value={value}>{THEME_META[value].label}</option>)}
-          </select></label>
-          {setTextSize ? <label>Text size<select value={normalizeTextSize(textSize)} onChange={(event) => setTextSize(event.target.value)}>
-            {TEXT_SIZES.map((value) => <option key={value} value={value}>{TEXT_SIZE_META[value].label}</option>)}
-          </select></label> : null}
-          <p className="admin-action-note">Timezone, theme and text size apply immediately in this browser. Web Base Path is included in Save settings.</p>
-          <label>Web Base Path<input value={config.base_path ?? "/survng"} onChange={(event) => updateConfig(["base_path"], event.target.value)} placeholder="/survng" /></label>
-          <div className="preference-action general-server-actions">
-            <span>
-              <strong>Browser &amp; server actions</strong>
-              <small>
-                These actions apply immediately and are not included in Save settings.
-                {productUpdate?.current_short_sha
-                  ? ` Running ${productUpdate.current_short_sha}${productUpdate.branch ? ` on ${productUpdate.branch}` : ""}.`
-                  : ""}
-              </small>
-            </span>
-            <div className="preference-action-buttons">
-              <button type="button" onClick={resetLiveCameraOrder}><RotateCcw size={15} /> Reset Order</button>
-              <label className="product-update-branch">
-                <span>Update branch</span>
+          <SettingsCard
+            icon={Power}
+            title="Server"
+            aside={productUpdate?.current_short_sha ? <span className="settings-card-meta">Running {productUpdate.current_short_sha}{productUpdate.branch ? ` on ${productUpdate.branch}` : ""}</span> : null}
+          >
+            <div className="settings-fields">
+              <label>Web base path<input value={config.base_path ?? "/survng"} onChange={(event) => updateConfig(["base_path"], event.target.value)} placeholder="/survng" /></label>
+              <label>Update branch
                 <select
                   value={productUpdateBranch || productUpdate?.target_branch || productUpdate?.branch || ""}
                   onChange={(event) => {
@@ -4079,13 +4176,15 @@ export function GeneralSettings({ config, updateConfig, commitImmediateConfig, o
                     : <option value={productUpdateBranch || productUpdate?.branch || ""}>{productUpdateBranch || productUpdate?.branch || "Check for Updates…"}</option>}
                 </select>
               </label>
+            </div>
+            <div className="settings-actions">
               <button
                 type="button"
                 onClick={() => void loadProductUpdate(true, productUpdateBranch)}
                 disabled={productUpdateBusy || ["running", "restarting"].includes(productUpdate?.status)}
               >
                 <RefreshCcw size={15} />
-                Check for Updates
+                Check for updates
               </button>
               <button
                 type="button"
@@ -4101,66 +4200,58 @@ export function GeneralSettings({ config, updateConfig, commitImmediateConfig, o
                   : productUpdate?.behind_count
                     ? `Update (${productUpdate.behind_count})`
                     : productUpdate?.needs_checkout
-                      ? "Switch Branch"
+                      ? "Switch branch"
                       : productUpdate?.homekit_rebuild
                         ? "Rebuild HomeKit worker"
                         : "Update"}
               </button>
               <button type="button" className="danger" onClick={restartServer} disabled={["requesting", "waiting"].includes(serverRestart.state)}>
                 {serverRestart.state === "requesting" || serverRestart.state === "waiting" ? <RefreshCcw className="spin" size={15} /> : <Power size={15} />}
-                Restart Server
+                Restart server
               </button>
             </div>
-          </div>
-          {liveOrderReset ? <span className="preference-status"><CircleDot size={13} /> Reset for this browser</span> : null}
-          {productUpdate?.message ? <span className="preference-status" role="status">{productUpdate.message}</span> : null}
-          {productUpdate?.commits_behind?.length ? (
-            <ul className="preference-status product-update-commits">
-              {productUpdate.commits_behind.slice(0, 5).map((commit) => (
-                <li key={commit.sha}><code>{commit.sha}</code> {commit.subject}</li>
-              ))}
-            </ul>
-          ) : null}
-          {productUpdateError ? <span className="preference-status error" role="status">{productUpdateError}</span> : null}
-          {serverRestart.text ? <span className={`preference-status ${serverRestart.state === "error" ? "error" : ""}`} role="status">{serverRestart.text}</span> : null}
-        </div>
-        ) : (
-          <section className="detection-settings-card primary">
-            <header className="detection-settings-card-head">
-              <div className="detection-settings-card-icon"><Wrench size={18} /></div>
-              <div><h3>Custom server settings</h3><p>Use a custom FFmpeg build or adjust RTSP transport behavior for camera capture.</p></div>
-              <span className="admin-action-kind">Save settings to apply</span>
-            </header>
-            <div className="detection-field-grid">
-              <label className="wide-field">Custom FFmpeg Path<input value={config.ffmpeg_path || ""} onChange={(event) => updateConfig(["ffmpeg_path"], event.target.value)} placeholder="ffmpeg" /><small>Used by SurvNG recording, probes, clips, and recorded-frame decoding. Leave as <code>ffmpeg</code> to use the system path.</small></label>
-              <label>Hardware Acceleration<select value={config.hardware_acceleration || "auto"} onChange={(event) => updateConfig(["hardware_acceleration"], event.target.value)}><option value="auto">Auto (VAAPI preferred)</option><option value="vaapi">VAAPI</option><option value="qsv">Intel QSV</option><option value="off">Off</option></select></label>
-              <label>RTSP Capture Transport<select value={config.capture_rtsp_transport || "tcp"} onChange={(event) => updateConfig(["capture_rtsp_transport"], event.target.value)}><option value="tcp">TCP (recommended)</option><option value="udp">UDP</option></select><small>TCP prevents packet-loss decoder errors on most camera networks. UDP is available for cameras or relays that require it.</small></label>
+            {productUpdate?.message ? <span className="preference-status" role="status">{productUpdate.message}</span> : null}
+            {productUpdate?.commits_behind?.length ? (
+              <ul className="preference-status product-update-commits">
+                {productUpdate.commits_behind.slice(0, 5).map((commit) => (
+                  <li key={commit.sha}><code>{commit.sha}</code> {commit.subject}</li>
+                ))}
+              </ul>
+            ) : null}
+            {productUpdateError ? <span className="preference-status error" role="status">{productUpdateError}</span> : null}
+            {serverRestart.text ? <span className={`preference-status ${serverRestart.state === "error" ? "error" : ""}`} role="status">{serverRestart.text}</span> : null}
+          </SettingsCard>
+        </> : (
+          <SettingsCard icon={Wrench} title="Capture & FFmpeg">
+            <div className="settings-fields">
+              <label className="wide-field">Custom FFmpeg path<input value={config.ffmpeg_path || ""} onChange={(event) => updateConfig(["ffmpeg_path"], event.target.value)} placeholder="ffmpeg" /><small>Used for recording, probes, clips and recorded-frame decoding. <code>ffmpeg</code> uses the system path.</small></label>
+              <label>Hardware acceleration<select value={config.hardware_acceleration || "auto"} onChange={(event) => updateConfig(["hardware_acceleration"], event.target.value)}><option value="auto">Auto (VAAPI preferred)</option><option value="vaapi">VAAPI</option><option value="qsv">Intel QSV</option><option value="off">Off</option></select></label>
+              <label>RTSP capture transport<select value={config.capture_rtsp_transport || "tcp"} onChange={(event) => updateConfig(["capture_rtsp_transport"], event.target.value)}><option value="tcp">TCP (recommended)</option><option value="udp">UDP</option></select><small>TCP avoids packet-loss decoder errors on most networks. Changing it reloads camera capture.</small></label>
             </div>
-            <p className="admin-action-note">Changing RTSP transport reloads camera capture workers. Existing custom <code>OPENCV_FFMPEG_CAPTURE_OPTIONS</code> remains an advanced environment override.</p>
-          </section>
+          </SettingsCard>
         )}
-        </>
+        </div>
+        </div>
       ) : null}
 
       {section === "storage" ? (
         <div className="sub-panel subsection-workspace">
           <nav className="admin-section-tabs camera-section-tabs detection-subsection-tabs storage-subsection-tabs" aria-label="Storage and retention settings">
-            {[['locations', 'Locations', HardDrive], ['media', 'Media', Monitor], ['retention', 'Retention & Cleanup', Clock3]].map(([value, label, Icon]) => (
+            {[['locations', 'Locations', HardDrive], ['media', 'Media', Monitor], ['retention', 'Retention & Cleanup', Clock3], ['databases', 'Databases', Database]].map(([value, label, Icon]) => (
               <button type="button" key={value} className={storageSection === value ? "active" : ""} aria-pressed={storageSection === value} onClick={() => setStorageSection(value)}><Icon size={15} />{label}</button>
             ))}
           </nav>
           <div className="subsection-workspace-content">
-          <div className="admin-field-grid" hidden={storageSection !== "locations"}>
-            <label>Storage Directory<input value={config.storage_dir || ""} onChange={(event) => updateConfig(["storage_dir"], event.target.value)} /></label>
-            <label>Metadata Database Directory<input value={config.database_dir || ""} onChange={(event) => updateConfig(["database_dir"], event.target.value)} placeholder="Defaults to storage directory" /></label>
-            <label>Recording Index Directory<input value={config.recording_index_dir || ""} onChange={(event) => updateConfig(["recording_index_dir"], event.target.value)} placeholder="Defaults to storage directory" /></label>
-          </div>
-          <section className="media-storage-settings" hidden={storageSection !== "locations"}>
-            <div className="retention-heading">
-              <div><h4 className="section-heading-with-icon"><span className="section-heading-icon"><HardDrive size={16} /></span>Media locations</h4><p>Place recordings and related media on one or more independently managed filesystems. At least one location is required.</p></div>
-              <button type="button" onClick={addMediaLocation}><Plus size={15} /> Add location</button>
+          {storageSection === "databases" ? <DatabaseHealth /> : null}
+          <SettingsCard icon={Folder} title="Directories" hidden={storageSection !== "locations"}>
+            <div className="settings-fields">
+              <label>Storage directory<input value={config.storage_dir || ""} onChange={(event) => updateConfig(["storage_dir"], event.target.value)} /></label>
+              <label>Metadata database directory<input value={config.database_dir || ""} onChange={(event) => updateConfig(["database_dir"], event.target.value)} placeholder="Defaults to storage directory" /></label>
+              <label>Recording index directory<input value={config.recording_index_dir || ""} onChange={(event) => updateConfig(["recording_index_dir"], event.target.value)} placeholder="Defaults to storage directory" /></label>
             </div>
-            <div className="admin-field-grid">
+          </SettingsCard>
+          <SettingsCard icon={HardDrive} title="Media locations" hidden={storageSection !== "locations"} aside={<button type="button" onClick={addMediaLocation}><Plus size={15} /> Add location</button>}>
+            <div className="settings-fields">
               <label>Placement<select value={config.media_storage?.placement || "balanced"} onChange={(event) => updateConfig(["media_storage", "placement"], event.target.value)}><option value="balanced">Balanced free space</option><option value="priority">Location priority</option></select></label>
             </div>
             {!mediaLocations.length ? <div className="probe-result"><strong>Media location required</strong><span>Add a primary filesystem path for recordings, snapshots, clips, and exports. Storage Directory remains the portable-path anchor for metadata under that root.</span></div> : null}
@@ -4173,89 +4264,94 @@ export function GeneralSettings({ config, updateConfig, commitImmediateConfig, o
                   : null;
                 return <article className="media-location-card" key={index}>
                   <header><strong>{location.name || location.id || `Location ${index + 1}`}</strong><span className={`retention-state ${status?.state === "online" ? "running" : status?.state || "idle"}`}>{status?.state === "low_space" ? "Low space · writes continue" : status?.state || "save to inspect"}</span><button type="button" className="danger compact" aria-label={`Remove ${location.name || location.id}`} disabled={mediaLocations.length <= 1} onClick={() => updateConfig(["media_storage", "locations"], mediaLocations.filter((_item, itemIndex) => itemIndex !== index))}><Trash2 size={14} /></button></header>
-                  <div className="admin-field-grid">
+                  <div className="settings-fields">
                     <label>ID<input value={location.id || ""} onChange={(event) => updateMediaLocation(index, "id", event.target.value)} /></label>
                     <label>Name<input value={location.name || ""} onChange={(event) => updateMediaLocation(index, "name", event.target.value)} /></label>
+                    <label>Priority<input type="number" min="1" max="1000" step="1" value={location.priority ?? 100} onChange={(event) => updateMediaLocation(index, "priority", Number(event.target.value))} /></label>
                     <label className="wide-field">Filesystem path<input value={location.path || ""} onChange={(event) => updateMediaLocation(index, "path", event.target.value)} placeholder="/mnt/survng-media-2" /></label>
                     <label>Cleanup trigger (% free)<input type="number" min="0" max="95" step="1" value={location.reserve_percent ?? 15} onChange={(event) => updateMediaLocation(index, "reserve_percent", Number(event.target.value))} /></label>
-                    <label>Priority<input type="number" min="1" max="1000" step="1" value={location.priority ?? 100} onChange={(event) => updateMediaLocation(index, "priority", Number(event.target.value))} /></label>
                   </div>
-                  <fieldset className="media-location-roles"><legend>Media roles</legend>{MEDIA_STORAGE_ROLES.map(([role, label]) => <label key={role}><input type="checkbox" checked={(location.roles || []).includes(role)} onChange={(event) => toggleMediaRole(index, role, event.target.checked)} />{label}</label>)}</fieldset>
-                  <fieldset className="media-location-flags"><legend>Availability</legend><label><input type="checkbox" checked={location.enabled ?? true} onChange={(event) => updateMediaLocation(index, "enabled", event.target.checked)} />Accept new media</label><label><input type="checkbox" checked={location.require_mount ?? false} onChange={(event) => updateMediaLocation(index, "require_mount", event.target.checked)} />Require a real mount</label></fieldset>
-                  {status ? <small>{formatBytes(status.free_bytes)} free of {formatBytes(status.total_bytes)} · {Number(status.free_percent || 0).toFixed(1)}% free</small> : null}
+                  <fieldset className="settings-checks"><legend>Media roles</legend>{MEDIA_STORAGE_ROLES.map(([role, label]) => <label className="check-field" key={role}><input type="checkbox" checked={(location.roles || []).includes(role)} onChange={(event) => toggleMediaRole(index, role, event.target.checked)} />{label}</label>)}</fieldset>
+                  <fieldset className="settings-checks"><legend>Availability</legend><label className="check-field"><input type="checkbox" checked={location.enabled ?? true} onChange={(event) => updateMediaLocation(index, "enabled", event.target.checked)} />Accept new media</label><label className="check-field"><input type="checkbox" checked={location.require_mount ?? false} onChange={(event) => updateMediaLocation(index, "require_mount", event.target.checked)} />Require a real mount</label></fieldset>
+                  {status ? <small className="settings-note">{formatBytes(status.free_bytes)} free of {formatBytes(status.total_bytes)} · {Number(status.free_percent || 0).toFixed(1)}% free</small> : null}
                 </article>;
               })}
             </div>
-            <p>Below the cleanup trigger, writes continue and automatic retention reclaims eligible recordings when enabled. A location is full only when its filesystem reports no available space.</p>
-            <p className="retention-protection"><ShieldCheck size={15} /> Databases, indexes, models, and playback cache remain on local SurvNG storage. A required mount is never replaced by its empty mountpoint.</p>
-          </section>
-          <div className="prewarm-setting" hidden={storageSection !== "media"}>
-            <h4>Evidence image storage</h4>
-            <div className="field-row">
+            <p className="settings-note">Below the cleanup trigger, writes continue and automatic retention reclaims eligible recordings when enabled. A location is full only when its filesystem reports no available space.</p>
+            <p className="settings-note retention-protection"><ShieldCheck size={15} /> Databases, indexes, models, and playback cache remain on local SurvNG storage. A required mount is never replaced by its empty mountpoint.</p>
+          </SettingsCard>
+          <SettingsCard icon={ImageIcon} title="Evidence images" hidden={storageSection !== "media"}>
+            <div className="settings-fields">
               <label>Format<select value={config.image_storage?.format || "webp"} onChange={(event) => updateConfig(["image_storage", "format"], event.target.value)}><option value="webp">WebP (recommended)</option><option value="jpeg">JPEG</option></select></label>
               <label>Quality<input type="number" min="1" max="100" step="1" value={config.image_storage?.quality ?? 95} onChange={(event) => updateConfig(["image_storage", "quality"], Number(event.target.value))} /></label>
             </div>
-            <p>Controls newly saved incident and motion-audit images. Higher quality preserves more forensic detail but uses more space. Existing images are left unchanged, and live snapshots remain JPEG for compatibility.</p>
-          </div>
-          <div className="admin-field-grid" hidden={storageSection !== "media"}>
-            <label>Recording Segment Seconds<input type="number" min="2" max="300" step="1" value={config.recording_segment_seconds ?? 10} onChange={(event) => updateConfig(["recording_segment_seconds"], Number(event.target.value))} /></label>
-            <label>Event Clip Before<input type="number" min="0" max="30" step="1" value={config.event_clip_before_seconds ?? 5} onChange={(event) => updateConfig(["event_clip_before_seconds"], Number(event.target.value))} /></label>
-            <label>Event Clip After<input type="number" min="0" max="30" step="1" value={config.event_clip_after_seconds ?? 5} onChange={(event) => updateConfig(["event_clip_after_seconds"], Number(event.target.value))} /></label>
-            <label>Incident thumbnail object focus<select className="incident-thumbnail-focus-select" value={config.incident_thumbnail_object_focus || "off"} onChange={(event) => updateConfig(["incident_thumbnail_object_focus"], event.target.value)}>
-              <option value="off">Off (full frame)</option>
-              <option value="auto">Auto crop to objects</option>
-              <option value="button">Manual crop button</option>
-            </select></label>
-            <label>Object focus zoom<input type="number" min="0.25" max="5.5" step="0.05" value={config.incident_thumbnail_object_focus_zoom ?? 1} disabled={(config.incident_thumbnail_object_focus || "off") === "off"} onChange={(event) => updateConfig(["incident_thumbnail_object_focus_zoom"], Number(event.target.value))} /><small>1 fits objects with padding; below 1 shows more context; above 1 zooms tighter. Compact incident thumbs and Smart Search results use this crop.</small></label>
-            <label>Playback Cache GB<input type="number" min="0.5" max="100" step="0.5" value={config.recording_cache_max_gb ?? 5} onChange={(event) => updateConfig(["recording_cache_max_gb"], Number(event.target.value))} /></label>
-            <label>Playback Cache Days<input type="number" min="1" max="90" step="1" value={config.recording_cache_max_days ?? 7} onChange={(event) => updateConfig(["recording_cache_max_days"], Number(event.target.value))} /></label>
-          </div>
-          <div className="prewarm-setting" hidden={storageSection !== "media"}>
-            <label className="check-field"><input type="checkbox" checked={config.incident_thumbnail_annotations ?? false} onChange={(event) => updateConfig(["incident_thumbnail_annotations"], event.target.checked)} /> Show detection boxes on incident thumbnails</label>
-            <p>Draws stored object boxes on compact incident thumbnails in Incidents and Live Recent Activity. Object crop/zoom works independently of this overlay.</p>
-          </div>
-          <div className="prewarm-setting" hidden={storageSection !== "media"}>
-            <label className="check-field"><input type="checkbox" checked={config.recording_cache_prewarm ?? true} onChange={(event) => updateConfig(["recording_cache_prewarm"], event.target.checked)} /> Prewarm finalized recordings</label>
-            <p>Prepares each completed recording in the background so it opens faster on iPhone and in browsers. It trades additional remux work and playback-cache space for a shorter initial loading delay.</p>
-          </div>
-          {recordingCache ? <div className="probe-result" hidden={storageSection !== "media"}><strong>Playback Cache</strong><span>{formatBytes(recordingCache.bytes)} used across {recordingCache.entries} fragments</span><span>{formatBytes(recordingCache.max_bytes)} limit, {recordingCache.max_days} day maximum age</span><span>{recordingCache.metrics?.playback_hits || 0} hits / {recordingCache.metrics?.playback_misses || 0} misses, {recordingCache.metrics?.playback_avg_remux_ms || 0} ms average remux</span></div> : null}
-          <div className="retention-settings" hidden={storageSection !== "retention"}>
-            <div className="retention-heading">
-              <div><h4 className="section-heading-with-icon"><span className="section-heading-icon"><Clock3 size={16} /></span>Media retention</h4><p>Daily recording and incident-snapshot planning with lightweight cleanup checks every 15 minutes.</p></div>
-              <span className={`retention-state ${retentionStatus?.state || "starting"}`}>
-                {String(retentionStatus?.state || "calculating").replaceAll("_", " ")}
-                {retentionStatus?.progress && Number(retentionStatus.progress.initial_bytes || 0) > 0
-                  ? ` · ${Number(retentionStatus.progress.percent || 0).toFixed(1)}% · ${retentionStatus.progress.eta_seconds == null ? "calculating" : `~${formatCompactDuration(retentionStatus.progress.eta_seconds)} left`}`
-                  : ""}
-              </span>
+            <p className="settings-note">Applies to newly saved incident and motion-audit images; higher quality keeps more detail and uses more space. Existing images are unchanged, and live snapshots stay JPEG.</p>
+          </SettingsCard>
+          <SettingsCard icon={Film} title="Recordings & clips" hidden={storageSection !== "media"}>
+            <div className="settings-fields">
+              <label>Recording segment (s)<input type="number" min="2" max="300" step="1" value={config.recording_segment_seconds ?? 10} onChange={(event) => updateConfig(["recording_segment_seconds"], Number(event.target.value))} /></label>
+              <label>Clip before event (s)<input type="number" min="0" max="30" step="1" value={config.event_clip_before_seconds ?? 5} onChange={(event) => updateConfig(["event_clip_before_seconds"], Number(event.target.value))} /></label>
+              <label>Clip after event (s)<input type="number" min="0" max="30" step="1" value={config.event_clip_after_seconds ?? 5} onChange={(event) => updateConfig(["event_clip_after_seconds"], Number(event.target.value))} /></label>
             </div>
-            <div className="retention-fields">
+          </SettingsCard>
+          <SettingsCard icon={Crop} title="Incident thumbnails" hidden={storageSection !== "media"}>
+            <div className="settings-fields">
+              <label>Object focus<select className="incident-thumbnail-focus-select" value={config.incident_thumbnail_object_focus || "off"} onChange={(event) => updateConfig(["incident_thumbnail_object_focus"], event.target.value)}>
+                <option value="off">Off (full frame)</option>
+                <option value="auto">Auto crop to objects</option>
+                <option value="button">Manual crop button</option>
+              </select></label>
+              <label>Object focus zoom<input type="number" min="0.25" max="5.5" step="0.05" value={config.incident_thumbnail_object_focus_zoom ?? 1} disabled={(config.incident_thumbnail_object_focus || "off") === "off"} onChange={(event) => updateConfig(["incident_thumbnail_object_focus_zoom"], Number(event.target.value))} /><small>1 fits objects with padding; lower shows more context, higher zooms tighter. Also used by Smart Search results.</small></label>
+              <label className="check-field"><input type="checkbox" checked={config.incident_thumbnail_annotations ?? false} onChange={(event) => updateConfig(["incident_thumbnail_annotations"], event.target.checked)} /> Show detection boxes<small>On compact thumbnails in Incidents and Live Recent Activity.</small></label>
+            </div>
+          </SettingsCard>
+          <SettingsCard icon={Database} title="Playback cache" hidden={storageSection !== "media"}>
+            <div className="settings-fields">
+              <label>Cache size (GB)<input type="number" min="0.5" max="100" step="0.5" value={config.recording_cache_max_gb ?? 5} onChange={(event) => updateConfig(["recording_cache_max_gb"], Number(event.target.value))} /></label>
+              <label>Keep for (days)<input type="number" min="1" max="90" step="1" value={config.recording_cache_max_days ?? 7} onChange={(event) => updateConfig(["recording_cache_max_days"], Number(event.target.value))} /></label>
+              <label className="check-field"><input type="checkbox" checked={config.recording_cache_prewarm ?? true} onChange={(event) => updateConfig(["recording_cache_prewarm"], event.target.checked)} /> Prewarm finalized recordings<small>Prepares each finished recording in the background so it opens faster, at the cost of extra remux work and cache space.</small></label>
+            </div>
+            {recordingCache ? <p className="settings-note">{formatBytes(recordingCache.bytes)} used across {recordingCache.entries} fragments · {recordingCache.metrics?.playback_hits || 0} hits / {recordingCache.metrics?.playback_misses || 0} misses · {recordingCache.metrics?.playback_avg_remux_ms || 0} ms average remux</p> : null}
+          </SettingsCard>
+          <SettingsCard
+            icon={Clock3}
+            title="Media retention"
+            hidden={storageSection !== "retention"}
+            aside={
+                <span className={`retention-state ${retentionStatus?.state || "starting"}`}>
+                  {String(retentionStatus?.state || "calculating").replaceAll("_", " ")}
+                  {retentionStatus?.progress && Number(retentionStatus.progress.initial_bytes || 0) > 0
+                    ? ` · ${Number(retentionStatus.progress.percent || 0).toFixed(1)}% · ${retentionStatus.progress.eta_seconds == null ? "calculating" : `~${formatCompactDuration(retentionStatus.progress.eta_seconds)} left`}`
+                    : ""}
+                </span>
+            }
+          >
+            <div className="settings-fields">
               <label className="check-field"><input type="checkbox" checked={config.retention?.enabled ?? true} onChange={(event) => updateConfig(["retention", "enabled"], event.target.checked)} /> Monitor storage retention</label>
               <label className="check-field"><input type="checkbox" checked={config.retention?.automatic_cleanup ?? false} onChange={(event) => updateConfig(["retention", "automatic_cleanup"], event.target.checked)} /> Automatically remove expired recordings and snapshots</label>
-              <label>SurvNG storage limit<input type="number" min="0.1" max="1000" step="0.5" value={config.retention?.storage_limit_tb ?? 13} onChange={(event) => updateConfig(["retention", "storage_limit_tb"], Number(event.target.value))} /><small>TiB allocated to indexed continuous recordings.</small></label>
-              <label>Main stream history<input type="number" min="1" max="3650" step="1" value={config.retention?.main_days ?? 7} onChange={(event) => updateConfig(["retention", "main_days"], Number(event.target.value))} /><small>Days of high-resolution continuous video.</small></label>
-              <label>Substream history<input type="number" min="1" max="3650" step="1" value={config.retention?.live_days ?? 21} onChange={(event) => updateConfig(["retention", "live_days"], Number(event.target.value))} /><small>Days of lower-bandwidth continuous video.</small></label>
-              <label>Incident snapshot history<input type="number" min="1" max="3650" step="1" value={config.retention?.snapshot_days ?? 1095} onChange={(event) => updateConfig(["retention", "snapshot_days"], Number(event.target.value))} /><small>Days to keep clean incident evidence images. Default: 1,095 days.</small></label>
-              <label>Start cleanup below<input type="number" min="1" max="95" step="1" value={config.retention?.minimum_free_percent ?? 15} onChange={(event) => updateConfig(["retention", "minimum_free_percent"], Number(event.target.value))} /><small>Percent free on the entire storage filesystem.</small></label>
-              <label>Clean back to<input type="number" min="2" max="99" step="1" value={config.retention?.target_free_percent ?? 20} onChange={(event) => updateConfig(["retention", "target_free_percent"], Number(event.target.value))} /><small>Higher than the start threshold to prevent repeated cycling.</small></label>
-              <label>Emergency threshold<input type="number" min="0.5" max="50" step="0.5" value={config.retention?.emergency_free_percent ?? 5} onChange={(event) => updateConfig(["retention", "emergency_free_percent"], Number(event.target.value))} /><small>Raises a critical storage state.</small></label>
+              <SettingsGroupTitle>History</SettingsGroupTitle>
+              <label>Main stream (days)<input type="number" min="1" max="3650" step="1" value={config.retention?.main_days ?? 7} onChange={(event) => updateConfig(["retention", "main_days"], Number(event.target.value))} /><small>High-resolution video.</small></label>
+              <label>Substream (days)<input type="number" min="1" max="3650" step="1" value={config.retention?.live_days ?? 21} onChange={(event) => updateConfig(["retention", "live_days"], Number(event.target.value))} /><small>Lower-bandwidth video.</small></label>
+              <label>Incident snapshots (days)<input type="number" min="1" max="3650" step="1" value={config.retention?.snapshot_days ?? 1095} onChange={(event) => updateConfig(["retention", "snapshot_days"], Number(event.target.value))} /><small>Evidence images.</small></label>
+              <SettingsGroupTitle>Space</SettingsGroupTitle>
+              <label>SurvNG storage limit (TiB)<input type="number" min="0.1" max="1000" step="0.5" value={config.retention?.storage_limit_tb ?? 13} onChange={(event) => updateConfig(["retention", "storage_limit_tb"], Number(event.target.value))} /><small>For indexed continuous recordings.</small></label>
+              <label>Start cleanup below (% free)<input type="number" min="1" max="95" step="1" value={config.retention?.minimum_free_percent ?? 15} onChange={(event) => updateConfig(["retention", "minimum_free_percent"], Number(event.target.value))} /><small>Free space on the storage filesystem.</small></label>
+              <label>Clean back to (% free)<input type="number" min="2" max="99" step="1" value={config.retention?.target_free_percent ?? 20} onChange={(event) => updateConfig(["retention", "target_free_percent"], Number(event.target.value))} /><small>Above the start threshold, so cleanup does not cycle.</small></label>
+              <label>Emergency threshold (% free)<input type="number" min="0.5" max="50" step="0.5" value={config.retention?.emergency_free_percent ?? 5} onChange={(event) => updateConfig(["retention", "emergency_free_percent"], Number(event.target.value))} /><small>Raises a critical storage state.</small></label>
             </div>
             {retentionStatus?.plan ? <RetentionSummary status={retentionStatus} /> : <div className="probe-result"><strong>Calculating retention projection</strong><span>The first index-only plan normally appears within a few seconds.</span></div>}
             {retentionError ? <div className="error-banner">{retentionError}</div> : null}
-            <div className="retention-actions">
-              <span className="admin-action-kind">Background task · applies immediately</span>
+            <div className="settings-actions">
               <button type="button" onClick={() => runRetention(false)}><RefreshCcw size={15} /> Recalculate</button>
-              <button type="button" className="danger" onClick={() => runRetention(true)} disabled={["queued", "planning", "cleaning", "waiting"].includes(retentionStatus?.state)}><Trash2 size={15} /> Clean Up Now</button>
+              <button type="button" className="danger" onClick={() => runRetention(true)} disabled={["queued", "planning", "cleaning", "waiting"].includes(retentionStatus?.state)}><Trash2 size={15} /> Clean up now</button>
             </div>
-            <p className="retention-protection"><ShieldCheck size={15} /> Incident snapshots expire only after their configured history; face-reference images, incident clips, metadata databases, and the newest five minutes of recording remain protected.</p>
-            <div className="retention-heading">
-              <div><h4 className="section-heading-with-icon"><span className="section-heading-icon"><Database size={16} /></span>Database cleanup</h4><p>Daily removal of working data no incident uses: empty scene-discovery frames after {config.database_retention?.empty_discovery_hours ?? 24} hours, unadmitted activity after {config.database_retention?.activity_days ?? 30} days, and motion audits not linked to an incident after {config.database_retention?.motion_audit_days ?? 30} days. Incident-linked rows always stay.</p></div>
+            <p className="settings-note retention-protection"><ShieldCheck size={15} /> Incident snapshots expire only after their configured history; People-page face pictures, incident clips, metadata databases, and the newest five minutes of recording remain protected.</p>
+          </SettingsCard>
+          <SettingsCard icon={Database} title="Database cleanup" hidden={storageSection !== "retention"}>
+            <div className="settings-fields">
+              <label className="check-field"><input type="checkbox" checked={(config.database_retention?.enabled ?? true) && config.database_retention?.dry_run === false} disabled={!(config.database_retention?.enabled ?? true)} onChange={(event) => updateConfig(["database_retention", "dry_run"], !event.target.checked)} /> Remove unused database rows<small>Daily removal of working data no incident uses: empty scene-discovery frames after {config.database_retention?.empty_discovery_hours ?? 24} hours, unadmitted activity after {config.database_retention?.activity_days ?? 30} days, and unlinked motion audits after {config.database_retention?.motion_audit_days ?? 30} days. Off: each run only counts what it would remove (<code>./survngctl status</code>). On: removal starts about 10 minutes after saving.</small></label>
             </div>
-            <div className="retention-fields">
-              <label className="check-field"><input type="checkbox" checked={(config.database_retention?.enabled ?? true) && config.database_retention?.dry_run === false} disabled={!(config.database_retention?.enabled ?? true)} onChange={(event) => updateConfig(["database_retention", "dry_run"], !event.target.checked)} /> Remove unused database rows</label>
-              <small>Off: each daily run only counts what it would remove (<code>./survngctl status</code>). On: removal starts about 10 minutes after saving, then runs daily.</small>
-            </div>
-          </div>
+          </SettingsCard>
           </div>
         </div>
       ) : null}
@@ -4272,12 +4368,13 @@ export function GeneralSettings({ config, updateConfig, commitImmediateConfig, o
             {[["tokens", "API Tokens", KeyRound], ["mqtt", "MQTT/HA", Radio], ["ai", "AI Provider", Sparkles]].map(([value, label, Icon]) => <button type="button" key={value} className={apiSection === value ? "active" : ""} aria-pressed={apiSection === value} onClick={() => setApiSection(value)}><Icon size={15} />{label}</button>)}
           </nav>
           <div className="subsection-workspace-content">
-          <section className="api-access-settings api-token-settings" hidden={apiSection !== "tokens"}>
-            <div className="detection-settings-subhead">
-              <div><strong className="section-heading-with-icon"><span className="section-heading-icon"><KeyRound size={16} /></span>API access tokens</strong><small>Long-lived credentials for Home Assistant and other integrations. Secrets are displayed only once and are never stored in readable form.</small></div>
-              <div className="admin-action-status"><span className="admin-action-kind">Save settings to apply</span><span className={`retention-state ${config.api_auth?.enabled ? "running" : "idle"}`}>{config.api_auth?.enabled ? "Enforced" : "Not enforced"}</span></div>
-            </div>
-            <div className="api-auth-toggle">
+          <SettingsCard
+            icon={KeyRound}
+            title="API access tokens"
+            hidden={apiSection !== "tokens"}
+            aside={<span className={`retention-state ${config.api_auth?.enabled ? "running" : "idle"}`}>{config.api_auth?.enabled ? "Enforced" : "Not enforced"}</span>}
+          >
+            <div className="settings-fields">
               <label className="check-field">
                 <input
                   type="checkbox"
@@ -4286,11 +4383,8 @@ export function GeneralSettings({ config, updateConfig, commitImmediateConfig, o
                   onChange={(event) => updateConfig(["api_auth", "enabled"], event.target.checked)}
                 />
                 Require API authentication
+                <small>API clients must send a scoped <code>Authorization: Bearer</code> token. Home Assistant will not connect while this is off.{!(config.api_auth?.tokens || []).length ? " Create and save a token first." : ""}</small>
               </label>
-              <p className="settings-help">
-                When enabled, API clients must send a valid scoped <code>Authorization: Bearer</code> token. Create at least one token before enabling this setting; Home Assistant will not connect while API authentication is disabled.
-              </p>
-              {!(config.api_auth?.tokens || []).length ? <p className="settings-help">Create a token below first. The control becomes available after the token is saved.</p> : null}
             </div>
             <div className="api-token-list">
               {(config.api_auth?.tokens || []).map((token) => (
@@ -4299,76 +4393,86 @@ export function GeneralSettings({ config, updateConfig, commitImmediateConfig, o
                   <button type="button" className="danger" onClick={() => deleteApiToken(token.id)} disabled={apiTokenBusy}><Trash2 size={14} /> Delete</button>
                 </article>
               ))}
-              {!(config.api_auth?.tokens || []).length ? <p className="settings-help">No integration tokens configured.</p> : null}
+              {!(config.api_auth?.tokens || []).length ? <p className="settings-note">No integration tokens yet.</p> : null}
             </div>
-            <div className="api-token-create">
+            <div className="settings-fields">
+              <SettingsGroupTitle>New token</SettingsGroupTitle>
               <label>Token ID<input value={apiTokenDraft.id} onChange={(event) => setApiTokenDraft((current) => ({ ...current, id: event.target.value }))} placeholder="home-assistant" /></label>
               <label>Name<input value={apiTokenDraft.name} onChange={(event) => setApiTokenDraft((current) => ({ ...current, name: event.target.value }))} placeholder="Home Assistant" /></label>
-              <fieldset className="api-token-scopes"><legend>Token scopes</legend>
+              <fieldset className="settings-checks"><legend>Scopes</legend>
                 {[["read", "Read"], ["camera:control", "Camera control"], ["admin", "Admin"]].map(([value, label]) => <label className="check-field" key={value}><input type="checkbox" checked={apiTokenDraft.scopes.includes(value)} onChange={() => toggleApiTokenScope(value)} /> {label}</label>)}
               </fieldset>
+            </div>
+            <div className="settings-actions">
               <button type="button" className="primary" onClick={createApiToken} disabled={apiTokenBusy || !apiTokenDraft.id.trim() || !apiTokenDraft.name.trim() || !apiTokenDraft.scopes.length}>{apiTokenBusy ? <RefreshCcw className="spin" size={15} /> : <Plus size={15} />} Create token</button>
             </div>
             {apiTokenSecret ? <div className="api-token-secret" role="status"><strong>Copy this token now</strong><code>{apiTokenSecret}</code><button type="button" onClick={() => navigator.clipboard?.writeText(apiTokenSecret)}><Copy size={14} /> Copy</button><small>It cannot be displayed again after you leave this page.</small></div> : null}
             {apiTokenError ? <div className="error-banner">{apiTokenError}</div> : null}
-          </section>
-          <section className="mqtt-access-settings integration-panes" hidden={apiSection !== "mqtt"}>
-            <section className="integration-pane">
-            <div className="detection-settings-subhead">
-              <div><h3 className="section-heading-with-icon"><span className="section-heading-icon"><Radio size={16} /></span>General</h3><small>Applies to native Home Assistant and MQTT incident notifications, including initial events, updates, and completion. Detection and recording continue normally.</small></div>
-            </div>
-            <div className="admin-field-grid integration-card">
-              <label className="check-field"><input type="checkbox" role="switch" checked={config.integration_notifications?.enabled ?? true} onChange={(event) => updateConfig(["integration_notifications", "enabled"], event.target.checked)} /> Enable incident notifications</label>
+          </SettingsCard>
+          <SettingsCard
+            icon={Bell}
+            title="Incident notifications"
+            hidden={apiSection !== "mqtt"}
+            aside={<label className="check-field"><input type="checkbox" role="switch" checked={config.integration_notifications?.enabled ?? true} onChange={(event) => updateConfig(["integration_notifications", "enabled"], event.target.checked)} aria-label="Incident notifications enabled" /> Enabled</label>}
+          >
+            <div className="settings-fields">
+              <label className="wide-field">Notification URL<input type="url" value={config.integration_notifications?.base_url || ""} onChange={(event) => updateConfig(["integration_notifications", "base_url"], event.target.value)} placeholder="https://ha.loebees.com/survng" /><small>Public SurvNG base URL, with any path prefix, for incident links in Home Assistant and MQTT. Blank keeps existing URLs.</small></label>
               <label className="check-field"><input type="checkbox" checked={config.integration_notifications?.exclude_motion ?? false} onChange={(event) => updateConfig(["integration_notifications", "exclude_motion"], event.target.checked)} /> Exclude motion-only incidents</label>
-              <label>Notification URL<input type="url" value={config.integration_notifications?.base_url || ""} onChange={(event) => updateConfig(["integration_notifications", "base_url"], event.target.value)} placeholder="https://ha.loebees.com/survng" /><small>Public SurvNG base URL for HA and MQTT incident links, including any path prefix. Leave blank to use existing URLs. HA notification images remain served through Home Assistant.</small></label>
             </div>
-            </section>
-            <section className="integration-pane">
-            <div className="detection-settings-subhead">
-              <div><h3 className="section-heading-with-icon"><span className="section-heading-icon"><Radio size={16} /></span>MQTT broker</h3><small>Connection and publishing options for MQTT.</small></div>
-              <div className="admin-action-status"><span className="admin-action-kind">Save settings to apply</span><span className={`retention-state ${mqttStatus?.connected ? "running" : "idle"}`}>{mqttStatus?.connected ? "Connected" : config.mqtt?.enabled ? "Disconnected" : "Disabled"}</span></div>
-            </div>
-            <div className="admin-field-grid integration-card">
-              <label className="check-field"><input type="checkbox" checked={config.mqtt?.enabled || false} onChange={(event) => updateConfig(["mqtt", "enabled"], event.target.checked)} /> Enabled</label>
-              <label>Broker Host<input value={config.mqtt?.host || ""} onChange={(event) => updateConfig(["mqtt", "host"], event.target.value)} placeholder="mqtt.local" /></label>
+          </SettingsCard>
+          <SettingsCard
+            icon={Radio}
+            title="MQTT broker"
+            hidden={apiSection !== "mqtt"}
+            aside={<>
+              {config.mqtt?.enabled ? <span className={`retention-state ${mqttStatus?.connected ? "running" : "idle"}`}>{mqttStatus?.connected ? "Connected" : "Disconnected"}</span> : null}
+              <label className="check-field"><input type="checkbox" checked={config.mqtt?.enabled || false} onChange={(event) => updateConfig(["mqtt", "enabled"], event.target.checked)} aria-label="MQTT enabled" /> Enabled</label>
+            </>}
+          >
+            <div className="settings-fields">
+              <label>Broker host<input value={config.mqtt?.host || ""} onChange={(event) => updateConfig(["mqtt", "host"], event.target.value)} placeholder="mqtt.local" /></label>
               <label>Port<input type="number" min="1" max="65535" value={config.mqtt?.port || 1883} onChange={(event) => updateConfig(["mqtt", "port"], Number(event.target.value))} /></label>
+              <label>QoS<select value={config.mqtt?.qos ?? 0} onChange={(event) => updateConfig(["mqtt", "qos"], Number(event.target.value))}><option value={0}>0</option><option value={1}>1</option><option value={2}>2</option></select></label>
               <label>Username<input value={config.mqtt?.username || ""} onChange={(event) => updateConfig(["mqtt", "username"], event.target.value)} /></label>
               <label>Password<input type="password" value={secretInputValue(config.mqtt?.password)} placeholder={secretInputHint(config.mqtt?.password)} onChange={(event) => updateConfig(["mqtt", "password"], event.target.value)} /></label>
               <label>Client ID<input value={config.mqtt?.client_id || "survng"} onChange={(event) => updateConfig(["mqtt", "client_id"], event.target.value)} /></label>
-              <label>Topic Prefix<input value={config.mqtt?.topic_prefix || "survng"} onChange={(event) => updateConfig(["mqtt", "topic_prefix"], event.target.value)} /></label>
+              <label className="check-field"><input type="checkbox" checked={config.mqtt?.tls || false} onChange={(event) => updateConfig(["mqtt", "tls"], event.target.checked)} /> TLS</label>
+              <SettingsGroupTitle>Publishing</SettingsGroupTitle>
+              <label>Topic prefix<input value={config.mqtt?.topic_prefix || "survng"} onChange={(event) => updateConfig(["mqtt", "topic_prefix"], event.target.value)} /></label>
               <label className="check-field"><input type="checkbox" checked={config.mqtt?.incident_events_enabled ?? true} onChange={(event) => updateConfig(["mqtt", "incident_events_enabled"], event.target.checked)} /> Publish incident events</label>
               <label className="check-field"><input type="checkbox" checked={config.mqtt?.discovery_enabled ?? true} onChange={(event) => updateConfig(["mqtt", "discovery_enabled"], event.target.checked)} /> Home Assistant Discovery</label>
-              <label>Discovery Prefix<input value={config.mqtt?.discovery_prefix || "homeassistant"} onChange={(event) => updateConfig(["mqtt", "discovery_prefix"], event.target.value)} disabled={config.mqtt?.discovery_enabled === false} /></label>
+              <label>Discovery prefix<input value={config.mqtt?.discovery_prefix || "homeassistant"} onChange={(event) => updateConfig(["mqtt", "discovery_prefix"], event.target.value)} disabled={config.mqtt?.discovery_enabled === false} /></label>
               <label className="check-field"><input type="checkbox" checked={config.mqtt?.server_status_enabled ?? true} onChange={(event) => updateConfig(["mqtt", "server_status_enabled"], event.target.checked)} /> Publish SurvNG server status</label>
-              <label>Server Device Name<input value={config.mqtt?.server_name || "SurvNG Server"} onChange={(event) => updateConfig(["mqtt", "server_name"], event.target.value)} disabled={config.mqtt?.server_status_enabled === false} /></label>
-              <label>Server Metrics Interval<input type="number" min="10" max="3600" step="5" value={config.mqtt?.server_metrics_interval_seconds ?? 30} onChange={(event) => updateConfig(["mqtt", "server_metrics_interval_seconds"], Number(event.target.value))} disabled={config.mqtt?.server_status_enabled === false} /><small>Seconds between retained system, camera, detector, and storage updates.</small></label>
-              <label>QoS<select value={config.mqtt?.qos ?? 0} onChange={(event) => updateConfig(["mqtt", "qos"], Number(event.target.value))}><option value={0}>0</option><option value={1}>1</option><option value={2}>2</option></select></label>
-              <label className="check-field"><input type="checkbox" checked={config.mqtt?.tls || false} onChange={(event) => updateConfig(["mqtt", "tls"], event.target.checked)} /> TLS</label>
+              <label>Server device name<input value={config.mqtt?.server_name || "SurvNG Server"} onChange={(event) => updateConfig(["mqtt", "server_name"], event.target.value)} disabled={config.mqtt?.server_status_enabled === false} /></label>
+              <label>Server Metrics Interval<input type="number" min="10" max="3600" step="5" value={config.mqtt?.server_metrics_interval_seconds ?? 30} onChange={(event) => updateConfig(["mqtt", "server_metrics_interval_seconds"], Number(event.target.value))} disabled={config.mqtt?.server_status_enabled === false} /><small>Seconds between retained system, camera, detector and storage updates.</small></label>
             </div>
-            {mqttStatus ? <div className={`probe-result ${mqttStatus.connected ? "ok" : ""}`}><strong>Connection details</strong><span>{mqttStatus.host || "No broker"}:{mqttStatus.port || 1883}</span><span>{mqttStatus.messages_published || 0} published · {mqttStatus.publish_failures || 0} publish failures</span><span>Commands: {mqttStatus.command_subscriptions_active ? "ready" : mqttStatus.connected ? "not subscribed" : "offline"} · {mqttStatus.commands_received || 0} accepted · {mqttStatus.commands_rejected || 0} rejected · {mqttStatus.command_errors || 0} failed · {mqttStatus.command_queue_depth || 0} queued</span>{mqttStatus.server_status_enabled ? <span>Server: {mqttStatus.server_lifecycle || "starting"} · {mqttStatus.server_state?.health || "pending"} · {mqttStatus.server_state?.activity || "idle"} · every {mqttStatus.server_metrics_interval_seconds || 30}s · {mqttStatus.server_state_topic}</span> : null}{mqttStatus.incident_events_enabled ? <span>Incidents: {mqttStatus.incident_topic} ({mqttStatus.pending_incidents || 0} pending)</span> : null}{mqttStatus.server_status_error ? <span>Server metrics: {mqttStatus.server_status_error}</span> : null}{mqttStatus.last_error ? <span>{mqttStatus.last_error}</span> : null}</div> : null}
-            </section>
-          </section>
-          <section className="api-access-settings ai-provider-settings" id="ai-provider-settings" hidden={apiSection !== "ai"}>
-            <div className="detection-settings-subhead">
-              <div><strong className="section-heading-with-icon"><span className="section-heading-icon"><Sparkles size={16} /></span>AI Provider</strong><small>Shared provider for the assistant, Motion Audit, and the weekly system review.</small></div>
-              <span className="admin-action-kind">Save settings to apply</span>
-            </div>
-            <div className="detection-field-grid">
-              <label className="compact-toggle"><input type="checkbox" checked={config.audit_ai?.enabled ?? false} onChange={(event) => updateConfig(["audit_ai", "enabled"], event.target.checked)} /><span>AI features enabled</span></label>
-              <label className="compact-toggle"><input type="checkbox" checked={config.audit_ai?.assistant_enabled ?? true} onChange={(event) => updateConfig(["audit_ai", "assistant_enabled"], event.target.checked)} disabled={!config.audit_ai?.enabled} /><span>SurvNG Assistant enabled</span></label>
+            {mqttStatus ? <details className="settings-advanced"><summary>Connection details</summary><div className={`probe-result ${mqttStatus.connected ? "ok" : ""}`}><span>{mqttStatus.host || "No broker"}:{mqttStatus.port || 1883}</span><span>{mqttStatus.messages_published || 0} published · {mqttStatus.publish_failures || 0} publish failures</span><span>Commands: {mqttStatus.command_subscriptions_active ? "ready" : mqttStatus.connected ? "not subscribed" : "offline"} · {mqttStatus.commands_received || 0} accepted · {mqttStatus.commands_rejected || 0} rejected · {mqttStatus.command_errors || 0} failed · {mqttStatus.command_queue_depth || 0} queued</span>{mqttStatus.server_status_enabled ? <span>Server: {mqttStatus.server_lifecycle || "starting"} · {mqttStatus.server_state?.health || "pending"} · {mqttStatus.server_state?.activity || "idle"} · every {mqttStatus.server_metrics_interval_seconds || 30}s · {mqttStatus.server_state_topic}</span> : null}{mqttStatus.incident_events_enabled ? <span>Incidents: {mqttStatus.incident_topic} ({mqttStatus.pending_incidents || 0} pending)</span> : null}{mqttStatus.server_status_error ? <span>Server metrics: {mqttStatus.server_status_error}</span> : null}{mqttStatus.last_error ? <span>{mqttStatus.last_error}</span> : null}</div></details> : null}
+          </SettingsCard>
+          <SettingsCard
+            icon={Sparkles}
+            title="AI provider"
+            id="ai-provider-settings"
+            hidden={apiSection !== "ai"}
+            aside={<label className="check-field"><input type="checkbox" checked={config.audit_ai?.enabled ?? false} onChange={(event) => updateConfig(["audit_ai", "enabled"], event.target.checked)} aria-label="AI features enabled" /> Enabled</label>}
+          >
+            <div className="settings-fields">
               <label>Provider<select value={config.audit_ai?.provider || "openai"} onChange={(event) => updateConfig(["audit_ai", "provider"], event.target.value)}>
                 <option value="openai">OpenAI</option>
                 <option value="gemini">Google Gemini</option>
                 <option value="openai_compatible">OpenAI compatible</option>
               </select></label>
-              <label>Everyday AI model<input value={config.audit_ai?.model || ""} onChange={(event) => updateConfig(["audit_ai", "model"], event.target.value)} placeholder={config.audit_ai?.provider === "gemini" ? "gemini-2.5-flash" : "gpt-4.1-mini"} /><small>Used for Motion Audit reviews, finding incidents, status questions, and straightforward answers.</small></label>
-              <label>Detailed analysis model<input value={config.audit_ai?.assistant_reasoning_model || ""} onChange={(event) => updateConfig(["audit_ai", "assistant_reasoning_model"], event.target.value)} placeholder="Leave blank to use the everyday model" /><small>Optional second model for visual incident reviews, difficult diagnoses, comparisons, and tuning advice.</small></label>
-              <label>API Key<input type="password" value={secretInputValue(config.audit_ai?.api_key)} placeholder={secretInputHint(config.audit_ai?.api_key)} onChange={(event) => updateConfig(["audit_ai", "api_key"], event.target.value)} autoComplete="new-password" /></label>
-              <label>Base URL<input value={config.audit_ai?.base_url || ""} onChange={(event) => updateConfig(["audit_ai", "base_url"], event.target.value)} placeholder={config.audit_ai?.provider === "gemini" ? "https://generativelanguage.googleapis.com/v1beta" : config.audit_ai?.provider === "openai_compatible" ? "http://localhost:11434/v1" : "https://api.openai.com/v1"} /></label>
-              <label>Timeout Seconds<input type="number" min="5" max="120" step="1" value={config.audit_ai?.timeout_seconds ?? 45} onChange={(event) => updateConfig(["audit_ai", "timeout_seconds"], Number(event.target.value))} /></label>
-              <label className="compact-toggle"><input type="checkbox" checked={config.audit_ai?.allow_apply_recommendations ?? false} onChange={(event) => updateConfig(["audit_ai", "allow_apply_recommendations"], event.target.checked)} /><span>Allow confirmed changes</span></label>
+              <label>API key<input type="password" value={secretInputValue(config.audit_ai?.api_key)} placeholder={secretInputHint(config.audit_ai?.api_key)} onChange={(event) => updateConfig(["audit_ai", "api_key"], event.target.value)} autoComplete="new-password" /></label>
+              <label className="wide-field">Base URL<input value={config.audit_ai?.base_url || ""} onChange={(event) => updateConfig(["audit_ai", "base_url"], event.target.value)} placeholder={config.audit_ai?.provider === "gemini" ? "https://generativelanguage.googleapis.com/v1beta" : config.audit_ai?.provider === "openai_compatible" ? "http://localhost:11434/v1" : "https://api.openai.com/v1"} /></label>
+              <label>Everyday AI model<input value={config.audit_ai?.model || ""} onChange={(event) => updateConfig(["audit_ai", "model"], event.target.value)} placeholder={config.audit_ai?.provider === "gemini" ? "gemini-2.5-flash" : "gpt-4.1-mini"} /><small>Motion Audit reviews, finding incidents, status questions and straightforward answers.</small></label>
+              <label>Detailed analysis model<input value={config.audit_ai?.assistant_reasoning_model || ""} onChange={(event) => updateConfig(["audit_ai", "assistant_reasoning_model"], event.target.value)} placeholder="Leave blank to use the everyday model" /><small>Optional, for visual reviews, difficult diagnoses, comparisons and tuning advice.</small></label>
+              <label>Timeout (s)<input type="number" min="5" max="120" step="1" value={config.audit_ai?.timeout_seconds ?? 45} onChange={(event) => updateConfig(["audit_ai", "timeout_seconds"], Number(event.target.value))} /></label>
+              <SettingsGroupTitle>Uses</SettingsGroupTitle>
+              <label className="check-field"><input type="checkbox" checked={config.audit_ai?.assistant_enabled ?? true} onChange={(event) => updateConfig(["audit_ai", "assistant_enabled"], event.target.checked)} disabled={!config.audit_ai?.enabled} /> SurvNG Assistant</label>
+              <label className="check-field"><input type="checkbox" checked={config.audit_ai?.incident_titles_enabled ?? false} onChange={(event) => updateConfig(["audit_ai", "incident_titles_enabled"], event.target.checked)} disabled={!config.audit_ai?.enabled} /> AI incident titles<small>When someone requests a title, send scene facts, object classifications, associated people’s names and up to eight evidence images, including possible cross-camera matches.</small></label>
+              <label className="check-field"><input type="checkbox" checked={config.audit_ai?.incident_reviews_enabled ?? false} onChange={(event) => updateConfig(["audit_ai", "incident_reviews_enabled"], event.target.checked)} disabled={!config.audit_ai?.enabled} /> Automatic AI incident reviews<small>When an incident opens, send its classifications, associated people’s names and up to eight evidence images, including available cross-camera evidence.</small></label>
+              <label className="check-field"><input type="checkbox" checked={config.audit_ai?.allow_apply_recommendations ?? false} onChange={(event) => updateConfig(["audit_ai", "allow_apply_recommendations"], event.target.checked)} /> Allow confirmed changes</label>
             </div>
-          </section>
+          </SettingsCard>
           </div>
         </div>
       ) : null}
@@ -4376,31 +4480,38 @@ export function GeneralSettings({ config, updateConfig, commitImmediateConfig, o
       {section === "detection" ? (
         <div className="detection-settings subsection-workspace">
           <nav className="admin-section-tabs camera-section-tabs detection-subsection-tabs" aria-label="Intelligence and detection settings">
-            {[["object", "Object Detection", Cpu], ["tracking", "Tracking & ReID", Activity], ["depth", "Depth Estimation", Layers], ["search", "Smart Search", Search], ["motion", "Motion Validation", Gauge], ["faces", "Face detection", ScanFace], ["speech", "Speech", Mic]].map(([value, label, Icon]) => <button type="button" className={detectionSection === value ? "active" : ""} aria-pressed={detectionSection === value} onClick={() => setDetectionSection(value)} key={value}><Icon size={15} />{label}</button>)}
+            {[["object", "Object Detection", Cpu], ["routes", "Camera Routes", Route], ["depth", "Depth Estimation", Layers], ["search", "Smart Search", Search], ["motion", "Motion Validation", Gauge], ["faces", "Faces", ScanFace], ["speech", "Speech", Mic]].map(([value, label, Icon]) => <button type="button" className={detectionSection === value ? "active" : ""} aria-pressed={detectionSection === value} onClick={() => setDetectionSection(value)} key={value}><Icon size={15} />{label}</button>)}
           </nav>
           <div className="detection-settings-content">
           {detectionSection === "speech" ? <SpeechSettings config={config} updateConfig={updateConfig} /> : null}
-          {detectionSection === "object" ? <section className="detection-settings-card primary">
-            <header className="detection-settings-card-head">
-              <div className="detection-settings-card-icon"><ScanFace size={18} /></div>
-              <div><h3>Detection</h3><p>Choose the model, accelerator, and rules that turn motion into object incidents.</p></div>
-              <label className="compact-toggle"><input type="checkbox" checked={config.detector?.enabled || false} onChange={(event) => updateConfig(["detector", "enabled"], event.target.checked)} /><span>Detector enabled</span></label>
-            </header>
+          {detectionSection === "object" ? <SettingsCard
+            icon={Cpu}
+            title="Detector"
+            aside={<label className="check-field"><input type="checkbox" checked={config.detector?.enabled || false} onChange={(event) => updateConfig(["detector", "enabled"], event.target.checked)} aria-label="Detector enabled" /> Enabled</label>}
+          >
             <div className="detection-field-grid">
+              <label className="wide-field">Model<select value={activeModel?.path || ""} onChange={(event) => selectOpenvinoModel(event.target.value)}>
+                <option value="">Custom path</option>
+                {detectorModels.map((model) => {
+                  const directory = String(model.path || "").split("/").slice(0, -1).pop();
+                  return <option key={model.path} value={model.path} disabled={!model.valid}>{directory ? `${directory} / ` : ""}{model.name} ({model.task || "detect"}, {model.valid ? "ready" : "incomplete"})</option>;
+                })}
+              </select></label>
               <label>Backend<select value={detectorBackend} onChange={(event) => updateConfig(["detector", "backend"], event.target.value)}>
                 <option value="openvino">OpenVINO / ONNX</option>
                 <option value="coreml">Core ML (Mac)</option>
               </select></label>
-              <label>OpenVINO Device<select value={config.detector?.device || "CPU"} onChange={(event) => updateConfig(["detector", "device"], event.target.value)}>
+              <label>OpenVINO device<select value={config.detector?.device || "CPU"} onChange={(event) => updateConfig(["detector", "device"], event.target.value)}>
                 {deviceOptions.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
               </select></label>
               <label>Parallel detectors<select value={String(config.detector?.object_worker_count ?? 2)} onChange={(event) => updateConfig(["detector", "object_worker_count"], Number(event.target.value))} disabled={detectorBackend !== "openvino"}>
-                <option value="1" disabled={config.detector?.tracking?.enabled !== false}>1 detector</option>
+                <option value="1">1 detector</option>
                 <option value="2">2 detectors</option>
                 <option value="3">3 detectors</option>
                 <option value="4">4 detectors</option>
-              </select><small>Independent OpenVINO workers process simultaneous camera events. Tracking keeps at least 2 so a live incident check is not stuck behind overlay work. More workers use more accelerator and memory.</small></label>
+              </select><small>Independent OpenVINO workers process simultaneous camera events. Two or more keep a live incident check from waiting behind background work. More workers use more accelerator and memory.</small></label>
               <label>Recorded decode processes<input type="number" min="1" max="16" step="1" value={config.detector?.recorded_decode_max_processes ?? 2} onChange={(event) => updateConfig(["detector", "recorded_decode_max_processes"], Number(event.target.value))} /><small>The shared decoded-frame budget is calculated from this count, the active refinement window, and each recording’s video dimensions.</small></label>
+              <SettingsGroupTitle>Incident rules</SettingsGroupTitle>
               <label>Incident confidence<input type="number" min="0.01" max="0.99" step="0.01" value={config.detector?.confidence_threshold ?? 0.45} onChange={(event) => updateConfig(["detector", "confidence_threshold"], Number(event.target.value))} /><small>A single detection must meet this confidence. Repeated candidates can still qualify through confirmation.</small></label>
               <label>Candidate confidence<input type="number" min="0.01" max="0.95" step="0.01" value={config.detector?.event_candidate_confidence_threshold ?? 0.25} onChange={(event) => updateConfig(["detector", "event_candidate_confidence_threshold"], Number(event.target.value))} /><small>Retains weaker detections only as temporal evidence; they require at least three consistent frames.</small></label>
               <label>Object confirmation<select value={String(config.detector?.event_confirmation_frames ?? 2)} onChange={(event) => updateConfig(["detector", "event_confirmation_frames"], Number(event.target.value))}><option value="1">Immediate (1 frame)</option><option value="2">Confirmed (2 frames)</option><option value="3">Strong (3 frames)</option><option value="4">Very strict (4 frames)</option><option value="5">Maximum (5 frames)</option></select><small>Requires the same label across this many recorded samples. Refinement stops early once confirmation is met, so lower counts also spend less detector time.</small></label>
@@ -4413,18 +4524,14 @@ export function GeneralSettings({ config, updateConfig, commitImmediateConfig, o
                 <option value="tight">Tight (−0.5…+0.5s only)</option>
                 {refinementStagePreset === "custom" ? <option value="custom">Custom stages</option> : null}
               </select><small>Smaller windows free the detector sooner after each event. Full remains the default evidence profile.</small></label>
-              <label>Refinement retry budget<input type="number" min="0" max="120" step="1" value={config.detector?.event_refinement_retry_seconds ?? 24} onChange={(event) => updateConfig(["detector", "event_refinement_retry_seconds"], Number(event.target.value))} /><small>Seconds spent waiting for finalized recordings and delayed discovery stages.</small></label>
+              <label>Refinement retry budget<input type="number" min="0" max="120" step="1" value={config.detector?.event_refinement_retry_seconds ?? 24} onChange={(event) => updateConfig(["detector", "event_refinement_retry_seconds"], Number(event.target.value))} /><small>Seconds spent waiting for finalized recordings and delayed discovery stages. Zero checks the currently available first stage once without waiting for future frames.</small></label>
               <label>Incident eligibility<select value={String(config.detector?.require_incident_zone ?? true)} onChange={(event) => updateConfig(["detector", "require_incident_zone"], event.target.value === "true")}>
                 <option value="true">Zones</option>
                 <option value="false">Zones + Full Frame</option>
               </select><small>Default for cameras using the global rule.</small></label>
-              <label className="wide-field">Model<select value={activeModel?.path || ""} onChange={(event) => selectOpenvinoModel(event.target.value)}>
-                <option value="">Custom path</option>
-                {detectorModels.map((model) => {
-                  const directory = String(model.path || "").split("/").slice(0, -1).pop();
-                  return <option key={model.path} value={model.path} disabled={!model.valid}>{directory ? `${directory} / ` : ""}{model.name} ({model.task || "detect"}, {model.valid ? "ready" : "incomplete"})</option>;
-                })}
-              </select></label>
+              <SettingsGroupTitle>Incident cover</SettingsGroupTitle>
+              <label className="compact-toggle"><input type="checkbox" checked={config.detector?.best_cover_pass_enabled ?? false} onChange={(event) => updateConfig(["detector", "best_cover_pass_enabled"], event.target.checked)} /><span>Pick the best cover after activity ends</span><small>Once an incident's activity window closes, samples it at a low rate and replaces the cover only with a clearly better view saved from the main recording. Changes the picture only; no new alert is sent.</small></label>
+              <label>Best cover frames<input type="number" min="1" max="60" step="1" value={config.detector?.best_cover_max_frames ?? 12} disabled={!(config.detector?.best_cover_pass_enabled ?? false)} onChange={(event) => updateConfig(["detector", "best_cover_max_frames"], Number(event.target.value))} /><small>Most frames checked per incident window; each runs object detection once.</small></label>
             </div>
             <details className="detection-compact-details">
               <summary>Model paths and startup options</summary>
@@ -4456,133 +4563,42 @@ export function GeneralSettings({ config, updateConfig, commitImmediateConfig, o
                 </div>)}
               </div> : <span className="settings-help">Select a model with class metadata to configure per-object overrides.</span>}
             </details>
-          </section> : null}
+          </SettingsCard> : null}
 
-
-          {detectionSection === "object" ? <section className="detection-settings-card detection-feature-card wide-card">
-            <header className="detection-settings-card-head">
-              <div className="detection-settings-card-icon"><Activity size={18} /></div>
-              <div><h3>Stationary objects &amp; scene context</h3><p>Separate visual-motion filtering from object-level incident attribution.</p></div>
-            </header>
+          {detectionSection === "object" ? <SettingsCard icon={Activity} title="Stationary objects & scene context">
             <div className="detection-field-grid">
               <label>Stationary object policy<select value={config.motion_qualification?.stationary_object_tolerance || "balanced"} onChange={(event) => updateConfig(["motion_qualification", "stationary_object_tolerance"], event.target.value)}><option value="low">Light</option><option value="balanced">Standard</option><option value="high">Strong</option></select><small>Coordinates EMA background learning, stationary-motion scoring, and parked-object scene memory. Strong may ignore unusually slow or distant travel.</small></label>
-              <label>Repeated scene context<select value={config.detector?.object_activity_attribution || "enforce"} onChange={(event) => updateConfig(["detector", "object_activity_attribution"], event.target.value)}>
-                <option value="enforce">Prevent false incident labels</option>
-                <option value="shadow">Observe without changing incidents</option>
-                <option value="off">Off</option>
-              </select><small>Runs after object detection and again on recorded evidence. In enforcement mode a repeated stationary subject does not establish an incident or raise an alert; moving or uncertain objects remain eligible. Evidence is still stored.</small></label>
-              <label>Stationary subject presence<select value={config.detector?.stationary_subject_presence || "ignore"} onChange={(event) => updateConfig(["detector", "stationary_subject_presence"], event.target.value)}>
-                <option value="ignore">Only when it moves, arrives, or departs</option>
-                <option value="activity">Presence can establish and alert</option>
-              </select><small>Applies to incident establishment and alerts, not only live labels. Choose presence when a camera should treat a known stationary subject as activity.</small></label>
-              <div className="detection-settings-subhead"><strong>Fixed areas remain explicit</strong><small>Object Ignore zones suppress only their matching classes. “Exclude from EMA” independently removes all visual motion in that polygon.</small></div>
+              <StationarySettingsFields detector={config.detector} onChange={(field, value) => updateConfig(["detector", field], value)} />
             </div>
-          </section> : null}
+            <p className="settings-note">Fixed areas stay explicit: zones with Objects set to Ignore suppress only their chosen classes, and zones with Motion set to Ignore remove all visual motion in that polygon.</p>
+          </SettingsCard> : null}
 
-          {detectionSection === "tracking" ? <section className="detection-settings-card wide-card">
-            <header className="detection-settings-card-head">
-              <div className="detection-settings-card-icon"><Activity size={18} /></div>
-              <div><h3>Continuous tracking</h3><p>Identification and path overlays after an incident is confirmed. Tracking does not decide whether an incident is kept.</p></div>
-            </header>
+          {detectionSection === "routes" ? <SettingsCard icon={Route} title="Movement between cameras">
             <div className="detection-field-grid">
-              <label>When to analyze extra details<select value={config.detector?.tracking?.analysis_mode ?? "eager"} onChange={(event) => updateConfig(["detector", "tracking", "analysis_mode"], event.target.value)}><option value="eager">Automatically (current behavior)</option><option value="on_demand">When an incident is opened (experimental)</option></select><small>On-demand mode defers detailed recorded tracking, not initial alert verification or recording. Additional objects and details may not be searchable until the incident is opened. Saved results are reused.</small></label>
-              <label>Tracking detail<select value={String(config.detector?.tracking?.sample_fps ?? 2)} onChange={(event) => updateConfig(["detector", "tracking", "sample_fps"], Number(event.target.value))}><option value="1">Lower CPU (1 frame/sec)</option><option value="2">Balanced (2 frames/sec)</option><option value="3">Smoother (3 frames/sec)</option><option value="5">Maximum detail (5 frames/sec)</option></select><small>OpenVINO runs once for every analyzed tracking frame.</small></label>
-              <div className="zone-class-field tracking-class-field">
-                <span>Do not track</span>
-                <details className="zone-class-dropdown">
-                  <summary>{trackingExcludedLabels.length ? trackingExcludedLabels.join(", ") : "Track all classes"}</summary>
-                  <div className="zone-class-menu">
-                    <label><input type="checkbox" checked={!trackingExcludedLabels.length} onChange={() => updateConfig(["detector", "tracking", "excluded_labels"], [])} /> Track all classes</label>
-                    {trackingClassOptions.map((label) => {
-                      const checked = trackingExcludedLabels.includes(label);
-                      return <label key={label}><input type="checkbox" checked={checked} onChange={() => updateConfig(["detector", "tracking", "excluded_labels"], checked ? trackingExcludedLabels.filter((item) => item !== label) : [...trackingExcludedLabels, label])} /> {label}</label>;
-                    })}
-                  </div>
-                </details>
-                <small>Select classes to exclude. Face detection continues normally; excluded classes simply do not receive track IDs.</small>
+              <label>Nearby-camera window<input type="number" min="1" max="300" step="1" value={config.detector?.related_sequence_window_seconds ?? 30} onChange={(event) => updateConfig(["detector", "related_sequence_window_seconds"], Number(event.target.value))} /><small>Seconds on either side used to show clearly labeled sequence candidates. Time alone never claims identity.</small></label>
+              <div className="detection-settings-subhead camera-route-heading"><div><strong>Expected camera routes</strong><small>Describe physically plausible camera-to-camera movement. Direction follows event time; routes strengthen ordering but never establish identity by themselves.</small></div><button type="button" onClick={addCameraRoute} disabled={routeCameras.length < 2}>Add route</button></div>
+              <div className="camera-route-list">
+                {cameraTransitionRoutes.length ? cameraTransitionRoutes.map((route, index) => <div className="camera-route-row" key={`${route.from_camera}-${route.to_camera}-${index}`}>
+                  <label>From<select value={route.from_camera} onChange={(event) => updateCameraRoute(index, "from_camera", event.target.value)}>{routeCameras.map((camera) => <option value={camera.id} key={camera.id}>{camera.name || camera.id}</option>)}</select></label>
+                  <span className="camera-route-arrow">→</span>
+                  <label>To<select value={route.to_camera} onChange={(event) => updateCameraRoute(index, "to_camera", event.target.value)}>{routeCameras.map((camera) => <option value={camera.id} key={camera.id}>{camera.name || camera.id}</option>)}</select></label>
+                  <label>Earliest<input type="number" min="0" max="299" step="1" value={route.min_seconds ?? 0} onChange={(event) => updateCameraRoute(index, "min_seconds", Number(event.target.value))} /><small>seconds</small></label>
+                  <label>Latest<input type="number" min="1" max="300" step="1" value={route.max_seconds ?? 30} onChange={(event) => updateCameraRoute(index, "max_seconds", Number(event.target.value))} /><small>seconds</small></label>
+                  <label className="compact-toggle"><input type="checkbox" checked={route.bidirectional ?? false} onChange={(event) => updateCameraRoute(index, "bidirectional", event.target.checked)} /><span>Both directions</span></label>
+                  <label className="compact-toggle"><input type="checkbox" checked={route.enabled ?? true} onChange={(event) => updateCameraRoute(index, "enabled", event.target.checked)} /><span>Enabled</span></label>
+                  <button type="button" className="danger" onClick={() => updateConfig(["detector", "camera_transition_routes"], cameraTransitionRoutes.filter((_item, routeIndex) => routeIndex !== index))}>Remove</button>
+                </div>) : <p className="settings-help">No expected routes yet. Nearby incidents still appear as general sequence candidates.</p>}
               </div>
-              <label>Maximum duration<input type="number" min="3" max="120" step="1" value={config.detector?.tracking?.max_session_seconds ?? 15} onChange={(event) => updateConfig(["detector", "tracking", "max_session_seconds"], Number(event.target.value))} /><small>Seconds after initial detection.</small></label>
-              <label>Lost-object grace<input type="number" min="0.5" max="15" step="0.5" value={config.detector?.tracking?.lost_timeout_seconds ?? 3} onChange={(event) => updateConfig(["detector", "tracking", "lost_timeout_seconds"], Number(event.target.value))} /><small>Seconds to retain an obstructed object.</small></label>
-              <label>Baseline camera limit<input type="number" min="1" max="16" step="1" value={config.detector?.tracking?.max_active_cameras ?? 2} onChange={(event) => updateConfig(["detector", "tracking", "max_active_cameras"], Number(event.target.value))} /><small>Normal simultaneous tracking sessions.</small></label>
-              <label className="compact-toggle"><input type="checkbox" checked={config.detector?.tracking?.adaptive_burst_enabled ?? true} onChange={(event) => updateConfig(["detector", "tracking", "adaptive_burst_enabled"], event.target.checked)} /><span>Allow an extra tracker when healthy</span><small>Temporarily uses the burst limit only while inference has no backlog and system memory is healthy.</small></label>
-              <label>Burst camera limit<input type="number" min={config.detector?.tracking?.max_active_cameras ?? 2} max="16" step="1" value={config.detector?.tracking?.burst_max_active_cameras ?? 3} onChange={(event) => updateConfig(["detector", "tracking", "burst_max_active_cameras"], Number(event.target.value))} /><small>Maximum only during a healthy short burst.</small></label>
-              <label>Wait for tracking capacity<input type="number" min="0" max="30" step="0.5" value={config.detector?.tracking?.capacity_wait_seconds ?? 5} onChange={(event) => updateConfig(["detector", "tracking", "capacity_wait_seconds"], Number(event.target.value))} /><small>Wait briefly for a busy tracking slot, then recover the gap from recordings. Zero skips immediately.</small></label>
             </div>
-            <details className="detection-compact-details">
-              <summary>Association tuning</summary>
-              <div className="detection-field-grid advanced-tracking-grid">
-                <label className="compact-toggle"><input type="checkbox" checked={config.detector?.tracking?.enabled ?? true} onChange={(event) => updateConfig(["detector", "tracking", "enabled"], event.target.checked)} /><span>Enable core tracking</span><small>Runs after recorded confirmation. Use it for cover selection and review overlays, not to catch more incidents. Disable if this hardware cannot sustain the extra detector work.</small></label>
-                <div className="detection-settings-subhead"><strong>Production tracker</strong><small>Sparse Identity is the promoted production default for identity retention testing. Hybrid remains available. Compare still evaluates both offline.</small></div>
-                <label>Tracker implementation<select value={config.detector?.tracking?.implementation ?? "survng_sparse_identity"} onChange={(event) => updateConfig(["detector", "tracking", "implementation"], event.target.value)}><option value="survng_sparse_identity">Sparse Identity (production)</option><option value="survng_hybrid">Hybrid</option></select><small>Applies on config reload for new tracking sessions.</small></label>
-                <label>Retention profile<select value={config.detector?.tracking?.tracking_profile ?? "default"} onChange={(event) => updateConfig(["detector", "tracking", "tracking_profile"], event.target.value)}><option value="default">Default</option><option value="person_retention">Person retention</option></select><small>Person retention raises lost-track grace floors and enables entity relink. Enable person ReID separately.</small></label>
-                <label className="compact-toggle"><input type="checkbox" checked={config.detector?.tracking?.entity_relink_enabled ?? false} onChange={(event) => updateConfig(["detector", "tracking", "entity_relink_enabled"], event.target.checked)} /><span>Entity relink after long gaps</span><small>Assigns a durable entity ID to a new tracklet after long-gap ReID recovery without pretending the trajectory stayed continuous.</small></label>
-                <label>Confirm after detections<input type="number" min="1" max="10" step="1" value={config.detector?.tracking?.min_confirmations ?? 2} onChange={(event) => updateConfig(["detector", "tracking", "min_confirmations"], Number(event.target.value))} /><small>New objects found during an active session need this many matching observations. Incident-starting objects have already passed the event-frame confirmation above.</small></label>
-                <label>Tracking confidence floor<input type="number" min="0.01" max="0.95" step="0.01" value={config.detector?.tracking?.low_confidence_threshold ?? 0.25} onChange={(event) => updateConfig(["detector", "tracking", "low_confidence_threshold"], Number(event.target.value))} /><small>Allows an existing track to survive weaker detections without creating a new incident object.</small></label>
-                <label>Box match overlap<input type="number" min="0.05" max="0.9" step="0.05" value={config.detector?.tracking?.match_iou_threshold ?? 0.2} onChange={(event) => updateConfig(["detector", "tracking", "match_iou_threshold"], Number(event.target.value))} /><small>How much predicted and detected boxes must overlap to retain an ID.</small></label>
-                <label>Movement match distance<input type="number" min="0.1" max="2" step="0.05" value={config.detector?.tracking?.match_center_distance_ratio ?? 0.65} onChange={(event) => updateConfig(["detector", "tracking", "match_center_distance_ratio"], Number(event.target.value))} /><small>Reconnects nearby boxes when overlap changes because someone moves quickly or approaches the camera.</small></label>
-                <label>Maximum tracks per incident<input type="number" min="1" max="1000" step="10" value={config.detector?.tracking?.max_tracks_per_session ?? 100} onChange={(event) => updateConfig(["detector", "tracking", "max_tracks_per_session"], Number(event.target.value))} /><small>Safety limit for unusually noisy detector output.</small></label>
-              </div>
-            </details>
-            <details className="detection-compact-details">
-              <summary>Appearance matching (ReID)</summary>
-              <div className="detection-field-grid advanced-tracking-grid">
-                <div className="detection-settings-subhead"><strong>Person appearance matching</strong><small>Reconnect a person after geometry briefly loses them.</small></div>
-                <label className="compact-toggle"><input type="checkbox" checked={config.detector?.tracking?.reid_enabled ?? false} onChange={(event) => updateConfig(["detector", "tracking", "reid_enabled"], event.target.checked)} /><span>Person ReID enabled</span></label>
-                <label>Person ReID model<input value={config.detector?.tracking?.reid_model_path ?? ""} onChange={(event) => updateConfig(["detector", "tracking", "reid_model_path"], event.target.value)} placeholder="person-reidentification-retail-0286.xml" /><small>OpenVINO whole-person embedding model. Intel's 0286 model is the recommended accuracy-focused option; face-recognition models are not compatible.</small></label>
-                <label>ReID device<input value={config.detector?.tracking?.reid_device ?? "AUTO"} onChange={(event) => updateConfig(["detector", "tracking", "reid_device"], event.target.value)} /><small>Runs in a separate isolated inference worker.</small></label>
-                <label>Appearance similarity<input type="number" min="0" max="1" step="0.01" value={config.detector?.tracking?.reid_match_threshold ?? 0.7} onChange={(event) => updateConfig(["detector", "tracking", "reid_match_threshold"], Number(event.target.value))} /><small>0.70 is the conservative default. Higher values reduce accidental joins but make lost identities harder to recover.</small></label>
-                <label>Remember lost appearance<input type="number" min="1" max="300" step="1" value={config.detector?.tracking?.reid_max_age_seconds ?? 30} onChange={(event) => updateConfig(["detector", "tracking", "reid_max_age_seconds"], Number(event.target.value))} /><small>Seconds a lost person can recover the same track ID.</small></label>
-                <div className="detection-settings-subhead"><strong>Vehicle appearance matching</strong><small>Use vehicle appearance to recover car, truck, bus, and motorcycle identities.</small></div>
-                <label className="compact-toggle"><input type="checkbox" checked={config.detector?.tracking?.vehicle_reid_enabled ?? false} onChange={(event) => updateConfig(["detector", "tracking", "vehicle_reid_enabled"], event.target.checked)} /><span>Vehicle ReID enabled</span></label>
-                <label>Vehicle ReID model<input value={config.detector?.tracking?.vehicle_reid_model_path ?? ""} onChange={(event) => updateConfig(["detector", "tracking", "vehicle_reid_model_path"], event.target.value)} placeholder="vehicle-reid-0001.xml" /><small>OpenVINO whole-vehicle embedding model. This is separate from the person model.</small></label>
-                <label>Vehicle labels<input value={(config.detector?.tracking?.vehicle_reid_labels || ["car", "truck", "bus", "motorcycle"]).join(", ")} onChange={(event) => updateConfig(["detector", "tracking", "vehicle_reid_labels"], event.target.value.split(",").map((value) => value.trim().toLowerCase()).filter(Boolean))} /><small>Comma-separated detector labels that use vehicle appearance matching.</small></label>
-                <label>Vehicle ReID device<input value={config.detector?.tracking?.vehicle_reid_device ?? "AUTO"} onChange={(event) => updateConfig(["detector", "tracking", "vehicle_reid_device"], event.target.value)} /><small>Shares the isolated appearance worker but uses its own OpenVINO model.</small></label>
-                <label>Vehicle appearance similarity<input type="number" min="0" max="1" step="0.01" value={config.detector?.tracking?.vehicle_reid_match_threshold ?? 0.8} onChange={(event) => updateConfig(["detector", "tracking", "vehicle_reid_match_threshold"], Number(event.target.value))} /><small>Higher values reduce accidental merging of similar-looking vehicles.</small></label>
-                <label>Maximum appearance checks<input type="number" min="1" max="64" step="1" value={config.detector?.tracking?.reid_max_embeddings_per_frame ?? 8} onChange={(event) => updateConfig(["detector", "tracking", "reid_max_embeddings_per_frame"], Number(event.target.value))} /><small>Bounds combined person and vehicle ReID work in a crowded frame.</small></label>
-                <label>Refresh appearance every<input type="number" min="1" max="120" step="1" value={config.detector?.tracking?.reid_refresh_interval_frames ?? 8} onChange={(event) => updateConfig(["detector", "tracking", "reid_refresh_interval_frames"], Number(event.target.value))} /><small>Matched samples between appearance refreshes. Geometry handles the intervening frames; lower values use more GPU.</small></label>
-                <div className="detection-settings-subhead"><strong>Missed-session recovery</strong><small>Recover durable appearance evidence from the saved incident image after full tracking finishes or is skipped.</small></div>
-                <label className="compact-toggle"><input type="checkbox" checked={config.detector?.tracking?.deferred_reid_enabled ?? true} onChange={(event) => updateConfig(["detector", "tracking", "deferred_reid_enabled"], event.target.checked)} /><span>Recover missed appearance evidence</span></label>
-                <label>Recovery delay<input type="number" min="0" max="300" step="1" value={config.detector?.tracking?.deferred_reid_delay_seconds ?? 20} onChange={(event) => updateConfig(["detector", "tracking", "deferred_reid_delay_seconds"], Number(event.target.value))} /><small>Waits for stronger multi-frame tracking evidence before using a single saved snapshot.</small></label>
-                <label>Nearby-camera window<input type="number" min="1" max="300" step="1" value={config.detector?.tracking?.related_sequence_window_seconds ?? 30} onChange={(event) => updateConfig(["detector", "tracking", "related_sequence_window_seconds"], Number(event.target.value))} /><small>Seconds on either side used to show clearly labeled sequence candidates. Time alone never claims identity.</small></label>
-                <div className="detection-settings-subhead camera-route-heading"><div><strong>Expected camera routes</strong><small>Describe physically plausible camera-to-camera movement. Direction follows event time; routes strengthen ordering but never establish identity by themselves.</small></div><button type="button" onClick={addCameraRoute} disabled={routeCameras.length < 2}>Add route</button></div>
-                <div className="camera-route-list">
-                  {cameraTransitionRoutes.length ? cameraTransitionRoutes.map((route, index) => <div className="camera-route-row" key={`${route.from_camera}-${route.to_camera}-${index}`}>
-                    <label>From<select value={route.from_camera} onChange={(event) => updateCameraRoute(index, "from_camera", event.target.value)}>{routeCameras.map((camera) => <option value={camera.id} key={camera.id}>{camera.name || camera.id}</option>)}</select></label>
-                    <span className="camera-route-arrow">→</span>
-                    <label>To<select value={route.to_camera} onChange={(event) => updateCameraRoute(index, "to_camera", event.target.value)}>{routeCameras.map((camera) => <option value={camera.id} key={camera.id}>{camera.name || camera.id}</option>)}</select></label>
-                    <label>Earliest<input type="number" min="0" max="299" step="1" value={route.min_seconds ?? 0} onChange={(event) => updateCameraRoute(index, "min_seconds", Number(event.target.value))} /><small>seconds</small></label>
-                    <label>Latest<input type="number" min="1" max="300" step="1" value={route.max_seconds ?? 30} onChange={(event) => updateCameraRoute(index, "max_seconds", Number(event.target.value))} /><small>seconds</small></label>
-                    <label className="compact-toggle"><input type="checkbox" checked={route.bidirectional ?? false} onChange={(event) => updateCameraRoute(index, "bidirectional", event.target.checked)} /><span>Both directions</span></label>
-                    <label className="compact-toggle"><input type="checkbox" checked={route.enabled ?? true} onChange={(event) => updateCameraRoute(index, "enabled", event.target.checked)} /><span>Enabled</span></label>
-                    <button type="button" className="danger" onClick={() => updateConfig(["detector", "tracking", "camera_transition_routes"], cameraTransitionRoutes.filter((_item, routeIndex) => routeIndex !== index))}>Remove</button>
-                  </div>) : <p className="settings-help">No expected routes yet. Nearby incidents still appear as general sequence candidates.</p>}
-                </div>
-              </div>
-              {config.detector?.tracking?.reid_enabled ? (
-                reidStatus?.enabled ? (
-                  <div className={`probe-result ${(reidStatus.person?.ready ?? reidStatus.ready) ? "ok" : "bad"}`}>
-                    <strong>{(reidStatus.person?.ready ?? reidStatus.ready) ? "Person appearance matching is ready" : "Person appearance matching is unavailable"}</strong>
-                    <span>{(reidStatus.person?.ready ?? reidStatus.ready) ? `${reidStatus.person?.device || reidStatus.device || "AUTO"} · ${reidStatus.person?.embedding_size || reidStatus.embedding_size || 0}-value appearance signature` : reidStatus.person?.error || reidStatus.error || "The isolated ReID worker did not start."}</span>
-                    {(reidStatus.person?.ready ?? reidStatus.ready) && (reidStatus.person?.model_load_ms ?? reidStatus.model_load_ms) != null ? <span>Model loaded in {Math.round(reidStatus.person?.model_load_ms ?? reidStatus.model_load_ms)} ms</span> : null}
-                  </div>
-                ) : <div className="probe-result"><strong>Person appearance matching is not active yet</strong><span>Save the configuration and restart SurvNG to start its isolated model worker.</span></div>
-              ) : null}
-              {config.detector?.tracking?.vehicle_reid_enabled ? (
-                reidStatus?.enabled ? (
-                  <div className={`probe-result ${reidStatus.vehicle?.ready ? "ok" : "bad"}`}>
-                    <strong>{reidStatus.vehicle?.ready ? "Vehicle appearance matching is ready" : "Vehicle appearance matching is unavailable"}</strong>
-                    <span>{reidStatus.vehicle?.ready ? `${reidStatus.vehicle.device || "AUTO"} · ${reidStatus.vehicle.embedding_size || 0}-value vehicle signature · ${(reidStatus.vehicle.labels || []).join(", ")}` : reidStatus.vehicle?.error || "The vehicle ReID model did not start."}</span>
-                    {reidStatus.vehicle?.ready && reidStatus.vehicle.model_load_ms != null ? <span>Model loaded in {Math.round(reidStatus.vehicle.model_load_ms)} ms</span> : null}
-                  </div>
-                ) : <div className="probe-result"><strong>Vehicle appearance matching is not active yet</strong><span>Save the configuration and restart SurvNG to start the model.</span></div>
-              ) : null}
-            </details>
-          </section> : null}
+          </SettingsCard> : null}
 
-          {detectionSection === "search" ? <details className="detection-settings-card detection-feature-card wide-card" open>
-            <summary><span className="detection-settings-card-icon"><Search size={18} /></span><span><strong>Smart Search</strong><small>Find indexed incidents by describing visible details in plain language.</small></span></summary>
-            <div className="detection-feature-body detection-field-grid">
-              <label className="compact-toggle"><input type="checkbox" checked={config.semantic_search?.enabled ?? false} onChange={(event) => updateConfig(["semantic_search", "enabled"], event.target.checked)} /><span>Smart Search enabled</span></label>
+          {detectionSection === "search" ? <SettingsCard
+            icon={Search}
+            title="Smart Search"
+            aside={<label className="check-field"><input type="checkbox" checked={config.semantic_search?.enabled ?? false} onChange={(event) => updateConfig(["semantic_search", "enabled"], event.target.checked)} aria-label="Smart Search enabled" /> Enabled</label>}
+          >
+            <div className="detection-field-grid">
+              <SettingsGroupTitle>Model</SettingsGroupTitle>
               <label>Provider<select value={config.semantic_search?.implementation === "ollama" ? "ollama" : config.semantic_search?.implementation === "siglip2" ? "siglip2" : "openvino"} onChange={(event) => {
                 const current = config.semantic_search?.implementation || "mobileclip2_openvino";
                 const next = event.target.value === "openvino"
@@ -4604,23 +4620,26 @@ export function GeneralSettings({ config, updateConfig, commitImmediateConfig, o
                   <option value="128">128 · text-first shortlist</option>
                 </select><small>Queries and stored images must use the same size. Changing it starts a new search index.</small></label>
               </> : config.semantic_search?.implementation === "siglip2" ? <>
-                <label>Model cache<input value={config.semantic_search?.siglip2_model_dir ?? ""} onChange={(event) => updateConfig(["semantic_search", "siglip2_model_dir"], event.target.value)} placeholder="models/siglip2-base-patch16-224" /><small>Leave this empty and SurvNG downloads SigLIP 2 base (224) into the storage models directory the first time Smart Search starts. The download is about 765 MB. Pictures stay on this host, and this provider keeps its own index.</small></label>
+                <label className="wide-field">Model cache<input value={config.semantic_search?.siglip2_model_dir ?? ""} onChange={(event) => updateConfig(["semantic_search", "siglip2_model_dir"], event.target.value)} placeholder="models/siglip2-base-patch16-224" /><small>Leave this empty and SurvNG downloads SigLIP 2 base (224) into the storage models directory the first time Smart Search starts. A relative path such as models/siglip2-base-patch16-224 is read from the SurvNG folder, like the other model paths. The download is about 765 MB. Pictures stay on this host, and this provider keeps its own index.</small></label>
                 <label>Inference device<input value={config.semantic_search?.device ?? "GPU"} onChange={(event) => updateConfig(["semantic_search", "device"], event.target.value)} /><small>GPU is recommended on Intel systems. This does not share the object detector queue.</small></label>
               </> : <>
-                <label>Model package<input value={config.semantic_search?.model_dir ?? ""} onChange={(event) => updateConfig(["semantic_search", "model_dir"], event.target.value)} placeholder="/path/to/SurvNG/models/mobileclip2-b-openvino-fp16" /><small>Use the host path for systemd or the mounted container path for Docker. The package contains semantic_model.json, both encoders, and tokenizer assets.</small></label>
+                <label className="wide-field">Model package<input value={config.semantic_search?.model_dir ?? ""} onChange={(event) => updateConfig(["semantic_search", "model_dir"], event.target.value)} placeholder="/path/to/SurvNG/models/mobileclip2-b-openvino-fp16" /><small>Use the host path for systemd or the mounted container path for Docker. The package contains semantic_model.json, both encoders, and tokenizer assets.</small></label>
                 <label>Inference device<input value={config.semantic_search?.device ?? "GPU"} onChange={(event) => updateConfig(["semantic_search", "device"], event.target.value)} /><small>GPU is recommended on Intel systems. This does not share the object detector queue.</small></label>
               </>}
-              <label>Historical batch size<input type="number" min="1" max="250" step="1" value={config.semantic_search?.backfill_batch_size ?? 25} onChange={(event) => updateConfig(["semantic_search", "backfill_batch_size"], Number(event.target.value))} /><small>How many older incidents are scheduled at a time. Existing indexed generations are skipped.</small></label>
-              <label>Historical pacing<input type="number" min="0.01" max="5" step="0.05" value={config.semantic_search?.backfill_pause_seconds ?? 0.25} onChange={(event) => updateConfig(["semantic_search", "backfill_pause_seconds"], Number(event.target.value))} /><small>Pause between older incidents so object detection and new Smart Search evidence retain priority.</small></label>
+              <SettingsGroupTitle>Indexing</SettingsGroupTitle>
               <label className="compact-toggle"><input type="checkbox" checked={config.semantic_search?.index_full_frame ?? true} onChange={(event) => updateConfig(["semantic_search", "index_full_frame"], event.target.checked)} /><span>Index whole incident image</span></label>
               <label className="compact-toggle"><input type="checkbox" checked={config.semantic_search?.index_object_crops ?? true} onChange={(event) => updateConfig(["semantic_search", "index_object_crops"], event.target.checked)} /><span>Index detected object crops</span></label>
               <label>Object crops per incident<input type="number" min="1" max="100" step="1" value={config.semantic_search?.max_object_crops_per_event ?? 24} onChange={(event) => updateConfig(["semantic_search", "max_object_crops_per_event"], Number(event.target.value))} /><small>Caps crop inference and memory for unusually busy incidents; highest-confidence detections are indexed first.</small></label>
+              <label>Historical batch size<input type="number" min="1" max="250" step="1" value={config.semantic_search?.backfill_batch_size ?? 25} onChange={(event) => updateConfig(["semantic_search", "backfill_batch_size"], Number(event.target.value))} /><small>How many older incidents are scheduled at a time. Existing indexed generations are skipped.</small></label>
+              <label>Historical pacing<input type="number" min="0.01" max="5" step="0.05" value={config.semantic_search?.backfill_pause_seconds ?? 0.25} onChange={(event) => updateConfig(["semantic_search", "backfill_pause_seconds"], Number(event.target.value))} /><small>Pause between older incidents so object detection and new Smart Search evidence retain priority.</small></label>
+              <SettingsGroupTitle>Searching</SettingsGroupTitle>
+              <label>Fast search days<input type="number" min="0" max="3650" step="1" value={config.semantic_search?.search_cache_days ?? 30} onChange={(event) => updateConfig(["semantic_search", "search_cache_days"], Number(event.target.value))} /><small>Recent days searched from memory, about 1.7 MB per 1,000 indexed crops and frames with a 768-dimension model. Searches reaching further back also read from the database and take longer. 0 keeps everything in memory, within a fixed 512 MB limit.</small></label>
+              <label className="compact-toggle"><input type="checkbox" checked={config.semantic_search?.person_attributes ?? true} onChange={(event) => updateConfig(["semantic_search", "person_attributes"], event.target.checked)} /><span>Person attribute filters</span></label>
+              <label className="wide-field">Attribute calibration<input value={config.semantic_search?.attribute_calibration_path ?? ""} onChange={(event) => updateConfig(["semantic_search", "attribute_calibration_path"], event.target.value)} placeholder="semantic-attributes.json beside the database" /><small>Thresholds from scripts/calibrate-semantic-attributes.py report for the active Smart Search model. Only calibrated attributes such as gender, hat or shorts are offered. A relative path is read from the SurvNG folder.</small></label>
             </div>
-          </details> : null}
+          </SettingsCard> : null}
 
-          {detectionSection === "motion" ? <details className="detection-settings-card detection-feature-card wide-card" open>
-            <summary><span className="detection-settings-card-icon"><Gauge size={18} /></span><span><strong>Motion validation</strong><small>How camera and visual motion decide when object detection runs.</small></span></summary>
-            <div className="detection-feature-body">
+          {detectionSection === "motion" ? <SettingsCard icon={Gauge} title="Motion validation">
               <MotionAnalysisPresetEditor
                 qualification={config.motion_qualification?.pipeline?.qualification || []}
                 catalog={motionCatalog}
@@ -4629,9 +4648,18 @@ export function GeneralSettings({ config, updateConfig, commitImmediateConfig, o
                   { ...(config.motion_qualification?.pipeline || {}), qualification },
                 )}
               />
-              <details className="motion-tuning-details">
+              <MotionDecisionEditor
+                fusion={config.motion_qualification?.pipeline?.fusion}
+                mode={config.motion_qualification?.mode || "camera_rescue"}
+                onModeChange={(mode) => updateConfig(["motion_qualification", "mode"], mode)}
+                onChange={(fusion) => updateConfig(
+                  ["motion_qualification", "pipeline"],
+                  { ...(config.motion_qualification?.pipeline || {}), fusion },
+                )}
+              />
+              <details className="settings-advanced motion-tuning-details">
                 <summary>Advanced motion tuning</summary>
-                <div className="field-row">
+                <div className="detection-field-grid">
                   <label>Sensitivity<select value={config.motion_qualification?.sensitivity || "balanced"} onChange={(event) => updateConfig(["motion_qualification", "sensitivity"], event.target.value)}><option value="high">High</option><option value="balanced">Balanced</option><option value="low">Low</option></select></label>
                   <label>Light and shadow filtering<select value={String(config.motion_qualification?.illumination_filter_enabled ?? false)} onChange={(event) => updateConfig(["motion_qualification", "illumination_filter_enabled"], event.target.value === "true")}><option value="false">Disabled</option><option value="true">Enabled</option></select><small>Ignores clear moving illumination while uncertain motion continues to object detection. Disabled still records evidence for evaluation.</small></label>
                   <label>Analysis size<select value={config.motion_qualification?.frame_width ?? 320} onChange={(event) => updateConfig(["motion_qualification", "frame_width"], Number(event.target.value))}><option value="320">320 px</option><option value="480">480 px</option><option value="640">640 px</option><option value="720">720 px</option><option value="800">800 px</option></select><small>Maximum image edge used by EMA; portrait cameras no longer expand beyond this size.</small></label>
@@ -4648,54 +4676,36 @@ export function GeneralSettings({ config, updateConfig, commitImmediateConfig, o
                     <label>Backup cooldown<input type="number" min="5" max="300" step="5" value={config.motion_qualification?.visual_backup_cooldown_seconds ?? 20} onChange={(event) => updateConfig(["motion_qualification", "visual_backup_cooldown_seconds"], Number(event.target.value))} /><small>Minimum seconds between visual backup attempts and after a camera notice.</small></label>
                     <label>Maximum backups per 5 minutes<input type="number" min="1" max="30" step="1" value={config.motion_qualification?.visual_backup_max_triggers_5m ?? 3} onChange={(event) => updateConfig(["motion_qualification", "visual_backup_max_triggers_5m"], Number(event.target.value))} /><small>Hard per-camera safety limit for object-detector work.</small></label>
                   </> : null}
-                  <label>Window Seconds<input type="number" min="0.8" max="4" step="0.1" value={config.motion_qualification?.window_seconds ?? 1.6} onChange={(event) => updateConfig(["motion_qualification", "window_seconds"], Number(event.target.value))} /></label>
-                  <label>Post-trigger Seconds<input type="number" min="0.5" max="6" step="0.1" value={config.motion_qualification?.post_trigger_seconds ?? 2.5} onChange={(event) => updateConfig(["motion_qualification", "post_trigger_seconds"], Number(event.target.value))} /></label>
-                  <label>Burst Quiet Seconds<input type="number" min="0.1" max="2" step="0.1" value={config.motion_qualification?.burst_quiet_seconds ?? 0.5} onChange={(event) => updateConfig(["motion_qualification", "burst_quiet_seconds"], Number(event.target.value))} /></label>
+                  <label>Window (s)<input type="number" min="0.8" max="4" step="0.1" value={config.motion_qualification?.window_seconds ?? 1.6} onChange={(event) => updateConfig(["motion_qualification", "window_seconds"], Number(event.target.value))} /></label>
+                  <label>Post-trigger (s)<input type="number" min="0.5" max="6" step="0.1" value={config.motion_qualification?.post_trigger_seconds ?? 2.5} onChange={(event) => updateConfig(["motion_qualification", "post_trigger_seconds"], Number(event.target.value))} /></label>
+                  <label>Burst quiet (s)<input type="number" min="0.1" max="2" step="0.1" value={config.motion_qualification?.burst_quiet_seconds ?? 0.5} onChange={(event) => updateConfig(["motion_qualification", "burst_quiet_seconds"], Number(event.target.value))} /></label>
                   <label>Save rejected motion images<select value={String(config.motion_qualification?.rejected_sample_rate ?? 1)} onChange={(event) => updateConfig(["motion_qualification", "rejected_sample_rate"], Number(event.target.value))}><option value="1">Every rejection (Recommended)</option><option value="0.5">About half</option><option value="0.1">About 1 in 10</option><option value="0.05">About 1 in 20</option><option value="0">Never</option></select><small>Used by Motion Audit and the AI Advisor. SurvNG keeps the latest 100 per camera.</small></label>
                   <label>Double-check filtered motion<select value={String(config.motion_qualification?.suppression_verification_rate ?? 0.05)} onChange={(event) => updateConfig(["motion_qualification", "suppression_verification_rate"], Number(event.target.value))}><option value="0">Off</option><option value="0.01">About 1 in 100</option><option value="0.05">About 1 in 20 (Recommended)</option><option value="0.1">About 1 in 10</option></select><small>Runs object detection on a sample of visual rejections. If a configured object is found, SurvNG restores the incident; otherwise only Motion Audit records the check.</small></label>
                   <label className="check-field"><input type="checkbox" checked={config.motion_qualification?.borderline_rescue_enabled ?? true} onChange={(event) => updateConfig(["motion_qualification", "borderline_rescue_enabled"], event.target.checked)} /> Borderline object rescue</label>
-                  <label>Rescue Margin<input type="number" min="0" max="0.1" step="0.005" value={config.motion_qualification?.borderline_margin ?? 0.03} onChange={(event) => updateConfig(["motion_qualification", "borderline_margin"], Number(event.target.value))} /></label>
+                  <label>Rescue margin<input type="number" min="0" max="0.1" step="0.005" value={config.motion_qualification?.borderline_margin ?? 0.03} onChange={(event) => updateConfig(["motion_qualification", "borderline_margin"], Number(event.target.value))} /></label>
                 </div>
               </details>
-              <MotionDecisionEditor
-                fusion={config.motion_qualification?.pipeline?.fusion}
-                mode={config.motion_qualification?.mode || "camera_rescue"}
-                onModeChange={(mode) => updateConfig(["motion_qualification", "mode"], mode)}
-                onChange={(fusion) => updateConfig(
-                  ["motion_qualification", "pipeline"],
-                  { ...(config.motion_qualification?.pipeline || {}), fusion },
-                )}
-              />
-            </div>
-          </details> : null}
+          </SettingsCard> : null}
 
-          {detectionSection === "depth" ? <details className="detection-settings-card detection-feature-card wide-card" open>
-            <summary><span className="detection-settings-card-icon"><Layers size={18} /></span><span><strong>Monocular depth</strong><small>Estimate per-object distance on representative incident frames.</small></span></summary>
-            <div className="detection-feature-body detection-field-grid">
-              <label className="compact-toggle"><input type="checkbox" checked={config.detector?.depth?.enabled ?? false} onChange={(event) => updateConfig(["detector", "depth", "enabled"], event.target.checked)} /><span>Depth enrichment enabled</span></label>
-              <label>Depth Model<input value={config.detector?.depth?.model_path || ""} onChange={(event) => updateConfig(["detector", "depth", "model_path"], event.target.value)} placeholder="yolo26n-depth_openvino_model/yolo26n-depth.xml" /></label>
-              <label>Depth Device<select value={config.detector?.depth?.device || "AUTO"} onChange={(event) => updateConfig(["detector", "depth", "device"], event.target.value)}>
+          {detectionSection === "depth" ? <SettingsCard
+            icon={Layers}
+            title="Monocular depth"
+            aside={<label className="check-field"><input type="checkbox" checked={config.detector?.depth?.enabled ?? false} onChange={(event) => updateConfig(["detector", "depth", "enabled"], event.target.checked)} aria-label="Depth enrichment enabled" /> Enabled</label>}
+          >
+            <div className="detection-field-grid">
+              <label className="wide-field">Depth model<input value={config.detector?.depth?.model_path || ""} onChange={(event) => updateConfig(["detector", "depth", "model_path"], event.target.value)} placeholder="yolo26n-depth_openvino_model/yolo26n-depth.xml" /></label>
+              <label>Device<select value={config.detector?.depth?.device || "AUTO"} onChange={(event) => updateConfig(["detector", "depth", "device"], event.target.value)}>
                 {deviceOptions.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
               </select></label>
-              <label>Input Size<input type="number" min="320" max="1280" step="32" value={config.detector?.depth?.input_size ?? 768} onChange={(event) => updateConfig(["detector", "depth", "input_size"], Number(event.target.value))} /></label>
-              <label>Minimum Distance (m)<input type="number" min="0.01" max="500" step="0.01" value={config.detector?.depth?.min_distance_m ?? 0.05} onChange={(event) => updateConfig(["detector", "depth", "min_distance_m"], Number(event.target.value))} /></label>
-              <label>Maximum Distance (m)<input type="number" min="1" max="500" step="0.1" value={config.detector?.depth?.max_distance_m ?? 150} onChange={(event) => updateConfig(["detector", "depth", "max_distance_m"], Number(event.target.value))} /></label>
-              <label>Ignore Incidents Beyond (m)<input type="number" min="0.5" max="500" step="0.1" value={config.detector?.depth?.max_incident_distance_m ?? ""} onChange={(event) => updateConfig(["detector", "depth", "max_incident_distance_m"], event.target.value === "" ? null : Number(event.target.value))} placeholder="optional" /></label>
+              <label>Input size<input type="number" min="320" max="1280" step="32" value={config.detector?.depth?.input_size ?? 768} onChange={(event) => updateConfig(["detector", "depth", "input_size"], Number(event.target.value))} /></label>
+              <label>Minimum distance (m)<input type="number" min="0.01" max="500" step="0.01" value={config.detector?.depth?.min_distance_m ?? 0.05} onChange={(event) => updateConfig(["detector", "depth", "min_distance_m"], Number(event.target.value))} /></label>
+              <label>Maximum distance (m)<input type="number" min="1" max="500" step="0.1" value={config.detector?.depth?.max_distance_m ?? 150} onChange={(event) => updateConfig(["detector", "depth", "max_distance_m"], Number(event.target.value))} /></label>
+              <label>Ignore incidents beyond (m)<input type="number" min="0.5" max="500" step="0.1" value={config.detector?.depth?.max_incident_distance_m ?? ""} onChange={(event) => updateConfig(["detector", "depth", "max_incident_distance_m"], event.target.value === "" ? null : Number(event.target.value))} placeholder="optional" /></label>
               <label className="compact-toggle"><input type="checkbox" checked={config.detector?.depth?.store_heatmap ?? false} onChange={(event) => updateConfig(["detector", "depth", "store_heatmap"], event.target.checked)} /><span>Store representative depth heatmap</span></label>
             </div>
-          </details> : null}
+          </SettingsCard> : null}
 
-          {detectionSection === "faces" ? <details className="detection-settings-card detection-feature-card wide-card" open>
-            <summary><span className="detection-settings-card-icon"><ScanFace size={18} /></span><span><strong>Face detection</strong><small>Run the face detector on upper-body person crops.</small></span></summary>
-            <div className="detection-feature-body detection-field-grid">
-              <label className="compact-toggle"><input type="checkbox" checked={config.detector?.face_recognition_enabled ?? false} onChange={(event) => updateConfig(["detector", "face_recognition_enabled"], event.target.checked)} /><span>Face detection enabled</span></label>
-              <label>Face Detector Model<input value={config.detector?.face_detection_model_path || ""} onChange={(event) => updateConfig(["detector", "face_detection_model_path"], event.target.value)} placeholder="face_detector/model.xml" /><small>OpenVINO XML. Score a candidate on People before replacing a model that is already running.</small></label>
-              <label>Face detector device<select value={config.detector?.face_recognition_device || "AUTO"} onChange={(event) => updateConfig(["detector", "face_recognition_device"], event.target.value)}>
-                {deviceOptions.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-              </select></label>
-              <label>Face Detection Confidence<input type="number" min="0.01" max="0.99" step="0.01" value={config.detector?.face_detection_threshold ?? 0.6} onChange={(event) => updateConfig(["detector", "face_detection_threshold"], Number(event.target.value))} /><small>Live detections use this confidence. The default is 0.60.</small></label>
-            </div>
-          </details> : null}
+          {detectionSection === "faces" ? <FaceCaptureSettings config={config} updateConfig={updateConfig} /> : null}
           </div>
         </div>
       ) : null}
@@ -4875,22 +4885,11 @@ export function MotionDebugViewer({ cameraId, timeZone }) {
 }
 
 export function MotionEffectiveness({ cameraId, mode }) {
-  const [summary, setSummary] = useState(null);
-  const [error, setError] = useState("");
-
-  const load = async () => {
-    try {
-      const response = await fetch("/api/motion-effectiveness?days=7");
-      if (!response.ok) throw new Error("Effectiveness history unavailable");
-      const payload = await response.json();
-      setSummary(payload?.by_camera?.[cameraId]?.[mode] || null);
-      setError("");
-    } catch (loadError) {
-      setError(loadError.message || "Effectiveness history unavailable");
-    }
-  };
-  useVisiblePolling(load, 60000, true, { restartKey: `${cameraId}\u0000${mode}` });
-
+  const { payload, loading, error } = useMotionEffectiveness({
+    cameraId, mode, days: 7, interval: 60000, unavailable: "Effectiveness history unavailable",
+  });
+  const summary = payload?.by_camera?.[cameraId]?.[mode];
+  if (loading) return <span role="status">Loading motion history…</span>;
   if (error) return <span className="motion-runtime-warning">{error}</span>;
   if (!summary) return <span>No durable motion decisions for this mode in the last 7 days.</span>;
   return (
@@ -4907,31 +4906,19 @@ export function MotionEffectiveness({ cameraId, mode }) {
 }
 
 export function DepthShadowPerformance({ cameraId = "", mode = "", label = "Depth shadow · last 24 hours" }) {
-  const [summary, setSummary] = useState(null);
-  const [error, setError] = useState("");
-
-  const load = async () => {
-    try {
-      const response = await fetch("/api/motion-effectiveness?days=1");
-      if (!response.ok) throw new Error("Depth shadow history unavailable");
-      const payload = await response.json();
-      const cameras = cameraId ? { [cameraId]: payload?.by_camera?.[cameraId] || {} } : payload?.by_camera || {};
-      const totals = { decisions: 0, objects_evaluated: 0, valid_depth: 0, near_depth: 0, would_admit: 0, alignment_reliable: 0, spatial_match: 0, stable_geometry: 0, correlation_accepted: 0, correlation_rejected: 0 };
-      Object.entries(cameras).forEach(([, modes]) => Object.entries(modes || {}).forEach(([entryMode, value]) => {
-        if (mode && entryMode !== mode) return;
-        const depth = value?.depth_shadow || {};
-        Object.keys(totals).forEach((key) => { totals[key] += Number(depth[key] || 0); });
-      }));
-      setSummary(totals);
-      setError("");
-    } catch (loadError) {
-      setError(loadError.message || "Depth shadow history unavailable");
-    }
-  };
-  useVisiblePolling(load, 30000, true, { restartKey: `${cameraId}\u0000${mode}` });
-
+  const { payload, loading, error } = useMotionEffectiveness({
+    cameraId, mode, days: 1, interval: 30000, unavailable: "Depth shadow history unavailable",
+  });
+  if (loading) return <span role="status">Loading depth history…</span>;
   if (error) return <span className="motion-runtime-warning">{error}</span>;
-  if (!summary?.decisions) return <span>Depth shadow: no recorded-frame correlations yet. This does not indicate a depth failure.</span>;
+  const cameras = cameraId ? { [cameraId]: payload?.by_camera?.[cameraId] || {} } : payload?.by_camera || {};
+  const summary = { decisions: 0, objects_evaluated: 0, valid_depth: 0, near_depth: 0, would_admit: 0, alignment_reliable: 0, spatial_match: 0, stable_geometry: 0, correlation_accepted: 0, correlation_rejected: 0 };
+  Object.entries(cameras).forEach(([, modes]) => Object.entries(modes || {}).forEach(([entryMode, value]) => {
+    if (mode && entryMode !== mode) return;
+    const depth = value?.depth_shadow || {};
+    Object.keys(summary).forEach((key) => { summary[key] += Number(depth[key] || 0); });
+  }));
+  if (!summary.decisions) return <span>Depth shadow: no recorded-frame correlations yet. This does not indicate a depth failure.</span>;
   return <div className="motion-effectiveness-summary">
     <strong>{label}</strong>
     <span>{summary.decisions.toLocaleString()} decisions · {summary.correlation_accepted.toLocaleString()} correlation accepted · {summary.correlation_rejected.toLocaleString()} correlation rejected</span>

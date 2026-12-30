@@ -7,8 +7,8 @@ export const MEDIA_STORAGE_ROLES = [
   ["exports", "Exports"],
 ];
 export const CAMERA_ADMIN_SECTIONS = ["settings", "motion", "zones", "info"];
-export const TELEMETRY_ADMIN_SECTIONS = ["health", "occupancy", "diagnostics"];
-export const HEALTH_TELEMETRY_SECTIONS = ["health", "occupancy"];
+export const TELEMETRY_ADMIN_SECTIONS = ["activity", "health", "occupancy", "diagnostics"];
+export const HEALTH_TELEMETRY_SECTIONS = ["activity", "health", "occupancy"];
 export const GENERAL_ADMIN_SECTIONS = ["general", "storage", "mqtt", "homekit", "access", "detection"];
 export const LEGACY_INCIDENT_FILTER_KEYS = [
   "survng.liveEventFilter.v2",
@@ -30,7 +30,7 @@ export const THEMES = ["auto", "light", "dark"];
 export const SECRET_PLACEHOLDER = "__SURVNG_SECRET_SET__";
 export const PREFER_NATIVE_HLS = /iPad|iPhone|iPod/.test(navigator.userAgent)
   || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
-export const APP_EVENT_TYPES = ["camera_state", "cameras_state", "motion", "activity", "object", "incident", "identity_update", "system_state"];
+export const APP_EVENT_TYPES = ["camera_state", "cameras_state", "motion", "activity", "object", "incident", "identity_update", "object_class_update", "system_state"];
 export const INCIDENT_REFRESH_FALLBACK_MS = 15_000;
 
 export const MOTION_WEBRTC_HOLD_MS = 30_000;

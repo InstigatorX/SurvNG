@@ -1,8 +1,8 @@
-import React, { useEffect, useState } from "react";
-import { Camera } from "lucide-react";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Camera, Crop, Radio } from "lucide-react";
 import { liveFramingStyle, normalizedLiveFraming } from "../liveFraming.mjs";
 import { appUrl } from "../shared/api.js";
-import { clearMaskedUrlPassword, clearMaskedSecret, secretInputValue, secretInputHint } from "../shared/secrets.js";
+import { clearMaskedUrlPassword, clearMaskedSecret, secretInputValue, secretInputHint, secretUrlDisplayValue, secretUrlEdit, secretUrlHint } from "../shared/secrets.js";
 import { uniqueCameraId } from "../shared/cameras.js";
 
 export function defaultCamera(cameras, seed = {}) {
@@ -11,15 +11,16 @@ export function defaultCamera(cameras, seed = {}) {
   return {
     id,
     name: seed.name ? `${seed.name} Copy` : "New Camera",
-    video_backend: "url",
     stream_url: clearMaskedUrlPassword(seed.stream_url),
     live_stream_url: clearMaskedUrlPassword(seed.live_stream_url),
     live_view: structuredClone(seed.live_view || {
       main: { fit: "cover", focal_x: 50, focal_y: 50, zoom: 1 },
       live: { fit: "cover", focal_x: 50, focal_y: 50, zoom: 1 },
+      lens: { projection: "standard", fov_degrees: 180, center_x: 50, center_y: 50, radius: 50, vertical_fov_degrees: null },
     }),
     record: seed.record ?? true,
     record_sub: seed.record_sub ?? false,
+    recording_fragmented: seed.recording_fragmented ?? false,
     retention: {
       main_days: seed.retention?.main_days ?? null,
       live_days: seed.retention?.live_days ?? null,
@@ -27,6 +28,8 @@ export function defaultCamera(cameras, seed = {}) {
     require_incident_zone: seed.require_incident_zone ?? null,
     object_activity_attribution: seed.object_activity_attribution || "inherit",
     stationary_subject_presence: seed.stationary_subject_presence || "inherit",
+    stationary_person_suppression: seed.stationary_person_suppression || "inherit",
+    parked_double_check_seconds: seed.parked_double_check_seconds ?? "inherit",
     motion_qualification: {
       ...defaultCameraMotionQualification(),
       mode: seed.motion_qualification?.mode || "inherit",
@@ -48,12 +51,50 @@ export function defaultCamera(cameras, seed = {}) {
     zones: structuredClone(seed.zones || []),
     onvif: {
       enabled: seed.onvif?.enabled || false,
+      transport: seed.onvif?.transport ?? "pullpoint",
       host,
       port: seed.onvif?.port || 8000,
       username: seed.onvif?.username || "",
       password: clearMaskedSecret(seed.onvif?.password),
     },
   };
+}
+
+// A stream URL whose saved password (sent as SECRET_PLACEHOLDER) shows as
+// bullets. The stored value keeps the placeholder so the server restores the
+// saved password; typing into the bullets replaces it, and only bullets that
+// came from the shown value's masks (not ones the person types) can stand for
+// a saved secret. When that mapping changes the text under the caret, the
+// caret is put back where the person was typing instead of jumping to the end
+// of the controlled input.
+function SecretUrlInput({ id, value, onChange }) {
+  const input = useRef(null);
+  const caret = useRef(null);
+  const display = secretUrlDisplayValue(value);
+  const hint = secretUrlHint(value);
+  useLayoutEffect(() => {
+    const element = input.current;
+    const position = caret.current;
+    caret.current = null;
+    if (position === null || !element || element.ownerDocument.activeElement !== element) return;
+    element.setSelectionRange(position, position);
+  });
+  const change = (event) => {
+    const element = event.target;
+    const edit = secretUrlEdit(element.value, element.selectionStart, value);
+    if (edit.display !== element.value) {
+      // Write the mapped text now so React's controlled-value check finds the
+      // DOM already in step (even when the stored value did not change).
+      element.value = edit.display;
+      element.setSelectionRange(edit.caret, edit.caret);
+      caret.current = edit.caret;
+    }
+    onChange(edit.value);
+  };
+  return <>
+    <input ref={input} id={id} value={display} spellCheck={false} autoComplete="off" aria-describedby={hint ? `${id}-hint` : undefined} onChange={change} />
+    {hint ? <small id={`${id}-hint`} className="settings-help">{hint}</small> : null}
+  </>;
 }
 
 export function CameraStreamsEditor({ camera, onChange }) {
@@ -65,14 +106,17 @@ export function CameraStreamsEditor({ camera, onChange }) {
           <label htmlFor={`main-stream-${camera.id}`}>Main Stream URL</label>
           <label className="stream-record-toggle"><input type="checkbox" checked={camera.record} onChange={(event) => onChange(["record"], event.target.checked)} /> Record</label>
         </div>
-        <input id={`main-stream-${camera.id}`} value={camera.stream_url || ""} onChange={(event) => onChange(["stream_url"], event.target.value)} />
+        <SecretUrlInput id={`main-stream-${camera.id}`} value={camera.stream_url} onChange={(value) => onChange(["stream_url"], value)} />
       </div>
       <div className="stream-field">
         <div className="stream-field-head">
           <label htmlFor={`sub-stream-${camera.id}`}>Live/Sub Stream URL</label>
           <label className="stream-record-toggle"><input type="checkbox" checked={camera.record_sub || false} onChange={(event) => onChange(["record_sub"], event.target.checked)} /> Record</label>
         </div>
-        <input id={`sub-stream-${camera.id}`} value={camera.live_stream_url || ""} onChange={(event) => onChange(["live_stream_url"], event.target.value)} />
+        <SecretUrlInput id={`sub-stream-${camera.id}`} value={camera.live_stream_url} onChange={(value) => onChange(["live_stream_url"], value)} />
+      </div>
+      <div className="stream-field">
+        <label className="stream-record-toggle" title="Same files and segment length; each segment stays readable while it is being written and after an unclean stop. Applies to new segments. Saving this reloads all cameras, like changing Record."><input type="checkbox" checked={camera.recording_fragmented || false} onChange={(event) => onChange(["recording_fragmented"], event.target.checked)} /> Fragmented recording segments</label>
       </div>
     </div>
   </section>;
@@ -83,7 +127,7 @@ export function CameraOnvifEditor({ camera, onChange }) {
 
   return <section className="sub-panel camera-onvif-panel" aria-labelledby={`camera-onvif-title-${camera.id}`}>
     <div className="camera-onvif-heading">
-      <h3 id={`camera-onvif-title-${camera.id}`}>ONVIF</h3>
+      <h3 id={`camera-onvif-title-${camera.id}`} className="section-heading-with-icon"><Radio size={16} />ONVIF</h3>
       <label className="check-field"><input type="checkbox" checked={camera.onvif?.enabled || false} onChange={(event) => update("enabled", event.target.checked)} /> Enabled</label>
     </div>
     <div className="onvif-field-grid">
@@ -92,6 +136,16 @@ export function CameraOnvifEditor({ camera, onChange }) {
       <label>Username<input value={camera.onvif?.username || ""} onChange={(event) => update("username", event.target.value)} /></label>
       <label>Password<input type="password" value={secretInputValue(camera.onvif?.password)} placeholder={secretInputHint(camera.onvif?.password)} onChange={(event) => update("password", event.target.value)} /></label>
     </div>
+    <label>Event transport
+      <select value={camera.onvif?.transport ?? "pullpoint"} onChange={(event) => update("transport", event.target.value)}>
+        <option value="pullpoint">PullPoint (default)</option>
+        <option value="push">Push</option>
+      </select>
+    </label>
+    {camera.onvif?.transport === "push" && <p className="settings-help">
+      Push needs an HTTP callback from the camera to this server on the shared Push port (dynamic by default).
+      The link stays unverified until the first valid notification arrives.
+    </p>}
     <label className="check-field">
       <input type="checkbox" checked={camera.doorbell?.enabled || false} disabled={!camera.onvif?.enabled} onChange={(event) => onChange(["doorbell", "enabled"], event.target.checked)} />
       This camera is a doorbell
@@ -113,6 +167,10 @@ export function LiveViewFramingEditor({ camera, onChange }) {
   const framing = normalizedLiveFraming(camera, source);
   const sourceName = source === "main" ? "Main" : "Sub";
   const update = (field, value) => onChange(["live_view", source, field], value);
+  const lens = camera.live_view?.lens || {};
+  const fisheye = lens.projection === "fisheye";
+  const panorama = lens.projection === "panorama";
+  const updateLens = (field, value) => onChange(["live_view", "lens", field], value);
 
   useEffect(() => {
     setSource(camera.live_stream_url ? "live" : "main");
@@ -122,8 +180,7 @@ export function LiveViewFramingEditor({ camera, onChange }) {
   return <section className="live-framing-editor" aria-labelledby={`live-framing-title-${camera.id}`}>
     <div className="live-framing-heading">
       <div>
-        <h3 id={`live-framing-title-${camera.id}`}>Live view framing</h3>
-        <p>Tile presentation only · recordings and detection are unchanged.</p>
+        <h3 id={`live-framing-title-${camera.id}`} className="section-heading-with-icon"><Crop size={16} />Live view framing</h3>
       </div>
     </div>
     <div className="live-framing-workspace">
@@ -155,6 +212,19 @@ export function LiveViewFramingEditor({ camera, onChange }) {
           </div>
         </section>
         <label className="live-framing-field"><span>Display zoom (×)</span><input type="number" size="5" min="1" max="3" step="0.05" value={framing.zoom.toFixed(2)} onChange={(event) => update("zoom", Number(event.target.value))} /></label>
+        <h4>Lens</h4>
+        <label className="live-framing-field live-framing-fill"><span>Picture shape</span>
+          <select value={fisheye ? "fisheye" : panorama ? "panorama" : "standard"} onChange={(event) => updateLens("projection", event.target.value)}>
+            <option value="standard">Standard</option>
+            <option value="fisheye">Round fisheye (flatten when viewing)</option>
+            <option value="panorama">Wide panorama strip (flatten when viewing)</option>
+          </select>
+        </label>
+        {fisheye || panorama ? <>
+          <label className="live-framing-field"><span>Field of view (°)</span><input type="number" size="5" min="90" max="220" step="1" value={lens.fov_degrees ?? 180} onChange={(event) => updateLens("fov_degrees", Number(event.target.value))} /></label>
+          {fisheye ? <label className="live-framing-field"><span>Circle radius (% of width)</span><input type="number" size="5" min="10" max="100" step="0.5" value={lens.radius ?? 50} onChange={(event) => updateLens("radius", Number(event.target.value))} /></label> : <label className="live-framing-field"><span>Vertical field of view (°, blank = automatic)</span><input type="number" size="5" min="20" max="180" step="1" value={lens.vertical_fov_degrees ?? ""} onChange={(event) => updateLens("vertical_fov_degrees", event.target.value === "" ? null : Number(event.target.value))} /></label>}
+          <p className="settings-help">Live view and Timeline playback show a flattened picture you can drag to look around. Recordings, snapshots and detection keep the picture as the camera sends it. The framing controls above apply only to that picture.</p>
+        </> : null}
       </div>
     </div>
   </section>;

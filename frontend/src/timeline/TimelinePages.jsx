@@ -1,7 +1,7 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { SearchProgress } from "../shared/SearchProgress.jsx";
 import {
   Camera,
-  CarFront,
   Crop,
   Check,
   CircleAlert,
@@ -12,7 +12,6 @@ import {
   Clock3,
   Download,
   Film,
-  Images,
   Search,
   Pause,
   Play,
@@ -21,35 +20,44 @@ import {
   RefreshCcw,
   Save,
   ShieldCheck,
-  SlidersHorizontal,
   Sparkles,
   SkipBack,
   SkipForward,
   Trash2,
-  UserRound,
   Volume2,
   VolumeX,
   X,
   Mic,
+  PanelLeftOpen,
   Rows3,
   Columns3,
   FastForward,
   RotateCcw,
+  Focus,
+  Minimize2,
 } from "lucide-react";
 import { liveFramingStyle } from "../liveFraming.mjs";
+import { FisheyeView } from "../shared/FisheyeView.jsx";
 import { browserStorage } from "../storage.mjs";
 import { canSetClipBoundaryAtPlayhead, clipPreviewReachedEnd, clipRangeIsValid, setClipBoundaryAtPlayhead } from "../recordingClipSelection.mjs";
 import { useVisiblePolling } from "../visibilityPolling.mjs";
 import { ACTIVE_EXPORT_STATUSES, cacheExportJobs, exportIsActive, fetchExportJob, removeCachedExportJobs } from "../exportPolling.mjs";
-import { nativePlaylistStart, nativePlaylistStartStep, recordingCoverageUnion, recordingPlaybackTimeline, recordingPlaybackTransport, recordingTransportOverride, supportsNativeRecordingHls, recordingSegmentAt, recordingPlayableEpoch, recordingSegmentLocalTime, recordingEpochAfterSegment, adjustRecordingExportRange, describePlaybackError, ignorePauseAfterSeekMs, isRecordingCompatibilityError, mergeRecordingAvailability, playbackMediaTimeForEpoch, playbackRowsCoverEpoch, prefersJpegScrubPreview, recordingSeekToleranceSeconds, scrubPreviewBucketSeconds, scrubPreviewDelayMs, seekVideoToTime, seekWatchdogDelayMs, shouldResumePlaybackAfterSeek, videoReachedSeekTarget } from "../recordingPlayback.mjs";
+import { nativePlaylistStart, nativePlaylistStartStep, recordingCoverageUnion, recordingPlaybackTimeline, recordingPlaybackTransport, recordingTransportOverride, supportsNativeRecordingHls, recordingSegmentAt, recordingSegmentForTransport, recordingSegmentEpoch, recordingSegmentVideoEnd, recordingPlayableEpoch, recordingSegmentLocalTime, recordingEpochAfterSegment, recordingEdgeSeekEpoch, recordingLiveEdgeFollow, extendedPlaybackRows, describePlaybackError, ignorePauseAfterSeekMs, isRecordingCompatibilityError, mergeRecordingAvailability, playbackRowsCoverEpoch, prefersJpegScrubPreview, recordingSeekToleranceSeconds, seekVideoToTime, seekWatchdogDelayMs, shouldResumePlaybackAfterSeek, videoReachedSeekTarget } from "../recordingPlayback.mjs";
+import { useScrubStrips } from "./useScrubStrips.js";
+import { ScrubFrameOverlay } from "./ScrubFrameOverlay.jsx";
+import { useFrameStepper } from "./useFrameStepper.js";
+import { FrameStepButtons, FrameStepOverlay, FrameStepTime } from "./FrameStepOverlay.jsx";
+import { useFollowCamera } from "./useFollowCamera.js";
+import { cameraFisheyeLens } from "../fisheyeView.mjs";
 import { ALL_CAMERAS_LIVE_DELAY_SECONDS, allCamerasCustomIds, allCamerasGridSelection, allCamerasWindowStart, recordingGridBestEpoch } from "../recordingGrid.mjs";
 import { CameraDensityControl, CameraLayoutModeControl } from "../shared/CameraLayoutControls.jsx";
 import { useStoredState, useViewportQuery } from "../shared/hooks.js";
 import { AllCamerasGrid } from "./AllCamerasGrid.jsx";
-import { expectedTimelineCameras, filteredTimelineCameras, invalidateTimelineIdentityCache, mergeTimelineIncidentIdentity, normalizedTimelinePlaybackRate, parseTimelineView, resolveTimelineHeroCameraId, timelineEventMatchesFilter, timelineEvidenceWindow, timelineIdentityDetailEventId, timelineIncidentIncludesEvent, timelineNearbyRadiusSeconds, timelinePanViewport, timelinePlayheadInComfortZone, timelineStageCameras, timelineStagePage, timelineTickIntervalSeconds, timelineViewport, TIMELINE_PLAYBACK_RATES } from "../timelineWorkspace.mjs";
+import { expectedTimelineCameras, filteredTimelineCameras, invalidateTimelineIdentityCache, mergeTimelineIncidentIdentity, normalizedTimelinePlaybackRate, parseTimelineView, resolveTimelineHeroCameraId, timelineEventMatchesFilter, timelineEvidenceWindow, timelineIdentityDetailEventId, timelineIncidentIncludesEvent, timelineNearbyRadiusSeconds, timelinePlayheadInComfortZone, timelineViewport, TIMELINE_PLAYBACK_RATES } from "../timelineWorkspace.mjs";
 import { SpeechSearchWorkspace } from "../search/SpeechSearchResults.jsx";
 import { speechSearchMode } from "../speechSettings.mjs";
-import { addSemanticSearchHistory, clearSemanticSearchSession, readSemanticSearchHistory, readSemanticSearchSession, semanticSearchResultsForCamera, writeSemanticSearchHistory, writeSemanticSearchSession } from "../semanticSearchState.mjs";
+import { PersonAttributeChips, PersonAttributeGroups } from "../search/PersonAttributes.jsx";
+import { addSemanticSearchHistory, availableSemanticAttributes, mergeSemanticAttributeLabels, semanticAttributesSettled, clearSemanticSearchSession, normalizeSemanticAttributes, readSemanticSearchHistory, readSemanticSearchSession, semanticAttributeGroups, semanticAttributeLabels, semanticSearchResultsForCamera, semanticSearchSummary, toggleSemanticAttribute, writeSemanticSearchHistory, writeSemanticSearchSession, effectiveSemanticSearchPeriod, normalizeSemanticSearchPeriod, semanticHorizonDate, semanticOlderReadText, semanticSearchOlderRead, semanticSearchStartMs, semanticSearchPeriodLabel, semanticSearchPeriods, semanticSearchStartAt, semanticReadEstimate, visualSearchWindow } from "../semanticSearchState.mjs";
 import {
   clearVisualSearchTrail,
   readVisualSearchTrail,
@@ -63,16 +71,16 @@ import {
   semanticSearchResultImageUrl,
   visualFrameCropFromPoints,
   visualFrameSearchRequest,
+  mergeVisualSearchPeriods,
 } from "../visualSearch.mjs";
 import { appPathname, appUrl, mediaUrl, incidentRecordingContext, recordingsHref, fetch } from "../shared/api.js";
 import { incidentOpenedFromHref, normalizeIncidentThumbnailObjectFocus, normalizeIncidentThumbnailObjectFocusZoom } from "../incidentNavigation.mjs";
 import { ALL_RECORDING_CAMERAS_ID } from "../shared/constants.js";
-import { formatDateTime, formatTimeOnly, formatExportHandleTime, formatBytes, formatDuration } from "../shared/format.js";
+import { formatDateTime, formatTimeOnly, formatBytes, formatDuration } from "../shared/format.js";
 import { dateKeyForTimeZone, addDaysToDateKey, zonedDateSecondToEpoch } from "../shared/datetime.js";
 import { preferredStreamSource } from "../shared/cameras.js";
 import { IdentityChip } from "../shared/identity.jsx";
 import { eventThumbnailUrl, recordingDayUrl, recordingWindowUrl, recordingUpdatesUrl, recordingDayHlsUrl, recordingGridDayUrl, recordingGridUpdatesUrl, recordingPreviewUrl, recordingSegmentUrl } from "../shared/mediaUrls.js";
-import { ShakaVideo } from "../shared/media.jsx";
 import { CameraLanes, CatchUpStory, EventRail } from "./TimelineRail.jsx";
 import { condenseStory, nextStoryEvent, storyEventAt } from "../timelineRail.mjs";
 import { RecordingHlsVideo } from "../shared/RecordingHlsVideo.jsx";
@@ -82,6 +90,7 @@ import { DebugDetectionOverlay } from "../shared/evidence.jsx";
 import { MobileCameraSelect } from "../shared/MobileCameraSelect.jsx";
 import { usePollingData } from "../shared/polling.js";
 import { useAppEvents } from "../shared/events.js";
+import { apiErrorDetail } from "../shared/apiErrors.mjs";
 
 
 export function mergeRecordingEvents(current, updates) {
@@ -97,13 +106,6 @@ export function recordingIncidentEpoch(incident) {
   if (Number.isFinite(direct)) return direct;
   const parsed = new Date(incident?.start_at || incident?.created_at || "").getTime() / 1000;
   return Number.isFinite(parsed) ? parsed : null;
-}
-
-export function recordingIncidentEndEpoch(incident) {
-  const direct = Number(incident?.last_epoch);
-  if (Number.isFinite(direct)) return direct;
-  const parsed = new Date(incident?.end_at || incident?.created_at || "").getTime() / 1000;
-  return Number.isFinite(parsed) ? parsed : recordingIncidentEpoch(incident);
 }
 
 function containedImageBounds(surface, image) {
@@ -346,7 +348,10 @@ export function TimelineDatePicker({ value, max, onChange, label = null, title =
       const width = menuRect.width || 228;
       const height = menuRect.height || 236;
       menu.style.left = `${Math.max(8, Math.min(window.innerWidth - width - 8, rect.left + (rect.width / 2) - (width / 2)))}px`;
-      menu.style.top = `${Math.max(8, rect.top - height - 6)}px`;
+      // Above the button where there is room (the player HUD), otherwise
+      // below it (the Event Rail's header), never over the button itself.
+      const above = rect.top - height - 6;
+      menu.style.top = `${above >= 8 ? above : Math.max(8, Math.min(window.innerHeight - height - 8, rect.bottom + 6))}px`;
     }
     const frame = window.requestAnimationFrame(() => {
       place();
@@ -465,6 +470,11 @@ function SearchResultImage({ result, alt, objectFocus, objectFocusZoom }) {
   </>;
 }
 
+// How often an unsettled attribute status (starting, or a brief prompt
+// encoding failure) is checked again.
+const SEMANTIC_STATUS_RETRY_MS = 5000;
+const SEMANTIC_STATUS_RETRY_MAX_MS = 60000;
+
 export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
   const initialQuery = useMemo(() => new URLSearchParams(window.location.search), []);
   const localStorage = useMemo(() => browserStorage(window), []);
@@ -473,17 +483,48 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
   }, []);
   const initialQueryText = initialQuery.get("q") || "";
   const initialCameraId = initialQuery.get("camera") || "";
+  const initialAttributes = useMemo(
+    () => normalizeSemanticAttributes(String(initialQuery.get("attr") || "").split(",")),
+    [initialQuery],
+  );
   const initialMode = speechSearchMode(initialQuery.get("mode"));
+  // Days to search back (0: all time); null until chosen: the server's window.
+  const initialPeriod = normalizeSemanticSearchPeriod(initialQuery.get("days"));
   const restoredSearch = useMemo(
-    () => (initialMode === "visual" ? readSemanticSearchSession(sessionStorage, initialQueryText, initialCameraId) : null),
-    [initialCameraId, initialMode, initialQueryText, sessionStorage],
+    () => (initialMode === "visual" ? readSemanticSearchSession(sessionStorage, initialQueryText, initialCameraId, initialAttributes, initialPeriod) : null),
+    [initialAttributes, initialCameraId, initialMode, initialPeriod, initialQueryText, sessionStorage],
   );
   const [mode, setMode] = useState(initialMode);
   const [speechStatus, setSpeechStatus] = useState(null);
   const [cameras, setCameras] = useState([]);
   const [cameraId, setCameraId] = useState(initialCameraId);
+  // Phones: cameras, mode, period, attributes and recent searches open in a side menu.
+  const [scopeMenuOpen, setScopeMenuOpen] = useState(false);
+  const [period, setPeriod] = useState(() => initialPeriod ?? restoredSearch?.period ?? null);
   const [query, setQuery] = useState(initialQueryText);
   const [submittedQuery, setSubmittedQuery] = useState(initialQueryText);
+  const [attributes, setAttributes] = useState(initialAttributes);
+  const [submittedAttributes, setSubmittedAttributes] = useState(initialAttributes);
+  // The latest committed filters, for reverting after a failed search
+  // without a stale closure.
+  const submittedAttributesRef = useRef(initialAttributes);
+  // The period choice of the search on screen, restored when a search for
+  // another period fails.
+  const submittedPeriodRef = useRef(initialPeriod ?? restoredSearch?.period ?? null);
+  // Set when a search was refused because attributes were not offered yet:
+  // once they settle, search again with whatever the inputs then show (so
+  // later edits, Reset or a removed chip are respected). Any newer search,
+  // Reset or clearing turns it off.
+  const retryWhenSettledRef = useRef(false);
+  // Whether a search is committed (succeeded, or restored from the session),
+  // as opposed to only seeded from the URL; reset by Reset and clearing.
+  const committedSearchRef = useRef(Boolean(restoredSearch));
+  // Bumped when a search ends, so the reconcile effect sees its outcome.
+  const [reconcileVersion, setReconcileVersion] = useState(0);
+  // Status responses can overlap (poll, tab shown, Retry); only the newest applies.
+  const statusRequestRef = useRef(0);
+  const statusRetryCountRef = useRef(0);
+  useEffect(() => { submittedAttributesRef.current = submittedAttributes; }, [submittedAttributes]);
   const [resultsCameraId, setResultsCameraId] = useState(initialCameraId);
   const [results, setResults] = useState(() => restoredSearch?.results || []);
   const [searchHistory, setSearchHistory] = useState(() => readSemanticSearchHistory(localStorage));
@@ -500,15 +541,112 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
     () => semanticSearchResultsForCamera(results, resultsCameraId),
     [results, resultsCameraId],
   );
+  const attributeGroups = useMemo(() => semanticAttributeGroups(status), [status]);
+  const attributeLabels = useMemo(() => semanticAttributeLabels(attributeGroups), [attributeGroups]);
+  // Names to show, kept for attributes not offered for a while (restart);
+  // attributeLabels above stays the set offered now.
+  const knownAttributeLabelsRef = useRef(new Map());
+  const displayAttributeLabels = useMemo(() => {
+    knownAttributeLabelsRef.current = mergeSemanticAttributeLabels(knownAttributeLabelsRef.current, attributeGroups);
+    return knownAttributeLabelsRef.current;
+  }, [attributeGroups]);
+  const attributeNotice = ["invalid", "model_mismatch", "uncalibrated", "error"].includes(status?.attributes?.state)
+    ? status.attributes.detail || "Person attributes need a new calibration."
+    : "";
+  const submittedSummary = semanticSearchSummary(submittedQuery, submittedAttributes, displayAttributeLabels);
+  const searchPeriod = effectiveSemanticSearchPeriod(period, status);
+  const noteNow = Date.now();
+  // Only with something to search: the note is about this search's time.
+  const olderReadNote = query.trim() || attributes.length || results.length
+    ? semanticOlderReadText(
+      semanticSearchOlderRead(status, semanticSearchStartMs(searchPeriod, noteNow, status), noteNow),
+      (ms) => semanticHorizonDate(ms, timeZone),
+    )
+    : "";
+  // Whether the offered attributes are a settled answer. While the server
+  // is starting or briefly failing to encode prompts, nothing is dropped.
+  const attributesSettled = semanticAttributesSettled(status);
+  // Recent searches as they can run now: attributes the server no longer
+  // offers are dropped, and entries left with nothing to search are hidden.
+  const visibleHistory = useMemo(() => {
+    if (!attributesSettled) return searchHistory;
+    const seen = new Set();
+    return searchHistory
+      .map((item) => ({ ...item, attributes: availableSemanticAttributes(attributeGroups, item.attributes) }))
+      .filter((item) => {
+        const identity = `${item.query.toLocaleLowerCase()}\u0000${item.cameraId}\u0000${item.attributes.join(",")}`;
+        if ((!item.query && !item.attributes.length) || seen.has(identity)) return false;
+        seen.add(identity);
+        return true;
+      });
+  }, [attributeGroups, attributesSettled, searchHistory]);
+  useEffect(() => {
+    // The single place where settled attributes reconcile the page: drop
+    // selections the server no longer offers, retry a refused search, and
+    // refresh a restored search that used dropped filters. Visual search
+    // only; speech search reconciles when the user comes back.
+    if (!attributesSettled || mode !== "visual") return;
+    setAttributes((current) => availableSemanticAttributes(attributeGroups, current));
+    // A running search was started by the user and wins; when it finishes,
+    // this effect runs again (its result or refusal changes the inputs).
+    if (searchRequestRef.current) return;
+    if (retryWhenSettledRef.current) {
+      retryWhenSettledRef.current = false;
+      const retryQuery = String(query || "").trim();
+      const retryAttributes = availableSemanticAttributes(attributeGroups, attributes);
+      if (retryQuery || retryAttributes.length) {
+        void runSearch(null, retryQuery, cameraId, retryAttributes);
+        return;
+      }
+      // Nothing left to search: give the refused search up, then reconcile
+      // the search on screen like any other below.
+      abandonRefusedSearch(availableSemanticAttributes(attributeGroups, submittedAttributes));
+      if (!results.length) return;
+    }
+    const usable = availableSemanticAttributes(attributeGroups, submittedAttributes);
+    if (usable.length === submittedAttributes.length) return;
+    setSubmittedAttributes(usable);
+    // A search restored from this tab's session (even one with no results)
+    // used the dropped filters; refresh it so heading, URL and results
+    // agree. Otherwise the initial search below runs with usable filters,
+    // and when nothing is left to search, the URL drops the dead filters.
+    if (!committedSearchRef.current) {
+      // Not searched yet (only seeded from the URL): drop the dead filters
+      // from the URL now; the initial search runs with what is left.
+      const params = new URLSearchParams();
+      if (String(submittedQuery || "").trim()) params.set("q", String(submittedQuery).trim());
+      if (cameraId) params.set("camera", cameraId);
+      if (usable.length) params.set("attr", usable.join(","));
+      if (period !== null) params.set("days", String(period));
+      window.history.replaceState(null, "", appUrl(`/search${params.toString() ? `?${params}` : ""}`));
+      return;
+    }
+    if (submittedQuery || usable.length) void runSearch(null, submittedQuery, resultsCameraId, usable);
+    else clearSearchResults();
+  }, [attributeGroups, attributesSettled, mode, reconcileVersion, submittedAttributes]);
+
+  async function refreshSearchStatus() {
+    const request = ++statusRequestRef.current;
+    try {
+      const response = await fetch("/api/semantic-search/status");
+      if (!response.ok) throw new Error("Search status is unavailable.");
+      const next = await response.json();
+      if (request === statusRequestRef.current) setStatus(next);
+    } catch {
+      // Keep the last status; a fresh object schedules the next check.
+      if (request === statusRequestRef.current) setStatus((current) => (current ? { ...current } : current));
+    }
+  }
 
   async function loadSearchSetup() {
     setSetupError("");
+    const request = ++statusRequestRef.current;
     try {
       const [cameraResponse, statusResponse] = await Promise.all([fetch("/api/cameras"), fetch("/api/semantic-search/status")]);
       if (!cameraResponse.ok || !statusResponse.ok) throw new Error("Search status is unavailable.");
       const [cameraRows, semanticStatus] = await Promise.all([cameraResponse.json(), statusResponse.json()]);
       setCameras(cameraRows || []);
-      setStatus(semanticStatus);
+      if (request === statusRequestRef.current) setStatus(semanticStatus);
     } catch (reason) {
       setSetupError(reason.message || "Could not load Smart Search.");
     }
@@ -521,75 +659,167 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
   }
   useEffect(() => { void loadSearchSetup(); }, []);
   useEffect(() => {
-    if (initialMode !== "visual" || initialSearchRunRef.current || restoredSearch || !initialQueryText.trim() || !status) return;
+    // A session restored from a link without a period: the link gets it, so
+    // copying the address shares what is on screen.
+    if (initialMode !== "visual" || !restoredSearch || initialPeriod !== null) return;
+    const params = new URLSearchParams(window.location.search);
+    params.set("days", String(restoredSearch.period));
+    window.history.replaceState(null, "", appUrl(`/search?${params.toString()}`));
+  }, []);
+  useEffect(() => {
+    // While attributes are not settled (Smart Search starting, or prompt
+    // encoding briefly failing), check again so filters settle on their own.
+    // Checks back off to once a minute, wait while the tab is hidden or on
+    // speech search, and resume at once when the tab is shown again.
+    if (!status || semanticAttributesSettled(status)) {
+      statusRetryCountRef.current = 0;
+      return undefined;
+    }
+    if (mode !== "visual") return undefined;
+    const delay = Math.min(SEMANTIC_STATUS_RETRY_MS * 2 ** statusRetryCountRef.current, SEMANTIC_STATUS_RETRY_MAX_MS);
+    const timer = window.setTimeout(() => {
+      if (document.hidden) return; // the visibility listener resumes checks
+      statusRetryCountRef.current += 1;
+      void refreshSearchStatus();
+    }, delay);
+    const resume = () => {
+      if (document.hidden) return;
+      window.clearTimeout(timer);
+      statusRetryCountRef.current = 0;
+      void refreshSearchStatus();
+    };
+    document.addEventListener("visibilitychange", resume);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", resume);
+    };
+  }, [mode, status]);
+  useEffect(() => {
+    const usableAttributes = semanticAttributesSettled(status)
+      ? availableSemanticAttributes(semanticAttributeGroups(status), initialAttributes)
+      : initialAttributes;
+    if (initialMode !== "visual" || initialSearchRunRef.current || restoredSearch || !status) return;
+    if (!initialQueryText.trim() && !usableAttributes.length) {
+      // Nothing usable in the URL once settled: the first search is done, so
+      // a later recalibration cannot revive the stale URL search.
+      if (semanticAttributesSettled(status)) initialSearchRunRef.current = true;
+      return;
+    }
     initialSearchRunRef.current = true;
-    void runSearch(null, initialQueryText, initialCameraId);
+    void runSearch(null, initialQueryText, initialCameraId, usableAttributes);
   }, [status]);
   useEffect(() => {
-    onAssistantContextChange?.({ page: "search", camera_id: cameraId, filters: { semantic_query: submittedQuery } });
-  }, [cameraId, onAssistantContextChange, submittedQuery]);
+    onAssistantContextChange?.({ page: "search", camera_id: cameraId, filters: { semantic_query: submittedQuery, semantic_attributes: semanticSearchSummary("", submittedAttributes, displayAttributeLabels) } });
+  }, [displayAttributeLabels, cameraId, onAssistantContextChange, submittedAttributes, submittedQuery]);
   useEffect(() => () => {
     const activeRequest = searchRequestRef.current;
     searchRequestRef.current = null;
     activeRequest?.abort();
   }, []);
 
-  async function runSearch(event, requestedQuery = query, requestedCameraId = cameraId) {
+  async function runSearch(event, requestedQuery = query, requestedCameraId = cameraId, requestedAttributes = attributes, requestedPeriod = period) {
     event?.preventDefault();
+    // The days actually searched; recorded as the period of the results, so
+    // the select, link and restored session say what they cover even if the
+    // server's default changes later.
+    const searchedPeriod = effectiveSemanticSearchPeriod(requestedPeriod, status);
+    const startAt = semanticSearchStartAt(searchedPeriod, Date.now(), status);
     const searchQuery = String(requestedQuery || "").trim();
     const searchCameraId = String(requestedCameraId || "");
-    if (!searchQuery) return;
+    const searchAttributes = attributesSettled
+      ? availableSemanticAttributes(attributeGroups, requestedAttributes)
+      : normalizeSemanticAttributes(requestedAttributes);
+    if (!searchQuery && !searchAttributes.length) return;
+    const requestedWhileUnsettled = !attributesSettled;
+    retryWhenSettledRef.current = false;
     searchRequestRef.current?.abort();
     const controller = new AbortController();
     searchRequestRef.current = controller;
     setQuery(searchQuery);
     setCameraId(searchCameraId);
+    setAttributes(searchAttributes);
     setLoading(true); setError("");
     try {
       const response = await fetch("/api/semantic-search", {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ query: searchQuery, camera_ids: searchCameraId ? [searchCameraId] : [], limit: 100 }),
+        body: JSON.stringify({ query: searchQuery, camera_ids: searchCameraId ? [searchCameraId] : [], attributes: searchAttributes, limit: 100, ...(startAt ? { start_at: startAt } : {}) }),
         signal: controller.signal,
       });
       const payload = await response.json();
-      if (!response.ok) throw new Error(payload.detail || "Smart Search failed.");
+      if (!response.ok) {
+        const failure = new Error(apiErrorDetail(payload, "Smart Search failed."));
+        failure.status = response.status;
+        throw failure;
+      }
       const nextResults = payload.results || [];
       setResults(nextResults);
       setSubmittedQuery(searchQuery);
+      setSubmittedAttributes(searchAttributes);
+      committedSearchRef.current = true;
       setResultsCameraId(searchCameraId);
-      writeSemanticSearchSession(sessionStorage, { query: searchQuery, cameraId: searchCameraId, results: nextResults });
+      setPeriod(searchedPeriod);
+      submittedPeriodRef.current = searchedPeriod;
+      writeSemanticSearchSession(sessionStorage, { query: searchQuery, cameraId: searchCameraId, attributes: searchAttributes, period: searchedPeriod, results: nextResults });
       setSearchHistory((current) => {
         const next = addSemanticSearchHistory(current, {
           query: searchQuery,
           cameraId: searchCameraId,
+          attributes: searchAttributes,
           searchedAt: new Date().toISOString(),
         });
         writeSemanticSearchHistory(localStorage, next);
         return next;
       });
-      const params = new URLSearchParams({ q: searchQuery });
+      const params = new URLSearchParams();
+      if (searchQuery) params.set("q", searchQuery);
       if (searchCameraId) params.set("camera", searchCameraId);
+      if (searchAttributes.length) params.set("attr", searchAttributes.join(","));
+      params.set("days", String(searchedPeriod));
       window.history.replaceState(null, "", appUrl(`/search?${params.toString()}`));
     } catch (reason) {
       if (reason?.name !== "AbortError") {
-        setCameraId(resultsCameraId);
+        const refusedForAttributes = requestedWhileUnsettled && searchAttributes.length && [400, 503].includes(reason?.status);
+        if (refusedForAttributes) {
+          // Attributes were not offered yet: leave the inputs as requested
+          // (filters as removable chips, the requested camera) and search
+          // again with them once attributes settle. Only searches made while
+          // unsettled ask for this, so a retry cannot loop.
+          setCameraId(searchCameraId);
+          setAttributes(searchAttributes);
+          retryWhenSettledRef.current = true;
+        } else {
+          setCameraId(resultsCameraId);
+          setAttributes(submittedAttributesRef.current);
+          setPeriod(submittedPeriodRef.current);
+          // Attributes the page thought were offered were refused: the
+          // server changed (calibration replaced, restart). Check once so
+          // the settled-state rules can update the filters.
+          if (searchAttributes.length && [400, 503].includes(reason?.status)) void refreshSearchStatus();
+        }
         setError(reason.message || "Smart Search failed.");
       }
     } finally {
       if (searchRequestRef.current === controller) {
         searchRequestRef.current = null;
         setLoading(false);
+        setReconcileVersion((version) => version + 1);
       }
     }
   }
 
   function resetSearch() {
+    retryWhenSettledRef.current = false;
+    committedSearchRef.current = false;
     searchRequestRef.current?.abort();
     searchRequestRef.current = null;
     setLoading(false);
     setQuery("");
     setSubmittedQuery("");
+    setAttributes([]);
+    setSubmittedAttributes([]);
     setCameraId("");
+    setPeriod(null);
+    submittedPeriodRef.current = null;
     setResultsCameraId("");
     setResults([]);
     setError("");
@@ -597,15 +827,43 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
     window.history.replaceState(null, "", appUrl("/search"));
   }
 
+  // Clear the results and filters but keep the camera choice.
+  function clearSearchResults() {
+    retryWhenSettledRef.current = false;
+    committedSearchRef.current = false;
+    // The kept camera and period are now what a failed later search reverts to.
+    setResultsCameraId(cameraId);
+    submittedPeriodRef.current = period;
+    searchRequestRef.current?.abort();
+    searchRequestRef.current = null;
+    setLoading(false);
+    setSubmittedQuery("");
+    setAttributes([]);
+    setSubmittedAttributes([]);
+    setResults([]);
+    setError("");
+    clearSemanticSearchSession(sessionStorage);
+    const params = new URLSearchParams();
+    if (cameraId) params.set("camera", cameraId);
+    if (period !== null) params.set("days", String(period));
+    window.history.replaceState(null, "", appUrl(`/search${params.toString() ? `?${params}` : ""}`));
+  }
+
   function selectMode(nextMode) {
     if (loading || nextMode === mode) return;
     searchRequestRef.current?.abort();
     setMode(nextMode);
     setError("");
+    if (nextMode === "visual" && status && !attributesSettled) {
+      statusRetryCountRef.current = 0;
+      void refreshSearchStatus();
+    }
     if (nextMode === "visual") {
       const params = new URLSearchParams();
       if (submittedQuery) params.set("q", submittedQuery);
       if (cameraId) params.set("camera", cameraId);
+      if (submittedAttributes.length) params.set("attr", submittedAttributes.join(","));
+      if (period !== null) params.set("days", String(period));
       window.history.replaceState(null, "", appUrl(`/search${params.toString() ? `?${params}` : ""}`));
     }
   }
@@ -616,8 +874,60 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
     setCameraId(selectedCameraId);
     // Speech results follow the camera selection on their own.
     if (mode === "speech") return;
-    const committedQuery = String(submittedQuery || query || "").trim();
-    if (committedQuery) void runSearch(null, committedQuery, selectedCameraId);
+    // A refused search waiting to retry is refined from its inputs, not
+    // from the last search that succeeded.
+    const retrying = retryWhenSettledRef.current;
+    const committedQuery = String((retrying ? query : submittedQuery || query) || "").trim();
+    const committedAttributes = retrying ? attributes : submittedAttributes;
+    if (committedQuery || committedAttributes.length) void runSearch(null, committedQuery, selectedCameraId, committedAttributes);
+  }
+
+  function selectPeriod(nextPeriod) {
+    if (loading) return;
+    const chosen = normalizeSemanticSearchPeriod(nextPeriod);
+    setPeriod(chosen);
+    // Like the camera list: a search on screen is run again for the new period.
+    const retrying = retryWhenSettledRef.current;
+    const committedQuery = String((retrying ? query : submittedQuery || query) || "").trim();
+    const committedAttributes = retrying ? attributes : submittedAttributes;
+    if (committedQuery || committedAttributes.length) void runSearch(null, committedQuery, cameraId, committedAttributes, chosen);
+    // Nothing on screen: this choice is what a failed later search keeps,
+    // and the link keeps it.
+    else if (!results.length) {
+      submittedPeriodRef.current = chosen;
+      const params = new URLSearchParams();
+      if (cameraId) params.set("camera", cameraId);
+      if (chosen !== null) params.set("days", String(chosen));
+      window.history.replaceState(null, "", appUrl(`/search${params.toString() ? `?${params}` : ""}`));
+    }
+  }
+
+  function toggleAttribute(key) {
+    if (loading) return;
+    const nextAttributes = toggleSemanticAttribute(attributes, key);
+    const committedQuery = String((retryWhenSettledRef.current ? query : submittedQuery || query) || "").trim();
+    // Filters apply at once, like the camera list, when there is a search to refine.
+    if (committedQuery || nextAttributes.length) void runSearch(null, committedQuery, cameraId, nextAttributes);
+    else if (retryWhenSettledRef.current) abandonRefusedSearch(submittedAttributesRef.current);
+    else clearSearchResults();
+  }
+
+  // A refused search left with nothing to search: give it up. With results
+  // on screen, show that search's inputs again (query, camera, filters);
+  // with none, there is no search to go back to (the submitted state may
+  // only be seeded from the URL), so clear it and keep the camera.
+  function abandonRefusedSearch(committedAttributes) {
+    retryWhenSettledRef.current = false;
+    if (!results.length) {
+      setQuery("");
+      clearSearchResults();
+      return;
+    }
+    setError("");
+    setQuery(submittedQuery);
+    setCameraId(resultsCameraId);
+    setPeriod(submittedPeriodRef.current);
+    setAttributes(committedAttributes);
   }
 
   return <main className="search-page">
@@ -638,17 +948,45 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
       />
       {mode === "speech" ? <span className={`semantic-status ${speechStatus?.enabled ? "ready" : "disabled"}`}>{speechStatus?.enabled ? `Speech ${speechStatus.state || "on"}` : "Speech off"}</span> : setupError ? <button type="button" className="search-setup-retry" onClick={() => void loadSearchSetup()}><RefreshCcw size={15} />Retry status</button> : <span className={`semantic-status ${status?.state || ""}`}>{status?.state === "ready" ? `${Number(status.event_count || 0).toLocaleString()} incidents indexed` : status?.state || "Loading"}</span>}
     </header>
-    <aside className="search-scope-panel">
+    <header className="search-mobile-toolbar">
+      <button type="button" aria-expanded={scopeMenuOpen} aria-controls="search-scope-menu" onClick={() => setScopeMenuOpen(true)}>
+        <PanelLeftOpen size={18} aria-hidden="true" />Menu{cameraId || attributes.length || period !== null || mode === "speech" ? <span className="mobile-filter-active" aria-label="Filters active" /> : null}
+      </button>
+      <span><strong>Smart Search</strong><small>{mode === "speech" ? "Speech" : cameraId ? cameras.find((camera) => camera.id === cameraId)?.name || cameraId : "All cameras"}</small></span>
+    </header>
+    <button type="button" className={`search-scope-backdrop${scopeMenuOpen ? " open" : ""}`} aria-label="Close search menu" tabIndex={-1} onClick={() => setScopeMenuOpen(false)} />
+    <aside id="search-scope-menu" className={`search-scope-panel${scopeMenuOpen ? " open" : ""}`} onKeyDown={(event) => { if (event.key === "Escape") setScopeMenuOpen(false); }}>
+      <div className="search-drawer-head"><strong>Smart Search</strong><button type="button" aria-label="Close search menu" onClick={() => setScopeMenuOpen(false)}><X size={18} /></button></div>
+      <div className="search-drawer-options">
+        {speechStatus?.enabled || mode === "speech" ? <div className="search-mode-switch" role="group" aria-label="Search type">
+          <button type="button" aria-pressed={mode === "visual"} className={mode === "visual" ? "active" : ""} onClick={() => selectMode("visual")} disabled={loading}><Search size={14} />Visual</button>
+          <button type="button" aria-pressed={mode === "speech"} className={mode === "speech" ? "active" : ""} onClick={() => selectMode("speech")} disabled={loading}><Mic size={14} />Speech</button>
+        </div> : null}
+        {mode === "visual" ? <select className="semantic-search-period" value={searchPeriod} onChange={(event) => selectPeriod(event.target.value)} disabled={loading} aria-label="Search period">{semanticSearchPeriods(status, period).map((days) => <option key={days} value={days}>{semanticSearchPeriodLabel(days)}</option>)}</select> : null}
+        {mode === "visual" ? <button type="button" className="secondary" onClick={resetSearch} disabled={!query && !cameraId && period === null && !attributes.length && !results.length && !error}>Reset</button> : null}
+      </div>
       <div className="search-scope-heading"><strong>Camera</strong><small>Refine current results</small></div>
       <div className="search-camera-list">
         <button type="button" className={!cameraId ? "active" : ""} onClick={() => selectCamera("")} disabled={loading} aria-pressed={!cameraId}><Search size={16} /><span>All cameras</span><i /></button>
         {cameras.map((camera) => <button type="button" key={camera.id} className={cameraId === camera.id ? "active" : ""} onClick={() => selectCamera(camera.id)} disabled={loading} aria-pressed={cameraId === camera.id}><Camera size={16} /><span>{camera.name}</span><i className={camera.running ? "online" : ""} /></button>)}
       </div>
-      {mode === "visual" && searchHistory.length ? <section className="search-history-panel" aria-labelledby="search-history-title">
+      {mode === "visual" && attributeGroups.length ? <section className="search-attribute-panel" aria-labelledby="search-attribute-title">
+        <div id="search-attribute-title" className="search-scope-heading search-attribute-heading"><strong>Person attributes</strong></div>
+        <PersonAttributeGroups groups={attributeGroups} selected={attributes} onToggle={toggleAttribute} disabled={loading} idPrefix="search-attribute" />
+      </section> : mode === "visual" && !attributesSettled && attributes.length ? <section className="search-attribute-panel" aria-labelledby="search-attribute-pending-title">
+        {/* Selected filters the server cannot confirm yet stay removable. */}
+        <div id="search-attribute-pending-title" className="search-scope-heading search-attribute-heading"><strong>Person attributes</strong><small>{status ? "Waiting for Smart Search to offer these" : "Search status is unavailable"}</small></div>
+        <ul className="search-attribute-selected">{attributes.map((key) => {
+          const label = displayAttributeLabels.get(key) || key.replaceAll("_", " ");
+          return <li key={key}><button type="button" onClick={() => toggleAttribute(key)} disabled={loading} aria-label={`Remove ${label} filter`}>{label}<X size={12} aria-hidden="true" /></button></li>;
+        })}</ul>
+        {attributeNotice ? <p className="search-attribute-notice"><CircleAlert size={14} />{attributeNotice}</p> : null}
+      </section> : mode === "visual" && attributeNotice ? <p className="search-attribute-notice"><CircleAlert size={14} />{attributeNotice}</p> : null}
+      {mode === "visual" && visibleHistory.length ? <section className="search-history-panel" aria-labelledby="search-history-title">
         <div id="search-history-title"><Clock3 size={15} /><strong>Recent searches</strong></div>
-        {searchHistory.map((item) => {
+        {visibleHistory.map((item) => {
           const cameraName = item.cameraId ? cameras.find((camera) => camera.id === item.cameraId)?.name || item.cameraId : "All cameras";
-          return <button type="button" key={`${item.query.toLocaleLowerCase()}-${item.cameraId}`} onClick={() => void runSearch(null, item.query, item.cameraId)} disabled={loading} title={`Search ${cameraName}`}><strong>{item.query}</strong><small>{cameraName}</small></button>;
+          return <button type="button" key={`${item.query.toLocaleLowerCase()}-${item.cameraId}-${(item.attributes || []).join(",")}`} onClick={() => { setScopeMenuOpen(false); void runSearch(null, item.query, item.cameraId, item.attributes || []); }} disabled={loading} title={`Search ${cameraName}`}><strong>{semanticSearchSummary(item.query, item.attributes, displayAttributeLabels).replace(/^“(.*)”$/, "$1")}</strong><small>{cameraName}</small></button>;
         })}
       </section> : null}
     </aside>
@@ -659,8 +997,9 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
       initialQuery={initialMode === "speech" ? initialQueryText : ""}
       disabledReason={speechStatus && !speechStatus.enabled ? "Speech detection is turned off. Past transcripts remain searchable until retention removes them." : ""}
     /> : <section className="semantic-search-workspace">
-      <form onSubmit={runSearch} className="semantic-search-form"><Search size={20} /><input value={query} onChange={(event) => setQuery(event.target.value)} disabled={loading} placeholder='Try “person in a red jacket” or “white delivery truck”' aria-label="Describe what to find" autoFocus /><div className="semantic-search-actions"><button type="button" className="secondary" onClick={resetSearch} disabled={!query && !cameraId && !results.length && !error}>Reset</button><button type="submit" disabled={loading || !query.trim()}>{loading ? "Searching…" : "Search"}</button></div></form>
-      <div className="search-results-heading" aria-live="polite"><strong>{loading ? "Searching…" : results.length ? `${visibleResults.length} visual matches${submittedQuery ? ` for “${submittedQuery}”` : ""}` : "Visual matches"}</strong>{resultsCameraId ? <small>{cameras.find((camera) => camera.id === resultsCameraId)?.name || resultsCameraId}</small> : submittedQuery ? <small>All cameras</small> : null}</div>
+      <form onSubmit={runSearch} className="semantic-search-form"><Search size={20} /><input value={query} onChange={(event) => setQuery(event.target.value)} disabled={loading} placeholder='Try “person in a red jacket” or “white delivery truck”' aria-label="Describe what to find" autoFocus /><div className="semantic-search-actions"><select className="semantic-search-period" value={searchPeriod} onChange={(event) => selectPeriod(event.target.value)} disabled={loading} aria-label="Search period">{semanticSearchPeriods(status, period).map((days) => <option key={days} value={days}>{semanticSearchPeriodLabel(days)}</option>)}</select><button type="button" className="secondary" onClick={resetSearch} disabled={!query && !cameraId && period === null && !attributes.length && !results.length && !error}>Reset</button><button type="submit" disabled={loading || (!query.trim() && !attributes.length)}>Search</button></div></form>
+      <div className="search-results-heading" aria-live="polite">{loading ? <SearchProgress /> : <strong>{results.length ? `${visibleResults.length} visual matches${submittedSummary ? ` for ${submittedSummary}` : ""}` : "Visual matches"}</strong>}{resultsCameraId ? <small>{cameras.find((camera) => camera.id === resultsCameraId)?.name || resultsCameraId}</small> : submittedSummary ? <small>All cameras</small> : null}</div>
+      {olderReadNote ? <p className="semantic-search-older-note"><Clock3 size={14} aria-hidden="true" />{olderReadNote}</p> : null}
       {error ? <div className="semantic-search-error"><CircleAlert size={17} />{error}</div> : null}
       <div className="semantic-search-results">
         {visibleResults.map((result) => {
@@ -669,7 +1008,7 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
           const matchLabel = ({ strong_match: "Strong match", possible_match: "Possible match" })[result.match_strength] || "Visually similar";
           const cameraName = cameras.find((camera) => camera.id === item.camera_id)?.name || item.camera_id;
           const observedAt = formatDateTime(new Date(item.created_at).getTime() / 1000, timeZone);
-          return <article key={item.id} aria-label={`${matchLabel} at ${cameraName}, ${observedAt}`}><div className="semantic-result-image"><SearchResultImage result={result} alt={`${cameraName} search result`} objectFocus={thumbnailObjectFocus} objectFocusZoom={thumbnailObjectFocusZoom} /><span title={`Raw visual similarity ${Number(result.score || 0).toFixed(3)}`}>{matchLabel}</span></div><footer><div><strong>{cameraName}</strong><small>{observedAt}</small><IdentityChip item={item} className="semantic-result-identity" /></div><nav aria-label={`Actions for ${cameraName} result`}><a href={appUrl(incidentOpenedFromHref(item.id, `${appPathname()}${window.location.search}${window.location.hash}`))}>Open incident</a><a href={recordingsHref(context)}><Play size={14} />Timeline</a></nav></footer></article>;
+          return <article key={item.id} aria-label={`${matchLabel} at ${cameraName}, ${observedAt}`}><div className="semantic-result-image"><SearchResultImage result={result} alt={`${cameraName} search result`} objectFocus={thumbnailObjectFocus} objectFocusZoom={thumbnailObjectFocusZoom} /><span title={`Raw visual similarity ${Number(result.score || 0).toFixed(3)}`}>{matchLabel}</span></div><footer><div><strong>{cameraName}</strong><small>{observedAt}</small><IdentityChip item={item} className="semantic-result-identity" /></div><nav aria-label={`Actions for ${cameraName} result`}><a href={appUrl(incidentOpenedFromHref(item.id, `${appPathname()}${window.location.search}${window.location.hash}`))}>Open incident</a><a href={recordingsHref(context)}><Play size={14} />Timeline</a></nav></footer><PersonAttributeChips attributes={result.attributes} labels={displayAttributeLabels} offered={attributesSettled ? attributeLabels : null} first={submittedAttributes} /></article>;
         })}
         {!loading && !error && !visibleResults.length ? <div className="semantic-search-empty"><Search size={28} /><strong>{results.length && cameraId ? "No matching results from this camera" : "Search indexed incidents by appearance"}</strong><span>{results.length && cameraId ? "Choose All cameras or another camera to widen the current results." : "Results link to the exact incident and recording time."}</span></div> : null}
       </div>
@@ -677,7 +1016,7 @@ export function SemanticSearchPage({ timeZone, onAssistantContextChange }) {
   </main>;
 }
 
-export function RecordingsPage({ timeZone, onAssistantContextChange, onAskAssistant = null }) {
+export function RecordingsPage({ timeZone, onAssistantContextChange }) {
   const { cameras: sharedCameras, appConfig } = usePollingData();
   const initialQuery = useMemo(() => new URLSearchParams(window.location.search), []);
   const today = dateKeyForTimeZone(Date.now(), timeZone);
@@ -695,8 +1034,13 @@ export function RecordingsPage({ timeZone, onAssistantContextChange, onAskAssist
   const [transcodeScope, setTranscodeScope] = useState(null);
   const [nativeHls] = useState(supportsNativeRecordingHls);
   const [transportOverride] = useState(recordingTransportOverride);
+  const [liveEdgeFollow] = useState(recordingLiveEdgeFollow);
+  const manifestStartRef = useRef(null);
+  const playbackDetailRef = useRef(null);
+  const growingRowsRef = useRef({ at: 0, inFlight: false });
   const [showPlaybackDiagnostics] = useState(() => playbackDiagnosticsEnabled(transportOverride));
   const heroMediaRef = useRef(null);
+  const heroControlsRef = useRef(null);
   const [playbackTransport, setPlaybackTransport] = useState(null);
   const playbackTransportRef = useRef(null);
   const playbackRequestRef = useRef(0);
@@ -724,10 +1068,10 @@ export function RecordingsPage({ timeZone, onAssistantContextChange, onAskAssist
   const [source, setSource] = useState(initialView.source || (initialView.cameraId === ALL_RECORDING_CAMERAS_ID ? "live" : preferredStreamSource()));
   const [date, setDate] = useState(initialDate);
   const [recordings, setRecordings] = useState([]);
+  const [approximateClips, setApproximateClips] = useState([]);
   const [playbackDetail, setPlaybackDetail] = useState(null);
   const [events, setEvents] = useState([]);
   const [eventFilter, setEventFilter] = useState(initialView.eventFilter);
-  const [timelineLanes, setTimelineLanes] = useState(initialView.lanes);
   const [incidentRangeHours, setIncidentRangeHours] = useState(initialView.windowHours);
   const [availableSources, setAvailableSources] = useState([]);
   const [playhead, setPlayhead] = useState(null);
@@ -738,10 +1082,11 @@ export function RecordingsPage({ timeZone, onAssistantContextChange, onAskAssist
   const [playbackBlocked, setPlaybackBlocked] = useState(false);
   const [heroPlaying, setHeroPlaying] = useState(false);
   const [heroSeeking, setHeroSeeking] = useState(false);
+  const scrubOverlayRef = useRef(null);
   const [playbackWindow, setPlaybackWindow] = useState(null);
   const [playbackWindowRevision, setPlaybackWindowRevision] = useState(0);
   const [manifestRetryToken, setManifestRetryToken] = useState(0);
-  const [nativeSegment, setNativeSegment] = useState(null);
+  const [selectedNativeSegment, setNativeSegment] = useState(null);
   const [nativeSegmentRetryToken, setNativeSegmentRetryToken] = useState(0);
   const [nativePrefetchDetail, setNativePrefetchDetail] = useState(null);
   const [recordingIndexRevision, setRecordingIndexRevision] = useState(0);
@@ -771,7 +1116,7 @@ export function RecordingsPage({ timeZone, onAssistantContextChange, onAskAssist
   );
   const [heroMuted, setHeroMuted] = useState(false);
   const [aiOverlayEnabled, setAiOverlayEnabled] = useState(false);
-  const [followPlayhead, setFollowPlayhead] = useState(true);
+  const [followEnabled, setFollowEnabled] = useState(false);
   const [playbackRate, setPlaybackRate] = useState(initialView.speed);
   const [timelineLayout, setTimelineLayout] = useState(initialView.view);
   const [railMinutes, setRailMinutes] = useState(initialView.railMinutes);
@@ -788,6 +1133,10 @@ export function RecordingsPage({ timeZone, onAssistantContextChange, onAskAssist
   const [frameSearchQueryEpoch, setFrameSearchQueryEpoch] = useState(null);
   const [frameSearchLoading, setFrameSearchLoading] = useState(false);
   const [frameSearchError, setFrameSearchError] = useState("");
+  // After a search within Smart Search's window: what to send to search the
+  // time before it ({ query, startAt, windowDays, older, loading, error }),
+  // then { done: true }; null when the search already covered all time.
+  const [frameSearchFurther, setFrameSearchFurther] = useState(null);
 
   useEffect(() => () => {
     frameSearchRequestRef.current?.abort();
@@ -797,6 +1146,25 @@ export function RecordingsPage({ timeZone, onAssistantContextChange, onAskAssist
   // All cameras is a desktop and tablet view; a phone opens the first camera.
   const phoneTimeline = useViewportQuery("(max-width: 760px)");
   const isAllCameras = cameraId === ALL_RECORDING_CAMERAS_ID && !phoneTimeline;
+  const heroControlsShown = !isAllCameras && !Number.isFinite(frameSearchEpoch);
+  // The control bar lies over the bottom of the picture; anything else drawn
+  // at the bottom of the picture (the fisheye controls) sits above it. The bar
+  // wraps on narrow players, so follow its real height.
+  useLayoutEffect(() => {
+    const controls = heroControlsRef.current;
+    const media = heroMediaRef.current;
+    if (!controls || !media) return undefined;
+    const update = () => {
+      const overlaid = getComputedStyle(controls).position === "absolute";
+      const covered = overlaid ? Math.max(0, media.getBoundingClientRect().bottom - controls.getBoundingClientRect().top) : 0;
+      media.style.setProperty("--timeline-controls-cover", `${Math.round(covered)}px`);
+    };
+    const observer = new ResizeObserver(update);
+    observer.observe(controls);
+    observer.observe(media);
+    update();
+    return () => observer.disconnect();
+  }, [heroControlsShown]);
   // Its layout follows Live: Automatic (density and pages), Focus, and Custom
   // (here, a chosen set of cameras); Focus and Custom need desktop width.
   const gridLayoutsAvailable = useViewportQuery("(min-width: 1051px)");
@@ -857,7 +1225,8 @@ export function RecordingsPage({ timeZone, onAssistantContextChange, onAskAssist
     if (phoneTimeline && cameraId === ALL_RECORDING_CAMERAS_ID && activeCameraId) setCameraId(activeCameraId);
   }, [activeCameraId, cameraId, phoneTimeline]);
   const unrecordedGridCameras = gridSelection.unrecorded;
-  const investigationShown = investigationOpen && !(isAllCameras && timelineLayout !== "classic");
+  // All cameras has no Nearby panel.
+  const investigationShown = investigationOpen && !isAllCameras;
   const railRecordings = useMemo(() => (isAllCameras ? recordingCoverageUnion(timeline) : timeline), [isAllCameras, timeline]);
   const nativeScope = `${activeCameraId}:${source}:${dayStart}:${dayEnd}`;
   const playbackTimeline = useMemo(() => {
@@ -865,6 +1234,7 @@ export function RecordingsPage({ timeZone, onAssistantContextChange, onAskAssist
     return recordingPlaybackTimeline(playbackDetail.rows);
   }, [playbackDetail, nativeScope]);
   const loadedPlaybackWindow = playbackDetail?.scope === nativeScope ? playbackDetail : null;
+  playbackDetailRef.current = playbackDetail;
   const requestedTransport = recordingPlaybackTransport({
     nativeHls, rate: playbackRate, incompatible: transcodeScope === nativeScope, preferOriginal: originalScope === nativeScope,
     override: transportOverride,
@@ -872,20 +1242,28 @@ export function RecordingsPage({ timeZone, onAssistantContextChange, onAskAssist
   const transport = playbackTransport?.scope === nativeScope ? playbackTransport.mode : requestedTransport;
   const useTranscodedPlayback = transport === "transcode";
   const useSegmentPlayback = transport !== "hls";
+  const nativeSegment = recordingSegmentForTransport(selectedNativeSegment, transport);
   playbackTransportRef.current = { scope: nativeScope, mode: transport };
   // Snapshot the start offset only when loading a playback resource. The day
   // overview changes as new recordings arrive; including it here changes src
   // during playback and makes native HLS discard its buffer every poll.
   const manifestStartTime = useMemo(() => {
     if (!playbackTimeline.length) return null;
+    // A growing playlist gains rows while it plays. Its start offset belongs
+    // to the load, not to the rows: recomputing it would change src too.
+    const loadKey = playbackDetail.growing
+      ? `${nativeScope}:${playbackDetail.revision}:${manifestRetryToken}:${transport}` : null;
+    if (loadKey && manifestStartRef.current?.key === loadKey) return manifestStartRef.current.value;
     const retainedEpoch = desiredEpochRef.current;
     const initialEpoch = Number.isFinite(retainedEpoch) && retainedEpoch >= dayStart && retainedEpoch < dayEnd
       ? retainedEpoch
       : playbackTimeline[0].start_epoch;
-    return epochToPlaybackMediaTime(initialEpoch);
+    const value = epochToPlaybackMediaTime(initialEpoch);
+    if (loadKey) manifestStartRef.current = { key: loadKey, value };
+    return value;
   }, [playbackTimeline, dayStart, dayEnd, manifestRetryToken, transport]);
   const manifestUrl = !useSegmentPlayback && !isAllCameras && activeCameraId && playbackDetail && playbackTimeline.length
-    ? `${recordingDayHlsUrl(activeCameraId, playbackDetail.start, playbackDetail.end, source, manifestStartTime)}&reload=${playbackDetail.revision || 0}-${manifestRetryToken}`
+    ? `${recordingDayHlsUrl(activeCameraId, playbackDetail.start, playbackDetail.end, source, manifestStartTime, Boolean(playbackDetail.growing))}&reload=${playbackDetail.revision || 0}-${manifestRetryToken}`
     : "";
   const nativeSegmentUrl = useSegmentPlayback && !isAllCameras && activeCameraId && loadedPlaybackWindow && nativeSegment
     ? `${recordingSegmentUrl(activeCameraId, nativeSegment.start_epoch, source, useTranscodedPlayback)}&reload=${nativeSegmentRetryToken}`
@@ -927,7 +1305,7 @@ export function RecordingsPage({ timeZone, onAssistantContextChange, onAskAssist
     if (!manifestUrl) setVisibleNativePlaylist(null);
   }, [manifestUrl]);
   // Keep AI analysis strictly local to an actively playing Timeline video. The
-  // overlay's key resets its temporary tracks when the recording scope changes.
+  // overlay's key resets its boxes when the recording scope changes.
   const aiOverlayActive = aiOverlayEnabled
     && !isAllCameras
     && heroPlaying
@@ -992,10 +1370,9 @@ export function RecordingsPage({ timeZone, onAssistantContextChange, onAskAssist
 
   const filteredEvents = useMemo(() => events
     .filter((event) => timelineEventMatchesFilter(event, eventFilter))
-    .filter((event) => (event.has_objects ? timelineLanes.object : timelineLanes.motion))
     .map((event) => ({ ...event, incident_epoch: recordingIncidentEpoch(event) }))
     .filter((event) => Number.isFinite(event.incident_epoch))
-    .sort((left, right) => left.incident_epoch - right.incident_epoch), [eventFilter, events, timelineLanes.motion, timelineLanes.object]);
+    .sort((left, right) => left.incident_epoch - right.incident_epoch), [eventFilter, events]);
 
   const viewportAnchor = Number.isFinite(timelineViewportAnchor)
     ? timelineViewportAnchor
@@ -1031,7 +1408,7 @@ export function RecordingsPage({ timeZone, onAssistantContextChange, onAskAssist
       created_at: trailHit.event.created_at,
       incident_epoch: trailHit.event.incident_epoch
         || (trailHit.event.created_at ? new Date(trailHit.event.created_at).getTime() / 1000 : null),
-      labels: trailHit.event.labels || (trailHit.query_mode === "appearance" ? ["Appearance match"] : ["Visual match"]),
+      labels: trailHit.event.labels || ["Visual match"],
       has_objects: true,
       // Truthy so the selected-incident panel can request /api/events/{id}/thumbnail.jpg
       // before the day event list (or nearby rail) has loaded this hit.
@@ -1076,14 +1453,29 @@ export function RecordingsPage({ timeZone, onAssistantContextChange, onAskAssist
     };
   }, [frameSearchResults.length, frameSearchQueryImageUrl, frameSearchQueryEpoch, timeZone]);
   const showForensicPanel = frameSearchResults.length > 0;
+  const frameSearchFurtherOffered = Boolean(frameSearchFurther) && !frameSearchFurther.done;
+  const frameSearchFurtherEstimate = semanticReadEstimate(frameSearchFurther?.older?.seconds);
+  // A frame from before the window searches all time, which takes longer.
+  const frameSearchPlan = frameSearchLoading && Number.isFinite(frameSearchEpoch)
+    ? visualSearchWindow(semanticStatus, frameSearchEpoch * 1000)
+    : null;
+  const frameSearchSlowNote = frameSearchPlan && !frameSearchPlan.startAt
+    ? semanticOlderReadText(frameSearchPlan.older, (ms) => semanticHorizonDate(ms, timeZone))
+    : "";
 
   useAppEvents(({ type, data }) => {
     if (type !== "identity_update") return;
-    const eventId = Number(data?.event_id);
-    if (!Number.isInteger(eventId) || eventId <= 0) return;
-    const invalidatedCacheIds = invalidateTimelineIdentityCache(selectedIncidentIdentityCacheRef.current, eventId);
-    const selectedCacheInvalidated = invalidatedCacheIds.includes(selectedIdentityEventId);
-    if (selectedCacheInvalidated || timelineIncidentIncludesEvent(selectedEventBase, eventId)) {
+    // One event, or a batch (names changed on the People page).
+    const eventIds = (Array.isArray(data?.event_ids) ? data.event_ids : [data?.event_id])
+      .map(Number).filter((eventId) => Number.isInteger(eventId) && eventId > 0);
+    let affected = false;
+    for (const eventId of eventIds) {
+      // Every event's cached names go, not only up to the first that matters.
+      const invalidatedCacheIds = invalidateTimelineIdentityCache(selectedIncidentIdentityCacheRef.current, eventId);
+      affected = affected || invalidatedCacheIds.includes(selectedIdentityEventId)
+        || timelineIncidentIncludesEvent(selectedEventBase, eventId);
+    }
+    if (affected) {
       setSelectedIncidentIdentity(null);
       setSelectedIdentityRevision((revision) => revision + 1);
     }
@@ -1128,21 +1520,12 @@ export function RecordingsPage({ timeZone, onAssistantContextChange, onAskAssist
   }, [playhead, timelineViewportAnchor]);
 
   useEffect(() => {
-    if (!followPlayhead || !Number.isFinite(playhead)) return;
+    if (!Number.isFinite(playhead)) return;
     const playing = isAllCameras ? gridPlaying : autoplayRef.current;
     if (!playing) return;
     if (timelinePlayheadInComfortZone(timelineView, playhead)) return;
     setTimelineViewportAnchor(playhead);
-  }, [followPlayhead, gridPlaying, isAllCameras, playhead, timelineView]);
-
-  const displayedTimelineEvents = useMemo(() => {
-    if (!selectedEvent || viewportEvents.some((event) => Number(event.id) === Number(selectedEvent.id))) return viewportEvents;
-    if (
-      selectedEvent.incident_epoch < timelineView.startEpoch
-      || selectedEvent.incident_epoch > timelineView.endEpoch
-    ) return viewportEvents;
-    return [...viewportEvents, selectedEvent].sort((left, right) => left.incident_epoch - right.incident_epoch);
-  }, [selectedEvent, timelineView.endEpoch, timelineView.startEpoch, viewportEvents]);
+  }, [gridPlaying, isAllCameras, playhead, timelineView]);
 
   // Event Rail, camera lanes and catch-up share these. The rail top is "now"
   // on today (rounded to five minutes so it does not shift every render).
@@ -1287,11 +1670,93 @@ export function RecordingsPage({ timeZone, onAssistantContextChange, onAskAssist
     return () => controller.abort();
   }, [activeCameraId, date, source]);
 
-  function snapToRecording(epoch) {
+  // Every timeline layout reports its scrub position here. The frames go
+  // straight to the overlay: a scrub reports on every scroll event, and this
+  // page must not render for each one.
+  const scrubPlayer = useScrubStrips({
+    cameraId: isAllCameras ? "" : activeCameraId,
+    source,
+    onFrame: (frame, options) => scrubOverlayRef.current?.show(frame, options),
+  });
+
+  // Frame stepping of the paused player (one camera only). The stepped frame
+  // is drawn over the player from the server; once stepping pauses the
+  // player is seeked there too, so play resumes from it. Anything else that
+  // moves playback ends stepping (playAt, a scrub, another camera or day).
+  const frameStepSeekRef = useRef(false);
+  const frameStepEnabled = !isAllCameras && !heroPlaying && hasPlaybackMedia && !playbackError
+    && Number.isFinite(playhead) && !Number.isFinite(frameSearchEpoch);
+  const frameStep = useFrameStepper({
+    cameraId: isAllCameras ? "" : activeCameraId,
+    source,
+    enabled: frameStepEnabled,
+    // While a seek or a window load is under way the player's own time is
+    // not yet the time asked for (a new window starts at 0): step from that.
+    currentEpoch: () => (heroSeeking && Number.isFinite(pendingSeekEpochRef.current) ? pendingSeekEpochRef.current : currentPlaybackEpoch()),
+    onSettle: (epoch) => seekToSteppedFrame(epoch, false),
+    measure: () => heroMediaRef.current?.clientWidth,
+  });
+  // Zoom and pan of the selected camera's picture, by hand or following its
+  // objects. A fisheye or panorama camera has its own view (FisheyeView).
+  const followScrubRef = useRef({ epoch: null, until: 0 });
+  const followScrubEpoch = () => {
+    const scrub = followScrubRef.current;
+    return Number.isFinite(scrub.epoch) && performance.now() < scrub.until ? scrub.epoch : null;
+  };
+  const followCameraConfig = cameras.find((camera) => camera.id === activeCameraId);
+  const viewZoomAvailable = !isAllCameras && Boolean(activeCameraId) && !Number.isFinite(frameSearchEpoch)
+    && !cameraFisheyeLens(followCameraConfig);
+  const followCamera = useFollowCamera({
+    stageRef: heroMediaRef,
+    videoRef,
+    available: viewZoomAvailable,
+    following: followEnabled,
+    onManual: () => setFollowEnabled(false),
+    scope: activeCameraId,
+    // The stepped frame while stepping, the frame under the playhead while
+    // scrubbing (drawn over the player), the time asked for while seeking.
+    currentEpoch: () => frameStep.epoch() ?? followScrubEpoch()
+      ?? (heroSeeking && Number.isFinite(pendingSeekEpochRef.current) ? pendingSeekEpochRef.current : currentPlaybackEpoch()),
+    detecting: heroPlaying && !heroSeeking && hasPlaybackMedia && !playbackError,
+    // Enabled, not active: a pause must not hand the detections back and
+    // forth (and drop what was being followed).
+    sharedDetections: aiOverlayEnabled,
+  });
+  const followStatusText = {
+    detection: "Following what the detector finds as it plays",
+    waiting: "Play to follow what the detector finds",
+    unavailable: "The detector could not be used",
+    denied: "Only an administrator can use Follow",
+  }[followCamera.status] || "Zoom in on moving objects and follow them";
+  const timelineScrub = useCallback((epoch, options) => {
+    if (Number.isFinite(epoch)) frameStep.leave();
+    followScrubRef.current = Number.isFinite(epoch) ? { epoch, until: Infinity }
+      // Released there: the seek starts a moment later (see ScrubFrameOverlay).
+      // Let go without a seek, the picture is the player's own again.
+      : { epoch: followScrubRef.current.epoch, until: options?.committed ? performance.now() + 600 : 0 };
+    scrubPlayer(epoch, options);
+  }, [frameStep, scrubPlayer]);
+  function seekToSteppedFrame(epoch, autoplay) {
+    frameStepSeekRef.current = true;
+    try {
+      playAt(epoch, autoplay);
+    } finally {
+      frameStepSeekRef.current = false;
+    }
+  }
+  useEffect(() => {
+    if (heroPlaying && !heroSeeking) frameStep.leave();
+  }, [frameStep, heroPlaying, heroSeeking]);
+  useEffect(() => { frameStep.leave(); }, [date, frameStep]);
+
+  function snapToRecording(epoch, continuing = false) {
     if (!timeline.length) return null;
     const bounded = Math.max(dayStart, Math.min(dayEnd - 0.01, epoch));
     const latest = timeline[timeline.length - 1];
-    if (bounded >= latest.end_epoch - 1) return Math.max(latest.start_epoch, latest.end_epoch - 1);
+    const edge = recordingEdgeSeekEpoch(
+      latest, Date.now() / 1000, continuing, liveEdgeFollow && nativeHls && !useSegmentPlayback,
+    );
+    if (bounded >= edge) return edge;
     const containing = timeline.find((item) => item.start_epoch <= bounded && bounded < item.end_epoch);
     if (containing) return bounded;
     let nearest = timeline[0].start_epoch;
@@ -1422,7 +1887,7 @@ export function RecordingsPage({ timeZone, onAssistantContextChange, onAskAssist
     clearSeekWatchdog();
     const segment = nativeSegment;
     if (segment) {
-      const epoch = segment.start_epoch + Math.max(0, Number(video.currentTime) || 0);
+      const epoch = recordingSegmentEpoch(segment, video.currentTime);
       desiredEpochRef.current = epoch;
       setPlayhead(epoch);
     }
@@ -1485,7 +1950,9 @@ export function RecordingsPage({ timeZone, onAssistantContextChange, onAskAssist
       ? Math.max(nativeSegment.start_epoch, Math.min(nativeSegment.end_epoch - 0.01, retained))
       : nativeSegment.start_epoch;
     const localTime = recordingSegmentLocalTime(nativeSegment, target, video);
-    const seekRequired = Number.isFinite(localTime) && Math.abs(video.currentTime - localTime) > 0.05;
+    const seekRequired = Number.isFinite(localTime) && (
+      video.currentTime < nativeSegment.video_lead_seconds || Math.abs(video.currentTime - localTime) > 0.05
+    );
     desiredEpochRef.current = target;
     setPlayhead(target);
     setPlaybackError("");
@@ -1514,7 +1981,7 @@ export function RecordingsPage({ timeZone, onAssistantContextChange, onAskAssist
       }
       return;
     }
-    const epoch = nativeSegment.start_epoch + Math.max(0, Number(event.currentTarget.currentTime) || 0);
+    const epoch = recordingSegmentEpoch(nativeSegment, event.currentTarget.currentTime);
     desiredEpochRef.current = epoch;
     setPlayhead(epoch);
     finishClipPreviewAtEnd(event.currentTarget, epoch);
@@ -1534,8 +2001,9 @@ export function RecordingsPage({ timeZone, onAssistantContextChange, onAskAssist
     });
   }
 
-  function playAt(epoch, autoplay = true, preserveTimelineViewport = false, fastSeek = false) {
-    const target = snapToRecording(epoch);
+  function playAt(epoch, autoplay = true, preserveTimelineViewport = false, fastSeek = false, continuing = false) {
+    if (!frameStepSeekRef.current) frameStep.leave();
+    const target = snapToRecording(epoch, continuing);
     if (target === null || !activeCameraId) return;
     if (
       !preserveTimelineViewport
@@ -1544,7 +2012,6 @@ export function RecordingsPage({ timeZone, onAssistantContextChange, onAskAssist
       || target > timelineView.endEpoch
       )
     ) {
-      setFollowPlayhead(true);
       setTimelineViewportAnchor(target);
     }
     if (isAllCameras) {
@@ -1586,12 +2053,11 @@ export function RecordingsPage({ timeZone, onAssistantContextChange, onAskAssist
         || recordingSegmentAt(warmWindow?.rows, target);
       if (recording) {
         if (!inCurrentWindow && warmWindow) setPlaybackDetail({ ...warmWindow, revision: ++playbackRequestRef.current });
-        const segment = { start_epoch: recording.start_epoch, end_epoch: recording.end_epoch };
         const sameSegment = nativeSegment
-          && nativeSegment.start_epoch === segment.start_epoch
-          && nativeSegment.end_epoch === segment.end_epoch;
+          && nativeSegment.start_epoch === recording.start_epoch
+          && nativeSegment.end_epoch === recording.end_epoch;
         if (sameSegment && video && video.readyState >= 1) {
-          const localTime = recordingSegmentLocalTime(segment, target, video);
+          const localTime = recordingSegmentLocalTime(nativeSegment, target, video);
           pendingSeekEpochRef.current = target;
           pendingSeekModeRef.current = "native-local";
           playbackRequestRef.current += 1;
@@ -1609,10 +2075,7 @@ export function RecordingsPage({ timeZone, onAssistantContextChange, onAskAssist
           pendingSeekModeRef.current = "native-ready";
           setPlaybackWindow(null);
           setPlaybackNotice("Loading recording...");
-          setNativeSegment({
-            start_epoch: segment.start_epoch,
-            end_epoch: segment.end_epoch,
-          });
+          setNativeSegment(recording);
         }
       } else {
         video?.pause();
@@ -1657,22 +2120,6 @@ export function RecordingsPage({ timeZone, onAssistantContextChange, onAskAssist
     setCameraId(camera);
   }
 
-  function panTimelineViewport(deltaSeconds) {
-    setFollowPlayhead(false);
-    // Several touch moves can arrive before React renders the next viewport.
-    setTimelineViewportAnchor((anchor) => {
-      const center = Number.isFinite(anchor) ? anchor : (timelineView.startEpoch + timelineView.endEpoch) / 2;
-      const current = timelineViewport(dayStart, dayEnd, center, incidentRangeHours);
-      const next = timelinePanViewport(dayStart, dayEnd, current, deltaSeconds);
-      return (next.startEpoch + next.endEpoch) / 2;
-    });
-  }
-
-  function returnToPlayhead() {
-    if (!Number.isFinite(playhead)) return;
-    setFollowPlayhead(true);
-    setTimelineViewportAnchor(playhead);
-  }
 
   useEffect(() => {
     if (!isAllCameras || !gridPlaying || !timeline.length) return undefined;
@@ -1715,7 +2162,7 @@ export function RecordingsPage({ timeZone, onAssistantContextChange, onAskAssist
 
   useEffect(() => {
     setCameras(sharedCameras);
-    setCameraTransitionRoutes(appConfig?.detector?.tracking?.camera_transition_routes || []);
+    setCameraTransitionRoutes(appConfig?.detector?.camera_transition_routes || []);
   }, [appConfig, sharedCameras]);
 
   useEffect(() => {
@@ -1729,6 +2176,7 @@ export function RecordingsPage({ timeZone, onAssistantContextChange, onAskAssist
     setHeroPlaying(false);
     setHeroSeeking(false);
     setRecordings([]);
+    setApproximateClips([]);
     playbackRequestRef.current += 1;
     setPlaybackDetail(null);
     setEvents([]);
@@ -1767,6 +2215,7 @@ export function RecordingsPage({ timeZone, onAssistantContextChange, onAskAssist
         return response.json();
       })
       .then((payload) => {
+        if (controller.signal.aborted) return;
         const nextAvailableSources = payload.available_sources || [];
         const nextAvailability = payload.availability || payload.recordings || [];
         setAvailableSources(nextAvailableSources);
@@ -1778,6 +2227,7 @@ export function RecordingsPage({ timeZone, onAssistantContextChange, onAskAssist
           return;
         }
         setRecordings(nextAvailability);
+        setApproximateClips(payload.approximate_clips || []);
         setEvents(payload.incidents || payload.events || []);
         if (isAllCameras) gridRefreshCursorRef.current = Date.now() / 1000;
       })
@@ -1808,6 +2258,13 @@ export function RecordingsPage({ timeZone, onAssistantContextChange, onAskAssist
       if (!response.ok) throw new Error(`Recording update failed (${response.status})`);
       const payload = await response.json();
       const additions = payload.availability || [];
+      if (payload.approximate_clips && !signal.aborted) {
+        // Day results include both streams. Polls refresh just the selected stream.
+        setApproximateClips((current) => [
+          ...current.filter((clip) => clip.source !== source || clip.end_epoch <= payload.start_epoch),
+          ...payload.approximate_clips,
+        ].sort((a, b) => a.start_epoch - b.start_epoch));
+      }
       if (additions.length) setRecordings((current) => mergeRecordingAvailability(current, additions));
       const eventUpdates = payload.incidents || payload.events || [];
       if (eventUpdates.length) setEvents((current) => mergeRecordingEvents(current, eventUpdates));
@@ -1891,6 +2348,9 @@ export function RecordingsPage({ timeZone, onAssistantContextChange, onAskAssist
           end: Number(payload.end_epoch),
           rows,
           revision: requestId,
+          // Opt-in: a window that is still being recorded plays as a growing
+          // playlist, so native HLS follows it without loading a new one.
+          growing: liveEdgeFollow && nativeHls && Number(payload.end_epoch) > Date.now() / 1000,
         });
         if (playbackTransportRef.current?.scope === nativeScope && playbackTransportRef.current.mode !== "hls") {
           const target = Number.isFinite(pendingSeekEpochRef.current)
@@ -1899,7 +2359,7 @@ export function RecordingsPage({ timeZone, onAssistantContextChange, onAskAssist
           const segment = recordingSegmentAt(rows, target);
           if (!segment) throw new Error("No recording segment exists at this time");
           pendingSeekModeRef.current = "native-ready";
-          setNativeSegment({ start_epoch: Number(segment.start_epoch), end_epoch: Number(segment.end_epoch) });
+          setNativeSegment(segment);
         }
       })
       .catch((error) => {
@@ -1933,10 +2393,9 @@ export function RecordingsPage({ timeZone, onAssistantContextChange, onAskAssist
 
   useEffect(() => {
     if (!Number.isFinite(followTarget) || !timeline.length) return;
-    const nextRange = timeline.find((item) => item.end_epoch > followTarget);
-    if (!nextRange) return;
-    const nextEpoch = Math.max(followTarget, nextRange.start_epoch);
-    playAt(nextEpoch, true);
+    const nextEpoch = recordingEpochAfterSegment({ end_epoch: followTarget - 0.01 }, timeline);
+    if (nextEpoch === null) return;
+    playAt(nextEpoch, true, false, false, true);
   }, [followTarget, timeline]);
 
   useEffect(() => {
@@ -1953,13 +2412,11 @@ export function RecordingsPage({ timeZone, onAssistantContextChange, onAskAssist
     const trailValue = serializeTrailEventIds(trailEventIds);
     if (trailValue) params.set("trail", trailValue);
     if (incidentRangeHours !== 1) params.set("window", String(incidentRangeHours));
-    if (!timelineLanes.object) params.set("objects", "0");
-    if (!timelineLanes.motion) params.set("motion", "0");
     if (playbackRate !== 1) params.set("speed", String(playbackRate));
     if (timelineLayout !== "rail") params.set("view", timelineLayout);
     if (railMinutes !== 60) params.set("rail", String(railMinutes));
     window.history.replaceState(null, "", appUrl(`/timeline?${params.toString()}`));
-  }, [activeCameraId, date, dayEnd, dayStart, eventFilter, isAllCameras, incidentRangeHours, initialQuery, playbackRate, railMinutes, selectedEventId, source, timelineLanes.motion, timelineLanes.object, timelineLayout, trailEventIds]);
+  }, [activeCameraId, date, dayEnd, dayStart, eventFilter, isAllCameras, incidentRangeHours, initialQuery, playbackRate, railMinutes, selectedEventId, source, timelineLayout, trailEventIds]);
 
   useEffect(() => {
     const restoreView = () => {
@@ -1983,7 +2440,6 @@ export function RecordingsPage({ timeZone, onAssistantContextChange, onAskAssist
       setTrailEventIds(view.trailEventIds || []);
       if (view.eventId || view.trailEventIds?.length) setInvestigationOpen(true);
       setIncidentRangeHours(view.windowHours);
-      setTimelineLanes(view.lanes);
       setPlaybackRate(view.speed);
       setTimelineLayout(view.view);
       setRailMinutes(view.railMinutes);
@@ -2052,7 +2508,8 @@ export function RecordingsPage({ timeZone, onAssistantContextChange, onAskAssist
     const retained = Number.isFinite(pendingSeekEpochRef.current)
       ? pendingSeekEpochRef.current
       : desiredEpochRef.current;
-    const target = Number.isFinite(retained) ? snapToRecording(retained) : snapToRecording(Date.now() / 1000);
+    // A retained target was snapped when it was requested; do not move it again.
+    const target = Number.isFinite(retained) ? snapToRecording(retained, true) : snapToRecording(Date.now() / 1000);
     // A speed change can mount HLS while a seek's new index window is pending.
     // Reject that old window, but allow gaps within the requested window: the
     // day overview merges short gaps and epochToPlaybackMediaTime snaps them
@@ -2160,11 +2617,43 @@ export function RecordingsPage({ timeZone, onAssistantContextChange, onAskAssist
       }
       return;
     }
+    extendGrowingPlaybackRows(event.currentTarget.currentTime);
     const epoch = mediaTimeToEpoch(event.currentTarget.currentTime);
     if (!Number.isFinite(epoch)) return;
     desiredEpochRef.current = epoch;
     setPlayhead(epoch);
     finishClipPreviewAtEnd(event.currentTarget, epoch);
+  }
+
+  // The player appends recordings to a growing playlist by itself. The page's
+  // clock is the loaded rows, so re-read them as playback nears the last one.
+  function extendGrowingPlaybackRows(mediaTime) {
+    const detail = loadedPlaybackWindow;
+    const lastRow = playbackTimeline[playbackTimeline.length - 1];
+    if (!detail?.growing || !lastRow || mediaTime < lastRow.media_end - 3) return;
+    const state = growingRowsRef.current;
+    if (state.inFlight || performance.now() - state.at < 3000) return;
+    state.inFlight = true;
+    state.at = performance.now();
+    fetch(recordingWindowUrl(activeCameraId, detail.start, detail.end, source))
+      .then((response) => (response.ok ? response.json() : null))
+      .then((payload) => {
+        const rows = payload?.recordings || [];
+        if (rows.length <= detail.rows.length) return;
+        const extended = extendedPlaybackRows(detail.rows, rows);
+        const stillLoaded = (current) => current?.scope === detail.scope && current.revision === detail.revision;
+        if (extended) {
+          setPlaybackDetail((current) => (
+            stillLoaded(current) && extended.length > current.rows.length ? { ...current, rows: extended } : current
+          ));
+        } else if (stillLoaded(playbackDetailRef.current)) {
+          // An earlier row changed, so the playing media times no longer
+          // match any row list: load the window again from the playhead.
+          requestPlaybackWindow({ start: detail.start, end: detail.end });
+        }
+      })
+      .catch(() => { /* The next time update retries. */ })
+      .finally(() => { state.inFlight = false; });
   }
 
   function finishClipPreviewAtEnd(video, epoch) {
@@ -2189,7 +2678,7 @@ export function RecordingsPage({ timeZone, onAssistantContextChange, onAskAssist
     const video = event?.currentTarget;
     if (video !== videoRef.current || Number.isFinite(pendingSeekEpochRef.current)) return;
     const epoch = useSegmentPlayback && nativeSegment
-      ? nativeSegment.start_epoch + Math.max(0, Number(video?.currentTime) || 0)
+      ? recordingSegmentEpoch(nativeSegment, video.currentTime)
       : mediaTimeToEpoch(Number(video?.currentTime));
     if (finishClipPreviewAtEnd(video, epoch)) return;
     continueRecordingPlayback();
@@ -2242,11 +2731,26 @@ export function RecordingsPage({ timeZone, onAssistantContextChange, onAskAssist
   function toggleHeroPlayback() {
     const video = videoRef.current;
     if (!video) return;
+    const stepped = video.paused ? frameStep.resume() : null;
+    if (Number.isFinite(stepped)) {
+      // Resume from the stepped frame; its picture stays up until playing.
+      seekToSteppedFrame(stepped, true);
+      return;
+    }
     if (!video.paused || (heroSeeking && autoplayRef.current)) {
       if (typeof cancelClipPreview === "function") cancelClipPreview();
       autoplayRef.current = false;
       setHeroPlaying(false);
       video.pause();
+      return;
+    }
+    // A measured MP4 can be paused at the end of its picture while its
+    // audio track continues. Rewind only on Play, through the normal seek
+    // path so the first video sample and the archive clock stay aligned.
+    const videoEnd = useSegmentPlayback ? recordingSegmentVideoEnd(nativeSegment) : null;
+    if (!heroSeeking && date !== today && Number.isFinite(videoEnd)
+        && (video.ended || video.currentTime >= videoEnd)) {
+      playAt(nativeSegment.start_epoch);
       return;
     }
     autoplayRef.current = true;
@@ -2258,6 +2762,7 @@ export function RecordingsPage({ timeZone, onAssistantContextChange, onAskAssist
     frameSearchRequestRef.current?.abort();
     frameSearchRequestRef.current = null;
     setFrameSearchResults([]);
+    setFrameSearchFurther(null);
     setTrailEventIds([]);
     setTrailMeta(null);
     clearVisualSearchTrail(window.sessionStorage);
@@ -2266,7 +2771,8 @@ export function RecordingsPage({ timeZone, onAssistantContextChange, onAskAssist
     autoplayRef.current = false;
     setHeroPlaying(false);
     videoRef.current?.pause();
-    setFrameSearchEpoch(playhead);
+    // The exact frame being stepped through, if any.
+    setFrameSearchEpoch(frameStep.epoch() ?? playhead);
     setFrameSearchCrop(null);
     setFrameSearchImageBounds(null);
     setFrameSearchImageReady(false);
@@ -2282,6 +2788,7 @@ export function RecordingsPage({ timeZone, onAssistantContextChange, onAskAssist
     setFrameSearchImageBounds(null);
     setFrameSearchImageReady(false);
     setFrameSearchResults([]);
+    setFrameSearchFurther(null);
     setFrameSearchQueryImageUrl("");
     setFrameSearchQueryEpoch(null);
     setTrailEventIds([]);
@@ -2352,22 +2859,18 @@ export function RecordingsPage({ timeZone, onAssistantContextChange, onAskAssist
     const request = controller.signal;
     setFrameSearchLoading(true);
     setFrameSearchError("");
+    const plan = visualSearchWindow(semanticStatus, frameSearchEpoch * 1000);
+    const query = { cameraId: activeCameraId, epoch: frameSearchEpoch, source, crop: frameSearchCrop };
     try {
       const response = await fetch("/api/semantic-search/visual-frame", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         signal: request,
-        body: JSON.stringify(visualFrameSearchRequest({
-          cameraId: activeCameraId,
-          epoch: frameSearchEpoch,
-          source,
-          crop: frameSearchCrop,
-          limit: 24,
-        })),
+        body: JSON.stringify(visualFrameSearchRequest({ ...query, startAt: plan.startAt, limit: 24 })),
       });
       const payload = await response.json().catch(() => ({}));
       if (!response.ok) {
-        throw new Error(payload.detail || `Frame search failed (${response.status})`);
+        throw new Error(apiErrorDetail(payload, `Frame search failed (${response.status})`));
       }
       const results = Array.isArray(payload.results) ? payload.results : [];
       const eventIds = results
@@ -2376,7 +2879,6 @@ export function RecordingsPage({ timeZone, onAssistantContextChange, onAskAssist
       const nextTrail = writeVisualSearchTrail(window.sessionStorage, {
         eventIds,
         hits: results,
-        queryMode: "visual",
       });
       if (frameSearchRequestRef.current !== controller || request.aborted) return;
       const canvas = frameSearchCropPreviewRef.current;
@@ -2389,6 +2891,9 @@ export function RecordingsPage({ timeZone, onAssistantContextChange, onAskAssist
       }
       setFrameSearchQueryEpoch(frameSearchEpoch);
       setFrameSearchResults(results);
+      setFrameSearchFurther(plan.windowDays > 0
+        ? { query, startAt: plan.startAt, windowDays: plan.windowDays, older: plan.older, loading: false, error: "" }
+        : null);
       setTrailEventIds(nextTrail.eventIds);
       setTrailMeta(nextTrail);
       setInvestigationOpen(true);
@@ -2398,7 +2903,9 @@ export function RecordingsPage({ timeZone, onAssistantContextChange, onAskAssist
       setFrameSearchImageBounds(null);
       setFrameSearchImageReady(false);
       if (!results.length) {
-        setTrailNotice("No similar indexed incidents found.");
+        setTrailNotice(plan.windowDays > 0
+          ? `No similar indexed incidents in the last ${plan.windowDays} days.`
+          : "No similar indexed incidents found.");
       } else {
         setTrailNotice("");
       }
@@ -2414,16 +2921,61 @@ export function RecordingsPage({ timeZone, onAssistantContextChange, onAskAssist
     }
   }
 
-  function skipPlayback(seconds, playing = autoplayRef.current || heroPlaying) {
-    cancelClipPreview();
+  // The time before Smart Search's window, merged into the results by score.
+  async function searchFrameFurtherBack() {
+    const further = frameSearchFurther;
+    if (!further || further.loading || further.done) return;
+    frameSearchRequestRef.current?.abort();
+    const controller = new AbortController();
+    frameSearchRequestRef.current = controller;
+    setFrameSearchFurther({ ...further, loading: true, error: "" });
+    try {
+      const response = await fetch("/api/semantic-search/visual-frame", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
+        body: JSON.stringify(visualFrameSearchRequest({ ...further.query, endAt: further.startAt, limit: 24 })),
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        throw new Error(apiErrorDetail(payload, `Frame search failed (${response.status})`));
+      }
+      if (frameSearchRequestRef.current !== controller) return;
+      const results = mergeVisualSearchPeriods(frameSearchResults, Array.isArray(payload.results) ? payload.results : [], 24);
+      const nextTrail = writeVisualSearchTrail(window.sessionStorage, {
+        eventIds: results.map((result) => Number(result?.event?.id)).filter((eventId) => Number.isInteger(eventId) && eventId > 0),
+        hits: results,
+      });
+      setFrameSearchResults(results);
+      setTrailEventIds(nextTrail.eventIds);
+      setTrailMeta(nextTrail);
+      setFrameSearchFurther({ done: true });
+      setTrailNotice(results.length ? "" : "No similar indexed incidents found.");
+    } catch (error) {
+      if (error?.name === "AbortError" || frameSearchRequestRef.current !== controller) return;
+      setFrameSearchFurther({ ...further, loading: false, error: error.message || "Unable to search further back." });
+    } finally {
+      if (frameSearchRequestRef.current === controller) frameSearchRequestRef.current = null;
+    }
+  }
+
+  // Where playback is: the player's own time where it has one.
+  function currentPlaybackEpoch() {
     const video = videoRef.current;
     let currentEpoch = Number.isFinite(playhead) ? playhead : desiredEpochRef.current;
     if (!isAllCameras && pendingSeekModeRef.current !== "playlist-start" && video && Number.isFinite(video.currentTime)) {
       const mediaEpoch = useSegmentPlayback
-        ? (nativeSegment ? nativeSegment.start_epoch + Math.max(0, video.currentTime) : null)
+        ? recordingSegmentEpoch(nativeSegment, video.currentTime)
         : mediaTimeToEpoch(video.currentTime);
       if (Number.isFinite(mediaEpoch)) currentEpoch = mediaEpoch;
     }
+    return currentEpoch;
+  }
+
+  function skipPlayback(seconds, playing = autoplayRef.current || heroPlaying) {
+    cancelClipPreview();
+    // Ten seconds from a stepped frame, not from where the player was.
+    const currentEpoch = frameStep.epoch() ?? currentPlaybackEpoch();
     if (!Number.isFinite(currentEpoch)) return;
     // The transport buttons should feel immediate. Timeline clicks remain
     // exact; a fast seek may land on the nearest decodable keyframe first.
@@ -2565,7 +3117,7 @@ export function RecordingsPage({ timeZone, onAssistantContextChange, onAskAssist
     const nextEpoch = endedSegment.end_epoch + 0.01;
     const nextRecordedEpoch = recordingEpochAfterSegment(endedSegment, timeline);
     if (nextRecordedEpoch !== null) {
-      playAt(nextRecordedEpoch, true);
+      playAt(nextRecordedEpoch, true, false, false, true);
       return;
     }
     if (date === today) {
@@ -2573,6 +3125,9 @@ export function RecordingsPage({ timeZone, onAssistantContextChange, onAskAssist
       autoplayRef.current = true;
       setFollowTarget(nextEpoch);
       setPlaybackNotice("Waiting for the next recording...");
+    } else {
+      autoplayRef.current = false;
+      setHeroPlaying(false);
     }
   }
 
@@ -2651,7 +3206,7 @@ export function RecordingsPage({ timeZone, onAssistantContextChange, onAskAssist
         }),
       });
       const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(payload.detail || `Export failed (${response.status})`);
+      if (!response.ok) throw new Error(apiErrorDetail(payload, `Export failed (${response.status})`));
       cacheExportJobs([payload]);
       setExportJob(payload);
     } catch (error) {
@@ -2666,7 +3221,7 @@ export function RecordingsPage({ timeZone, onAssistantContextChange, onAskAssist
     try {
       const response = await fetch(appUrl(`/api/exports/${exportJob.id}`), { method: "DELETE" });
       const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(payload.detail || `Cancel failed (${response.status})`);
+      if (!response.ok) throw new Error(apiErrorDetail(payload, `Cancel failed (${response.status})`));
       if (!payload.deleted) cacheExportJobs([payload]);
       setExportJob(payload.deleted ? null : payload);
     } catch (error) {
@@ -2697,35 +3252,45 @@ export function RecordingsPage({ timeZone, onAssistantContextChange, onAskAssist
     );
   }
 
-  // Player HUD: previous/next day on either side of the date/time picker.
-  function hudDayControls() {
+  // Previous/next day on either side of the date/time picker, then Today.
+  function dayNavigation(className) {
     return (
-      <div className="timeline-hud-day" role="group" aria-label="Day">
+      <div className={className} role="group" aria-label="Day">
         <button type="button" onClick={() => changeDate(addDaysToDateKey(date, -1))} aria-label="Previous day" title="Previous day"><ChevronLeft size={16} /></button>
         <TimelineDatePicker
           value={date}
           max={today}
           onChange={changeDate}
-          label={Number.isFinite(playhead) ? `${formatTimelineDateLabel(date)} ${formatTimeOnly(playhead, timeZone)}` : null}
+          label={Number.isFinite(playhead) ? (
+            <FrameStepTime stepper={frameStep} timeZone={timeZone} prefix={`${formatTimelineDateLabel(date)} `}>
+              {`${formatTimelineDateLabel(date)} ${formatTimeOnly(playhead, timeZone)}`}
+            </FrameStepTime>
+          ) : null}
           title={Number.isFinite(playhead) ? `${formatDateTime(playhead, timeZone)} · choose a day` : "Choose a day"}
         />
         <button type="button" onClick={() => changeDate(addDaysToDateKey(date, 1))} disabled={date >= today} aria-label="Next day" title="Next day"><ChevronRight size={16} /></button>
+        <button type="button" className="timeline-day-today" onClick={() => changeDate(today)} disabled={date === today}>Today</button>
       </div>
     );
   }
 
-  // Today and playback speed join the transport on the HUD's left.
+  // Day navigation sits above the event filter in the Event Rail and in
+  // Catch up. The Cameras view has neither, so its player HUD keeps it.
+  const dayControlsInRail = timelineLayout !== "cameras";
+  const railDayControls = dayControlsInRail ? dayNavigation("event-rail-day") : null;
+  function hudDayControls() {
+    return dayControlsInRail ? null : dayNavigation("timeline-hud-day");
+  }
+
+  // Playback speed joins the transport on the HUD's left.
   function hudPlayExtras() {
     return (
-      <>
-        <button type="button" className="timeline-hud-today" onClick={() => changeDate(today)} disabled={date === today}>Today</button>
-        <label className="recordings-playback-rate timeline-hud-rate">
-          <span className="sr-only">Playback speed</span>
-          <select value={playbackRate} onChange={(event) => { checkpointTimelineView(); setPlaybackRate(normalizedTimelinePlaybackRate(event.target.value)); }}>
-            {TIMELINE_PLAYBACK_RATES.map((rate) => <option key={rate} value={rate}>{rate}x</option>)}
-          </select>
-        </label>
-      </>
+      <label className="recordings-playback-rate timeline-hud-rate">
+        <span className="sr-only">Playback speed</span>
+        <select value={playbackRate} onChange={(event) => { checkpointTimelineView(); setPlaybackRate(normalizedTimelinePlaybackRate(event.target.value)); }}>
+          {TIMELINE_PLAYBACK_RATES.map((rate) => <option key={rate} value={rate}>{rate}x</option>)}
+        </select>
+      </label>
     );
   }
 
@@ -2820,8 +3385,6 @@ export function RecordingsPage({ timeZone, onAssistantContextChange, onAskAssist
     checkpointTimelineView();
     setTimelineLayout(nextLayout);
   }
-  // Rail, Catch up and Cameras carry day and event navigation in the player HUD.
-  const hudShown = timelineLayout !== "classic";
   const hudEventActions = (
     <div className="timeline-hud-actions" role="group" aria-label="Events">
       <button type="button" onClick={() => selectRailEvent(previousRailEvent)} disabled={!previousRailEvent} aria-label="Previous event" title="Previous event"><SkipBack size={15} /><span className="timeline-hud-label">Previous</span></button>
@@ -2856,6 +3419,7 @@ export function RecordingsPage({ timeZone, onAssistantContextChange, onAskAssist
           dayStart={dayStart}
           playhead={railPlayhead}
           onSeek={(epoch) => { cancelClipPreview(); playAt(epoch, true); }}
+          onScrub={isAllCameras ? null : timelineScrub}
           onSelectCamera={(nextCameraId) => {
             if (isAllCameras) focusGridCamera(nextCameraId);
             else if (nextCameraId !== activeCameraId) selectPlaybackCamera(nextCameraId);
@@ -2879,6 +3443,7 @@ export function RecordingsPage({ timeZone, onAssistantContextChange, onAskAssist
       topEpoch={railTopEpoch}
       playhead={railPlayhead}
       recordings={railRecordings}
+      approximateClips={approximateClips}
       events={filteredEvents}
       densityEvents={timelineEvents}
       spanMinutes={railMinutes}
@@ -2888,9 +3453,11 @@ export function RecordingsPage({ timeZone, onAssistantContextChange, onAskAssist
       selectedEventId={selectedEvent?.id}
       onEventSelect={selectRailEvent}
       onSeek={(epoch) => { cancelClipPreview(); playAt(epoch, true); }}
+      onScrub={isAllCameras ? null : timelineScrub}
       timeZone={timeZone}
       onPreviousDay={() => changeDate(addDaysToDateKey(date, -1))}
       onNextDay={date < today ? () => changeDate(addDaysToDateKey(date, 1)) : null}
+      dayControls={railDayControls}
     />
   ) : timelineLayout === "catchup" ? (
     <CatchUpStory
@@ -2905,6 +3472,7 @@ export function RecordingsPage({ timeZone, onAssistantContextChange, onAskAssist
       timeZone={timeZone}
       quietMinutes={quietMinutes}
       onQuietMinutesChange={setQuietMinutes}
+      dayControls={railDayControls}
       filter={eventFilter}
       onFilterChange={(value) => { checkpointTimelineView(); setEventFilter(value); }}
     />
@@ -2969,6 +3537,7 @@ export function RecordingsPage({ timeZone, onAssistantContextChange, onAskAssist
               ref={videoRef}
               src={nativeSegmentUrl}
               nextSrc={nativeNextUrl}
+              videoEndTime={recordingSegmentVideoEnd(nativeSegment)}
               muted={heroMuted}
               autoPlay={autoplayRef.current}
               playbackRate={normalizedTimelinePlaybackRate(playbackRate)}
@@ -3032,12 +3601,16 @@ export function RecordingsPage({ timeZone, onAssistantContextChange, onAskAssist
               }}
             />
           ) : null}
+          <FisheyeView camera={cameras.find((camera) => camera.id === activeCameraId)} interactive sources=":scope > video" disabled={aiOverlayActive} />
           {coveringNativeStartup ? <div className="recording-hero-startup-cover" aria-hidden="true" /> : null}
+          <FrameStepOverlay stepper={frameStep} />
+          <ScrubFrameOverlay ref={scrubOverlayRef} seeking={heroSeeking} />
           <DebugDetectionOverlay
             key={aiOverlayKey}
             videoRef={videoRef}
             active={aiOverlayActive}
             confidence={0.35}
+            onDetections={followCamera.acceptDetections}
           />
           {Number.isFinite(frameSearchEpoch) ? (
             <div className="recording-frame-search-overlay">
@@ -3080,9 +3653,10 @@ export function RecordingsPage({ timeZone, onAssistantContextChange, onAskAssist
                 <small>Drag around the person, vehicle, or object to match.</small>
                 {frameSearchCrop ? <canvas ref={frameSearchCropPreviewRef} width="176" height="121" aria-label="Selected crop preview" /> : null}
                 {frameSearchError ? <p>{frameSearchError}</p> : null}
+                {frameSearchSlowNote ? <small>{frameSearchSlowNote}</small> : null}
                 <footer>
-                  <span>{semanticStatusLabel}</span>
-                  <button type="button" className="primary" disabled={!frameSearchCrop || frameSearchLoading || !semanticReady} onClick={submitFrameSearch}>{frameSearchLoading ? "Searching…" : "Find similar"}</button>
+                  {frameSearchLoading ? <SearchProgress /> : <small>{semanticStatusLabel}</small>}
+                  <button type="button" className="primary" disabled={!frameSearchCrop || frameSearchLoading || !semanticReady} onClick={submitFrameSearch}>Find similar</button>
                 </footer>
               </div>
             </div>
@@ -3090,17 +3664,25 @@ export function RecordingsPage({ timeZone, onAssistantContextChange, onAskAssist
           </div> : null}
           {!isAllCameras && Number.isFinite(playhead) ? <RecordingCompanionStrip cameras={cameras} routes={cameraTransitionRoutes} activeCameraId={activeCameraId} source={source} epoch={playhead} onSelect={(camera) => { selectPlaybackCamera(camera); }} /> : null}
           {loading ? <div className="recordings-v2-message"><Film size={28} />Loading recordings</div> : null}
-          {!loading && !timeline.length ? <div className="recordings-v2-message"><Film size={28} />No recordings on this day</div> : null}
+          {!loading && !timeline.length ? <div className="recordings-v2-message">
+            <Film size={28} />
+            {approximateClips.length ? "Open clips with approximate times in Timeline" : "No recordings on this day"}
+          </div> : null}
           {playbackError ? <div className="recordings-v2-error"><span>{playbackError}</span><button type="button" onClick={retryRecordingPlayback}><RefreshCcw size={14} />Retry</button></div> : null}
           {playbackNotice && !playbackError ? <div className="recordings-v2-notice">{playbackNotice}</div> : null}
           {!isAllCameras && playbackBlocked && !playbackError ? (
-            <button type="button" className="recordings-v2-play" onClick={() => requestRecordingPlay(videoRef.current)}>
+            <button type="button" className="recordings-v2-play" onClick={() => {
+              // From a stepped frame, as the HUD's Play does.
+              const stepped = frameStep.resume();
+              if (Number.isFinite(stepped)) seekToSteppedFrame(stepped, true);
+              else requestRecordingPlay(videoRef.current);
+            }}>
               <Play size={22} fill="currentColor" />
               Play recording
             </button>
           ) : null}
-          {!isAllCameras && !Number.isFinite(frameSearchEpoch) && (hudShown || (Number.isFinite(playhead) && hasPlaybackMedia && !playbackError)) ? (
-            <div className="recording-grid-controls recording-hero-controls">
+          {!isAllCameras && !Number.isFinite(frameSearchEpoch) ? (
+            <div ref={heroControlsRef} className="recording-grid-controls recording-hero-controls">
               {Number.isFinite(playhead) && hasPlaybackMedia && !playbackError ? <>
               <button type="button" onClick={() => skipPlayback(-10)} aria-label="Back 10 seconds"><SkipBack size={16} /></button>
               <button type="button" className="primary" onClick={toggleHeroPlayback}>
@@ -3108,6 +3690,7 @@ export function RecordingsPage({ timeZone, onAssistantContextChange, onAskAssist
                 {heroPlaying ? "Pause" : "Play"}
               </button>
               <button type="button" onClick={() => skipPlayback(10)} aria-label="Forward 10 seconds"><SkipForward size={16} /></button>
+              <FrameStepButtons stepper={frameStep} disabled={!frameStepEnabled} />
               <button
                 type="button"
                 onClick={() => setHeroMuted((current) => !current)}
@@ -3118,16 +3701,34 @@ export function RecordingsPage({ timeZone, onAssistantContextChange, onAskAssist
               </button>
               <button
                 type="button"
-                className={aiOverlayEnabled ? "active" : ""}
+                className={`timeline-hud-ai${aiOverlayEnabled ? " active" : ""}`}
                 aria-pressed={aiOverlayEnabled}
                 onClick={() => setAiOverlayEnabled((current) => !current)}
                 title="Overlay live AI detections while this recording plays"
               >
                 <Sparkles size={15} />AI
               </button>
+              {viewZoomAvailable ? <button
+                type="button"
+                className={`timeline-hud-follow${followEnabled ? " active" : ""}`}
+                aria-pressed={followEnabled}
+                data-follow-status={followCamera.status}
+                onClick={() => setFollowEnabled((current) => !current)}
+                title={`${followStatusText}. Click an object to follow it alone.`}
+              >
+                <Focus size={15} />{followCamera.lockedLabel ? `Follow · ${followCamera.lockedLabel}` : "Follow"}
+              </button> : null}
+              {followCamera.zoomed && !followEnabled ? <button
+                type="button"
+                className="timeline-hud-reset-view"
+                onClick={followCamera.resetView}
+                title="Show the whole picture (or double-click it)"
+              >
+                <Minimize2 size={15} />Whole picture
+              </button> : null}
               </> : null}
-              {hudShown ? hudPlayExtras() : null}
-              {hudShown ? <>{hudDayControls()}<span className="timeline-hud-break" aria-hidden="true" /></> : <time>{formatDateTime(playhead, timeZone)}</time>}
+              {hudPlayExtras()}
+              {hudDayControls()}
               {Number.isFinite(playhead) && hasPlaybackMedia && !playbackError ? <>
               <button
                 type="button"
@@ -3140,7 +3741,8 @@ export function RecordingsPage({ timeZone, onAssistantContextChange, onAskAssist
               </button>
               <small className="recording-frame-search-status">{semanticStatusLabel}</small>
               </> : null}
-              {hudShown ? hudEventActions : null}
+              <div className="timeline-hud-end">
+              {hudEventActions}
               <div className="incident-recording-source" role="group" aria-label="Playback stream">
                 {["main", "live"].map(value => <button key={value} type="button" aria-pressed={source === value}
                   disabled={availableSources.length > 0 && !availableSources.includes(value)}
@@ -3148,16 +3750,17 @@ export function RecordingsPage({ timeZone, onAssistantContextChange, onAskAssist
                   {value === "main" ? "Main" : "Sub"}
                 </button>)}
               </div>
+              </div>
             </div>
           ) : null}
-          {isAllCameras && (hudShown || Number.isFinite(playhead)) ? <div className="recording-grid-controls recording-hero-controls all-cameras-controls">
+          {isAllCameras ? <div className="recording-grid-controls recording-hero-controls all-cameras-controls">
             {Number.isFinite(playhead) ? <>
             <button type="button" onClick={() => skipPlayback(-10, gridPlaying)} aria-label="Back 10 seconds"><SkipBack size={16} /></button>
             <button type="button" className="primary" onClick={toggleGridPlayback}>{gridPlaying ? <Pause size={17} /> : <Play size={17} fill="currentColor" />}{gridPlaying ? "Pause" : "Play"}</button>
             <button type="button" onClick={() => skipPlayback(10, gridPlaying)} aria-label="Forward 10 seconds"><SkipForward size={16} /></button>
             </> : null}
-            {hudShown ? hudPlayExtras() : null}
-            {hudShown ? <>{hudDayControls()}<span className="timeline-hud-break" aria-hidden="true" /></> : <time>{formatDateTime(playhead, timeZone)}</time>}
+            {hudPlayExtras()}
+            <>{hudDayControls()}<span className="timeline-hud-break" aria-hidden="true" /></>
             {Number.isFinite(playhead) ? <span
               className="all-cameras-summary"
               role="status"
@@ -3168,7 +3771,8 @@ export function RecordingsPage({ timeZone, onAssistantContextChange, onAskAssist
                 <em> · No recording: {unrecordedGridCameras.map((camera) => camera.name || camera.id).join(", ")}</em>
               ) : null}
             </span> : null}
-            {hudShown ? hudEventActions : null}
+            <div className="timeline-hud-end">
+            {hudEventActions}
             <div className="incident-recording-source" role="group" aria-label="Playback stream">
               {["main", "live"].map(value => <button key={value} type="button" aria-pressed={source === value}
                 disabled={availableSources.length > 0 && !availableSources.includes(value)}
@@ -3176,83 +3780,11 @@ export function RecordingsPage({ timeZone, onAssistantContextChange, onAskAssist
                 {value === "main" ? "Main" : "Sub"}
               </button>)}
             </div>
+            </div>
           </div> : null}
         </div>
 
-        {timelineLayout === "classic" ? <div className="recordings-v2-controls">
-          <div className="recordings-mobile-time-navigation">
-            <button type="button" aria-label="Earlier time range" disabled={timelineView.startEpoch <= dayStart} onClick={() => panTimelineViewport(-(timelineView.endEpoch - timelineView.startEpoch) / 2)}><ChevronLeft size={18} /></button>
-            <select aria-label="Visible time span" value={incidentRangeHours} onChange={(event) => { checkpointTimelineView(); setIncidentRangeHours(Number(event.target.value)); }}>
-              {[[1, "1 hour"], [2, "2 hours"], [4, "4 hours"], [8, "8 hours"], [12, "12 hours"], [24, "Full day"]].map(([hours, label]) => <option key={hours} value={hours}>{label}</option>)}
-            </select>
-            <button type="button" aria-label="Later time range" disabled={timelineView.endEpoch >= dayEnd} onClick={() => panTimelineViewport((timelineView.endEpoch - timelineView.startEpoch) / 2)}><ChevronRight size={18} /></button>
-            <button type="button" disabled={followPlayhead || !Number.isFinite(playhead)} onClick={returnToPlayhead}>Playhead</button>
-          </div>
-          <div className="recordings-v2-timeline-toolbar">
-            <div className="recordings-v2-incidents-tools">
-              <span className="recordings-v2-filter-label" title="Evidence" aria-label="Evidence"><SlidersHorizontal size={14} /></span>
-              <div className="recordings-v2-event-filter" role="group" aria-label="Recording incident type">
-                <button type="button" className={eventFilter === "all" ? "active" : ""} aria-pressed={eventFilter === "all"} onClick={() => { checkpointTimelineView(); setEventFilter("all"); }}><Images size={14} />All events</button>
-                <button type="button" className={eventFilter === "people" ? "active" : ""} aria-pressed={eventFilter === "people"} onClick={() => { checkpointTimelineView(); setEventFilter("people"); }}><UserRound size={14} />People</button>
-                <button type="button" className={eventFilter === "vehicles" ? "active" : ""} aria-pressed={eventFilter === "vehicles"} onClick={() => { checkpointTimelineView(); setEventFilter("vehicles"); }}><CarFront size={14} />Vehicles</button>
-              </div>
-              <div className="recordings-v2-scale" role="group" aria-label="Visible time scale">
-                {[[1, "1h"], [2, "2h"], [4, "4h"], [8, "8h"], [12, "12h"], [24, "Day"]].map(([hours, label]) => (
-                  <button
-                    key={hours}
-                    type="button"
-                    className={incidentRangeHours === hours ? "active" : ""}
-                    aria-pressed={incidentRangeHours === hours}
-                    onClick={() => { checkpointTimelineView(); setIncidentRangeHours(hours); }}
-                  >{label}</button>
-                ))}
-              </div>
-              <div className="recordings-toolbar-day-controls">{timelineDayControls()}</div>
-            </div>
-            <div className="recordings-timeline-display-controls">
-              <button type="button" className={timelineLanes.object ? "active object" : "object"} aria-pressed={timelineLanes.object} onClick={() => { checkpointTimelineView(); setTimelineLanes((current) => ({ ...current, object: !current.object })); }}>Objects</button>
-              <button type="button" className={timelineLanes.motion ? "active motion" : "motion"} aria-pressed={timelineLanes.motion} onClick={() => { checkpointTimelineView(); setTimelineLanes((current) => ({ ...current, motion: !current.motion })); }}>Motion</button>
-            </div>
-            <button
-              type="button"
-              className={`recordings-investigation-toggle${investigationOpen ? " active" : ""}`}
-              aria-pressed={investigationOpen}
-              aria-expanded={investigationOpen}
-              aria-controls="timeline-investigation"
-              onClick={() => setInvestigationOpen((current) => !current)}
-            >
-              {investigationOpen ? <ChevronDown size={15} /> : <ChevronUp size={15} />}
-              Nearby
-            </button>
-            <button type="button" className={`recordings-v2-export-toggle${exportRange ? " active" : ""}`} onClick={toggleExport} disabled={isAllCameras || !timeline.length || exportActive}>
-              <Download size={15} />{isAllCameras ? "Select camera" : exportActive ? "Export running" : exportRange ? "Close export" : "Export"}
-            </button>
-            {!followPlayhead && Number.isFinite(playhead) ? <button type="button" className="recordings-return-playhead" onClick={returnToPlayhead}>Return to playhead</button> : null}
-          </div>
-          <RecordingTimeline
-            cameraId={isAllCameras ? "" : activeCameraId}
-            source={source}
-            previewManifestUrl={manifestUrl}
-            previewStartTime={manifestStartTime}
-            previewTimeline={playbackTimeline}
-            startEpoch={timelineView.startEpoch}
-            endEpoch={timelineView.endEpoch}
-            recordings={timeline}
-            events={displayedTimelineEvents}
-            evidenceFilter={eventFilter}
-            laneVisibility={timelineLanes}
-            selectedEventId={selectedEvent?.id}
-            onEventSelect={(event) => { checkpointTimelineView(); setInvestigationOpen(true); setSelectedEventId(event.id); playAt(event.incident_epoch, true); }}
-            playhead={playhead ?? dayStart}
-            timeZone={timeZone}
-            windowHours={incidentRangeHours}
-            onSeek={(epoch) => { cancelClipPreview(); playAt(epoch, true); }}
-            onPanViewport={panTimelineViewport}
-            exportRange={isAllCameras ? null : exportRange}
-            onExportRangeChange={isAllCameras || exportJob ? null : (nextRange) => { cancelClipPreview(); setExportRange(nextRange); }}
-          />
-          {exportPanel}
-        </div> : railControls}
+        {railControls}
         {railAside}
       </section>
 
@@ -3297,10 +3829,32 @@ export function RecordingsPage({ timeZone, onAssistantContextChange, onAskAssist
               </div>
             </aside>
           ) : null}
-          {frameSearchResults.length ? (
+          {frameSearchResults.length || frameSearchFurther ? (
             <section className="recordings-related-events recording-frame-search-results" aria-label="Find similar results">
-              <header><strong>Find similar</strong><span>{frameSearchResults.length} matches</span></header>
+              <header>
+                <strong>Find similar</strong>
+                <span aria-live="polite">{frameSearchResults.length} matches</span>
+                {frameSearchFurtherOffered ? (
+                  <div className="recording-frame-search-further">
+                    {frameSearchFurther.error
+                      ? <small className="error" role="alert" title={frameSearchFurther.error}>{frameSearchFurther.error}</small>
+                      : frameSearchFurther.loading ? <SearchProgress>Searching further back…</SearchProgress>
+                      : <small>Last {frameSearchFurther.windowDays} days</small>}
+                    <button type="button" onClick={searchFrameFurtherBack} disabled={frameSearchFurther.loading}>
+                      Search further back{frameSearchFurtherEstimate ? ` (${frameSearchFurtherEstimate})` : ""}
+                    </button>
+                  </div>
+                ) : null}
+                {!frameSearchResults.length ? <button type="button" onClick={exitForensicMode}>Clear</button> : null}
+              </header>
               <div className="recordings-v2-events recording-frame-search-results-grid">
+                {!frameSearchResults.length ? (
+                  <p className="recording-frame-search-empty">
+                    {frameSearchFurtherOffered
+                      ? `No similar indexed incidents in the last ${frameSearchFurther.windowDays} days.`
+                      : "No similar indexed incidents found."}
+                  </p>
+                ) : null}
                 {frameSearchResults.map((result) => {
                   const item = result.event || {};
                   const cameraName = cameras.find((camera) => camera.id === item.camera_id)?.name || item.camera_id;
@@ -3430,7 +3984,7 @@ export function ExportCenterPage({ timeZone, onAssistantContextChange }) {
     const listRequest = fetch(`/api/exports?${params.toString()}`, { signal })
       .then(async (response) => {
         const payload = await response.json().catch(() => ({}));
-        if (!response.ok) throw new Error(payload.detail || `Export list failed (${response.status})`);
+        if (!response.ok) throw new Error(apiErrorDetail(payload, `Export list failed (${response.status})`));
         return payload;
       });
     const summaryRequest = fetch("/api/exports/summary", { signal })
@@ -3498,7 +4052,7 @@ export function ExportCenterPage({ timeZone, onAssistantContextChange }) {
         body: JSON.stringify({ protected: nextProtected }),
       });
       const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(payload.detail || `Protection update failed (${response.status})`);
+      if (!response.ok) throw new Error(apiErrorDetail(payload, `Protection update failed (${response.status})`));
       cacheExportJobs([payload]);
       setExportsList((current) => current.map((candidate) => candidate.id === payload.id ? payload : candidate));
       setRevision((current) => current + 1);
@@ -3520,7 +4074,7 @@ export function ExportCenterPage({ timeZone, onAssistantContextChange }) {
         body: JSON.stringify({ label: editLabel.trim() }),
       });
       const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(payload.detail || `Rename failed (${response.status})`);
+      if (!response.ok) throw new Error(apiErrorDetail(payload, `Rename failed (${response.status})`));
       cacheExportJobs([payload]);
       setExportsList((current) => current.map((candidate) => candidate.id === payload.id ? payload : candidate));
     } catch (actionError) {
@@ -3548,7 +4102,7 @@ export function ExportCenterPage({ timeZone, onAssistantContextChange }) {
         body: JSON.stringify({ ids: selectedIds, action }),
       });
       const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(payload.detail || `Batch action failed (${response.status})`);
+      if (!response.ok) throw new Error(apiErrorDetail(payload, `Batch action failed (${response.status})`));
       if (payload.errors?.length) {
         setError(`${payload.errors.length} export${payload.errors.length === 1 ? "" : "s"} could not be updated`);
       }
@@ -3578,7 +4132,7 @@ export function ExportCenterPage({ timeZone, onAssistantContextChange }) {
       const force = item.protected && !active ? "?force=true" : "";
       const response = await fetch(`/api/exports/${encodeURIComponent(item.id)}${force}`, { method: "DELETE" });
       const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(payload.detail || `Delete failed (${response.status})`);
+      if (!response.ok) throw new Error(apiErrorDetail(payload, `Delete failed (${response.status})`));
       if (payload.deleted) {
         removeCachedExportJobs([item.id]);
         setExportsList((current) => current.filter((candidate) => candidate.id !== item.id));
@@ -3666,575 +4220,3 @@ export function ExportCenterPage({ timeZone, onAssistantContextChange }) {
   );
 }
 
-export function RecordingTimeline({ cameraId, source, previewManifestUrl, previewStartTime, previewTimeline, startEpoch, endEpoch, recordings, events, evidenceFilter, laneVisibility, selectedEventId, onEventSelect, playhead, timeZone, onSeek, onPanViewport, windowHours = 1, exportRange, onExportRangeChange }) {
-  const duration = Math.max(1, endEpoch - startEpoch);
-  const offset = Math.max(0, Math.min(duration, playhead - startEpoch));
-  const trackRef = useRef(null);
-  const [draft, setDraft] = useState(offset);
-  const [scrubbing, setScrubbing] = useState(false);
-  const [preview, setPreview] = useState({ epoch: null, url: "", loading: false, gap: false, unavailable: false, mode: "jpeg" });
-  const [localPreviewEnabled, setLocalPreviewEnabled] = useState(false);
-  const [localPreviewReady, setLocalPreviewReady] = useState(false);
-  const [localPreviewFrameReady, setLocalPreviewFrameReady] = useState(false);
-  const draftRef = useRef(offset);
-  const dragRef = useRef(null);
-  const ignoreInputCommitRef = useRef(0);
-  const previewTimerRef = useRef(null);
-  const previewAbortRef = useRef(null);
-  const previewLastRequestRef = useRef({ epoch: null, at: 0 });
-  const previewUrlRef = useRef("");
-  const previewInFlightRef = useRef(false);
-  const previewPendingRef = useRef(null);
-  const previewHideTimerRef = useRef(null);
-  const previewGenerationRef = useRef(0);
-  const localPreviewRef = useRef(null);
-  const localPreviewCanvasRef = useRef(null);
-  const localPreviewTargetRef = useRef(null);
-  const exportDragRef = useRef(null);
-  const ticks = useMemo(() => {
-    const tickInterval = timelineTickIntervalSeconds(windowHours);
-    const formatter = new Intl.DateTimeFormat("en-US", {
-      timeZone,
-      hour: "numeric",
-      minute: "2-digit",
-    });
-    const partFormatter = new Intl.DateTimeFormat("en-US", {
-      timeZone,
-      hourCycle: "h23",
-      hour: "2-digit",
-      minute: "2-digit",
-    });
-    const items = [];
-    const first = Math.ceil(startEpoch / tickInterval) * tickInterval;
-    for (let epoch = first; epoch < endEpoch; epoch += tickInterval) {
-      const parts = partFormatter.formatToParts(new Date(epoch * 1000));
-      const minute = Number(parts.find((item) => item.type === "minute")?.value || 0);
-      const kind = minute === 0 ? "hour" : minute === 30 ? "half" : "quarter";
-      items.push({
-        epoch,
-        kind,
-        label: kind === "hour" ? formatter.format(new Date(epoch * 1000)).replace(":00", "") : "",
-      });
-    }
-    return items;
-  }, [endEpoch, startEpoch, timeZone, windowHours]);
-  useEffect(() => {
-    const track = trackRef.current;
-    if (!track || !onPanViewport) return undefined;
-    function onWheel(event) {
-      const horizontal = Math.abs(event.deltaX) >= Math.abs(event.deltaY);
-      event.preventDefault();
-      if (!horizontal && !event.shiftKey) return;
-      const deltaPx = horizontal ? event.deltaX : event.deltaY;
-      const width = track.clientWidth || 1;
-      onPanViewport((deltaPx / width) * duration);
-    }
-    track.addEventListener("wheel", onWheel, { passive: false });
-    return () => track.removeEventListener("wheel", onWheel);
-  }, [duration, onPanViewport]);
-  const eventMarkers = useMemo(() => (events || []).map((event) => {
-    const start = recordingIncidentEpoch(event);
-    const end = recordingIncidentEndEpoch(event);
-    if (!Number.isFinite(start) || start >= endEpoch || (Number.isFinite(end) && end < startEpoch)) return null;
-    const boundedStart = Math.max(startEpoch, start);
-    const boundedEnd = Math.min(endEpoch, Math.max(boundedStart + 1, Number.isFinite(end) ? end : start + 1));
-    return {
-      id: event.id,
-      hasObjects: Boolean(event.has_objects),
-      left: ((boundedStart - startEpoch) / duration) * 100,
-      width: ((boundedEnd - boundedStart) / duration) * 100,
-      event: { ...event, incident_epoch: start },
-    };
-  }).filter(Boolean), [duration, endEpoch, events, startEpoch]);
-  useEffect(() => {
-    if (dragRef.current) return;
-    draftRef.current = offset;
-    setDraft(offset);
-  }, [offset]);
-  useEffect(() => () => {
-    previewGenerationRef.current += 1;
-    if (previewTimerRef.current) window.clearTimeout(previewTimerRef.current);
-    if (previewHideTimerRef.current) window.clearTimeout(previewHideTimerRef.current);
-    previewAbortRef.current?.abort();
-    if (previewUrlRef.current) URL.revokeObjectURL(previewUrlRef.current);
-  }, []);
-  useEffect(() => {
-    previewGenerationRef.current += 1;
-    previewLastRequestRef.current = { epoch: null, at: 0 };
-    previewPendingRef.current = null;
-    previewInFlightRef.current = false;
-    if (previewTimerRef.current) window.clearTimeout(previewTimerRef.current);
-    if (previewHideTimerRef.current) window.clearTimeout(previewHideTimerRef.current);
-    previewAbortRef.current?.abort();
-    if (previewUrlRef.current) URL.revokeObjectURL(previewUrlRef.current);
-    previewUrlRef.current = "";
-    setScrubbing(false);
-    setLocalPreviewEnabled(false);
-    setLocalPreviewReady(false);
-    setLocalPreviewFrameReady(false);
-    localPreviewTargetRef.current = null;
-    setPreview({ epoch: null, url: "", loading: false, gap: false, unavailable: false, mode: "jpeg" });
-  }, [cameraId, source, startEpoch]);
-  useEffect(() => {
-    setLocalPreviewReady(false);
-    setLocalPreviewFrameReady(false);
-    localPreviewTargetRef.current = null;
-  }, [previewManifestUrl]);
-  const percent = ((scrubbing ? draft : offset) / duration) * 100;
-
-  function hidePreviewAfterDelay() {
-    if (previewHideTimerRef.current) window.clearTimeout(previewHideTimerRef.current);
-    previewHideTimerRef.current = window.setTimeout(() => {
-      previewHideTimerRef.current = null;
-      if (!dragRef.current) setScrubbing(false);
-    }, 1400);
-  }
-
-  async function requestPreview(request) {
-    if (previewInFlightRef.current) {
-      previewPendingRef.current = request;
-      return;
-    }
-    const generation = previewGenerationRef.current;
-    previewInFlightRef.current = true;
-    previewLastRequestRef.current = { epoch: request.bucket, at: performance.now() };
-    const controller = new AbortController();
-    previewAbortRef.current = controller;
-    setPreview((current) => ({
-      ...current,
-      epoch: request.epoch,
-      loading: true,
-      gap: false,
-      unavailable: false,
-      mode: "jpeg",
-    }));
-    try {
-      const response = await fetch(recordingPreviewUrl(cameraId, request.epoch, source), {
-        signal: controller.signal,
-      });
-      if (controller.signal.aborted || generation !== previewGenerationRef.current) return;
-      if (response.status === 404) {
-        setPreview((current) => ({
-          ...current,
-          epoch: request.epoch,
-          loading: false,
-          gap: true,
-          unavailable: false,
-          mode: "jpeg",
-        }));
-      } else {
-        if (!response.ok) throw new Error(`Preview failed (${response.status})`);
-        const objectUrl = URL.createObjectURL(await response.blob());
-        if (controller.signal.aborted || generation !== previewGenerationRef.current) {
-          URL.revokeObjectURL(objectUrl);
-          return;
-        }
-        if (previewUrlRef.current) URL.revokeObjectURL(previewUrlRef.current);
-        previewUrlRef.current = objectUrl;
-        setPreview({
-          epoch: request.epoch,
-          url: objectUrl,
-          loading: false,
-          gap: false,
-          unavailable: false,
-          mode: "jpeg",
-        });
-      }
-    } catch (error) {
-      if (error.name !== "AbortError" && generation === previewGenerationRef.current) {
-        setPreview((current) => ({
-          ...current,
-          epoch: request.epoch,
-          loading: false,
-          gap: false,
-          unavailable: true,
-          mode: "jpeg",
-        }));
-      }
-    } finally {
-      if (generation !== previewGenerationRef.current) return;
-      previewInFlightRef.current = false;
-      const pending = previewPendingRef.current;
-      previewPendingRef.current = null;
-      if (pending && pending.bucket !== request.bucket) {
-        if (!requestLocalPreview(pending)) requestPreview(pending);
-      } else if (!dragRef.current) {
-        setScrubbing(true);
-        hidePreviewAfterDelay();
-      }
-    }
-  }
-
-  function requestLocalPreview(request) {
-    if (prefersJpegScrubPreview()) return false;
-    const video = localPreviewRef.current;
-    const mediaTime = playbackMediaTimeForEpoch(previewTimeline, request.epoch);
-    if (!localPreviewReady || previewInFlightRef.current || !video || !Number.isFinite(mediaTime)) {
-      return false;
-    }
-    previewLastRequestRef.current = { epoch: request.bucket, at: performance.now() };
-    previewPendingRef.current = null;
-    const target = { epoch: request.epoch, mediaTime };
-    localPreviewTargetRef.current = target;
-    setPreview((current) => ({
-      ...current,
-      loading: true,
-      gap: false,
-      unavailable: false,
-      mode: localPreviewFrameReady ? "local" : current.mode,
-    }));
-    video.pause();
-    if (Math.abs(video.currentTime - mediaTime) <= 0.04 && video.readyState >= 2) {
-      publishLocalPreviewFrame(video, target);
-    } else {
-      seekVideoToTime(video, mediaTime);
-    }
-    return true;
-  }
-
-  function handleLocalPreviewReady(_player, video) {
-    video.pause();
-    setLocalPreviewReady(true);
-    const target = localPreviewTargetRef.current;
-    if (target && Number.isFinite(target.mediaTime)) seekVideoToTime(video, target.mediaTime);
-  }
-
-  function handleLocalPreviewSeeked(event) {
-    const target = localPreviewTargetRef.current;
-    if (!target || Math.abs(event.currentTarget.currentTime - target.mediaTime) > 0.08) return;
-    publishLocalPreviewFrame(event.currentTarget, target);
-  }
-
-  function publishLocalPreviewFrame(video, target) {
-    const publish = () => {
-      if (localPreviewTargetRef.current !== target || video.readyState < 2) return;
-      const canvas = localPreviewCanvasRef.current;
-      const sourceWidth = Number(video.videoWidth) || 0;
-      const sourceHeight = Number(video.videoHeight) || 0;
-      if (!canvas || !sourceWidth || !sourceHeight) return;
-      const width = Math.min(480, sourceWidth);
-      const height = Math.max(1, Math.round(sourceHeight * (width / sourceWidth)));
-      if (canvas.width !== width) canvas.width = width;
-      if (canvas.height !== height) canvas.height = height;
-      canvas.getContext("2d", { alpha: false })?.drawImage(video, 0, 0, width, height);
-      setLocalPreviewFrameReady(true);
-      setPreview((current) => ({
-        ...current,
-        epoch: target.epoch,
-        loading: false,
-        gap: false,
-        unavailable: false,
-        mode: "local",
-      }));
-      if (!dragRef.current) {
-        setScrubbing(true);
-        hidePreviewAfterDelay();
-      }
-    };
-    if (typeof video.requestVideoFrameCallback === "function") {
-      let published = false;
-      const fallback = window.setTimeout(() => {
-        if (!published) publish();
-      }, 80);
-      video.requestVideoFrameCallback(() => {
-        published = true;
-        window.clearTimeout(fallback);
-        publish();
-      });
-    } else {
-      window.requestAnimationFrame(publish);
-    }
-  }
-
-  function handleLocalPreviewError() {
-    setLocalPreviewReady(false);
-    setLocalPreviewFrameReady(false);
-    localPreviewTargetRef.current = null;
-    previewLastRequestRef.current = { epoch: null, at: 0 };
-    if (dragRef.current) schedulePreview(draftRef.current, true);
-  }
-
-  function schedulePreview(value, immediate = false) {
-    if (!cameraId) return;
-    const requestedEpoch = startEpoch + Math.max(0, Math.min(duration, Number(value) || 0));
-    const useLocalPreview = !prefersJpegScrubPreview() && localPreviewReady && !previewInFlightRef.current;
-    const localMediaTime = useLocalPreview
-      ? playbackMediaTimeForEpoch(previewTimeline, requestedEpoch)
-      : null;
-    const bucketSeconds = dragRef.current?.fine ? 1 : scrubPreviewBucketSeconds();
-    const previewBucket = Number.isFinite(localMediaTime)
-      ? `local:${Math.floor(requestedEpoch * 2)}`
-      : `jpeg:${Math.floor((requestedEpoch - startEpoch) / bucketSeconds)}`;
-    if (previewLastRequestRef.current.epoch === previewBucket) {
-      previewPendingRef.current = null;
-      return;
-    }
-    if (previewTimerRef.current) window.clearTimeout(previewTimerRef.current);
-    const elapsed = performance.now() - previewLastRequestRef.current.at;
-    const delay = immediate ? 0 : Math.max(0, scrubPreviewDelayMs() - elapsed);
-    previewTimerRef.current = window.setTimeout(() => {
-      previewTimerRef.current = null;
-      const request = { epoch: requestedEpoch, bucket: previewBucket };
-      if (!requestLocalPreview(request)) requestPreview(request);
-    }, delay);
-  }
-
-  function updateDraft(value, requestPreview = false) {
-    const next = Math.max(0, Math.min(duration, Number(value) || 0));
-    draftRef.current = next;
-    setDraft(next);
-    if (requestPreview) schedulePreview(next);
-    return next;
-  }
-
-  function commit(value) {
-    const next = updateDraft(value);
-    onSeek(startEpoch + next);
-  }
-
-  function commitFromInput(value) {
-    // iOS fires a change event after pointerup. That second commit starts
-    // another seek and cancels the play() issued for the first one.
-    if (performance.now() - ignoreInputCommitRef.current < 80) return;
-    commit(value);
-  }
-
-  function pointerValue(event, drag) {
-    if (drag.fine) return Math.max(0, Math.min(duration, drag.initialOffset + event.clientX - drag.originX));
-    const pointerX = Math.max(0, Math.min(drag.width, event.clientX - drag.left));
-    return (pointerX / drag.width) * duration;
-  }
-
-  function startDrag(event) {
-    const rect = event.currentTarget.getBoundingClientRect();
-    if (!rect.width) return;
-    const pointerX = Math.max(0, Math.min(rect.width, event.clientX - rect.left));
-    const value = (pointerX / rect.width) * duration;
-    const grabPlayhead = event.pointerType === "touch" && Math.abs(pointerX - (offset / duration) * rect.width) <= 24;
-    const drag = {
-      fine: grabPlayhead,
-      initialOffset: offset,
-      pointerId: event.pointerId,
-      left: rect.left,
-      width: rect.width,
-      startX: pointerX,
-      startValue: value,
-      lastX: event.clientX,
-      originX: event.clientX,
-      mode: event.pointerType === "touch" && onPanViewport && !grabPlayhead ? "pending-pan" : "seek",
-    };
-    dragRef.current = drag;
-    event.currentTarget.setPointerCapture(event.pointerId);
-    event.preventDefault();
-    // A touch tap seeks; a horizontal swipe browses without reloading playback.
-    if (drag.mode === "pending-pan") return;
-    if (previewHideTimerRef.current) window.clearTimeout(previewHideTimerRef.current);
-    if (previewManifestUrl && !prefersJpegScrubPreview()) setLocalPreviewEnabled(true);
-    setScrubbing(true);
-    const seekValue = grabPlayhead ? offset : value;
-    updateDraft(seekValue, true);
-    schedulePreview(seekValue, true);
-  }
-
-  function moveDrag(event) {
-    const drag = dragRef.current;
-    if (!drag || drag.pointerId !== event.pointerId) return;
-    event.preventDefault();
-    if (drag.mode !== "seek") {
-      if (drag.mode === "pending-pan" && Math.abs(event.clientX - drag.originX) < 8) return;
-      drag.mode = "pan";
-      onPanViewport(((drag.lastX - event.clientX) / drag.width) * duration);
-      drag.lastX = event.clientX;
-      return;
-    }
-    updateDraft(pointerValue(event, drag), true);
-  }
-
-  function finishDrag(event, cancelled = false) {
-    const drag = dragRef.current;
-    if (!drag || drag.pointerId !== event.pointerId) return;
-    event.preventDefault();
-    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
-      event.currentTarget.releasePointerCapture(event.pointerId);
-    }
-    dragRef.current = null;
-    if (previewTimerRef.current) window.clearTimeout(previewTimerRef.current);
-    previewTimerRef.current = null;
-    if (cancelled || drag.mode === "pan") {
-      updateDraft(offset);
-      setScrubbing(false);
-      hidePreviewAfterDelay();
-      return;
-    }
-    setScrubbing(false);
-    hidePreviewAfterDelay();
-    ignoreInputCommitRef.current = performance.now();
-    commit(drag.fine && Math.abs(event.clientX - drag.originX) < 8
-      ? ((Math.max(0, Math.min(drag.width, event.clientX - drag.left))) / drag.width) * duration
-      : pointerValue(event, drag));
-  }
-
-  function exportEpochAtPointer(event, drag) {
-    const pointerX = Math.max(0, Math.min(drag.width, event.clientX - drag.left));
-    return startEpoch + (pointerX / drag.width) * duration;
-  }
-
-  function updateExportHandle(kind, epoch) {
-    if (!exportRange) return;
-    const minimumGap = 1;
-    const next = kind === "start"
-      ? { ...exportRange, start: Math.max(startEpoch, Math.min(exportRange.end - minimumGap, epoch)) }
-      : { ...exportRange, end: Math.min(endEpoch, Math.max(exportRange.start + minimumGap, epoch)) };
-    onExportRangeChange?.(next);
-  }
-
-  function handleExportKey(kind, event) {
-    if (!exportRange || !onExportRangeChange) return;
-    const next = adjustRecordingExportRange({ range: exportRange, kind, key: event.key, shiftKey: event.shiftKey, startEpoch, endEpoch });
-    if (!next) return;
-    event.preventDefault();
-    onExportRangeChange(next);
-  }
-
-  function startExportDrag(kind, event) {
-    const track = event.currentTarget.parentElement;
-    const rect = track?.getBoundingClientRect();
-    if (!rect?.width) return;
-    exportDragRef.current = { kind, pointerId: event.pointerId, left: rect.left, width: rect.width };
-    event.currentTarget.setPointerCapture(event.pointerId);
-    event.preventDefault();
-  }
-
-  function moveExportDrag(event) {
-    const drag = exportDragRef.current;
-    if (!drag || drag.pointerId !== event.pointerId) return;
-    updateExportHandle(drag.kind, exportEpochAtPointer(event, drag));
-    event.preventDefault();
-  }
-
-  function finishExportDrag(event) {
-    const drag = exportDragRef.current;
-    if (!drag || drag.pointerId !== event.pointerId) return;
-    updateExportHandle(drag.kind, exportEpochAtPointer(event, drag));
-    if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId);
-    exportDragRef.current = null;
-    event.preventDefault();
-  }
-
-  const exportStartPercent = exportRange ? ((exportRange.start - startEpoch) / duration) * 100 : 0;
-  const exportEndPercent = exportRange ? ((exportRange.end - startEpoch) / duration) * 100 : 0;
-
-  return (
-    <div className="recordings-v2-timeline">
-      <div ref={trackRef} className="recordings-v2-track">
-        <div className="recordings-v2-ticks" aria-hidden="true">
-          {ticks.map((tick) => (
-            <span className={tick.kind} key={tick.epoch} style={{ left: `${((tick.epoch - startEpoch) / duration) * 100}%` }}>
-              {tick.label ? <small>{tick.label}</small> : null}
-            </span>
-          ))}
-        </div>
-        {recordings.map((item) => (
-          <span
-            key={`${item.start_epoch}:${item.end_epoch}`}
-            style={{
-              left: `${((Math.max(startEpoch, item.start_epoch) - startEpoch) / duration) * 100}%`,
-              width: `${((Math.min(endEpoch, item.end_epoch) - Math.max(startEpoch, item.start_epoch)) / duration) * 100}%`,
-            }}
-          />
-        ))}
-        <div className={`recordings-v2-event-lane object${!laneVisibility?.object ? " hidden" : evidenceFilter === "motion" ? " muted" : ""}`} aria-hidden="true">
-          {eventMarkers.filter((event) => event.hasObjects).map((event) => <b key={event.id} style={{ left: `${event.left}%`, width: `${event.width}%` }} />)}
-        </div>
-        <div className={`recordings-v2-event-lane motion${!laneVisibility?.motion ? " hidden" : evidenceFilter === "object" ? " muted" : ""}`} aria-hidden="true">
-          {eventMarkers.filter((event) => !event.hasObjects).map((event) => <b key={event.id} style={{ left: `${event.left}%`, width: `${event.width}%` }} />)}
-        </div>
-        {exportRange ? (
-          <>
-            <div
-              className="recordings-v2-export-selection"
-              style={{ left: `${exportStartPercent}%`, width: `${Math.max(0, exportEndPercent - exportStartPercent)}%` }}
-              aria-hidden="true"
-            />
-            <button
-              type="button"
-              className="recordings-v2-export-handle start"
-              style={{ left: `${exportStartPercent}%` }}
-              onPointerDown={(event) => startExportDrag("start", event)}
-              onPointerMove={moveExportDrag}
-              onPointerUp={finishExportDrag}
-              onPointerCancel={finishExportDrag}
-              onKeyDown={(event) => handleExportKey("start", event)}
-              disabled={!onExportRangeChange}
-              aria-label={`Export start ${formatTimeOnly(exportRange.start, timeZone)}`}
-            ><span>{formatExportHandleTime(exportRange.start, timeZone)}</span></button>
-            <button
-              type="button"
-              className="recordings-v2-export-handle end"
-              style={{ left: `${exportEndPercent}%` }}
-              onPointerDown={(event) => startExportDrag("end", event)}
-              onPointerMove={moveExportDrag}
-              onPointerUp={finishExportDrag}
-              onPointerCancel={finishExportDrag}
-              onKeyDown={(event) => handleExportKey("end", event)}
-              disabled={!onExportRangeChange}
-              aria-label={`Export end ${formatTimeOnly(exportRange.end, timeZone)}`}
-            ><span>{formatExportHandleTime(exportRange.end, timeZone)}</span></button>
-          </>
-        ) : null}
-        {localPreviewEnabled && previewManifestUrl && !prefersJpegScrubPreview() ? (
-          <ShakaVideo
-            ref={localPreviewRef}
-            src={previewManifestUrl}
-            mimeType="application/vnd.apple.mpegurl"
-            startTime={previewStartTime}
-            bufferingGoal={2}
-            muted
-            playsInline
-            preload="metadata"
-            className="recordings-v2-local-preview-decoder"
-            tabIndex={-1}
-            aria-label="Local recording scrub preview"
-            onReady={handleLocalPreviewReady}
-            onError={handleLocalPreviewError}
-            onSeeked={handleLocalPreviewSeeked}
-          />
-        ) : null}
-        <div
-          className={`recordings-v2-scrub-preview${scrubbing ? " active" : ""}${preview.loading ? " loading" : ""}${preview.mode === "local" ? " local" : ""}`}
-          style={{ left: `${Math.max(8, Math.min(92, percent))}%` }}
-          role="status"
-          aria-live="polite"
-          aria-hidden={!scrubbing}
-        >
-          <div>
-            <canvas ref={localPreviewCanvasRef} aria-label="Decoded recording preview frame" />
-            {preview.mode === "jpeg" && preview.url && !preview.gap && !preview.unavailable ? <img src={mediaUrl(preview.url)} alt="Recording preview" /> : null}
-            {preview.mode === "jpeg" && preview.gap ? <span><Film size={20} />No recording</span> : null}
-            {preview.mode === "jpeg" && preview.unavailable ? <span><RefreshCcw size={18} />Preview unavailable</span> : null}
-            {preview.mode === "jpeg" && !preview.url && !preview.gap && !preview.unavailable ? <span><RefreshCcw size={18} />Loading preview</span> : null}
-          </div>
-          <time>{formatTimeOnly(Number.isFinite(preview.epoch) ? preview.epoch : startEpoch + draft, timeZone)}</time>
-        </div>
-        <i className="recordings-playhead" style={{ left: `${percent}%` }} />
-        <output style={{ left: `${Math.max(4, Math.min(96, percent))}%` }}>{formatTimeOnly(startEpoch + (scrubbing ? draft : offset), timeZone)}</output>
-        <input
-          type="range"
-          min="0"
-          max={duration}
-          step="0.1"
-          value={scrubbing ? draft : offset}
-          onChange={(event) => {
-            if (!dragRef.current) commitFromInput(event.target.value);
-          }}
-          onPointerDown={startDrag}
-          onPointerMove={moveDrag}
-          onPointerUp={(event) => finishDrag(event)}
-          onPointerCancel={(event) => finishDrag(event, true)}
-          onKeyUp={(event) => commit(event.currentTarget.value)}
-          aria-label="Recording timeline"
-        />
-      </div>
-    </div>
-  );
-}

@@ -6,11 +6,11 @@ import sqlite3
 import tempfile
 import threading
 import time
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-import numpy as np
 import pytest
 
 from survng.app.events import EventStore
@@ -33,81 +33,16 @@ from survng.app.motion_pipeline.decision_handler import MotionDecisionOutcome
 def _service(
     outcome: MotionDecisionOutcome,
     *,
-    tracking_enabled: bool = True,
     refinement_store: EventStore | MemoryDetectionJobStore | None = None,
-) -> tuple[MotionIncidentService, Mock, Mock, Mock, Mock]:
+) -> tuple[MotionIncidentService, Mock]:
     decision = Mock()
     decision.handle.return_value = outcome
-    tracking = Mock()
-    tracking.config.enabled = tracking_enabled
-    tracking.config.tracks_label.side_effect = lambda label: label != "face"
-    prewarm = Mock()
-    image_reader = Mock()
-
-    def has_trackable(objects: list[dict]) -> bool:
-        return bool(
-            tracking.config.enabled
-            and any(
-                item.get("label")
-                and item.get("incident_eligible") is not False
-                and tracking.config.tracks_label(item.get("label"))
-                for item in objects
-            )
-        )
-
-    def start_tracking(event_id, event_at, objects, initial_frame):
-        trackable = [
-            item
-            for item in objects
-            if (
-                item.get("label")
-                and item.get("incident_eligible") is not False
-                and tracking.config.tracks_label(item.get("label"))
-            )
-        ]
-        return tracking.start(event_id, event_at, trackable, initial_frame)
-
     service = MotionIncidentService(
         camera_id="gate",
         decision_processor=decision,
-        tracking_enabled=lambda: bool(tracking.config.enabled),
-        has_trackable_objects=has_trackable,
-        start_tracking=start_tracking,
-        prewarm_tracking=prewarm,
-        image_reader=image_reader,
         refinement_store=refinement_store or MemoryDetectionJobStore(),
     )
-    return service, decision, tracking, prewarm, image_reader
-
-
-def test_scene_analysis_commit_signal_wakes_worker_and_respects_stop_fence() -> None:
-    service, *_ = _service(MotionDecisionOutcome(
-        event_id=None, snapshot_path="", object_detected=False,
-    ))
-    resumed = threading.Event()
-    resume_calls = 0
-
-    def resume() -> bool:
-        nonlocal resume_calls
-        resume_calls += 1
-        if resume_calls >= 2:
-            resumed.set()
-        return False
-
-    service.resume_scene_analysis = resume
-    stop = threading.Event()
-    service.start(stop)
-    deadline = time.monotonic() + 1.0
-    while resume_calls < 1 and time.monotonic() < deadline:
-        time.sleep(0.01)
-    assert resume_calls == 1
-    assert service.notify_scene_analysis_requested()
-    assert resumed.wait(0.5)
-
-    service.request_stop()
-    assert not service.notify_scene_analysis_requested()
-    stop.set()
-    assert service.wait_stopped(1.0)
+    return service, decision
 
 
 def test_recovery_wait_uses_actual_due_time_and_bounded_fallback() -> None:
@@ -124,10 +59,6 @@ def test_recovery_wait_uses_actual_due_time_and_bounded_fallback() -> None:
     assert 0.05 <= wait <= 0.2
     drain_wait = service._recovery_wait_seconds(time.monotonic() + 0.1)
     assert 0.05 <= drain_wait <= 0.1
-    assert service._scene_recovery_delay_seconds(draining=False) == (
-        REFINEMENT_RECOVERY_POLL_SECONDS
-    )
-    assert service._scene_recovery_delay_seconds(draining=True) == 1.0
 
 
 def test_persisted_work_due_hint_includes_future_detection_job(tmp_path) -> None:
@@ -150,7 +81,7 @@ def test_external_store_write_recovers_without_in_memory_signal(tmp_path) -> Non
         event_id=None, snapshot_path="", object_detected=False,
         refinement_pending=True,
     )
-    service, decision, *_ = _service(initial, refinement_store=store)
+    service, decision = _service(initial, refinement_store=store)
     completed = threading.Event()
     decision.refine.side_effect = lambda *_args, **_kwargs: (
         completed.set()
@@ -166,7 +97,6 @@ def test_external_store_write_recovers_without_in_memory_signal(tmp_path) -> Non
         require_motion_correlation=False,
         callback=None,
         completion_context=None,
-        initial_outcome=initial,
     )
     stop = threading.Event()
     with patch(
@@ -183,84 +113,6 @@ def test_external_store_write_recovers_without_in_memory_signal(tmp_path) -> Non
         stop.set()
         service.request_stop()
         assert service.wait_stopped(1.0)
-
-
-def test_future_scene_retry_wakes_once_when_claimable(tmp_path) -> None:
-    store = EventStore(tmp_path)
-    now = time.time()
-    event = store.add_event(
-        camera_id="gate", kind="motion",
-        created_at=datetime.fromtimestamp(now, timezone.utc).isoformat(),
-        objects_json="[]",
-    )
-    store.enqueue_scene_tracking(event["id"], now, now + 10)
-    with store._connect() as conn:
-        conn.execute(
-            "update scene_analysis_jobs set retry_at=?",
-            (time.time() + 0.2,),
-        )
-
-    service, *_ = _service(
-        MotionDecisionOutcome(event_id=None, snapshot_path="", object_detected=False),
-        refinement_store=store,
-    )
-    claimed = threading.Event()
-    resume_calls = 0
-
-    def resume() -> bool:
-        nonlocal resume_calls
-        resume_calls += 1
-        job = store.claim_scene_tracking("gate", "test-worker")
-        if job is not None:
-            claimed.set()
-        return job is not None
-
-    service.resume_scene_analysis = resume
-    stop = threading.Event()
-    service.start(stop)
-    assert claimed.wait(1.0)
-    time.sleep(0.1)
-    stop.set()
-    service.request_stop()
-    assert service.wait_stopped(1.0)
-    assert resume_calls == 2
-
-
-def test_scene_analysis_notification_is_atomic_with_stop_fence() -> None:
-    service, *_ = _service(MotionDecisionOutcome(
-        event_id=None, snapshot_path="", object_detected=False,
-    ))
-    service.resume_scene_analysis = lambda: False
-    stop = threading.Event()
-    service.start(stop)
-
-    entered = threading.Event()
-    release = threading.Event()
-
-    class BlockingWake(threading.Event):
-        def set(self) -> None:
-            entered.set()
-            assert release.wait(1.0)
-            super().set()
-
-    service._scene_analysis_wake = BlockingWake()
-    notified = []
-    notifier = threading.Thread(
-        target=lambda: notified.append(service.notify_scene_analysis_requested())
-    )
-    notifier.start()
-    assert entered.wait(1.0)
-
-    stopper = threading.Thread(target=service.request_stop)
-    stopper.start()
-    stopper.join(0.05)
-    assert stopper.is_alive()
-    release.set()
-    notifier.join(1.0)
-    stopper.join(1.0)
-    assert notified == [True]
-    stop.set()
-    assert service.wait_stopped(1.0)
 
 
 def test_refinement_is_scheduled_for_predicted_evidence_readiness() -> None:
@@ -285,328 +137,11 @@ def test_refinement_is_scheduled_for_predicted_evidence_readiness() -> None:
     assert restored.payload()["evidence_ready_epoch"] == ready
 
 
-def test_process_prewarms_and_seeds_tracking_from_persisted_snapshot() -> None:
-    seed = np.ones((90, 160, 3), dtype=np.uint8)
-    outcome = MotionDecisionOutcome(
-        event_id=42,
-        snapshot_path="snapshot.webp",
-        object_detected=True,
-        detected_objects=({"label": "person", "incident_eligible": True},),
-    )
-    service, decision, tracking, prewarm, image_reader = _service(outcome)
-    image_reader.return_value = seed
-    event_at = datetime.now(timezone.utc)
-
-    result = service.process("motion", "person", event_at, {"accepted": True})
-
-    assert result is outcome
-    prewarm.assert_called_once_with()
-    image_reader.assert_called_once_with("snapshot.webp")
-    assert tracking.start.call_args.args[:3] == (
-        42,
-        event_at,
-        [{"label": "person", "incident_eligible": True}],
-    )
-    assert tracking.start.call_args.args[3] is seed
-    decision.handle.assert_called_once()
-
-
-def test_provisional_object_defers_tracking_until_refinement_completes() -> None:
-    initial = MotionDecisionOutcome(
-        event_id=42,
-        snapshot_path="initial.webp",
-        object_detected=True,
-        detected_objects=({"label": "person", "incident_eligible": True},),
-        refinement_pending=True,
-    )
-    refined = MotionDecisionOutcome(
-        event_id=42,
-        snapshot_path="refined.webp",
-        object_detected=True,
-        detected_objects=({"label": "person", "incident_eligible": True},),
-    )
-    service, decision, tracking, _prewarm, image_reader = _service(initial)
-    image_reader.return_value = np.ones((20, 20, 3), dtype=np.uint8)
-    entered = threading.Event()
-    release = threading.Event()
-
-    def refine(*_args, **_kwargs):
-        entered.set()
-        assert release.wait(1.0)
-        return refined
-
-    decision.refine.side_effect = refine
-    tracking.start.return_value = True
-    stop = threading.Event()
-    service.start(stop)
-    event_at = datetime.now(timezone.utc)
-
-    service.process("motion", "person", event_at, {})
-    assert entered.wait(1.0)
-    tracking.start.assert_not_called()
-
-    release.set()
-    for _ in range(100):
-        if service.status()["refinements_completed"]:
-            break
-        threading.Event().wait(0.01)
-    tracking.start.assert_called_once()
-    assert tracking.start.call_args.args[:3] == (
-        42,
-        event_at,
-        [{"label": "person", "incident_eligible": True}],
-    )
-    stop.set()
-    service.request_stop()
-    assert service.wait_stopped(1.0)
-
-
-def test_initial_detection_completes_before_tracking_prewarm() -> None:
-    outcome = MotionDecisionOutcome(
-        event_id=42,
-        snapshot_path="",
-        object_detected=False,
-        refinement_pending=True,
-    )
-    service, decision, _tracking, prewarm, _image_reader = _service(outcome)
-    order: list[str] = []
-    decision.handle.side_effect = lambda *_args, **_kwargs: (
-        order.append("detect") or outcome
-    )
-    prewarm.side_effect = lambda: order.append("prewarm")
-
-    service.process("motion", "none", datetime.now(timezone.utc), {})
-
-    assert order[:2] == ["detect", "prewarm"]
-
-
-def test_process_does_not_track_rejected_or_objectless_outcome() -> None:
-    outcome = MotionDecisionOutcome(
-        event_id=None,
-        snapshot_path="snapshot.webp",
-        object_detected=False,
-    )
-    service, _decision, tracking, prewarm, image_reader = _service(outcome)
-
-    service.process("motion", "none", datetime.now(timezone.utc), {})
-
-    prewarm.assert_called_once_with()
-    image_reader.assert_not_called()
-    tracking.start.assert_not_called()
-
-
-def test_disabled_tracking_avoids_prewarm_and_snapshot_read() -> None:
-    outcome = MotionDecisionOutcome(
-        event_id=42,
-        snapshot_path="snapshot.webp",
-        object_detected=True,
-        detected_objects=({"label": "car"},),
-    )
-    service, _decision, tracking, prewarm, image_reader = _service(
-        outcome,
-        tracking_enabled=False,
-    )
-
-    service.process("motion", "car", datetime.now(timezone.utc), {})
-
-    prewarm.assert_not_called()
-    image_reader.assert_not_called()
-    tracking.start.assert_not_called()
-    assert service.status()["handoff_failures"] == 0
-
-
-def test_intentionally_untracked_objects_do_not_report_handoff_failure() -> None:
-    outcome = MotionDecisionOutcome(
-        event_id=42,
-        snapshot_path="snapshot.webp",
-        object_detected=True,
-        detected_objects=({"label": "face", "incident_eligible": True},),
-    )
-    service, _decision, tracking, prewarm, image_reader = _service(outcome)
-
-    service.process("motion", "face", datetime.now(timezone.utc), {})
-
-    prewarm.assert_called_once_with()
-    image_reader.assert_not_called()
-    tracking.start.assert_not_called()
-    assert service.status()["handoff_failures"] == 0
-
-
-def test_tracking_failure_after_persistence_does_not_escape_or_replay() -> None:
-    outcome = MotionDecisionOutcome(
-        event_id=42,
-        snapshot_path="snapshot.webp",
-        object_detected=True,
-        detected_objects=({"label": "person"},),
-    )
-    service, decision, tracking, _prewarm, _image_reader = _service(outcome)
-    tracking.start.side_effect = RuntimeError("capacity transition failed")
-
-    result = service.process("motion", "person", datetime.now(timezone.utc), {})
-
-    assert result is outcome
-    decision.handle.assert_called_once()
-    status = service.status()
-    assert status["handoff_failures"] == 1
-    assert status["last_handoff_failure"]["event_id"] == 42
-    assert status["last_handoff_failure"]["error_type"] == "RuntimeError"
-    assert status["last_handoff_failure"]["error"] == "capacity transition failed"
-
-
-def test_process_resolves_current_tracking_session_for_hot_reload() -> None:
-    outcome = MotionDecisionOutcome(
-        event_id=42,
-        snapshot_path="",
-        object_detected=True,
-        detected_objects=({"label": "person"},),
-    )
-    decision = Mock()
-    decision.handle.return_value = outcome
-    first = Mock()
-    first.config.enabled = False
-    second = Mock()
-    second.config.enabled = True
-    second.config.tracks_label.return_value = True
-    second.start.return_value = True
-    current = [first]
-
-    def has_trackable(objects: list[dict]) -> bool:
-        tracking = current[0]
-        return bool(
-            tracking.config.enabled
-            and any(tracking.config.tracks_label(item.get("label")) for item in objects)
-        )
-
-    def start_tracking(event_id, event_at, objects, initial_frame):
-        tracking = current[0]
-        trackable = [
-            item
-            for item in objects
-            if tracking.config.tracks_label(item.get("label"))
-        ]
-        return tracking.start(event_id, event_at, trackable, initial_frame)
-
-    service = MotionIncidentService(
-        camera_id="gate",
-        decision_processor=decision,
-        tracking_enabled=lambda: bool(current[0].config.enabled),
-        has_trackable_objects=has_trackable,
-        start_tracking=start_tracking,
-        prewarm_tracking=Mock(),
-        image_reader=Mock(),
-        refinement_store=MemoryDetectionJobStore(),
-    )
-
-    current[0] = second
-    service.process("motion", "person", datetime.now(timezone.utc), {})
-
-    first.start.assert_not_called()
-    second.start.assert_called_once()
-
-
-def test_enabled_tracking_decline_is_visible_in_telemetry() -> None:
-    outcome = MotionDecisionOutcome(
-        event_id=42,
-        snapshot_path="",
-        object_detected=True,
-        detected_objects=({"label": "person"},),
-    )
-    service, _decision, tracking, _prewarm, _image_reader = _service(outcome)
-    tracking.start.return_value = False
-
-    service.process("motion", "person", datetime.now(timezone.utc), {})
-
-    failure = service.status()["last_handoff_failure"]
-    assert failure["error_type"] == "TrackingDeclined"
-    assert failure["event_id"] == 42
-
-
-def test_handoff_failure_telemetry_redacts_stream_credentials() -> None:
-    outcome = MotionDecisionOutcome(
-        event_id=42,
-        snapshot_path="",
-        object_detected=True,
-        detected_objects=({"label": "person"},),
-    )
-    service, _decision, tracking, _prewarm, _image_reader = _service(outcome)
-    tracking.start.side_effect = RuntimeError(
-        "failed rtsp://camera-admin:secret@example.invalid/live"
-    )
-
-    service.process("motion", "person", datetime.now(timezone.utc), {})
-
-    failure = service.status()["last_handoff_failure"]
-    assert "secret" not in failure["error"]
-    assert "camera-admin:***@" in failure["error"]
-
-
-def test_post_persistence_tracking_configuration_failure_cannot_replay_incident() -> None:
-    outcome = MotionDecisionOutcome(
-        event_id=42,
-        snapshot_path="",
-        object_detected=True,
-        detected_objects=({"label": "person"},),
-    )
-    service, decision, tracking, _prewarm, _image_reader = _service(outcome)
-    tracking.config.tracks_label.side_effect = RuntimeError("invalid tracking labels")
-
-    result = service.process("motion", "person", datetime.now(timezone.utc), {})
-
-    assert result is outcome
-    decision.handle.assert_called_once()
-    tracking.start.assert_not_called()
-    failure = service.status()["last_handoff_failure"]
-    assert failure["event_id"] == 42
-    assert failure["error_type"] == "RuntimeError"
-
-
-def test_prewarm_failure_does_not_prevent_detection_or_persistence() -> None:
-    outcome = MotionDecisionOutcome(
-        event_id=42,
-        snapshot_path="",
-        object_detected=False,
-    )
-    service, decision, _tracking, prewarm, _image_reader = _service(outcome)
-    prewarm.side_effect = RuntimeError("main capture unavailable")
-
-    result = service.process("motion", "person", datetime.now(timezone.utc), {})
-
-    assert result is outcome
-    decision.handle.assert_called_once()
-    status = service.status()
-    assert status["prewarm_failures"] == 1
-    assert status["last_prewarm_failure"]["error_type"] == "RuntimeError"
-    assert status["handoff_failures"] == 0
-
-
-def test_mandatory_refinement_is_admitted_before_optional_prewarm() -> None:
-    initial = MotionDecisionOutcome(
-        event_id=42,
-        snapshot_path="initial.webp",
-        object_detected=False,
-        refinement_pending=True,
-    )
-    service, _decision, _tracking, prewarm, _image_reader = _service(initial)
-    stop = threading.Event()
-    service.start(stop)
-
-    prewarm.side_effect = lambda: (
-        service.status()["refinements_queued"] == 1
-        or (_ for _ in ()).throw(AssertionError("prewarm ran before refinement admission"))
-    )
-    service.process("motion", "person", datetime.now(timezone.utc), {})
-
-    prewarm.assert_called_once()
-    stop.set()
-    service.request_stop()
-    assert service.wait_stopped(1.0)
-
-
 def test_paused_refinement_resumes_later_without_spending_an_attempt() -> None:
     initial = MotionDecisionOutcome(
         event_id=None, snapshot_path="", object_detected=False, refinement_pending=True,
     )
-    service, decision, _tracking, _prewarm, _image_reader = _service(initial)
+    service, decision = _service(initial)
     calls: list[dict] = []
     finished = threading.Event()
 
@@ -654,7 +189,7 @@ def test_discarding_queued_work_drops_unstarted_refinement_and_discovery() -> No
     initial = MotionDecisionOutcome(
         event_id=None, snapshot_path="", object_detected=False, refinement_pending=True,
     )
-    service, _decision, _tracking, _prewarm, _image_reader = _service(initial)
+    service, _decision = _service(initial)
     service.process("motion", "person", datetime.now(timezone.utc), {"detection_intent_id": "ema:9"})
     service.offer_scene_discovery(datetime.now(timezone.utc))
     assert service.status()["refinement_queue_depth"] == 1
@@ -669,7 +204,7 @@ def _queued_service() -> tuple[MotionIncidentService, Mock]:
     initial = MotionDecisionOutcome(
         event_id=None, snapshot_path="", object_detected=False, refinement_pending=True,
     )
-    service, decision, _tracking, _prewarm, _image_reader = _service(initial)
+    service, decision = _service(initial)
     decision.refine.return_value = MotionDecisionOutcome(
         event_id=None, snapshot_path="", object_detected=False,
     )
@@ -680,14 +215,13 @@ def _queued_service() -> tuple[MotionIncidentService, Mock]:
 def test_drain_finishes_recorded_work_without_new_discovery_and_then_stops() -> None:
     service, decision = _queued_service()
     service.offer_scene_discovery(datetime.now(timezone.utc))
-    scenes_pending = [True, False]
+    refined = decision.refine.return_value
 
-    def scene_analysis_pending() -> bool:
-        if len(scenes_pending) == 2:
-            service.offer_scene_discovery(datetime.now(timezone.utc))
-        return scenes_pending.pop(0) if scenes_pending else False
+    def refine(*_args, **_kwargs):
+        service.offer_scene_discovery(datetime.now(timezone.utc))
+        return refined
 
-    service.scene_analysis_pending = scene_analysis_pending
+    decision.refine.side_effect = refine
 
     assert service.start_drain(time.time())
     service._refinement_thread.join(3.0)
@@ -699,14 +233,10 @@ def test_drain_finishes_recorded_work_without_new_discovery_and_then_stops() -> 
     assert status["refinement_queue_depth"] == 0
     assert status["refinements_completed"] == 1
     assert status["scene_discovery"]["completed"] == 0
-    assert not scenes_pending
-    assert service.drain_cutoff() is None
 
 
 def test_drain_limit_closes_out_unfinished_work() -> None:
     service, decision = _queued_service()
-    closed: list[str] = []
-    service.close_out_scene_analysis = lambda reason: closed.append(reason) or 2
 
     assert service.start_drain(time.time(), seconds=0)
     service._refinement_thread.join(3.0)
@@ -714,7 +244,6 @@ def test_drain_limit_closes_out_unfinished_work() -> None:
     assert not service.running()
     decision.refine.assert_not_called()
     assert service.status()["refinement_queue_depth"] == 0
-    assert closed == ["camera_disabled"]
 
 
 def test_turning_detection_back_on_preempts_a_drain_and_keeps_its_work() -> None:
@@ -723,25 +252,31 @@ def test_turning_detection_back_on_preempts_a_drain_and_keeps_its_work() -> None
         for job in service.refinement_store._jobs.values():
             job["available_at"] = time.monotonic() + 30.0
 
-    assert service.start_drain(time.time())
-    deadline = time.monotonic() + 1.0
-    while service.drain_cutoff() is None and time.monotonic() < deadline:
-        time.sleep(0.01)
-    assert service.drain_cutoff() is not None
+    cutoff = time.time()
+    assert service.start_drain(cutoff)
+    original_deadline = service._drain_deadline
 
     assert service.stop_drain(2.0)
     assert not service.running()
     stop = threading.Event()
     service.start(stop)
     try:
-        assert service._refinement_worker_accepting()
-        assert service.drain_cutoff() is None
+        assert service._refinement_accepting
     finally:
         stop.set()
         service.request_stop()
         assert service.wait_stopped(1.0)
     decision.refine.assert_not_called()
     assert service.status()["refinement_queue_depth"] == 1
+
+    # A failed enable hands the same work back with only its unused time.
+    assert service.start_drain(cutoff)
+    try:
+        assert original_deadline is not None
+        assert service._drain_deadline == original_deadline
+        assert not service._refinement_accepting
+    finally:
+        assert service.stop_drain(2.0)
 
 
 def test_live_probe_miss_does_not_queue_recorded_refinement() -> None:
@@ -751,7 +286,7 @@ def test_live_probe_miss_does_not_queue_recorded_refinement() -> None:
         object_detected=False,
         refinement_pending=True,
     )
-    service, _decision, _tracking, _prewarm, _image_reader = _service(initial)
+    service, _decision = _service(initial)
     stop = threading.Event()
     service.start(stop)
 
@@ -779,7 +314,7 @@ def test_live_probe_that_creates_incident_still_queues_refinement() -> None:
         detected_objects=({"label": "person", "incident_eligible": True},),
         refinement_pending=True,
     )
-    service, _decision, _tracking, _prewarm, _image_reader = _service(initial)
+    service, _decision = _service(initial)
     stop = threading.Event()
     service.start(stop)
 
@@ -811,10 +346,8 @@ def test_late_refinement_runs_off_decision_path_and_completes_before_shutdown() 
         object_detected=True,
         detected_objects=({"label": "person", "incident_eligible": True},),
     )
-    service, decision, tracking, _prewarm, image_reader = _service(initial)
+    service, decision = _service(initial)
     decision.refine.return_value = refined
-    tracking.start.return_value = True
-    image_reader.return_value = np.ones((20, 20, 3), dtype=np.uint8)
     completed = threading.Event()
     stop = threading.Event()
     service.start(stop)
@@ -845,7 +378,6 @@ def test_late_refinement_runs_off_decision_path_and_completes_before_shutdown() 
         "qualification": "global"
     }
     assert decision.refine.call_args.kwargs["existing_event_id"] is None
-    tracking.start.assert_called_once()
     assert service.status()["refinements_completed"] == 1
     stop.set()
     service.request_stop()
@@ -865,7 +397,7 @@ def test_duplicate_refinement_for_same_episode_is_coalesced() -> None:
         snapshot_path="",
         object_detected=False,
     )
-    service, decision, _tracking, _prewarm, _image_reader = _service(initial)
+    service, decision = _service(initial)
     entered = threading.Event()
     release = threading.Event()
 
@@ -917,13 +449,11 @@ def test_admitted_route_event_owns_distinct_refinement_after_no_object_probe() -
     )
     with tempfile.TemporaryDirectory() as tmpdir:
         store = EventStore(Path(tmpdir))
-        service, decision, tracking, _prewarm, image_reader = _service(
+        service, decision = _service(
             probe,
             refinement_store=store,
         )
         decision.handle.side_effect = [probe, admitted]
-        image_reader.return_value = np.ones((10, 10, 3), dtype=np.uint8)
-        tracking.start.return_value = True
         route_intent = "route:lower-garage:upper-garage:62306"
         event_at = datetime.now(timezone.utc)
 
@@ -932,6 +462,8 @@ def test_admitted_route_event_owns_distinct_refinement_after_no_object_probe() -
             "probe",
             event_at,
             {"detection_intent_id": route_intent},
+            require_eligible_object=True,
+            require_motion_correlation=True,
         )
         service.process(
             "adaptive/visual_backup",
@@ -951,57 +483,6 @@ def test_admitted_route_event_owns_distinct_refinement_after_no_object_probe() -
         assert json.loads(jobs[1]["payload_json"])["existing_event_id"] == 42
 
 
-def test_coalesced_refinement_does_not_duplicate_initial_tracking_handoff() -> None:
-    initial = MotionDecisionOutcome(
-        event_id=42,
-        snapshot_path="initial.webp",
-        object_detected=True,
-        detected_objects=({"label": "person", "incident_eligible": True},),
-        refinement_pending=True,
-    )
-    refined = MotionDecisionOutcome(
-        event_id=42,
-        snapshot_path="refined.webp",
-        object_detected=True,
-        detected_objects=({"label": "person", "incident_eligible": True},),
-    )
-    service, decision, tracking, _prewarm, image_reader = _service(initial)
-    image_reader.return_value = np.ones((10, 10, 3), dtype=np.uint8)
-    entered = threading.Event()
-    release = threading.Event()
-
-    def refine(*_args, **_kwargs):
-        entered.set()
-        assert release.wait(1.0)
-        return refined
-
-    decision.refine.side_effect = refine
-    tracking.start.return_value = True
-    stop = threading.Event()
-    service.start(stop)
-    event_at = datetime.now(timezone.utc)
-    qualification = {
-        "motion_episode_sequence": 9,
-        "detection_intent_id": "gate:iruntime-a:g1:e9:request:1",
-    }
-    service.process("motion", "first", event_at, qualification)
-    assert entered.wait(1.0)
-    service.process("motion", "first", event_at, qualification)
-    # Recorded confirmation still owns tracking. A duplicate live notice must
-    # not start a session while refinement is in flight.
-    tracking.start.assert_not_called()
-
-    release.set()
-    for _ in range(100):
-        if service.status()["refinements_completed"]:
-            break
-        threading.Event().wait(0.01)
-    tracking.start.assert_called_once()
-    stop.set()
-    service.request_stop()
-    assert service.wait_stopped(1.0)
-
-
 def test_refinement_burst_is_durable_and_does_not_supersede_episodes() -> None:
     initial = MotionDecisionOutcome(
         event_id=None,
@@ -1014,7 +495,7 @@ def test_refinement_burst_is_durable_and_does_not_supersede_episodes() -> None:
         snapshot_path="",
         object_detected=False,
     )
-    service, decision, _tracking, _prewarm, _image_reader = _service(initial)
+    service, decision = _service(initial)
     entered = threading.Event()
     release = threading.Event()
     refined_sequences: list[int] = []
@@ -1066,29 +547,6 @@ def test_refinement_burst_is_durable_and_does_not_supersede_episodes() -> None:
     assert service.wait_stopped(1.0)
 
 
-def test_unavailable_refinement_worker_preserves_initial_tracking_handoff() -> None:
-    initial = MotionDecisionOutcome(
-        event_id=42,
-        snapshot_path="initial.webp",
-        object_detected=True,
-        detected_objects=({"label": "person", "incident_eligible": True},),
-        refinement_pending=True,
-    )
-    service, decision, tracking, _prewarm, image_reader = _service(initial)
-    image_reader.return_value = np.ones((20, 20, 3), dtype=np.uint8)
-
-    outcome = service.process(
-        "motion",
-        "person",
-        datetime.now(timezone.utc),
-        {},
-    )
-
-    assert outcome is initial
-    decision.refine.assert_not_called()
-    tracking.start.assert_called_once()
-
-
 def test_refinement_admission_closes_before_shutdown_sentinel() -> None:
     initial = MotionDecisionOutcome(
         event_id=42,
@@ -1097,10 +555,8 @@ def test_refinement_admission_closes_before_shutdown_sentinel() -> None:
         detected_objects=({"label": "person", "incident_eligible": True},),
         refinement_pending=True,
     )
-    service, decision, tracking, _prewarm, image_reader = _service(initial)
+    service, decision = _service(initial)
     decision.refine.return_value = initial
-    image_reader.return_value = np.ones((10, 10, 3), dtype=np.uint8)
-    tracking.start.return_value = True
     stop = threading.Event()
     service.start(stop)
 
@@ -1112,7 +568,6 @@ def test_refinement_admission_closes_before_shutdown_sentinel() -> None:
         {"motion_episode_sequence": 12},
     )
 
-    tracking.start.assert_called_once()
     assert service.status()["refinement_pending_episodes"] == 1
     stop.set()
     assert service.wait_stopped(1.0)
@@ -1124,7 +579,7 @@ def test_refinement_thread_start_failure_restores_stopped_state() -> None:
         snapshot_path="",
         object_detected=False,
     )
-    service, _decision, _tracking, _prewarm, _image_reader = _service(initial)
+    service, _decision = _service(initial)
 
     with patch("survng.app.motion_incidents.threading.Thread.start", side_effect=RuntimeError("no thread")):
         with pytest.raises(RuntimeError, match="no thread"):
@@ -1219,9 +674,8 @@ def test_failed_refinement_preserves_initial_handoff_and_reports_cause() -> None
         detected_objects=({"label": "person", "incident_eligible": True},),
         refinement_pending=True,
     )
-    service, decision, tracking, _prewarm, image_reader = _service(initial)
+    service, decision = _service(initial)
     decision.refine.side_effect = RuntimeError("recorded frame unavailable")
-    image_reader.return_value = np.ones((20, 20, 3), dtype=np.uint8)
     stop = threading.Event()
     service.start(stop)
 
@@ -1236,7 +690,6 @@ def test_failed_refinement_preserves_initial_handoff_and_reports_cause() -> None
     assert status["refinement_failures"] == 1
     assert status["last_refinement_failure"]["error_type"] == "RuntimeError"
     assert status["last_refinement_failure"]["error"] == "recorded frame unavailable"
-    tracking.start.assert_called_once()
     stop.set()
     service.request_stop()
     assert service.wait_stopped(1.0)
@@ -1280,7 +733,7 @@ def test_refinement_callback_failure_does_not_reclassify_completed_refinement() 
         object_detected=True,
         detected_objects=({"label": "person", "incident_eligible": True},),
     )
-    service, decision, _tracking, _prewarm, _image_reader = _service(initial)
+    service, decision = _service(initial)
     decision.refine.return_value = refined
     stop = threading.Event()
     service.start(stop)
@@ -1338,7 +791,7 @@ def test_recovered_refinement_runs_persisted_completion_context() -> None:
             },
         )
 
-        replacement, decision, *_ = _service(initial, refinement_store=store)
+        replacement, decision = _service(initial, refinement_store=store)
         decision.refine.return_value = refined
         completion = Mock()
         replacement.set_refinement_completion_handler(completion)
@@ -1378,12 +831,11 @@ def test_durable_completion_failure_retries_until_handler_succeeds() -> None:
     )
     with tempfile.TemporaryDirectory() as tmpdir:
         store = EventStore(Path(tmpdir))
-        first, decision, tracking, *_ = _service(
+        first, decision = _service(
             initial,
             refinement_store=store,
         )
         decision.refine.return_value = refined
-        tracking.start.return_value = True
         first_stop = threading.Event()
 
         def fail_completion(*_args: object) -> None:
@@ -1408,7 +860,7 @@ def test_durable_completion_failure_retries_until_handler_succeeds() -> None:
             assert first_stop.wait(1.0)
             assert first.wait_stopped(1.0)
 
-        replacement, replay_decision, replay_tracking, *_ = _service(
+        replacement, replay_decision = _service(
             initial,
             refinement_store=store,
         )
@@ -1434,9 +886,7 @@ def test_durable_completion_failure_retries_until_handler_succeeds() -> None:
             {"completion_id": "decision-8:refinement"},
         )
         assert decision.refine.call_count == 1
-        assert tracking.start.call_count == 1
         replay_decision.refine.assert_not_called()
-        replay_tracking.start.assert_not_called()
         assert first.status()["refinement_callback_failures"] == 1
         assert replacement.status()["refinements_completed"] == 1
         refinement_jobs = replacement.status()["refinement_jobs"]
@@ -1452,7 +902,8 @@ def test_durable_completion_failure_retries_until_handler_succeeds() -> None:
         assert replacement.wait_stopped(1.0)
 
 
-def test_transient_checkpoint_failure_reuses_inference_before_handoff() -> None:
+@pytest.mark.parametrize("audited", [False, True])
+def test_transient_checkpoint_failure_reuses_inference(audited) -> None:
     initial = MotionDecisionOutcome(
         event_id=None,
         snapshot_path="",
@@ -1467,12 +918,11 @@ def test_transient_checkpoint_failure_reuses_inference_before_handoff() -> None:
     )
     with tempfile.TemporaryDirectory() as tmpdir:
         store = EventStore(Path(tmpdir))
-        service, decision, tracking, *_ = _service(
+        service, decision = _service(
             initial,
             refinement_store=store,
         )
         decision.refine.return_value = refined
-        tracking.start.return_value = True
         completion = Mock()
         service.set_refinement_completion_handler(completion)
         original_checkpoint = store.checkpoint_detection_job
@@ -1502,12 +952,13 @@ def test_transient_checkpoint_failure_reuses_inference_before_handoff() -> None:
             0.0,
         ):
             service.start(stop)
+            context = {"completion_id": "decision-9:refinement", **({"result": {}} if audited else {})}
             service.process(
                 "motion",
                 "person",
                 datetime.now(timezone.utc),
                 {"detection_intent_id": "gate:retry-checkpoint"},
-                refinement_completion_context={"completion_id": "decision-9:refinement"},
+                refinement_completion_context=context,
             )
             waiter = threading.Event()
             for _ in range(100):
@@ -1515,19 +966,17 @@ def test_transient_checkpoint_failure_reuses_inference_before_handoff() -> None:
                     break
                 waiter.wait(0.01)
 
-        assert decision.refine.call_count == 1
-        assert tracking.start.call_count == 1
-        completion.assert_called_once_with(
-            refined,
-            {"completion_id": "decision-9:refinement"},
-        )
-        assert checkpoint_calls == 3
-        assert retry_calls == 1
-        assert service.status()["refinement_callback_failures"] == 1
-        assert store.detection_job_status("gate")["completed"] == 1
         stop.set()
         service.request_stop()
         assert service.wait_stopped(1.0)
+        assert decision.refine.call_count == 1
+        if audited:
+            context.update(live_object_detected=False, live_event_id=None, live_snapshot_path="", refinement_attempt=1)
+        completion.assert_called_once_with(refined, context)
+        assert checkpoint_calls == 2
+        assert retry_calls == 1
+        assert service.status()["refinement_callback_failures"] == 1
+        assert store.detection_job_status("gate")["completed"] == 1
 
 
 def test_reclaimed_job_prefers_newer_durable_refinement_progress() -> None:
@@ -1540,9 +989,9 @@ def test_reclaimed_job_prefers_newer_durable_refinement_progress() -> None:
     )
     durable_outcome = MotionDecisionOutcome(
         event_id=84,
-        snapshot_path="tracking-enriched.webp",
+        snapshot_path="durable-refinement.webp",
         object_detected=True,
-        detected_objects=({"label": "person", "track_id": 7},),
+        detected_objects=({"label": "person", "confidence": 0.9},),
     )
     stale_outcome = MotionDecisionOutcome(
         event_id=84,
@@ -1552,7 +1001,7 @@ def test_reclaimed_job_prefers_newer_durable_refinement_progress() -> None:
     )
     with tempfile.TemporaryDirectory() as tmpdir:
         store = EventStore(Path(tmpdir))
-        service, decision, tracking, *_ = _service(
+        service, decision = _service(
             initial,
             refinement_store=store,
         )
@@ -1566,9 +1015,7 @@ def test_reclaimed_job_prefers_newer_durable_refinement_progress() -> None:
             require_motion_correlation=False,
             callback=None,
             completion_context={"completion_id": "decision-10:refinement"},
-            initial_outcome=initial,
             refined_outcome=durable_outcome,
-            handoff_completed=True,
         )
         job_id = durable_job.job_id("gate")
         assert store.enqueue_detection_job(
@@ -1587,9 +1034,7 @@ def test_reclaimed_job_prefers_newer_durable_refinement_progress() -> None:
             require_motion_correlation=False,
             callback=None,
             completion_context=durable_job.completion_context,
-            initial_outcome=initial,
             refined_outcome=stale_outcome,
-            handoff_completed=False,
         )
         completion = Mock()
         service.set_refinement_completion_handler(completion)
@@ -1606,7 +1051,6 @@ def test_reclaimed_job_prefers_newer_durable_refinement_progress() -> None:
             {"completion_id": "decision-10:refinement"},
         )
         decision.refine.assert_not_called()
-        tracking.start.assert_not_called()
         stop.set()
         service.request_stop()
         assert service.wait_stopped(1.0)
@@ -1722,7 +1166,6 @@ def _recovery_job(intent="recovery", *, existing_event_id=None, checkpointed=Fal
         qualification={"detection_intent_id": intent}, existing_event_id=existing_event_id,
         require_eligible_object=True, require_motion_correlation=True, callback=None,
         completion_context={"completion_id": f"{intent}:completion"},
-        initial_outcome=MotionDecisionOutcome(existing_event_id, "", None, refinement_pending=True),
         refined_outcome=(MotionDecisionOutcome(42, "confirmed.webp", True,
             detected_objects=({"label": "person", "incident_eligible": True},)) if checkpointed else None),
     )
@@ -1755,13 +1198,129 @@ def _age_recovery_job(store, job_id, age, *, expired_lease=False):
                 conn.execute("update detection_jobs set lease_expires_at = 0 where id = ?", (job_id,))
 
 
+def test_checks_of_one_route_watch_are_claimed_in_the_order_asked(recovery_store) -> None:
+    def enqueue(source_event_id, occurrence):
+        job = _recovery_job(f"route:gate:garage:{source_event_id}")
+        job.qualification["route_occurrence_id"] = occurrence
+        return _enqueue_recovery(recovery_store, job)
+
+    first = enqueue(1, "first")
+    other = enqueue(12, "other")
+    later = enqueue(1, "later")
+    notice = enqueue(1, "notice")
+    for position, job_id in enumerate((first, other, later, notice)):
+        _age_recovery_job(recovery_store, job_id, 10 - position)
+
+    claimed = []
+    while (job := recovery_store.claim_detection_job("gate", lease_owner="worker")) is not None:
+        claimed.append(job["id"])
+        recovery_store.complete_detection_job(job["id"], None, lease_owner="worker")
+
+    order = {name: claimed.index(job_id) for name, job_id in (
+        ("first", first), ("later", later), ("notice", notice), ("other", other),
+    )}
+    assert len(claimed) == 4
+    assert order["first"] < order["later"] < order["notice"]
+
+
+@pytest.mark.parametrize("retry_delay", [0.0, 5.0])
+def test_a_check_that_only_has_to_store_its_result_holds_nothing_back(recovery_store, retry_delay) -> None:
+    job = _recovery_job("route:gate:garage:1")
+    first = _enqueue_recovery(recovery_store, job)
+    later = _enqueue_recovery(recovery_store, replace(job, qualification={**job.qualification, "route_occurrence_id": "later"}))
+    claimed = recovery_store.claim_detection_job("gate", lease_owner="worker")
+    assert claimed["id"] == first
+    decided = replace(job, refined_outcome=MotionDecisionOutcome(None, "", False))
+    assert recovery_store.checkpoint_detection_job(first, decided.payload(), lease_owner="worker")
+    _age_recovery_job(recovery_store, first, 10)
+
+    # Storing it fails every 2 s, for as long as the database is locked.
+    assert recovery_store.retry_detection_job(
+        first, "locked", retry_delay_seconds=retry_delay, lease_owner="worker",
+    )
+    assert recovery_store.claim_detection_job("gate", lease_owner="worker")["id"] == later
+
+
+def test_a_check_that_retries_survives_a_long_later_one(recovery_store) -> None:
+    job = _recovery_job("route:gate:garage:1")
+    first = _enqueue_recovery(recovery_store, job)
+    later = _enqueue_recovery(recovery_store, replace(job, qualification={**job.qualification, "route_occurrence_id": "later"}))
+
+    def claimed():
+        found = recovery_store.claim_detection_job("gate", lease_owner="worker")
+        return found["id"] if found is not None else None
+
+    assert claimed() == first
+    assert recovery_store.retry_detection_job(first, "no frame", retry_delay_seconds=0.2, lease_owner="worker")
+    # The worker does not wait for the retry. The later one then runs for long.
+    assert claimed() == later
+    _age_recovery_job(recovery_store, first, 40)
+    time.sleep(0.3)
+    assert recovery_store.complete_detection_job(later, None, lease_owner="worker")
+    assert claimed() == first
+
+
+@pytest.mark.parametrize("ends", ["completed", "failed", "paused", "not stored"])
+def test_a_check_that_waited_for_a_long_one_is_still_fresh(recovery_store, ends) -> None:
+    job = _recovery_job("route:gate:garage:1")
+    first = _enqueue_recovery(recovery_store, job)
+
+    def claimed():
+        found = recovery_store.claim_detection_job("gate", lease_owner="worker")
+        return found["id"] if found is not None else None
+
+    assert claimed() == first
+    later = _enqueue_recovery(recovery_store, replace(job, qualification={**job.qualification, "route_occurrence_id": "later"}))
+    other_watch = _enqueue_recovery(recovery_store, _recovery_job("route:gate:garage:2"))
+    # The first one sampled its whole plan on a busy system.
+    for waiting in (later, other_watch):
+        _age_recovery_job(recovery_store, waiting, 40)
+    if ends == "completed":
+        assert recovery_store.complete_detection_job(first, None, lease_owner="worker")
+    elif ends == "paused":
+        assert recovery_store.reschedule_detection_job(
+            first, job.payload(), available_at=time.time() + 5.0, lease_owner="worker",
+        )
+    elif ends == "not stored":
+        decided = replace(job, refined_outcome=MotionDecisionOutcome(None, "", False))
+        assert recovery_store.checkpoint_detection_job(first, decided.payload(), lease_owner="worker")
+        assert recovery_store.retry_detection_job(first, "locked", lease_owner="worker")
+    else:
+        assert recovery_store.retry_detection_job(
+            first, "no frame", maximum_attempts=1, lease_owner="worker",
+        ) is False
+
+    assert claimed() == later
+    assert _recovery_row(recovery_store, other_watch)["last_error"] == "stale_refinement"
+
+
+@pytest.mark.parametrize("second_look", [True, False])
+def test_a_second_look_that_failed_slowly_is_retried_before_it_expires(recovery_store, second_look) -> None:
+    job = _recovery_job("route:gate:garage:1")
+    if second_look:
+        job = replace(job, qualification={**job.qualification, "evidence_sampling": {"second_look": True}})
+    job_id = _enqueue_recovery(recovery_store, job)
+
+    def claimed():
+        found = recovery_store.claim_detection_job("gate", lease_owner="worker")
+        return found["id"] if found is not None else None
+
+    assert claimed() == job_id
+    # It waited its whole 24 s for a free decoder.
+    _age_recovery_job(recovery_store, job_id, 40)
+    assert recovery_store.retry_detection_job(
+        job_id, "decode_budget_timeout", retry_delay_seconds=0.0, lease_owner="worker",
+    )
+
+    assert claimed() == job_id
+
+
 def _run_recovery_to_completion(store, *, before_start=None):
-    service, decision, tracking, *_ = _service(
+    service, decision = _service(
         MotionDecisionOutcome(None, "", None), refinement_store=store,
     )
     decision.refine.return_value = MotionDecisionOutcome(42, "confirmed.webp", True,
         detected_objects=({"label": "person", "incident_eligible": True},))
-    tracking.start.return_value = True
     completed = threading.Event()
     completion = Mock(side_effect=lambda *_: completed.set())
     service.set_refinement_completion_handler(completion)
@@ -1776,13 +1335,13 @@ def _run_recovery_to_completion(store, *, before_start=None):
         stop.set()
         service.request_stop()
         assert service.wait_stopped(1.0)
-    return service, decision, tracking, completion
+    return service, decision, completion
 
 
 @pytest.mark.parametrize("error", [
     sqlite3.OperationalError("database is locked"), OSError(errno.EIO, "I/O error"),
 ])
-def test_refinement_claim_error_recovers_and_completes_handoff(recovery_store, monkeypatch, error):
+def test_refinement_claim_error_recovers_and_completes(recovery_store, monkeypatch, error):
     job = _recovery_job()
     job_id = _enqueue_recovery(recovery_store, job)
     original = recovery_store.claim_detection_job
@@ -1794,9 +1353,8 @@ def test_refinement_claim_error_recovers_and_completes_handoff(recovery_store, m
         return original(*args, **kwargs)
 
     monkeypatch.setattr(recovery_store, "claim_detection_job", flaky_claim)
-    service, decision, tracking, completion = _run_recovery_to_completion(recovery_store)
+    service, decision, completion = _run_recovery_to_completion(recovery_store)
     decision.refine.assert_called_once()
-    tracking.start.assert_called_once()
     completion.assert_called_once_with(decision.refine.return_value, job.completion_context)
     assert _recovery_row(recovery_store, job_id)["state"] == "completed"
     assert service.status()["refinement_failures"] == 1
@@ -1823,11 +1381,10 @@ def test_inference_failure_retry_write_error_recovers(recovery_store, monkeypatc
             decision.refine.return_value,
         ]
 
-    _service_result, decision, tracking, completion = _run_recovery_to_completion(
+    _service_result, decision, completion = _run_recovery_to_completion(
         recovery_store, before_start=prepare,
     )
     assert decision.refine.call_count == 2
-    tracking.start.assert_called_once()
     completion.assert_called_once()
     assert _recovery_row(recovery_store, job_id)["state"] == "completed"
 
@@ -1851,14 +1408,13 @@ def test_bad_refinement_payload_is_terminal_and_next_job_completes(recovery_stor
                 conn.execute("update detection_jobs set state='running', lease_owner=?, lease_expires_at=? where id=?", (service._lease_owner, time.time() + 60, bad_id))
         service._refinement_callbacks[bad_id] = Mock()
 
-    service, decision, tracking, completion = _run_recovery_to_completion(recovery_store, before_start=prepare)
+    service, decision, completion = _run_recovery_to_completion(recovery_store, before_start=prepare)
     bad_row = _recovery_row(recovery_store, bad_id)
     assert bad_row["state"] == "failed"
     assert bad_row["attempts"] == 1
     assert bad_row["last_error"].startswith("invalid_refinement_payload")
     assert _recovery_row(recovery_store, good_id)["state"] == "completed"
     decision.refine.assert_called_once()
-    tracking.start.assert_called_once()
     completion.assert_called_once()
     assert service.status()["refinement_failures"] == 1
 
@@ -1903,9 +1459,8 @@ def test_checkpoint_replays_completion_after_inference_freshness(recovery_store,
     job = _recovery_job(existing_event_id=existing_event_id, checkpointed=True)
     job_id = _enqueue_recovery(recovery_store, job)
     _age_recovery_job(recovery_store, job_id, 120)
-    _svc, decision, tracking, completion = _run_recovery_to_completion(recovery_store)
+    _svc, decision, completion = _run_recovery_to_completion(recovery_store)
     decision.refine.assert_not_called()
-    tracking.start.assert_called_once()
     completion.assert_called_once_with(job.refined_outcome, job.completion_context)
     assert _recovery_row(recovery_store, job_id)["state"] == "completed"
 
@@ -1979,7 +1534,7 @@ def test_stop_cancels_decode_capacity_wait_without_publication_or_lost_job(tmp_p
         event_id=None, snapshot_path="", object_detected=False,
         detected_objects=(), refinement_pending=True,
     )
-    service, decision, tracking, _prewarm, _reader = _service(initial, refinement_store=store)
+    service, decision = _service(initial, refinement_store=store)
     budget = RecordedDecodeBudget(max_processes=1, memory_budget_bytes=1024, estimated_frame_bytes=1024)
     occupied = budget.reserve_workflow(maximum_frames=1, incident_epoch=1)
     assert occupied is not None
@@ -2008,7 +1563,6 @@ def test_stop_cancels_decode_capacity_wait_without_publication_or_lost_job(tmp_p
         service.request_stop()
         assert service.wait_stopped(2)
         callback.assert_not_called()
-        tracking.start.assert_not_called()
         assert service.status()["refinement_failures"] == 0
         claimed = store.claim_detection_job("gate", lease_owner="new-runtime")
         assert claimed is not None
@@ -2027,7 +1581,7 @@ def test_refinement_timeout_identifies_job_and_stage(caplog):
     initial = MotionDecisionOutcome(
         event_id=None, snapshot_path="", object_detected=False, refinement_pending=True,
     )
-    service, decision, _tracking, _prewarm, _reader = _service(initial)
+    service, decision = _service(initial)
     entered, release, stop = threading.Event(), threading.Event(), threading.Event()
 
     def refine(*args, **kwargs):
@@ -2054,36 +1608,82 @@ def test_refinement_timeout_identifies_job_and_stage(caplog):
         assert service.wait_stopped(2)
 
 
-@pytest.mark.parametrize("drain_seconds", [0, 30])
-def test_detection_off_worker_survives_drain_for_explicit_recorded_review(drain_seconds):
-    service, decision = _queued_service()
-    service.recorded_analysis_available = lambda: True
-    service.close_out_scene_analysis = lambda reason: 0
-    service.scene_analysis_pending = lambda: False
-    resumed = threading.Event()
-    service.resume_scene_analysis = lambda: resumed.set()
+@pytest.mark.parametrize("retry_off", [True, False])
+def test_late_refinement_exit_drains_once_at_original_off_cutoff(
+    recovery_store, retry_off, tmp_path, monkeypatch,
+):
+    from survng.app.camera_lifecycle import DetectionShutdownIncomplete
+    from survng.app.config import CameraConfig
+    from survng.app.evidence_work import report_evidence_stage
+    from tests.test_camera_worker import make_worker
+
+    camera = CameraConfig(id="gate", name="Gate", stream_url="rtsp://example.invalid/main")
+    worker = make_worker(camera, tmp_path)
+    service = worker.motion_incidents
+    service.refinement_store = recovery_store
+    completion = Mock()
+    service.set_refinement_completion_handler(completion)
+    job_id = _enqueue_recovery(recovery_store, _recovery_job(existing_event_id=42))
+    entered, release = threading.Event(), threading.Event()
+
+    def refine(*args, **kwargs):
+        assert kwargs["existing_event_id"] == 42
+        if not entered.is_set():
+            report_evidence_stage("inference")
+            entered.set()
+            assert release.wait(3)
+        return MotionDecisionOutcome(42, "", False)
+
+    service.decision_processor.refine = Mock(side_effect=refine)
+    service.start_drain = Mock(wraps=service.start_drain)
+    monkeypatch.setattr(worker.capture, "start", lambda: True)
+    monkeypatch.setattr(worker.onvif, "start", lambda: None)
+    worker.lifecycle.start()
     try:
-        assert service.start_drain(time.time(), seconds=drain_seconds)
-        deadline = time.monotonic() + 3
-        while not service._recorded_review and time.monotonic() < deadline:
-            time.sleep(.01)
-        assert service.running()
-        assert service._recorded_review
-        assert not service._refinement_worker_accepting()
-        service._run_scene_discovery = Mock()
-        service._run_scene_candidate = Mock()
-        resumed.clear()
-        assert service.notify_scene_analysis_requested()
-        assert resumed.wait(2)
-        service._run_scene_discovery.assert_not_called()
-        service._run_scene_candidate.assert_not_called()
-        assert service.stop_drain(2)
-        # The same owner can subsequently start a live generation.
-        stop = threading.Event()
-        service.start(stop)
-        assert service._refinement_worker_accepting()
-        assert not service._recorded_review
-        stop.set()
+        assert entered.wait(2)
+        owner = service._refinement_thread
+        before_off = time.time()
+        with monkeypatch.context() as joining:
+            joining.setattr("survng.app.camera_lifecycle.MOTION_THREAD_STOP_TIMEOUT_SECONDS", 0.05)
+            with pytest.raises(DetectionShutdownIncomplete):
+                worker.set_detection_enabled(False)
+        after_off = time.time()
+        assert worker.lifecycle.runtime_status()["detection_cleanup_required"]
+        assert not worker.runtime_state.detection_enabled
+        assert not worker._stop.is_set()
+        assert owner.is_alive()
+        assert _recovery_row(recovery_store, job_id)["state"] == "running"
+        if not retry_off:
+            worker.lifecycle.reap_detection_stop()
+        service.start_drain.assert_not_called()
+        release.set()
+        owner.join(2)
+        assert not owner.is_alive()
+        row = _recovery_row(recovery_store, job_id)
+        assert row["state"] == "queued" and row["last_error"] == "detection_stopped"
+        assert row["attempts"] == 0 and row["lease_owner"] == "" and row["lease_expires_at"] is None
+        completion.assert_not_called()
+
+        if retry_off:
+            worker.set_detection_enabled(False)
+        else:
+            worker.lifecycle.reap_detection_stop()
+        service.start_drain.assert_called_once()
+        assert before_off <= service.start_drain.call_args.args[0] <= after_off
+        assert not worker.lifecycle.runtime_status()["detection_cleanup_required"]
+        assert not worker.runtime_state.detection_enabled
+        worker.set_detection_enabled(False)
+        worker.lifecycle.reap_detection_stop()
+        service.start_drain.assert_called_once()
+        deadline = time.monotonic() + 2
+        while recovery_store.pending_detection_job_ids("gate") and time.monotonic() < deadline:
+            time.sleep(0.01)
+        row = _recovery_row(recovery_store, job_id)
+        assert row["state"] == "completed" and row["event_id"] == 42
+        assert row["attempts"] == 1 and row["lease_owner"] == ""
+        assert service.decision_processor.refine.call_count == 2
+        completion.assert_called_once()
     finally:
-        service.request_stop()
-        assert service.wait_stopped(2)
+        release.set()
+        worker.stop()
+        assert not worker.motion_runtime.active_workers()

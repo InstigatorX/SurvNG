@@ -5,8 +5,8 @@ describes the implementation currently in the repository, not an aspirational
 design. Update it whenever ingest, recording, motion qualification, inference,
 incident generation, media storage, or browser playback behavior changes.
 
-Last reviewed: 2026-11-22 (motion qualification, detection sampling and
-tracking sections rewritten from code; other sections not re-verified)
+Last reviewed: 2026-11-22 (motion qualification and detection sampling
+sections rewritten from code; other sections not re-verified)
 
 ## Motion Pipeline Structure
 
@@ -54,8 +54,7 @@ Downstream of qualification:
 
 Process-wide camera admission and teardown are owned by
 `CameraFleetLifecycle`, and `InferenceLifecycle` owns the inference generation
-(object detector supervisor, face queue, ReID adapters, tracking factory and
-limiter, deferred appearance backfill and semantic search) as one transaction.
+(object detector supervisor, face queue and semantic search) as one transaction.
 
 ## Pipeline At A Glance
 
@@ -114,8 +113,7 @@ Each camera can expose two logical sources:
   available source.
 
 RTSP streams are normally provided through the configured go2rtc restream. Camera
-URLs are normalized by configuration before workers start (`video_backend` is
-always URL-backed).
+URLs are normalized by configuration before workers start.
 
 Process startup uses a camera-level admission coordinator instead of launching
 every FFmpeg capture, ONVIF listener, and recorder at once. By default, two
@@ -294,11 +292,13 @@ applies a 5x5 Gaussian blur once per frame. Retained per camera:
   `max(12, round(sample_fps * (window_seconds + post_trigger_seconds + 3)))`,
   36 with defaults;
 - a 4-frame color and blurred window for continuous analysis;
-- an evidence ring (6–16 frames) holding the analysis frame plus a reference to
-  the read-only full-resolution live capture it came from. Those references
-  share the capture buffers and are bounded per camera by
-  `EVIDENCE_SOURCE_FRAME_BUDGET_BYTES` (64 MiB); older entries keep only the
-  analysis frame.
+- an evidence ring (12–16 frames: the motion ring size, capped at 16) holding
+  the analysis frame plus a reference to the read-only full-resolution live
+  capture it came from. Those references share the capture buffers and are
+  bounded per camera by `EVIDENCE_SOURCE_FRAME_BUDGET_BYTES` (64 MiB); older
+  entries keep only the analysis frame. A live frame larger than the inference
+  worker accepts (`MAX_INFERENCE_FRAME_BYTES`, 64 MiB, about 6300 px wide at
+  16:9) is never kept, so the fast check uses its analysis-width copy.
 
 A backward wall-clock step clears the rings and resets the EMA runtime; an
 equal timestamp is treated as a duplicate sample.
@@ -314,7 +314,12 @@ keeps filling its rings.
 
 The EMA stages are stateful and process each frame exactly once. Each cycle
 passes the newest frame already processed (as the pair anchor) plus newer
-frames; after a runtime reset the retained window is replayed once.
+frames; after a runtime reset the retained window is replayed once. The
+illumination filter keeps each frame pair's motion mask from when the newer
+frame was analysed. Before incremental analysis it recomputed that mask on
+every cycle against a background that had already advanced, so lighting-scene
+scores can differ from older builds in the fourth decimal; accept/reject
+changes only for a score that close to its threshold.
 
 - **Background:** a selective EMA background learns quiet pixels at
   `learning_rate`, learns quickly on whole-scene changes
@@ -354,11 +359,32 @@ first accepted result; otherwise it keeps the strongest. If no usable result
 exists the burst fails open (`insufficient_frames`); an all-zero score also
 fails open (`no_temporal_signal`).
 
+When the continuous motion worker has no result yet, qualification waits
+within its existing post-trigger deadline. It uses the worker's color-aware
+decision when available. On timeout with no decision it fails open with
+`insufficient_frames`. A provider exception follows the validation-failure
+policy. Offline sample sources and noncontinuous graphs retain replay.
+
+Only enabled inbound route targets persist EMA pre-roll. Bidirectional routes
+include both endpoints. The target set changes with route configuration, so a
+watch that opens late can still replay earlier motion from a configured target.
+
+If shutdown interrupts coalescing, the coordinator releases all durable
+trigger leases in the partial batch. A replacement worker can claim those
+triggers immediately.
+
 A rejected score within `borderline_margin` (default 0.03) of the threshold is
 still sent to the detector when borderline rescue is enabled, and accepted
 only if an eligible object is found. A sampled fraction of other rejections
 (`suppression_verification_rate`, default 0.05) is also verified by the
 detector.
+
+When a generic camera notice has no continuous result on the first poll
+and the strongest later result rejects it as `persistent_scene_motion`,
+the detector checks for an eligible object even outside the sample. Motion
+remains unvalidated, so the notice cannot use motion regions for zone
+placement. A persistent-motion verdict already available on the first poll
+keeps the usual verification policy.
 
 ### EMA backup (camera_rescue)
 
@@ -378,9 +404,23 @@ edge:
   unavailable ONVIF transport uses the normal persistence.
 
 The episode controller then applies `visual_backup_cooldown_seconds` (20) and
-`visual_backup_max_triggers_5m` (3), except for a one-shot route watch. A
+`visual_backup_max_triggers_5m` (3), except within a confirmed route watch. A
 backup invocation never creates an empty incident: the recorded refinement must
 find an incident-eligible object that moved or explains the EMA motion region.
+
+Live motion uses the newest matching route watch. A replay of cached EMA
+evidence must match the specific active watch that requested it. A watch
+identifies one potential incident. Each occurrence has a stable delivery ID
+that survives replay. The jobs database retains a compact receipt for delivered
+occurrences and prunes receipts alongside finished detection jobs.
+
+Each occurrence requests a check. On claim, a completed negative can answer
+another request only under the same policy and within sampled coverage.
+Planned offsets and untimestamped fallback frames cannot establish that
+coverage. A decoder timeout, unavailable footage or incomplete inference can
+be retried. Exhaustion leaves an unknown outcome. Follow-up checks can run
+while an earlier one waits. Earlier confirmed evidence can move the same
+incident's start without sending another alert.
 
 In `adaptive` mode every accepted EMA sample is a qualified edge for the
 episode controller.
@@ -428,13 +468,134 @@ An accepted batch gets two object checks:
 [-1.0, -0.5, 0.0, +0.5, +1.0]  [1.5 ... 3.0]  [3.5 ... 4.5]  [8.0, 8.5]  [12.0, 12.5]
 ```
 
+Live discovery and fallback to a live frame when the recording is unavailable
+use the same alignment check as the fast check. An unaligned box remains in
+the evidence ledger. It cannot prove inclusion in a required incident zone
+or exclusion by an applicable ignore zone, including during later scene
+review. In full-frame mode a detection that meets the class threshold can
+still qualify without zone attribution. An optional zone cannot supply a
+confidence boost when alignment is unknown.
+
 A confirmed route watch uses the denser `event_route_refinement_stages`. Within
 each stage, inference stops early once temporal confirmation is satisfied.
-Recordings are plain MP4 segments that can only be read once closed, so
-refinement waits for the segment to be indexed (predicted from the newest
-indexed segment), plus `event_refinement_settle_seconds` (0.75). It retries
+Recordings are plain MP4 segments by default. A camera with
+`recording_fragmented` writes fragmented MP4 instead
+(`frag_keyframe+delay_moov+default_base_moof`): the same files and segment
+length, with the index written with the first fragment and one fragment per
+keyframe interval, so a segment is readable from about one keyframe interval
+after it starts and after an unclean stop. `delay_moov` is required:
+`empty_moov` writes the index before any packet, which drops each track's
+start offset and shows as a held frame at every segment join on B-frame or
+audio streams. Both layouts share one stream fingerprint and the same
+per-stream start times, and `recording_media` reads a fragmented segment's
+video duration from its fragment headers. Changing the setting reloads all
+cameras, like changing `record`. The option also sets `flush_packets=1`, so
+each finished fragment reaches the file at once (FFmpeg otherwise holds up to
+256 KiB, several seconds of a low-bitrate stream); the muxer still writes once
+per fragment.
+
+For a fragmented camera, refinement reads the segment being written. The
+recorder finds that file by listing the current and previous hour directory:
+once per segment, about once a second around the rollover, and at most once a
+second while no file can be the open one (stalled stream, slow storage, just
+restarted). File names carry whole seconds: a file named before the second in
+which the running recorder process was started is never taken for the open
+segment, and one named in that same second is not trusted for the whole
+segment but looked past once a second. The newest name counts as the file
+being written for up to 5 s beyond the segment length (a late cut after a
+late name); past that it is overdue (a stalled stream, a very long keyframe
+interval) and is read as far as it has got, measured afresh each time, since
+nothing shows it is finished. The open file's fragment headers are read
+incrementally: each lookup reads only what was added since the last one. The
+same listing, which reaches back three segment lengths, also gives the newest
+closed file. Its length is read once, when a newer file exists to show it is
+closed, and it stays directly readable until 15 s after its nominal end,
+by when the 10 s index poll normally has it (a miss after that asks for a
+discovery as usual); this does not depend on anyone having looked the segment
+up while it was open. A sample that falls after that file's video but before
+the open file's name (a name that landed late) is read from the start of the
+open file once it has a fragment; this needs the closed file to be a
+fragmented one whose length is known. Rows for either file report how
+far the completed fragments reach, are kept by a job for at most 0.2 s, are
+never stored in the index, and no index discovery is requested for them.
+
+A refinement job is due `RECORDED_OPEN_SEGMENT_READY_SECONDS` (1.5) after the
+frame it needs, not when the segment closes; that is when the job may start,
+and the frame itself can be a second or so further behind (whole-second file
+names, plus one keyframe interval). A frame beyond the completed fragments, or
+within their last 0.25 s where no later frame exists yet, is looked for again
+after 0.25 s unless another sample in the same pass is waiting on the index or
+is still in the future. A read of the open segment that comes back short
+(a stream slower than 4 fps, or a decode that failed)
+skips the nudged single-frame fallback and gets three quick retries, then the
+ordinary interval; the extra face-evidence reads skip the fallback and simply
+count the frame as missing. A job with no indexed rows sizes its decode-memory
+reservation from the last frame decoded for the camera when the camera reads
+open segments; its first such job, and any such job on a plain camera, takes
+the 36 MiB-a-frame fallback. The open file's frame size is read once per job
+so the shared ceiling covers it before decoding. Near a segment's tail
+an open read and a later indexed read can pick different files, because an
+indexed row is capped at the segment length; the open read is the more exact.
+`recording_open_segment_lookups` in the job timing counts lookups served
+without the index. Playback and export still use indexed segments
+only, and a camera that records only its sub stream does not use this path.
+
+For a plain camera, refinement waits for the segment to be indexed (predicted
+from the newest indexed segment), plus `event_refinement_settle_seconds`
+(0.75). It retries
 for up to `event_refinement_retry_seconds` (24) at
 `event_refinement_retry_interval_seconds` (1.0) intervals.
+A zero retry budget skips scheduling and settle waits. It checks available
+slots in the first applicable stage once, with the normal eight-second decode
+deadline or the caller's shorter budget. Future slots do not delay this pass.
+Scene confirmation has its own budget and retries missing slots even when
+the detected label is already confirmed.
+
+Adaptive refinement batches settled core frames in the same indexed file.
+Inference still runs in priority order and stops when the existing confirmation
+rules allow. A timestamp gap can map multiple slots to one observation.
+Within one job, image quality is reused for the same frame and crop bounds.
+Association is refreshed whenever the ordered source samples change.
+`refinement_early_exit_skipped` counts skipped inference slots, including
+any that were already decoded.
+
+The legacy `live_frame_provider` constructor argument is deprecated and
+ignored. Supply `timestamped_live_frame_provider` for live fallback.
+
+Segment starts come from file names, which carry whole seconds, and an index
+row that has not been validated is no longer than the configured segment. So a
+row can end before the video does, leaving an instant between two indexed
+segments that no row covers. A refinement sample there is resolved from the
+files instead of waited for:
+
+- if the earlier file is longer than its row (a cut on a late keyframe, as
+  with a 4 s keyframe interval), the sample is read from that file, to its
+  measured length (the duration the index has stored, or read from the file
+  when it has none yet);
+- otherwise, if the next segment starts within 1.5 s of where the earlier video
+  ends (its name landed late), the sample is read from the start of that
+  segment. Several samples that land on that one frame count as one
+  observation.
+
+This applies only with an indexed segment on both sides. At the live edge the
+following segment is still open, and the sample waits for it as before, so the
+same sample always resolves to the same frame. A longer stretch with no video
+is a real recording gap and is still waited for, as is an instant after a
+file whose video length cannot be measured; that answer is asked for again at
+most every 3 s, and at once after a discovery the job waited for. An outage
+shorter than 1.5 s cannot be told from a late file name and is bridged. `recording_index_hole_lookups` in the job timing
+counts the lookups that found a segment in the refinement stages (the extra
+face-evidence reads use the same lookup but are not counted). The lookup
+follows a normal index miss, so a near-live sample still asks the indexer for
+a discovery first.
+
+A segment that has just closed is usually not indexed yet, because the indexer
+polls every 10 s. The first lookup that misses asks the indexer for it. The
+worker then waits, for at most one retry interval, until a discovery that
+started after its request has finished, and re-reads the index without asking
+again. If the row is still absent (the segment is still open, or discovery
+failed) the stage falls back to the plain interval, so discovery is requested
+no more often than with a fixed sleep.
 
 For each available target:
 
@@ -458,17 +619,41 @@ zones. When not required, objects meeting the normal detector threshold remain
 eligible anywhere, while matching incident zones may still admit objects at a
 zone-specific threshold. Ignore zones always take precedence in both modes.
 
-Object detection and face embedding execute in two independent spawned
-inference processes. The object worker owns the configured detector and uses
+Object detection and face embedding execute in independent spawned
+inference processes. Each object worker owns its detector and uses
 the latency-focused GPU device. The face worker owns the embedding and landmark
 models and uses the independently configured CPU or AUTO device. Face backlog
 therefore cannot queue ahead of a motion-triggered object request.
+
+When object detection is enabled, at least one object worker must load a
+usable model. If none do at startup, the service stays available and periodic
+maintenance retries the pool. It also checks for missing models after a
+worker respawns, without waiting for busy workers. A reload that leaves no usable model triggers
+rollback to the previous configuration.
+
+With multiple workers, enrichment leaves the first worker available for
+incidents. When the remaining workers are busy, up to 16 enrichment callers
+can wait in arrival order for up to 650 ms. Waiting callers hold no device
+reservation. Incident requests take priority over these callers, and new
+optional calls defer while an incident is waiting or active. Preemptible
+evidence jobs wait in the same line, so the face search cannot crowd out scene
+verification. Interactive probes skip the wait. Each admitted optional request
+reserves one worker. A failed peer can hand the request to another free worker
+while no incident is waiting. The local device gate snapshot reports queue
+depth, expiry, overflow, cancellation, lifecycle interruptions and priority
+deferrals under `optional_object_queue`.
 
 Each worker has its own reusable 64 MB shared-memory frame buffer and duplex IPC
 connection. Uvicorn sends only request metadata and compact results, preserving
 source-coordinate boxes without serializing full NumPy frames through a process
 queue. Calls within each worker remain intentionally serialized to match the
 single-stream latency configuration.
+
+For resized inputs, both boxes and segmentation polygon vertices use the
+actual horizontal and vertical scale factors to return to source coordinates.
+The raw YOLO segmentation parser filters low-confidence and invalid anchors
+in bulk. It keeps the original row indices to pair each surviving box with
+its mask coefficients through non-maximum suppression.
 
 The workers have independent lifecycle supervision, crash counters, restart
 delays, and CPU fallback windows. A native face-model failure does not restart
@@ -480,6 +665,16 @@ On Linux, the children also set their kernel-visible process names to
 `intel_gpu_top`, `top`, `htop`, and `ps`.
 
 `RecordedMotionObjectDetector` owns frame sampling, decode admission, and retries.
+Every FFmpeg process that reads frames from a recording (refinement single and
+batch reads, the best-cover exact-frame read, and the stream-alignment and
+face-dataset still) is built and run by `recorded_decoder`: one set of
+hardware-then-software plans, one command builder that always applies the
+thread limits, one process runner, and one classification of failures
+(`unfinalized_input`, `missing_input`, `unreadable_input`, `hardware_init`,
+`bitstream_corruption`, `timestamp`, `timeout`, `stalled`, `spawn`). A
+streaming decode that produces nothing for 10 s while its reader waits (60 s
+before its first frame) is killed. Codec errors and failed
+decodes are logged at most once a minute per consumer and recording directory.
 It passes collected samples to `motion_pipeline.recorded_evidence` for temporal
 association, confirmation, and representative frame selection.
 
@@ -496,6 +691,63 @@ quality, then proximity to the event time, decide. SurvNG retries briefly while 
 being finalized. If no recorded frame becomes readable, it fails over to the
 latest live frame and marks that source in event metadata.
 
+### Whole-episode best cover (optional)
+
+Refinement stops as soon as confirmation is met, so its cover reflects the
+first seconds around the trigger. With `detector.best_cover_pass_enabled`
+(off by default) a light background pass looks across the whole camera episode
+once it has closed (its last activity is older than the 45-second inactivity
+grace). It never changes admission, establishment, activity clocks or alert
+decisions.
+
+1. **Sample uniformly.** It samples the episode window from start to last
+   activity at roughly one frame every `detector.best_cover_sample_interval_seconds`
+   (default 1.5 s), spread evenly and capped at `detector.best_cover_max_frames`
+   (default 12). Each instant is decoded on its own, so a small cap still
+   reaches the end of a long episode. Frames come from the substream
+   recording when it covers the window at least as well as main; otherwise
+   from main, decoded no wider than 640 px. Motion-guided selection was considered and not used: no
+   per-sample foreground size or position is kept for a closed episode (see
+   `docs/incident-evidence-data-path.md`).
+2. **Detect and rank.** The object detector runs once per sampled frame. Only
+   the event's single cover subject (same label) counts, and only where the
+   event's recorded establishment-zone snapshot admits it. Label
+   compatibility is not identity proof, so two cases are left alone. A
+   frame with two such subjects is not a candidate. An episode whose other
+   events also have a subject with that label is skipped
+   (`ambiguous_episode_subjects`). Views rank by full
+   framing, then the same subject-view score as recorded refinement
+   (√area × crop sharpness).
+3. **Verify on main.** At most two leading candidates are re-read from the
+   main recording at full detail, and the detector confirms the subject at
+   the same place. When the main framing differs from the substream's (a
+   different aspect ratio), positions do not map, so only a single subject is
+   accepted there. The cover is replaced only when the verified view is
+   materially better: a fully framed cover needs a
+   subject at least 1.5× larger, edge clearance of at least 1%, and crop
+   quality of at least `max(0.12, 0.55 × current)`.
+
+The pass runs per camera on the refinement worker, after detection,
+verification, cover requirements and discovery, and it yields to security
+work without charging an attempt. When the detector declines optional
+inference under load, the job waits a minute, also without charging an
+attempt. Each attempt has a 20-second budget. A job
+gets three attempts and a 30-minute deadline; episodes that closed more than
+an hour earlier are never queued. Missing or unreadable footage, a missed
+budget, an incomplete search with no better view, or a leading candidate
+whose main frame could not be read all leave the job retrying until it is
+exhausted. None of them picks a frame.
+
+A camera that records only its substream has no main recording to save from.
+Its job is settled as `skipped` (`main_recording_disabled`).
+
+While the event's cover requirement is pending, the pass waits.
+
+Promotion checks the job lease and the evidence revision it read. A
+concurrent operator change is never overwritten; the job retries against the
+new cover. A change is published to the browser and search indexes, but not to
+MQTT or Home Assistant: a better picture is not a new alert.
+
 ### Monocular depth enrichment
 
 When `detector.depth.enabled` and a model path are configured, the object worker
@@ -511,53 +763,7 @@ per-object statistics. Decision-scoped depth-shadow telemetry measures how a
 near-depth rule would affect EMA/object correlation. Shadow results are
 informational and never alter admission.
 
-### Detection-triggered object tracking
-
-When the selected event frame contains an incident-eligible object and
-`detector.tracking.enabled` is true, SurvNG starts a bounded per-camera
-tracking session **after recorded refinement has finished** (or after live
-evidence if refinement cannot run). Tracking is identification and cover
-enrichment; it does not admit the incident. The existing OpenVINO detector
-remains responsible for frame-level boxes, classes, and confidence. A
-separate ByteTrack-style tracking-by-detection stage associates those boxes
-over time and assigns camera-local track IDs.
-
-The initial incident-eligible detections are confirmed immediately, including
-per-camera detections admitted by a threshold lower than the global default.
-During the session, lower-confidence boxes may preserve an existing track but
-cannot create a new track until a normal detector-confidence observation is
-seen. A short lost timeout preserves IDs through missed detections and brief
-occlusion. Tracking ends when all tracks expire or `max_session_seconds` is
-reached. IDs are local to the event and camera; they are not identities and do
-not carry across a service restart or between cameras.
-
-Association first uses predicted overlap, then a conservative center-distance
-and containment fallback for rapidly changing boxes. Optional person and
-vehicle ReID can reconnect a recently lost track using whole-object appearance
-embeddings. ReID runs in its own isolated inference worker and is disabled
-unless the corresponding feature and compatible OpenVINO model are configured.
-Face-recognition embedding models are not interchangeable with person ReID.
-
-The default SurvNG Hybrid tracker computes embeddings on demand: once when a
-track is created, when geometry cannot associate a detection, and periodically
-to refresh a matched track's appearance. Ordinary geometry matches between
-refreshes do not invoke the ReID worker. `reid_refresh_interval_frames` controls
-the refresh cadence; `reid_max_embeddings_per_frame` bounds candidate work when
-detector output is unusually crowded or noisy. Per-camera attempts, latency,
-failures, object-label counts, attempt reasons, avoided checks, and successful
-recoveries appear in Telemetry. Each stored recovery also includes its capture
-time, similarity, resumed-track state, and box. Incident replay highlights that
-box in amber so an operator can verify the handoff against the recording.
-Offline comparisons remain eager so both engines receive identical appearance
-inputs and comparison runs are reproducible.
-
-Two tracker implementations are available through
-`detector.tracking.implementation`: `survng_sparse_identity` (the default) and
-`survng_hybrid`. Sparse Identity extends Hybrid with cascaded association,
-buffered IoU fallback, quality-gated ReID galleries and entity relink; see
-[README.tracking.md](README.tracking.md). Both run on the existing NumPy/OpenCV
-stack. The former tracker comparison UI, APIs, replay command and optional
-Ultralytics backends have been removed.
+### Thresholds and coordinates
 
 Model thresholds are applied before zone eligibility. Detection boxes use the
 source image coordinate system and are persisted with labels, confidence,
@@ -598,24 +804,11 @@ from the snapshot file name, which every writer stamps with the capture time.
 It is omitted when neither is available, and clients fall back to
 `created_at`.
 
-Each incident can also retain up to four additional evidence images beside
-its cover. They come from two sources and never change the cover, admission,
-or alerts:
-
-- Recorded detection contributes at most two per incident, chosen from
-  frames it already decoded. The other two slots are reserved for tracking,
-  which runs later, so detection passes on several events cannot fill the
-  gallery first. Tracking may also use slots detection left empty.
-- Object tracking contributes when a session completes. While it follows a
-  subject it nominates the best view per subject every two seconds, then
-  re-reads the chosen moments from the main recording at full detail. Views
-  that repeat the cover or an image already kept are skipped: the same place
-  at a similar size counts as the same picture, however far apart in time.
-  With `tracking.analysis_mode: on_demand` this happens when the incident's
-  recorded analysis is requested, not when the incident is created.
-
-Tracking status reports `evidence_images_saved`, `evidence_images_nominated`,
-and `evidence_images_result` for the session.
+Each incident can also retain up to two additional evidence images beside
+its cover, chosen by recorded detection from frames it already decoded. Views
+that repeat the cover or an image already kept are skipped: the same place at
+a similar size counts as the same picture, however far apart in time. They
+never change the cover, admission, or alerts.
 
 Incident grouping is a presentation/aggregation layer over events from the
 same camera and nearby time range. Object and zone eligibility determine which
@@ -656,6 +849,38 @@ The virtual HLS playlist:
 - Emits a new initialization map and discontinuity when stream metadata
   changes after a camera reconnect or codec/configuration change.
 - Includes audio when present.
+
+At the live edge, native HLS (Safari) can request the 15-minute window's
+playlist with `growing=true`. While the window can still receive recordings
+(until `max(30 s, 3 × recording_segment_seconds)` after it ends) it is served
+as an append-only `EVENT` playlist without `#EXT-X-ENDLIST`; the player re-reads
+it and plays new segments in place.
+
+The server keeps, in memory, the entries it has served for each playlist URL
+(camera, source, window, start offset and the page's `reload` token) and only
+appends to them. A served entry keeps its lines and URLs even if its file
+cannot be checked on a re-read, it leaves the index, or its duration is
+revised; a revised entry's segment is served with the duration it was listed
+with. For that, a re-read lists rows whose file has an unknown storage verdict
+as unreadable instead of hiding them. A new unreadable row holds back the rows
+after it for up to 30 s and is then skipped (if it becomes readable later it
+cannot be inserted, and the page's row list can then disagree with the
+player's by that row until the window is loaded again). If the listing itself
+fails, the served playlist is re-served unchanged. Each case is logged at most
+once a minute per camera and kind, with the reason a file could not be
+checked. The target duration is fixed at the first read, so an unusually long
+new segment can exceed it; that is logged too.
+
+The first read of a playlist is as strict as a finished one: it fails if a
+listed row cannot be checked. The re-read after the window closes finishes the
+served playlist (`VOD`, `#EXT-X-ENDLIST`), unless a new row is still held
+back, in which case it waits for that row (at most 30 s); retries get the same finished
+playlist until the record expires two minutes after the window stopped
+growing. Records survive a manager reload but not a restart, and are bounded
+(windows up to an hour, 256 playlists, 16,384 entries; the least recently
+read are evicted). After a restart or eviction the next re-read is a first
+read again. Finished playlists, the event playlist and every request without
+`growing=true` are built from the index on every read, as before.
 
 Shaka Player is used for consistent browser integration, with Safari-specific
 media behavior handled by the playback layer. The current day's availability
@@ -809,9 +1034,8 @@ Object inference and optional depth enrichment:
 }
 ```
 
-OpenVINO uses one to four object workers and defaults to two. When tracking is
-enabled, SurvNG floors `object_worker_count` at two so incident admission keeps
-a detector lane. Core ML uses one worker.
+OpenVINO uses one to four object workers and defaults to two. Core ML uses one
+worker.
 
 Per-camera override:
 
@@ -860,7 +1084,9 @@ or `bypass` and no sources. Configurations saved by the UI may still contain
 `source_thresholds`, `source_weights`, `weighted_threshold`,
 `minimum_sources`, `require_warmed` or `fail_open`; they load and are
 ignored. The UI records "EMA validation off" as policy `bypass` with
-`include_primary: false`; either one disables EMA validation.
+`include_primary: false`. Only policy `bypass` turns EMA validation off:
+`include_primary: false` with policy `audit` rejects every generic notice
+(`adaptive_validation_disabled`), so a hand-edited config must set both.
 
 AI audit advisor:
 
@@ -922,13 +1148,13 @@ Chrome across repeated seeks and many segment boundaries.
 EMA is the only visual motion analysis. SurvNG does not calculate optical flow,
 use a KNN or MOG background model, or consume vendor motion bounding boxes
 beyond normalized ONVIF event signals. Optical flow is on the roadmap as an
-optional evidence source (`docs/motion-roadmap.md`); it would need a fusion
+optional evidence source (`docs/engineering/motion-roadmap.md`); it would need a fusion
 source contract again, which the current audit/bypass fusion stage does not
 provide.
 
 Recorded refinement cannot start until a segment closes, which adds up to one
 segment duration (10 s by default) of latency. See
-`docs/motion-pipeline-review-2026-11-22.md` for this and other open items.
+`docs/engineering/motion-pipeline-review-2026-11-22.md` for this and other open items.
 
 ## 15. MQTT Incident Lifecycle
 

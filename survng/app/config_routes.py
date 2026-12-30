@@ -15,7 +15,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from .config import ApiScope, ApiTokenConfig, AppConfig, CameraConfig, DetectionZone, camera_by_id, slugify_camera_id
-from .config_secrets import SECRET_PLACEHOLDER, mask_url_password
+from .config_secrets import SECRET_PLACEHOLDER, mask_url_password, unresolved_secret_fields
 from .security import hash_api_token, redact_secret_text
 
 LOGGER = logging.getLogger(__name__)
@@ -57,6 +57,11 @@ class ApiTokenCreateRequest(BaseModel):
     scopes: list[ApiScope] = Field(default_factory=lambda: ["read"], min_length=1)
 
 
+class CameraBatchUpdate(BaseModel):
+    # Each camera's ``id`` names the camera it replaces; an unknown id adds one.
+    cameras: list[CameraConfig] = Field(max_length=256)
+
+
 class CameraNotificationRequest(BaseModel):
     enabled: bool
 
@@ -92,6 +97,22 @@ class ConfigRouteDependencies:
     lock: threading.RLock
     probe_limiter: threading.BoundedSemaphore
     recent_changes: Callable[[int], list[dict[str, Any]]] | None = None
+
+
+def reject_unresolved_secret_placeholders(config: AppConfig) -> None:
+    """Refuse a configuration that would not load again after it is saved.
+
+    Masked secrets are restored first; any placeholder text left afterwards
+    (for example a password typed next to the placeholder, or the placeholder
+    in a URL path) is exactly what ``load_config`` rejects at startup.
+    """
+    fields = unresolved_secret_fields(config)
+    if fields:
+        raise ValueError(
+            "configuration contains the reserved secret placeholder in "
+            + ", ".join(fields)
+            + "; retype the password or leave the saved one unchanged"
+        )
 
 
 def _encoded_url_password(value: str | None) -> str | None:
@@ -332,11 +353,16 @@ def create_config_router(deps: ConfigRouteDependencies) -> APIRouter:
         with deps.lock:
             try:
                 next_config = restore_config_secrets(next_config, deps.get_config())
+                reject_unresolved_secret_placeholders(next_config)
                 deps.validate_config(next_config)
             except ValueError as error:
                 raise HTTPException(status_code=422, detail=str(error)) from error
             try:
-                effective, result = deps.apply_config(next_config, assign_ids=False)
+                effective, result = deps.apply_config(
+                    next_config,
+                    assign_ids=False,
+                    allow_restart_pending=True,
+                )
             except (OSError, ValueError) as error:
                 raise HTTPException(status_code=422, detail=str(error)) from error
         return {"ok": True, "cameras": len(effective.cameras), **result}
@@ -492,34 +518,90 @@ def create_config_router(deps: ConfigRouteDependencies) -> APIRouter:
             deps.publish_config(next_config)
         return {"ok": True, "camera_ids": camera_ids}
 
+    def merge_camera(
+        next_config: AppConfig,
+        camera_id: str,
+        camera_settings: CameraConfig,
+        *,
+        existing_ids: set[str] | None = None,
+    ) -> CameraConfig:
+        """Put one camera's settings into ``next_config``, keeping its identity.
+
+        ``existing_ids`` limits which ids name an existing camera, so a new
+        camera never replaces another new camera from the same batch.
+        """
+        index = (
+            next((i for i, item in enumerate(next_config.cameras) if item.id == camera_id), None)
+            if existing_ids is None or camera_id in existing_ids
+            else None
+        )
+        existing = next_config.cameras[index] if index is not None else None
+        try:
+            camera_settings = _restore_camera_secrets(camera_settings, existing)
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+        # Every id except the camera being replaced is taken, including new
+        # cameras added earlier in the same batch.
+        used = {item.id for position, item in enumerate(next_config.cameras) if position != index}
+        # Existing IDs own recordings, incidents, zones and route references.
+        # A display-name edit must not create a new persistent identity.
+        base_id = existing.id if existing is not None else slugify_camera_id(camera_settings.name or camera_settings.id)
+        next_id, suffix = base_id, 2
+        while next_id in used:
+            next_id, suffix = f"{base_id}-{suffix}", suffix + 1
+        camera_settings.id = next_id
+        camera_settings.zones = existing.zones if existing is not None else []
+        if index is None:
+            next_config.cameras.append(camera_settings)
+        else:
+            next_config.cameras[index] = camera_settings
+        return camera_settings
+
+    def apply_camera_config(next_config: AppConfig) -> dict:
+        camera_ids = [camera.id for camera in next_config.cameras]
+        if len(set(camera_ids)) != len(camera_ids):
+            # A saved config with duplicate ids would fail to load at startup.
+            raise HTTPException(status_code=422, detail="camera ids must be unique")
+        try:
+            reject_unresolved_secret_placeholders(next_config)
+            deps.validate_config(next_config)
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+        _effective, result = deps.apply_config(next_config, allow_restart_pending=True)
+        return result
+
+    @router.put("/api/config/cameras")
+    def put_cameras(update: CameraBatchUpdate) -> dict:
+        """Save several cameras as one configuration change.
+
+        A change that needs a manager reload restarts every camera, so saving
+        cameras one request at a time restarted them all once per camera.
+        """
+        if not update.cameras:
+            raise HTTPException(status_code=400, detail="no cameras to save")
+        camera_ids = [camera.id for camera in update.cameras]
+        if len(set(camera_ids)) != len(camera_ids):
+            raise HTTPException(status_code=400, detail="each camera may appear only once")
+        with deps.lock:
+            next_config = deps.get_config().model_copy(deep=True)
+            existing_ids = {camera.id for camera in next_config.cameras}
+            saved = [
+                merge_camera(next_config, camera.id, camera, existing_ids=existing_ids)
+                for camera in update.cameras
+            ]
+            result = apply_camera_config(next_config)
+        return {
+            "ok": True,
+            "cameras": [redacted_camera_payload(camera) for camera in saved],
+            **result,
+        }
+
     @router.put("/api/config/cameras/{camera_id}")
     def put_camera(camera_id: str, camera_settings: CameraConfig) -> dict:
         with deps.lock:
             next_config = deps.get_config().model_copy(deep=True)
-            index = next((i for i, item in enumerate(next_config.cameras) if item.id == camera_id), None)
-            existing = next_config.cameras[index] if index is not None else None
-            try:
-                camera_settings = _restore_camera_secrets(camera_settings, existing)
-            except ValueError as error:
-                raise HTTPException(status_code=422, detail=str(error)) from error
-            used = {item.id for item in next_config.cameras if item.id != camera_id}
-            # Existing IDs own recordings, incidents, zones and route references.
-            # A display-name edit must not create a new persistent identity.
-            base_id = existing.id if existing is not None else slugify_camera_id(camera_settings.name or camera_settings.id)
-            next_id, suffix = base_id, 2
-            while next_id in used:
-                next_id, suffix = f"{base_id}-{suffix}", suffix + 1
-            camera_settings.id = next_id
-            camera_settings.zones = existing.zones if existing is not None else []
-            if index is None:
-                next_config.cameras.append(camera_settings)
-            else:
-                next_config.cameras[index] = camera_settings
-            try:
-                deps.validate_config(next_config)
-            except ValueError as error:
-                raise HTTPException(status_code=422, detail=str(error)) from error
-            _effective, result = deps.apply_config(next_config)
+            camera_settings = merge_camera(next_config, camera_id, camera_settings)
+            result = apply_camera_config(next_config)
         return {"ok": True, "camera": redacted_camera_payload(camera_settings), **result}
 
     @router.delete("/api/config/cameras/{camera_id}")
@@ -530,8 +612,8 @@ def create_config_router(deps: ConfigRouteDependencies) -> APIRouter:
             if len(remaining) == len(next_config.cameras):
                 raise HTTPException(status_code=404, detail="camera not found")
             next_config.cameras = remaining
-            deps.reload_manager(next_config)
-        return {"ok": True, "camera_id": camera_id}
+            _effective, result = deps.apply_config(next_config, allow_restart_pending=True)
+        return {"ok": True, "camera_id": camera_id, **result}
 
     @router.post("/api/config/probe")
     def probe_config(payload: ConfigProbeRequest) -> dict:
@@ -571,7 +653,9 @@ def create_config_router(deps: ConfigRouteDependencies) -> APIRouter:
                 try:
                     from onvif import ONVIFCamera
                     from zeep import Transport
-                    camera = ONVIFCamera(
+                    from .onvif_transport import discovery_camera_class
+
+                    camera = discovery_camera_class(ONVIFCamera)(
                         host,
                         payload.onvif_port,
                         username,

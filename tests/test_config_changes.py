@@ -15,6 +15,7 @@ from survng.app.config_changes import (
     actor_from_scope,
     describe_changes,
 )
+from survng.app.config_secrets import SECRET_PLACEHOLDER
 from survng.app.config_routes import ConfigRouteDependencies, create_config_router
 from survng.app.security import required_api_scope
 
@@ -41,6 +42,7 @@ def test_changes_are_labelled_by_camera_name_and_redacted() -> None:
     after = before.model_copy(deep=True)
     after.cameras[0].stream_url = "rtsp://admin:new-secret@10.0.0.4/main?token=abc"
     after.cameras[0].record_sub = not before.cameras[0].record_sub
+    after.cameras[0].homekit.motion_min_priority = "high"
     after.cameras[0].zones = [DetectionZone(name="Street", points=[{"x": 0, "y": 0}, {"x": 1, "y": 0}, {"x": 1, "y": 1}])]
     after.mqtt.password = "new-secret"
     after.mqtt.host = "broker.lan"
@@ -50,6 +52,7 @@ def test_changes_are_labelled_by_camera_name_and_redacted() -> None:
     labels = _labels(changes)
 
     assert ("Driveway › Record sub", "Off", "On") in labels
+    assert ("Driveway › HomeKit › Motion min priority", "Medium", "High") in labels
     assert ("Driveway › Zones › Street", "not set", "added") in labels
     assert ("MQTT › Host", "broker.local", "broker.lan") in labels
     # A password change is recorded without either value.
@@ -62,6 +65,22 @@ def test_changes_are_labelled_by_camera_name_and_redacted() -> None:
     flat = repr(changes)
     for secret in ("old-secret", "new-secret", "camera-secret"):
         assert secret not in flat
+    # The editor's round-trip placeholder is never shown as a value.
+    assert SECRET_PLACEHOLDER not in flat
+    assert url["before"] == "rtsp://admin:***@10.0.0.4/main"
+    assert url["after"] == "rtsp://admin:***@10.0.0.4/main?token=***"
+
+
+def test_long_url_never_shows_a_truncated_placeholder() -> None:
+    before = _config()
+    after = before.model_copy(deep=True)
+    after.cameras[0].stream_url = "rtsp://admin:camera-secret@10.0.0.4/" + "p" * 70 + "?password=a&token=b"
+
+    changes = describe_changes(before.model_dump(mode="json"), after.model_dump(mode="json"))
+
+    url = next(change for change in changes if change["label"] == "Driveway › Stream URL")
+    assert len(url["after"]) <= 120
+    assert "__SURVNG" not in repr(changes)
 
 
 def test_added_removed_and_reordered_cameras() -> None:
@@ -207,3 +226,46 @@ def test_zone_point_edits_are_one_change_and_users_are_named() -> None:
     users_before = {"web_auth": {"users": [{"id": "u1", "username": "alex", "role": "viewer"}]}}
     users_after = {"web_auth": {"users": [{"id": "u1", "username": "alex", "role": "admin"}]}}
     assert _labels(describe_changes(users_before, users_after)) == [("Web auth › Users › alex › Role", "viewer", "admin")]
+
+
+def test_first_zone_save_after_start_is_recorded(monkeypatch, tmp_path) -> None:
+    from survng.app import main
+    from survng.app.camera import CameraWorker
+
+    def zone(name: str, **fields) -> DetectionZone:
+        points = [{"x": 0, "y": 0}, {"x": 1, "y": 0}, {"x": 1, "y": 1}]
+        return DetectionZone(name=name, points=points, **fields)
+
+    loaded = _config(zones=[zone("Grass")])
+    log = ConfigChangeLog(lambda: tmp_path / "log.jsonl")
+    log.seed(loaded)  # As main does at import, before workers exist.
+    # Like AppManager at startup, the worker holds the live config's camera.
+    worker = SimpleNamespace(camera=loaded.cameras[0], _lifecycle_lock=threading.Lock(), motion_qualification=Mock())
+    manager = Mock(workers={"drive": worker})
+    manager.update_camera_zones.side_effect = lambda _camera_id, zones, _previous: CameraWorker.update_zones(worker, zones)
+    monkeypatch.setattr(main, "config", loaded)
+    monkeypatch.setattr(main, "save_config", Mock())
+    monkeypatch.setattr(main, "CONFIG_CHANGE_LOG", log)
+    router = create_config_router(ConfigRouteDependencies(
+        get_config=lambda: main.config,
+        get_manager=lambda: manager,
+        publish_config=lambda next_config: setattr(main, "config", next_config),
+        apply_config=Mock(),
+        reload_manager=Mock(),
+        save_config=main.save_config_with_history,
+        validate_config=Mock(),
+        lock=threading.RLock(),
+        probe_limiter=threading.BoundedSemaphore(1),
+    ))
+    put_zones = next(
+        route.endpoint for route in router.routes
+        if route.path == "/api/config/cameras/{camera_id}/zones" and "PUT" in route.methods
+    )
+
+    put_zones("drive", [zone("Grass"), zone("Xmas Tree")])
+    put_zones("drive", [zone("Grass", behavior="ignore"), zone("Xmas Tree")])
+
+    assert [_labels(entry["changes"]) for entry in log.recent()] == [
+        [("Driveway › Zones › Grass › Behavior", "incident", "ignore")],
+        [("Driveway › Zones › Xmas Tree", "not set", "added")],
+    ]

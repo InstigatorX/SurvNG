@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { Pause, Play, SkipBack, SkipForward, Volume2, VolumeX, X } from "lucide-react";
 import {
   isRecordingCompatibilityError,
@@ -7,7 +8,10 @@ import {
   recordingPlayableEpoch,
   recordingTransportOverride,
   recordingSegmentAt,
+  recordingSegmentEpoch,
+  recordingSegmentForTransport,
   recordingSegmentLocalTime,
+  recordingSegmentVideoEnd,
   recordingEpochAfterSegment,
   seekVideoToTime,
   supportsNativeRecordingHls,
@@ -16,10 +20,11 @@ import { fetch } from "../shared/api.js";
 import { preferredStreamSource } from "../shared/cameras.js";
 import { formatTimeOnly } from "../shared/format.js";
 import { recordingDayHlsUrl, recordingSegmentUrl, recordingWindowUrl } from "../shared/mediaUrls.js";
+import { FisheyeView } from "../shared/FisheyeView.jsx";
+import { MediaZoom } from "../shared/MediaZoom.jsx";
 import { NativeRecordingVideo } from "../shared/NativeRecordingVideo.jsx";
 import { RecordingHlsVideo } from "../shared/RecordingHlsVideo.jsx";
-import { DebugDetectionOverlay, StoredTrackVideoOverlay } from "../shared/evidence.jsx";
-import { storedObjectTracks } from "../objectTrackReplay.mjs";
+import { DebugDetectionOverlay } from "../shared/evidence.jsx";
 
 const WINDOW_SECONDS = 15 * 60;
 
@@ -85,13 +90,6 @@ function epochForMediaTime(rows, mediaTime) {
   return clip.start_epoch + offset;
 }
 
-function overlayClock(rows, mediaTime, segment) {
-  if (segment) return { windowStartEpoch: segment.start_epoch, mediaStartTime: 0 };
-  const clip = rows.find((item) => item.media_start <= mediaTime && mediaTime < item.media_end) || rows[0];
-  if (!clip) return { windowStartEpoch: null, mediaStartTime: null };
-  return { windowStartEpoch: clip.start_epoch - clip.media_start, mediaStartTime: 0 };
-}
-
 export function IncidentRecordingPlayer({
   cameraId,
   startEpoch,
@@ -100,12 +98,23 @@ export function IncidentRecordingPlayer({
   autoPlay = true,
   analysisMode = "clean",
   depthLayer = "both",
-  trackingEvent = null,
   timeZone,
   confidence = 0.35,
   onAnalysisStats,
   onEnded,
   onClose,
+  // Optional: open at this moment inside [startEpoch, endEpoch] instead of
+  // its start, and report the playhead so a caller can follow it.
+  initialEpoch = null,
+  onPlayhead = null,
+  onVideoFrame = null,
+  // Optional: told once when this window has no recording, so a caller can move on.
+  onUnavailable = null,
+  // Optional: the camera's settings. A fisheye or panorama camera's video is
+  // flattened while it plays without analysis drawn over it.
+  camera = null,
+  // Optional: an element to render the playback controls in instead of over the video.
+  controlsContainer = null,
 }) {
   const videoRef = useRef(null);
   const [selectedSource, setSelectedSource] = useState(() => source || preferredStreamSource());
@@ -113,7 +122,16 @@ export function IncidentRecordingPlayer({
   const failedSourcesRef = useRef(new Set());
   const endedRef = useRef(false);
   const scrubbingRef = useRef(false);
-  const appliedSeekRef = useRef(startEpoch);
+  const safeInitial = (Number.isFinite(Number(initialEpoch)) && Number(initialEpoch) > startEpoch
+    && Number(initialEpoch) < (Number.isFinite(endEpoch) ? endEpoch : startEpoch + 1)) ? Number(initialEpoch) : startEpoch;
+  const appliedSeekRef = useRef(safeInitial);
+  const onPlayheadRef = useRef(onPlayhead);
+  onPlayheadRef.current = onPlayhead;
+  const onUnavailableRef = useRef(onUnavailable);
+  onUnavailableRef.current = onUnavailable;
+  // True while the windows are being checked from the clip's first window
+  // and nothing has loaded yet: only then can "no recording" be concluded.
+  const probingFromStartRef = useRef(true);
   const readySourceRef = useRef("");
   const ignorePauseRef = useRef(0);
   const [nativeHls] = useState(supportsNativeRecordingHls);
@@ -126,13 +144,12 @@ export function IncidentRecordingPlayer({
   const [transport, setTransport] = useState(initialTransport);
   const [startNeedsPlay, setStartNeedsPlay] = useState(false);
   const [loaded, setLoaded] = useState(null);
-  const [targetEpoch, setTargetEpoch] = useState(startEpoch);
-  const [playhead, setPlayhead] = useState(startEpoch);
+  const [targetEpoch, setTargetEpoch] = useState(safeInitial);
+  const [playhead, setPlayhead] = useState(safeInitial);
   const [playing, setPlaying] = useState(autoPlay);
   const [muted, setMuted] = useState(true);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
-  const [clock, setClock] = useState({ windowStartEpoch: null, mediaStartTime: null });
   const safeEnd = Number.isFinite(endEpoch) && endEpoch > startEpoch ? endEpoch : startEpoch + 1;
   const fetchEpoch = targetEpoch < startEpoch || targetEpoch > safeEnd ? startEpoch : targetEpoch;
   const windowStart = playbackWindowForEpoch(fetchEpoch).start;
@@ -143,14 +160,19 @@ export function IncidentRecordingPlayer({
     endedRef.current = false;
     readySourceRef.current = "";
     ignorePauseRef.current = performance.now() + 1500;
-    appliedSeekRef.current = startEpoch;
-    setTargetEpoch(startEpoch);
-    setPlayhead(startEpoch);
+    appliedSeekRef.current = safeInitial;
+    probingFromStartRef.current = playbackWindowForEpoch(safeInitial).start === playbackWindowForEpoch(startEpoch).start;
+    setTargetEpoch(safeInitial);
+    setPlayhead(safeInitial);
     setPlaying(autoPlay);
     setError("");
     setStartNeedsPlay(false);
     setTransport(initialTransport());
-  }, [autoPlay, cameraId, endEpoch, nativeHls, source, startEpoch]);
+  }, [autoPlay, cameraId, endEpoch, nativeHls, source, startEpoch, safeInitial]);
+
+  useEffect(() => {
+    if (Number.isFinite(playhead)) onPlayheadRef.current?.(playhead);
+  }, [playhead]);
 
   useEffect(() => {
     if (!cameraId || !Number.isFinite(startEpoch)) return undefined;
@@ -162,17 +184,21 @@ export function IncidentRecordingPlayer({
     setLoading(true);
     setError("");
     async function load() {
+      // Only every source answering with no recording proves there is none;
+      // one failed source (often main, with the sub stream unrecorded) does not.
+      let failed = false;
       for (const candidate of candidates) {
         const response = await fetch(
           recordingWindowUrl(cameraId, requested.start, requested.end, candidate),
           { signal: controller.signal },
         );
-        if (!response.ok) continue;
+        if (!response.ok) { failed = true; continue; }
         const payload = await response.json();
         const rows = rowsOverlapping(withMediaTimeline(payload.recordings || []), startEpoch, safeEnd);
         const playable = recordingPlayableEpoch(rows, fetchEpoch);
         if (!rows.length || !Number.isFinite(playable)) continue;
         if (cancelled) return;
+        probingFromStartRef.current = false;
         setLoaded({
           cameraId,
           source: payload.source || candidate,
@@ -187,12 +213,21 @@ export function IncidentRecordingPlayer({
         return;
       }
       if (!cancelled) {
+        // An empty window before the clip's end: look in the next window
+        // (targetEpoch only moves forward and stops at the clip's end).
+        if (!failed && candidates.length && safeEnd > requested.end) {
+          setTargetEpoch(requested.end);
+          return;
+        }
         setLoaded(null);
         setLoading(false);
         setError("No recording window found");
+        // Every window from the clip's start to its end answered empty.
+        if (!failed && candidates.length && probingFromStartRef.current) onUnavailableRef.current?.();
       }
     }
     load().catch((loadError) => {
+      // A failed request is not proof there is no recording; do not skip on it.
       if (!cancelled && loadError.name !== "AbortError") {
         setLoaded(null);
         setLoading(false);
@@ -210,7 +245,7 @@ export function IncidentRecordingPlayer({
   // HLS owns a whole window; native playback owns the segment at the latest
   // requested epoch, including seeks and automatic segment handoffs.
   const segment = transport === "hls" || Number(loaded?.start) !== windowStart
-    ? null : recordingSegmentAt(rows, recordingPlayableEpoch(rows, targetEpoch));
+    ? null : recordingSegmentForTransport(recordingSegmentAt(rows, recordingPlayableEpoch(rows, targetEpoch)), transport);
   const mediaTime = transport === "hls" ? playbackMediaTimeForEpoch(rows, playable) : null;
   const manifestUrl = transport === "hls" && loaded && Number.isFinite(mediaTime)
     ? `${recordingDayHlsUrl(loaded.cameraId, loaded.start, loaded.end, loaded.source, mediaTime)}&reload=${loaded.revision}`
@@ -220,9 +255,45 @@ export function IncidentRecordingPlayer({
     : "";
   const playbackUrl = manifestUrl || segmentUrl;
 
+  const frameListener = useRef(onVideoFrame);
+  frameListener.current = onVideoFrame;
+  const presented = useRef(null);
+  useEffect(() => {
+    // A paused video may not deliver another frame when the incident data refreshes.
+    if (onVideoFrame && presented.current) onVideoFrame(...presented.current);
+  }, [onVideoFrame]);
+
+  const hasFrameListener = Boolean(onVideoFrame);
+  const segmentStart = segment?.start_epoch;
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!hasFrameListener || !video || !playbackUrl || loading || error) return;
+    let handle;
+    function report(time) {
+      const epoch = segment ? recordingSegmentEpoch(segment, time) : epochForMediaTime(loaded.rows, time);
+      presented.current = [cameraId, loaded.source, epoch];
+      frameListener.current?.(cameraId, loaded.source, epoch);
+    }
+    function nextFrame(_, metadata) {
+      report(metadata.mediaTime);
+      handle = video.requestVideoFrameCallback(nextFrame);
+    }
+    function timeUpdate() {
+      report(video.currentTime);
+    }
+    if (video.requestVideoFrameCallback) handle = video.requestVideoFrameCallback(nextFrame);
+    else video.addEventListener("timeupdate", timeUpdate);
+    return () => {
+      if (handle != null) video.cancelVideoFrameCallback(handle);
+      video.removeEventListener("timeupdate", timeUpdate);
+      presented.current = null;
+      frameListener.current?.(cameraId, loaded.source, null);
+    };
+  }, [cameraId, loaded, segmentStart, playbackUrl, loading, error, hasFrameListener]);
+
   function mediaEpoch(video) {
     if (!video || !rows.length) return null;
-    if (transport !== "hls" && segment) return segment.start_epoch + Number(video.currentTime || 0);
+    if (transport !== "hls" && segment) return recordingSegmentEpoch(segment, video.currentTime);
     return epochForMediaTime(rows, video.currentTime);
   }
 
@@ -240,8 +311,10 @@ export function IncidentRecordingPlayer({
       ? playbackMediaTimeForEpoch(rows, next)
       : recordingSegmentLocalTime(segment, next, video);
     if (!Number.isFinite(local)) return;
-    if (Math.abs(Number(video.currentTime || 0) - local) > 0.35) seekVideoToTime(video, local);
-    setClock(overlayClock(rows, transport === "hls" ? local : (segment ? segment.media_start + local : local), transport === "hls" ? null : segment));
+    const measured = Number.isFinite(segment?.video_lead_seconds);
+    if (Math.abs(Number(video.currentTime || 0) - local) > (measured ? 0 : 0.35)) {
+      seekVideoToTime(video, local, { allowFastSeek: !measured });
+    }
   }
 
   useEffect(() => {
@@ -266,7 +339,6 @@ export function IncidentRecordingPlayer({
     const epoch = mediaEpoch(video);
     if (!Number.isFinite(epoch) || epoch < startEpoch - 0.5) return;
     setPlayhead(epoch);
-    setClock(overlayClock(rows, transport === "hls" ? video.currentTime : (segment ? (segment.media_start || 0) + video.currentTime : video.currentTime), transport === "hls" ? null : segment));
     if (epoch >= safeEnd - 0.05) {
       video.pause?.();
       finishEpisode();
@@ -277,7 +349,7 @@ export function IncidentRecordingPlayer({
 
   function handleEnded(event) {
     const video = event?.currentTarget;
-    if (!video?.ended) {
+    if (!video?.ended && !event?.videoEnded) {
       finishEpisode();
       return;
     }
@@ -336,6 +408,7 @@ export function IncidentRecordingPlayer({
   function scrubTo(epoch) {
     const next = Math.max(startEpoch, Math.min(safeEnd, Number(epoch)));
     if (!Number.isFinite(next)) return;
+    probingFromStartRef.current = false;
     endedRef.current = false;
     setTargetEpoch(next);
     setPlayhead(next);
@@ -355,9 +428,40 @@ export function IncidentRecordingPlayer({
     video?.play?.().catch(() => { });
   }
 
-  const tracks = storedObjectTracks(trackingEvent);
-  const showTracks = analysisMode === "tracks" && trackingEvent?.object_tracking;
   const showAnalysis = analysisMode === "ai" || analysisMode === "depth";
+
+  const controls = (
+    <div className="incident-recording-controls">
+      <button type="button" onClick={() => scrubTo(playhead - 10)} aria-label="Back 10 seconds"><SkipBack size={16} /></button>
+      <button type="button" className="primary" onClick={togglePlayback} aria-label={playing ? "Pause recording" : "Play recording"}>
+        {playing ? <Pause size={16} /> : <Play size={16} fill="currentColor" />}
+      </button>
+      <button type="button" onClick={() => scrubTo(playhead + 10)} aria-label="Forward 10 seconds"><SkipForward size={16} /></button>
+      <button type="button" onClick={() => setMuted((current) => !current)} aria-label={muted ? "Unmute recording" : "Mute recording"} aria-pressed={muted}>
+        {muted ? <VolumeX size={16} /> : <Volume2 size={16} />}
+      </button>
+      <input
+        type="range"
+        min={startEpoch}
+        max={safeEnd}
+        step="0.1"
+        value={Math.max(startEpoch, Math.min(safeEnd, playhead))}
+        aria-label="Incident recording position"
+        onPointerDown={() => { scrubbingRef.current = true; }}
+        onPointerUp={() => { scrubbingRef.current = false; }}
+        onChange={(event) => scrubTo(event.target.value)}
+      />
+      <time>{formatTimeOnly(playhead, timeZone)}</time>
+      <div className="incident-recording-source" role="group" aria-label="Recording stream">
+        {["main", "live"].map(value => (
+          <button key={value} type="button" aria-pressed={(loaded?.source || selectedSource) === value}
+            onClick={() => { if ((loaded?.source || selectedSource) !== value) selectSource(value); }}>
+            {value === "main" ? "Main" : "Sub"}
+          </button>
+        ))}
+      </div>
+    </div>
+  );
 
   return (
     <div
@@ -365,6 +469,7 @@ export function IncidentRecordingPlayer({
       data-camera-id={cameraId}
       data-start-epoch={startEpoch}
       data-end-epoch={safeEnd}
+      data-analysis-mode={analysisMode}
       onClick={(event) => event.stopPropagation()}
     >
       {manifestUrl ? (
@@ -403,6 +508,7 @@ export function IncidentRecordingPlayer({
         <NativeRecordingVideo
           ref={videoRef}
           src={segmentUrl}
+          videoEndTime={recordingSegmentVideoEnd(segment)}
           autoPlay={playing}
           muted={muted}
           onLoadedMetadata={(event) => { readySourceRef.current = playbackUrl; ignorePauseRef.current = performance.now() + 1500; seekVideo(event.currentTarget, targetEpoch); }}
@@ -413,22 +519,8 @@ export function IncidentRecordingPlayer({
           onPause={() => { if (!scrubbingRef.current && performance.now() >= ignorePauseRef.current) setPlaying(false); }}
         />
       ) : null}
-      {showTracks ? (
-        <StoredTrackVideoOverlay
-          videoRef={videoRef}
-          tracks={tracks}
-          tracking={trackingEvent.object_tracking}
-          coordinateSize={{
-            width: Number(trackingEvent.object_tracking.frame_width),
-            height: Number(trackingEvent.object_tracking.frame_height),
-          }}
-          windowStartEpoch={clock.windowStartEpoch}
-          mediaStartTime={clock.mediaStartTime}
-          mediaKey={manifestUrl || segmentUrl}
-          sampleFps={trackingEvent.object_tracking.sample_fps}
-          lostTimeoutSeconds={trackingEvent.object_tracking.lost_timeout_seconds}
-        />
-      ) : null}
+      <FisheyeView camera={camera} interactive sources=":scope > video" disabled={analysisMode !== "clean"} />
+      <MediaZoom camera={camera} disabled={analysisMode !== "clean"} />
       <DebugDetectionOverlay
         videoRef={videoRef}
         active={showAnalysis && playing && !loading}
@@ -440,36 +532,7 @@ export function IncidentRecordingPlayer({
       {loading ? <div className="incident-video-status preparing">Loading recording…</div> : null}
       {error ? <div className="incident-video-status">{error}</div> : null}
       {startNeedsPlay && !playing && !error ? <div className="incident-video-status needs-play">Press play to start</div> : null}
-      <div className="incident-recording-controls">
-        <button type="button" onClick={() => scrubTo(playhead - 10)} aria-label="Back 10 seconds"><SkipBack size={16} /></button>
-        <button type="button" className="primary" onClick={togglePlayback} aria-label={playing ? "Pause recording" : "Play recording"}>
-          {playing ? <Pause size={16} /> : <Play size={16} fill="currentColor" />}
-        </button>
-        <button type="button" onClick={() => scrubTo(playhead + 10)} aria-label="Forward 10 seconds"><SkipForward size={16} /></button>
-        <button type="button" onClick={() => setMuted((current) => !current)} aria-label={muted ? "Unmute recording" : "Mute recording"} aria-pressed={muted}>
-          {muted ? <VolumeX size={16} /> : <Volume2 size={16} />}
-        </button>
-        <input
-          type="range"
-          min={startEpoch}
-          max={safeEnd}
-          step="0.1"
-          value={Math.max(startEpoch, Math.min(safeEnd, playhead))}
-          aria-label="Incident recording position"
-          onPointerDown={() => { scrubbingRef.current = true; }}
-          onPointerUp={() => { scrubbingRef.current = false; }}
-          onChange={(event) => scrubTo(event.target.value)}
-        />
-        <time>{formatTimeOnly(playhead, timeZone)}</time>
-        <div className="incident-recording-source" role="group" aria-label="Recording stream">
-          {["main", "live"].map(value => (
-            <button key={value} type="button" aria-pressed={(loaded?.source || selectedSource) === value}
-              onClick={() => { if ((loaded?.source || selectedSource) !== value) selectSource(value); }}>
-              {value === "main" ? "Main" : "Sub"}
-            </button>
-          ))}
-        </div>
-      </div>
+      {controlsContainer ? createPortal(controls, controlsContainer) : controls}
       {onClose ? <button type="button" className="incident-recording-close" onClick={onClose} aria-label="Close playback"><X size={18} /></button> : null}
     </div>
   );

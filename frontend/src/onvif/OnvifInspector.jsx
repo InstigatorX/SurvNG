@@ -36,6 +36,35 @@ function classNameForState(value) {
   return "state state-unknown";
 }
 
+const RULE_CLASSES = ["person", "vehicle", "animal"];
+const RULE_HINT = "The camera rule name alone does not confirm an object detection.";
+
+function RuleLabel({ children }) {
+  return <span className="rule-label">{children} <span className="rule-marker">rule</span></span>;
+}
+
+function CameraStateCell({ camera, kind }) {
+  const direct = camera.classes?.[kind]?.active;
+  const rule = RULE_CLASSES.includes(kind) ? camera.rules?.[kind]?.active : undefined;
+  if (direct !== true && (rule === true || (direct == null && rule === false))) {
+    return (
+      <td
+        className={classNameForState(rule)}
+        title={RULE_HINT}
+        aria-label={`${kind} rule ${rule ? "active" : "inactive"}. ${RULE_HINT}`}
+      >
+        <RuleLabel>{stateGlyph(rule)}</RuleLabel>
+      </td>
+    );
+  }
+  return <td className={classNameForState(direct)}>{stateGlyph(direct)}</td>;
+}
+
+function eventRule(event) {
+  return event?.classification === "motion" && RULE_CLASSES.includes(event.rule_class)
+    ? event.rule_class : null;
+}
+
 // SurvNG's motion-start verdict wins. For topics it does not act on, show what
 // the camera reported in lower case so it never reads as a motion signal.
 function eventStateCell(event) {
@@ -67,6 +96,8 @@ const EVENT_TYPE_LABELS = {
 // Object classes come first. A known non-object event gets a muted label;
 // it describes the event and is never an object class.
 function eventClassCell(event) {
+  const rule = eventRule(event);
+  if (rule) return { text: <RuleLabel>{rule}</RuleLabel>, className: "", title: RULE_HINT };
   if (event.classification) return { text: event.classification, className: "" };
   const label = EVENT_TYPE_LABELS[event.event_type];
   if (label) return { text: label, className: "event-type", title: "Event type; not an object class" };
@@ -157,6 +188,7 @@ export default function OnvifInspector() {
         event.topic,
         event.normalized_topic,
         event.classification,
+        eventRule(event) && `${event.rule_class} rule`,
         EVENT_TYPE_LABELS[event.event_type],
         event.active === null ? "unknown" : String(event.active),
         reportedStateText(event.reported_state),
@@ -169,12 +201,14 @@ export default function OnvifInspector() {
     );
   }, [events, search]);
 
+  const selectedRule = eventRule(selected);
+
   return (
     <main className="shell">
       <header className="topbar">
         <div>
           <h1>ONVIF Inspector</h1>
-          <div className="subtitle">Live PullPoint events and parser state</div>
+          <div className="subtitle">Live ONVIF events and parser state</div>
         </div>
         <div className="top-actions">
           <span className={`live-indicator ${paused ? "paused" : ""}`}>
@@ -247,6 +281,7 @@ export default function OnvifInspector() {
             <thead>
               <tr>
                 <th>Camera</th>
+                <th>Transport</th>
                 <th>Link</th>
                 <th>Subscription</th>
                 <th>Motion</th>
@@ -263,20 +298,25 @@ export default function OnvifInspector() {
             <tbody>
               {cameraNames.map((name) => {
                 const item = snapshot.cameras[name];
-                const cls = item.classes || {};
+                const delivery = item.push_delivery_state;
                 return (
                   <tr key={name}>
                     <td className="camera">{name}</td>
+                    <td>{item.registered ? (item.transport === "push" ? "Push" : "PullPoint") : "—"}</td>
                     <td>
-                      <span className={item.connected ? "ok" : "bad"}>
-                        {item.connected ? "● connected" : "○ down"}
-                      </span>
+                      {delivery ? (
+                        <span className={delivery === "verified" ? "ok" : delivery === "down" ? "bad" : ""}>
+                          {delivery}
+                        </span>
+                      ) : (
+                        <span className={item.connected ? "ok" : "bad"}>
+                          {item.connected ? "● connected" : "○ down"}
+                        </span>
+                      )}
                     </td>
                     <td>{fmtRemaining(item.subscription_lifetime_seconds)}</td>
-                    {["motion", "person", "vehicle", "animal", "face"].map((kind) => (
-                      <td key={kind} className={classNameForState(cls[kind]?.active)}>
-                        {stateGlyph(cls[kind]?.active)}
-                      </td>
+                    {["motion", ...RULE_CLASSES, "face"].map((kind) => (
+                      <CameraStateCell key={kind} camera={item} kind={kind} />
                     ))}
                     <td>{item.notifications_received ?? 0}</td>
                     <td>{item.unrecognized_notifications ?? 0}</td>
@@ -343,6 +383,12 @@ export default function OnvifInspector() {
                   <dt>Topic</dt><dd className="mono">{selected.topic || "—"}</dd>
                   <dt>Normalized</dt><dd className="mono">{selected.normalized_topic || "—"}</dd>
                   <dt>Classification</dt><dd>{selected.classification || "none"}</dd>
+                  {selectedRule && (
+                    <>
+                      <dt>Camera rule</dt>
+                      <dd><RuleLabel>{selectedRule}</RuleLabel> <span className="muted">{RULE_HINT}</span></dd>
+                    </>
+                  )}
                   <dt>Event type</dt><dd>{EVENT_TYPE_LABELS[selected.event_type] || "—"}</dd>
                   <dt>Motion state</dt><dd>{selected.active === null ? "not judged" : String(selected.active)}</dd>
                   <dt>Reported state</dt><dd>{reportedStateText(selected.reported_state)}</dd>

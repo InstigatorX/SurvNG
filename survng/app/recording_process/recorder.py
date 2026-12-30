@@ -4,6 +4,7 @@ import logging
 import os
 import re
 import signal
+import sqlite3
 import subprocess
 import threading
 import time
@@ -18,9 +19,18 @@ from ..ffmpeg_input import ffmpeg_input_args, ffmpeg_timestamp_repair_args
 from ..ffmpeg_process import named_ffmpeg_executable
 from ..go2rtc import Go2RtcAdapter, Go2RtcError
 from ..media_storage import MediaStorageRegistry
+from ..packet_report import (
+    COPY_TIME_BASE_ARGS,
+    PacketReport,
+    packet_report_args,
+    packet_reports_supported,
+    recorder_report_pattern,
+)
+from ..recording_ownership import recording_locks
 from ..security import redact_secret_text
 from ..recording_retention import RecordingRetentionService
-from .index import RecordingIndexMixin
+from .index import PlaybackLeases, RecordingIndexMixin
+from .segments import OUTPUT, STAGE, SegmentPublisher
 
 
 ProcessItem = tuple[subprocess.Popen, threading.Event, threading.Thread]
@@ -29,6 +39,12 @@ LOGGER = logging.getLogger("survng.app.recorder")
 
 DTS_WARNING_WINDOW_SECONDS = 5.0
 DTS_WARNING_RESTART_COUNT = 12
+# Output stream #1 is the audio: the recorder maps video first (-map 0:v:0).
+# What FFmpeg calls the outputs after the recording, the packet reports.
+_REPORT_MESSAGE = re.compile(r"\[(?:[vas]ost#[1-9]:|out#[1-9]/|fifo @|framecrc @)")
+_UNSUPPORTED_AUDIO_COPY = re.compile(
+    r"Could not find tag for codec (\S+) in stream #1\b.*not currently supported in container"
+)
 TIMESTAMP_ROLLOVER_LIMIT = 3
 TIMESTAMP_ROLLOVER_LIMIT_WINDOW_SECONDS = 300.0
 
@@ -55,7 +71,12 @@ class Recorder(RecordingIndexMixin):
         apply_snapshot_retention: Callable[[float, int], Mapping[str, Any]] | None = None,
         migrate_snapshot_sizes: Callable[..., int] | None = None,
         media_storage: MediaStorageRegistry | None = None,
+        protected_recording_subset: Callable[[set[str]], set[str] | None] | None = None,
+        initial_plan_ready: Callable[[], bool] | None = None,
+        prepare_motion_history: Callable[[Callable[[], bool]], int] | None = None,
     ) -> None:
+        if protected_recording_subset is not None and protected_recording_paths is None:
+            raise ValueError("subset lookup requires a full protection provider")
         self.ffmpeg_path = ffmpeg_path
         self.hardware_acceleration = hardware_acceleration
         self.go2rtc = go2rtc or Go2RtcAdapter(timeout=1.5, cache_seconds=120.0)
@@ -77,6 +98,9 @@ class Recorder(RecordingIndexMixin):
         self.index_path = resolved_index_dir / "recordings.sqlite3"
         self.processes: dict[RecorderKey, ProcessItem] = {}
         self._starting: set[RecorderKey] = set()
+        self._recovery_pending: dict[RecorderKey, None] = {}
+        self._recovery_root_after: dict[Path, float] = {}
+        self._recovery_warning_after: dict[RecorderKey, float] = {}
         self._retry_after: dict[RecorderKey, float] = {}
         self._audio_stream_cache: dict[tuple[str, str, str], AudioStreamInfo] = {}
         self._audio_probe_unavailable_hosts: set[str] = set()
@@ -88,13 +112,42 @@ class Recorder(RecordingIndexMixin):
         self._watchdog_thread: threading.Thread | None = None
         self._timestamp_rollover_pending: dict[RecorderKey, tuple[int, str]] = {}
         self._timestamp_rollover_history: dict[RecorderKey, deque[float]] = {}
+        self._clock_health: dict[RecorderKey, dict[str, str]] = {}
         self._timestamp_health: dict[RecorderKey, dict[str, object]] = {}
+        # Keep generations distinct across a rapid disable/re-enable cycle.
+        self._final_index_pending: dict[threading.Thread, tuple[RecorderKey, float, ProcessItem]] = {}
         self._index_stop = threading.Event()
         self._index_wake = threading.Event()
         self._index_thread: threading.Thread | None = None
         self._index_maintenance_thread: threading.Thread | None = None
         self._edge_refresh_lock = threading.Lock()
         self._edge_refresh_requests: dict[RecorderKey, float] = {}
+        # Cameras whose running recorder writes fragmented segments, and the
+        # segment each is writing (path, filename start epoch), found by one
+        # directory listing per segment and only when a reader asks.
+        self._fragmented_keys: set[RecorderKey] = set()
+        # A listing that found nothing is remembered too (path None), so a
+        # stalled recorder or slow storage is not listed on every lookup.
+        self._open_segments: dict[RecorderKey, tuple[Path | None, float, float]] = {}
+        # When each running recorder process started, and a counter that
+        # changes on every start, so a listing begun before a restart cannot
+        # put the previous process's last file back.
+        self._recorder_started_at: dict[RecorderKey, float] = {}
+        self._recorder_generation: dict[RecorderKey, int] = {}
+        # The segment a recorder closed when it moved to the current one
+        # (path, filename start epoch, forget-after epoch, a newer file
+        # exists): readable, but not in the index for a few more seconds.
+        self._previous_segments: dict[RecorderKey, tuple[Path, float, float, bool]] = {}
+        # How far the open file's fragment headers have been read.
+        self._open_segment_scans: dict[RecorderKey, tuple[Path, Any]] = {}
+        self._closed_segment_lengths: dict[RecorderKey, tuple[Path, float]] = {}
+        # Each request gets a ticket; a discovery completes every ticket issued
+        # before it started. A reader that missed a just-closed segment waits
+        # for its own ticket, not for whichever discovery happens to finish.
+        self._edge_refresh_tickets: dict[RecorderKey, int] = {}
+        self._edge_refresh_taken: dict[RecorderKey, int] = {}
+        self._edge_refresh_done = threading.Condition()
+        self._edge_refresh_completed: dict[RecorderKey, int] = {}
         self._index_error_log_at: dict[str, float] = {}
         self._prune_cursor = 0
         self._fingerprint_pending: deque[str] = deque()
@@ -103,12 +156,13 @@ class Recorder(RecordingIndexMixin):
         self._validation_pending: deque[str] = deque()
         self._validation_pending_set: set[str] = set()
         self._validation_lock = threading.Lock()
-        self._external_protected_recording_paths = protected_recording_paths or set
+        self._external_protected_recording_paths = protected_recording_paths if protected_recording_paths is not None else set
+        self._external_protected_recording_subset = protected_recording_subset
         self._migrate_snapshot_sizes = migrate_snapshot_sizes
-        self._playback_lease_lock = threading.Lock()
-        self._playback_leases: dict[str, float] = {}
-        self._playback_active_leases: dict[str, tuple[str, float]] = {}
-        self._retention_deletions: set[str] = set()
+        self._prepare_motion_history = prepare_motion_history
+        self._recording_locks = recording_locks(storage_dir, self.index_path.parent, media_storage)
+        self._playback = PlaybackLeases()
+        self._playback_leases = self._playback.manifests
         self._init_recording_index()
         self.retention = RecordingRetentionService(
             self.storage_dir,
@@ -119,9 +173,61 @@ class Recorder(RecordingIndexMixin):
             snapshot_plan_provider=snapshot_retention_plan,
             snapshot_cleanup_provider=apply_snapshot_retention,
             media_storage=self.media_storage,
-            delete_recording_provider=self._delete_recording_for_retention,
+            initial_plan_ready=initial_plan_ready,
+            recording_locks=self._recording_locks,
+            delete_recording_provider=self._delete_fenced_recording,
+            unsettled_timings_provider=self._unsettled_recording_timings,
             volume_verdict=self._file_verdict,
+            protected_subset_provider=(
+                self._protected_recording_subset if protected_recording_subset is not None else None
+            ),
         )
+
+    def _defer_segment_recovery(self, key: RecorderKey) -> None:
+        with self._lock:
+            self._recovery_pending[key] = None
+
+    def _recover_recording_segments(self, camera_id: str, source: str, *, drain: bool = True) -> None:
+        key = (camera_id, source)
+        with self._lock:
+            item = self.processes.get(key)
+            active = getattr(item[2], "stage", None) if item else None
+            self._recovery_pending.pop(key, None)
+        for directory in self._recording_search_dirs(camera_id, source):
+            root = directory.parent.parent
+            now = time.monotonic()
+            with self._lock:
+                after = self._recovery_root_after.get(root, 0.0)
+            if now < after:
+                self._defer_segment_recovery(key)
+                continue
+            try:
+                # An absent mount can expose an empty local directory. Its
+                # empty glob must not retire the disabled camera's retry.
+                if not root.is_dir() or self._file_verdict(root) in {"unavailable", "unknown"}:
+                    with self._lock:
+                        self._recovery_root_after[root] = now + 60.0
+                    self._defer_segment_recovery(key)
+                    continue
+                retry = SegmentPublisher.recover(
+                    directory.absolute(),
+                    verified=lambda owner: self._file_verdict(owner) == "present",
+                    queue=lambda paths: self._queue_closed_recordings(camera_id, source, paths),
+                    active=active,
+                    drain=drain,
+                    restore_clock=self._restore_clock_fault,
+                    segment_seconds=self.segment_seconds,
+                    correct=lambda *args: self._store_segment_timing(camera_id, source, *args),
+                )
+                if retry:
+                    self._defer_segment_recovery(key)
+            except (OSError, ValueError, OverflowError, sqlite3.Error) as error:
+                self._defer_segment_recovery(key)
+                with self._lock:
+                    if now < self._recovery_warning_after.get(key, 0.0):
+                        continue
+                    self._recovery_warning_after[key] = now + 60.0
+                LOGGER.warning("Cannot recover %s/%s recordings (%s)", camera_id, source, type(error).__name__)
 
     def start(self, camera: CameraConfig, source: str = "main") -> None:
         source = camera.normalized_source(source, default="main")
@@ -140,23 +246,36 @@ class Recorder(RecordingIndexMixin):
                 self.processes.pop(key, None)
             self._starting.add(key)
 
+        if existing is not None:
+            self._stop_item(existing)
+            self._queue_final_index(key, existing)
         stop_event = threading.Event()
         keeper: threading.Thread | None = None
         process: subprocess.Popen | None = None
+        publisher: SegmentPublisher | None = None
+        report: PacketReport | None = None
         try:
             camera_dir = self._camera_dir(camera.id, source).absolute()
             camera_dir.mkdir(parents=True, exist_ok=True)
-            self._volume_gate().store.note_mounted(self._volume_root_for(camera_dir))
+            if self.media_storage is None:
+                self._volume_gate().store.note_mounted(self.recordings_dir)
             self._ensure_recording_dirs(camera_dir)
-            keeper = threading.Thread(target=self._keep_recording_dirs, args=(camera_dir, stop_event), daemon=True)
-            keeper.start()
-            output = str(camera_dir / "%Y-%m-%d" / "%H" / "%Y%m%d-%H%M%S%z.mp4")
+            self._recover_recording_segments(camera.id, source, drain=False)
             audio_args = self._audio_output_args(camera, source)
+            publisher = SegmentPublisher.start(camera_dir)
+            publisher.clock_fault = self._remember_clock_fault
+            publisher.persist_clock = self._persist_clock_fault
+            publisher.correct = lambda *args: self._store_segment_timing(camera.id, source, *args)
+            output = str(publisher.directory).replace("%", "%%") + "/" + OUTPUT
+            if packet_reports_supported(self.ffmpeg_path):
+                report = PacketReport(f"{camera.id}-{source}", audio=bool(audio_args), recording_since=time.monotonic())
+                publisher.report = report
             command = [
                 self.ffmpeg_path,
                 "-hide_banner",
                 "-loglevel",
                 "warning",
+                *COPY_TIME_BASE_ARGS,
                 *ffmpeg_input_args(camera, source),
                 "-map",
                 "0:v:0",
@@ -174,46 +293,97 @@ class Recorder(RecordingIndexMixin):
                 "segment",
                 "-segment_time",
                 f"{self.segment_seconds:g}",
-                "-strftime",
-                "1",
+                "-segment_list_type",
+                "csv",
+                "-segment_list",
+                str(publisher.journal),
                 "-reset_timestamps",
                 "1",
                 "-segment_format",
                 "mp4",
+                *self._segment_layout_args(camera),
                 output,
+                *(self._report_args(*report.write_fds) if report is not None else ()),
             ]
             executable = named_ffmpeg_executable(
                 self.ffmpeg_path,
                 "survng-recorder",
             )
+            # Taken before the process exists: its first file cannot be named
+            # earlier than this.
+            spawned_at = time.time()
             process = subprocess.Popen(
                 [executable, *command[1:]],
                 stderr=subprocess.PIPE,
+                pass_fds=(publisher.fd, *(report.write_fds if report is not None else ())),
                 start_new_session=True,
             )
-            threading.Thread(
+            if report is not None:
+                def rollback(offset: float) -> None:
+                    publisher.invalidate_clock(offset)
+                    self._request_timestamp_rollover(key, process.pid, "compressed_dts")
+
+                report.on_rollback = rollback
+                report.start()
+            keeper = threading.Thread(
+                target=publisher.run,
+                args=(process, stop_event, self.segment_seconds,
+                      lambda paths: self._queue_closed_recordings(camera.id, source, paths),
+                      lambda: self._defer_segment_recovery(key)),
+                name=f"recorder-publish-{camera.id}-{source}", daemon=True,
+            )
+            keeper.stage = publisher.directory
+            keeper.published_paths = publisher.published_paths
+            keeper.closed_starts = publisher.closed_starts
+            keeper.drain_timings = publisher.drain_timings
+            keeper.settled_sequence_limit = publisher.settled_sequence_limit
+            keeper.publication_wake = publisher.wake
+            publisher.stderr_reader = threading.Thread(
                 target=self._monitor_ffmpeg_stderr,
-                args=(key, process),
+                args=(key, process, self._audio_cache_key(camera, source), publisher),
                 name=f"recorder-stderr-{camera.id}-{source}",
                 daemon=True,
-            ).start()
+            )
+            publisher.stderr_reader.start()
+            keeper.start()
             with self._lock:
                 keep_process = key in self._starting and camera.id not in self._disabled_cameras
                 if keep_process:
                     self.processes[key] = (process, stop_event, keeper)
+                    self._clock_health[key] = publisher.clock_health
                     self._retry_after.pop(key, None)
+                    # A restarted recorder begins a new file mid-segment.
+                    self._open_segments.pop(key, None)
+                    self._previous_segments.pop(key, None)
+                    self._closed_segment_lengths.pop(key, None)
+                    self._first_cut_results.pop(key, None)
+                    self._later_cut_results.pop(key, None)
+                    self._open_segment_scans.pop(key, None)
+                    self._recorder_started_at[key] = spawned_at
+                    self._recorder_generation[key] = self._recorder_generation.get(key, 0) + 1
+                    if camera.recording_fragmented:
+                        self._fragmented_keys.add(key)
+                    else:
+                        self._fragmented_keys.discard(key)
             if not keep_process:
                 stop_event.set()
+                publisher.wake.set()
                 if process.poll() is None:
                     self._kill_pid(process.pid)
                 keeper.join(timeout=1)
                 return
         except Exception as error:
             stop_event.set()
+            if publisher is not None:
+                publisher.wake.set()
             if process is not None and process.poll() is None:
                 self._kill_pid(process.pid)
-            if keeper is not None:
+            if report is not None:
+                report.abandon()
+            if keeper is not None and keeper.ident is not None:
                 keeper.join(timeout=1)
+            elif publisher is not None:
+                publisher.close()
             with self._lock:
                 self._retry_after[key] = time.monotonic() + 60
             LOGGER.error("Recorder start failed for %s/%s: %s", camera.id, source, error)
@@ -221,12 +391,19 @@ class Recorder(RecordingIndexMixin):
         finally:
             with self._lock:
                 self._starting.discard(key)
+                pending = self._timestamp_rollover_pending.get(key)
+                current = self.processes.get(key)
+                if pending and (current is None or pending[0] != current[0].pid):
+                    self._timestamp_rollover_pending.pop(key, None)
         self.cleanup_duplicate_recorders({key})
+
+    @staticmethod
+    def _audio_cache_key(camera: CameraConfig, source: str) -> tuple[str, str, str]:
+        return (camera.id, source, camera.source_url(source))
 
     def audio_stream_info(self, camera: CameraConfig, source: str) -> AudioStreamInfo:
         """Cached go2rtc audio metadata; ``known=False`` when it cannot be read."""
-        source_url = camera.source_url(source)
-        cache_key = (camera.id, source, source_url)
+        cache_key = self._audio_cache_key(camera, source)
         with self._lock:
             info = self._audio_stream_cache.get(cache_key)
         if info is None:
@@ -285,10 +462,17 @@ class Recorder(RecordingIndexMixin):
         except (ValueError, TypeError):
             return AudioStreamInfo(known=False)
 
-    def _monitor_ffmpeg_stderr(self, key: RecorderKey, process: subprocess.Popen) -> None:
+    def _monitor_ffmpeg_stderr(
+        self,
+        key: RecorderKey,
+        process: subprocess.Popen,
+        audio_cache_key: tuple[str, str, str] | None = None,
+        publisher: SegmentPublisher | None = None,
+    ) -> None:
         if process.stderr is None:
             return
         dts_warnings: deque[float] = deque()
+        video_warnings: deque[tuple[float, int]] = deque()
         rollover_requested = False
         last_invalid_dts_at: float | None = None
         for raw_line in process.stderr:
@@ -298,6 +482,11 @@ class Recorder(RecordingIndexMixin):
                 else raw_line.strip()
             )
             if not line:
+                continue
+            if _REPORT_MESSAGE.match(line):
+                # FFmpeg repeats a timestamp complaint for every output. Only
+                # the recording's own may count toward a rollover.
+                LOGGER.debug("Recorder packet report %s/%s: %s", key[0], key[1], redact_secret_text(line))
                 continue
             warning_kind = self._timestamp_warning_kind(line)
             if warning_kind is not None:
@@ -313,6 +502,17 @@ class Recorder(RecordingIndexMixin):
                     continue
                 if warning_kind == "invalid_dts":
                     last_invalid_dts_at = now
+                stream = re.search(r"\[([av])(?:i|o)st#", line)
+                video = stream[1] == "v" if stream else not re.search(r"(?:stream|#)\s*0:1\b", line)
+                if publisher is not None and video:
+                    # This callback belongs to the actual writer. A delayed
+                    # stderr drain must never revoke the replacement process.
+                    video_warnings.append((now, max(0, publisher.sequence - 1)))
+                    while video_warnings and now - video_warnings[0][0] > DTS_WARNING_WINDOW_SECONDS:
+                        video_warnings.popleft()
+                    if len(video_warnings) == DTS_WARNING_RESTART_COUNT:
+                        publisher.invalidate_clock(None, first_warning_cut=video_warnings[0][1])
+                        publisher = None
                 if rollover_requested:
                     continue
                 dts_warnings.append(now)
@@ -331,6 +531,42 @@ class Recorder(RecordingIndexMixin):
                 key[1],
                 redact_secret_text(line),
             )
+            if audio_cache_key is not None:
+                self._note_rejected_audio_copy(key, audio_cache_key, line)
+
+    def _note_rejected_audio_copy(
+        self,
+        key: RecorderKey,
+        audio_cache_key: tuple[str, str, str],
+        line: str,
+    ) -> None:
+        """Learn that copied audio cannot go into MP4 and transcode from the next start.
+
+        Unknown audio is copied, since most cameras send AAC. G.711
+        (pcm_alaw/pcm_mulaw) cannot be muxed into MP4: FFmpeg fails the
+        segment header and exits, and the watchdog restarts the recorder,
+        which then finds the codec in the cache and transcodes to AAC.
+        """
+        match = _UNSUPPORTED_AUDIO_COPY.search(line)
+        if match is None:
+            return
+        codec = match.group(1).strip().lower()
+        with self._lock:
+            cached = self._audio_stream_cache.get(audio_cache_key)
+            if cached is not None and cached.known and cached.codec == codec:
+                return
+            self._audio_stream_cache[audio_cache_key] = AudioStreamInfo(
+                known=True,
+                codec=codec,
+            )
+        LOGGER.warning(
+            "Recorder %s/%s: audio codec %s cannot be copied into MP4; "
+            "transcoding it to AAC from the next recorder start",
+            key[0],
+            key[1],
+            codec,
+        )
+        self._watchdog_wake.set()
 
     @staticmethod
     def _timestamp_warning_kind(line: str) -> str | None:
@@ -344,22 +580,28 @@ class Recorder(RecordingIndexMixin):
             return "invalid_pts"
         return None
 
+    def _rollover_limited_locked(self, key: RecorderKey) -> bool:
+        history = self._timestamp_rollover_history.setdefault(key, deque())
+        now = time.monotonic()
+        while history and now - history[0] >= TIMESTAMP_ROLLOVER_LIMIT_WINDOW_SECONDS:
+            history.popleft()
+        return len(history) >= TIMESTAMP_ROLLOVER_LIMIT
+
     def _request_timestamp_rollover(
         self,
         key: RecorderKey,
         process_pid: int,
         reason: str,
     ) -> bool:
-        now_monotonic = time.monotonic()
         now_iso = datetime.now(timezone.utc).isoformat()
         limited = False
         with self._lock:
+            running = self.processes.get(key)
+            if running is not None and running[0].pid != process_pid:
+                return True
             existing = self._timestamp_rollover_pending.get(key)
             if existing is not None and existing[0] == process_pid:
                 return True
-            history = self._timestamp_rollover_history.setdefault(key, deque())
-            while history and now_monotonic - history[0] > TIMESTAMP_ROLLOVER_LIMIT_WINDOW_SECONDS:
-                history.popleft()
             health = self._timestamp_health.setdefault(
                 key,
                 {
@@ -375,10 +617,12 @@ class Recorder(RecordingIndexMixin):
             health["discontinuities"] = int(health["discontinuities"]) + 1
             health["last_discontinuity_at"] = now_iso
             health["last_reason"] = reason
-            if len(history) >= TIMESTAMP_ROLLOVER_LIMIT:
+            if self._rollover_limited_locked(key):
                 health["rate_limited"] = int(health["rate_limited"]) + 1
                 limited = True
-            else:
+            # Both packet readers report a rollback only once. Keep the
+            # original request until the oldest restart leaves the window.
+            if not limited or running is not None or key in self._starting:
                 self._timestamp_rollover_pending[key] = (process_pid, reason)
         if limited:
             LOGGER.error(
@@ -401,27 +645,14 @@ class Recorder(RecordingIndexMixin):
     def timestamp_health(self) -> dict[RecorderKey, dict[str, object]]:
         with self._lock:
             pending = set(self._timestamp_rollover_pending)
-            return {
+            health = {
                 key: {**values, "rollover_pending": key in pending}
                 for key, values in self._timestamp_health.items()
             }
-
-    def _volume_root_for(self, camera_dir: Path) -> Path:
-        recordings_root = camera_dir.parent.parent
-        if self.media_storage is not None:
-            for location_root in self.media_storage._roots.values():
-                try:
-                    recordings_root.resolve(strict=False).relative_to(
-                        location_root.resolve(strict=False)
-                    )
-                except ValueError:
-                    continue
-                return location_root
-        return recordings_root
-
-    def reconcile_volume(self, root: Path, *, require_mount: bool = False) -> bool:
-        """Write the established token onto this root. Never called by deletion."""
-        return self._volume_gate().store.reconcile(root, require_mount=require_mount)
+            for key, clock in self._clock_health.items():
+                if clock:
+                    health.setdefault(key, {}).update(clock)
+            return health
 
     def _camera_dir(self, camera_id: str, source: str = "main") -> Path:
         source = "main" if source == "main" else "live"
@@ -439,14 +670,6 @@ class Recorder(RecordingIndexMixin):
             directories.append(root / camera_id / normalized)
         return directories
 
-    def _keep_recording_dirs(self, camera_dir: Path, stop_event: threading.Event) -> None:
-        while not stop_event.is_set():
-            try:
-                self._ensure_recording_dirs(camera_dir)
-            except OSError as error:
-                LOGGER.warning("Recording directory maintenance failed for %s: %s", camera_dir, error)
-            stop_event.wait(60)
-
     def _ensure_recording_dirs(self, camera_dir: Path) -> None:
         now = datetime.now()
         for hours_ahead in range(3):
@@ -462,9 +685,11 @@ class Recorder(RecordingIndexMixin):
             stopped_keys.add(key)
             with self._lock:
                 item = self.processes.pop(key, None)
+                self._timestamp_rollover_pending.pop(key, None)
                 self._starting.discard(key)
             if item is not None:
                 self._stop_item(item)
+                self._queue_final_index(key, item)
         for pids in self._owned_ffmpeg_recorders(stopped_keys).values():
             for pid in pids:
                 self._kill_pid(pid)
@@ -484,7 +709,6 @@ class Recorder(RecordingIndexMixin):
 
     def _stop_item(self, item: ProcessItem) -> None:
         process, stop_event, keeper = item
-        stop_event.set()
         try:
             if process.poll() is None:
                 os.killpg(process.pid, signal.SIGTERM)
@@ -496,10 +720,15 @@ class Recorder(RecordingIndexMixin):
                 process.wait(timeout=5)
             except (ProcessLookupError, subprocess.TimeoutExpired):
                 pass
-        keeper.join(timeout=1)
+        # Allow the directory keeper to finish publishing after FFmpeg closes.
+        stop_event.set()
+        wake = getattr(keeper, "publication_wake", None)
+        if wake is not None:
+            wake.set()
+        keeper.join(timeout=3)
 
     def status(self, keys: set[RecorderKey] | None = None) -> dict[RecorderKey, bool]:
-        stopped_items: list[ProcessItem] = []
+        stopped_items: list[tuple[RecorderKey, ProcessItem]] = []
         with self._lock:
             stopped = [
                 key
@@ -508,15 +737,16 @@ class Recorder(RecordingIndexMixin):
             ]
             for key in stopped:
                 item = self.processes.pop(key, None)
+                self._timestamp_rollover_pending.pop(key, None)
                 if item is not None:
-                    stopped_items.append(item)
+                    stopped_items.append((key, item))
             tracked = {key: True for key in self.processes}
 
         # Keeper joins may block. Never hold the recorder state lock while
         # cleaning up a process that has already exited.
-        for _process, stop_event, keeper in stopped_items:
-            stop_event.set()
-            keeper.join(timeout=1)
+        for key, item in stopped_items:
+            self._stop_item(item)
+            self._queue_final_index(key, item)
 
         if keys:
             for key, pids in self._owned_ffmpeg_recorders(keys).items():
@@ -546,7 +776,7 @@ class Recorder(RecordingIndexMixin):
                 self._watchdog_thread = None
         with self._lock:
             stopped_keys = set(self.processes)
-            items = list(self.processes.values())
+            items = dict(self.processes)
             self.processes.clear()
             self._starting.clear()
         shutdowns = [
@@ -556,7 +786,7 @@ class Recorder(RecordingIndexMixin):
                 name=f"stop-recorder-{item[0].pid}",
                 daemon=False,
             )
-            for item in items
+            for item in items.values()
         ]
         for thread in shutdowns:
             thread.start()
@@ -565,6 +795,12 @@ class Recorder(RecordingIndexMixin):
         for pids in self._owned_ffmpeg_recorders(stopped_keys).values():
             for pid in pids:
                 self._kill_pid(pid)
+
+        for key, item in items.items():
+            self._queue_final_index(key, item)
+        # The shared index worker has already stopped. Drain pending camera
+        # disables as well as the writers just stopped in parallel.
+        self._drain_final_index()
 
     def start_watchdog(self, cameras: list[CameraConfig], interval: float = 15.0) -> None:
         self._watchdog_stop.clear()
@@ -600,6 +836,8 @@ class Recorder(RecordingIndexMixin):
                 LOGGER.exception("Recorder watchdog reconciliation failed")
 
     def reconcile(self, camera_map: dict[str, CameraConfig]) -> None:
+        with self._lock:
+            pending = list(self._recovery_pending)
         wanted = self._wanted_keys(camera_map)
         self._apply_timestamp_rollovers(wanted)
         with self._lock:
@@ -617,6 +855,8 @@ class Recorder(RecordingIndexMixin):
             if key not in active_keys:
                 self.start(camera, key[1])
         self.cleanup_duplicate_recorders(set(wanted))
+        for key in pending:
+            self._recover_recording_segments(*key, drain=False)
 
     def _apply_timestamp_rollovers(self, wanted: dict[RecorderKey, CameraConfig]) -> None:
         with self._lock:
@@ -624,10 +864,18 @@ class Recorder(RecordingIndexMixin):
         for key, (expected_pid, reason) in pending:
             camera = wanted.get(key)
             with self._lock:
+                if self._timestamp_rollover_pending.get(key) != (expected_pid, reason):
+                    continue
                 item = self.processes.get(key)
                 current_pid = item[0].pid if item is not None else None
+                # Readers can report buffered warnings before start() has
+                # registered the writer. Its finally block clears failures.
+                if camera is not None and item is None and key in self._starting:
+                    continue
                 if camera is None or current_pid != expected_pid:
                     self._timestamp_rollover_pending.pop(key, None)
+                    continue
+                if self._rollover_limited_locked(key):
                     continue
                 self._timestamp_rollover_pending.pop(key, None)
             LOGGER.info(
@@ -721,19 +969,25 @@ class Recorder(RecordingIndexMixin):
     def _owned_ffmpeg_recorders(self, keys: set[RecorderKey]) -> dict[RecorderKey, list[int]]:
         result: dict[RecorderKey, list[int]] = {key: [] for key in keys}
         # A camera ID is not an installation boundary. Match the terminal output
-        # under an exact configured root and current stream layout.
+        # under an exact configured root and current stream layout. Only our own
+        # packet report may follow it.
+        reports = recorder_report_pattern()
         outputs = {
             key: [
                 re.compile(
-                    r"(?:^| )" + re.escape(str(directory.absolute()))
-                    + r"/%Y-%m-%d/%H/[^/\s]+\.mp4$"
+                    r"(?:^| )(?:" + re.escape(str(directory.absolute()))
+                    + r"/%Y-%m-%d/%H/[^/\s]+\.mp4|"
+                    + re.escape(str(directory.absolute()).replace("%", "%%"))
+                    + rf"/{STAGE}/{re.escape(OUTPUT)}(?: (?:{reports}))?)$"
                 )
                 for directory in self._recording_search_dirs(*key)
             ]
             for key in keys
         }
         try:
-            output = subprocess.check_output(["ps", "-eo", "pid=,command="], text=True)
+            # The output path is near the end of a long line. Never let ps cut
+            # it to a terminal width inherited from the environment.
+            output = subprocess.check_output(["ps", "-ww", "-eo", "pid=,command="], text=True)
         except (OSError, subprocess.SubprocessError):
             return result
         for line in output.splitlines():
@@ -746,13 +1000,7 @@ class Recorder(RecordingIndexMixin):
             except ValueError:
                 continue
             executable = command.split(" ", 1)[0]
-            if (
-                not (
-                    "ffmpeg" in executable
-                    or Path(executable).name == "survng-recorder"
-                )
-                or "%Y-%m-%d" not in command
-            ):
+            if not ("ffmpeg" in executable or Path(executable).name == "survng-recorder"):
                 continue
             for key, patterns in outputs.items():
                 if any(pattern.search(command) for pattern in patterns):
@@ -788,6 +1036,41 @@ class Recorder(RecordingIndexMixin):
                 os.kill(pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
+
+    @staticmethod
+    def _report_args(video_fd: int | str, audio_fd: int | str | None = None) -> list[str]:
+        """List the video packets, to know when the recording began and to stay on time.
+
+        They must stay the command's last outputs. FFmpeg finalizes outputs in
+        order, so the recording is complete before these can hold anything up.
+        ``_owned_ffmpeg_recorders`` accepts exactly this after the output path.
+        """
+        args = packet_report_args(video_fd)
+        if audio_fd is not None:
+            args += packet_report_args(audio_fd, audio=True)
+        return args
+
+    @staticmethod
+    def _segment_layout_args(camera: CameraConfig) -> list[str]:
+        """Muxer options for the camera's segment layout; plain MP4 needs none.
+
+        A fragment starts at each keyframe and offsets are relative to each
+        fragment, so every completed fragment is readable while FFmpeg is still
+        writing the segment. ``delay_moov`` writes the index with the first
+        fragment rather than before it: only then does FFmpeg know each
+        track's start offset, and without that (``empty_moov``) B-frame video
+        and audio start late or early in every segment, which shows as a held
+        frame at each join. ``flush_packets`` hands each finished fragment to
+        the file at once: FFmpeg otherwise holds up to 256 KiB, which on a
+        low-bitrate stream keeps the newest seconds unreadable for several
+        seconds. The muxer still writes once per fragment, not per packet.
+        """
+        if not camera.recording_fragmented:
+            return []
+        return [
+            "-segment_format_options",
+            "movflags=+frag_keyframe+delay_moov+default_base_moof:flush_packets=1",
+        ]
 
     def reconfigure_runtime(
         self,

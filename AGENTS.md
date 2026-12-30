@@ -112,8 +112,7 @@ unauthenticated HTTP requests:
 
 - The default socket is `/run/survng/observability.sock`; it is created after
   SurvNG starts and is accessible only to the service owner or root.
-- It returns allowlisted in-memory state: effective tracking settings and
-  capacity, camera health, detector state, and storage status.
+- It returns allowlisted in-memory state: camera health, detector state, and storage status.
 - Treat it as read-only operational evidence. It intentionally excludes
   passwords, API tokens, private keys, stream URLs, raw errors, and all
   mutation commands.

@@ -1,8 +1,15 @@
 import asyncio
+import json
+import threading
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import uvicorn
+import pytest
+
 import survng.app.system_routes as system_routes
+from survng.app import process_exit
 from survng.app.config import AppConfig
 from survng.app.state_events import StateEventBroker
 from survng.app.motion_pipeline import build_builtin_motion_registry
@@ -84,6 +91,150 @@ def test_unconsumed_stream_does_not_subscribe_to_the_broker() -> None:
         assert not broker._subscribers
 
     asyncio.run(create_without_consuming())
+
+
+def test_failed_sse_send_releases_subscription_before_response_is_discarded():
+    async def run():
+        broker = StateEventBroker()
+        manager = SimpleNamespace(state_events=broker)
+        response = await stream_handler(manager, Mock())(StreamRequest(types="incident"))
+
+        async def fail_body(message):
+            if message["type"] == "http.response.body":
+                assert broker._subscribers
+                raise RuntimeError("peer went away")
+
+        with pytest.raises(RuntimeError, match="peer went away"):
+            await response({"type": "http", "asgi": {"spec_version": "2.4"}}, asyncio.Event().wait, fail_body)
+        assert not broker._subscribers
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("count", [0, 3])
+def test_incident_snapshot_bounds_json_work_and_preserves_wire_format(monkeypatch, count):
+    items = [
+        {"id": number, "text": 'door "open"\n☃', "at": datetime(2026, 1, 1, tzinfo=timezone.utc)}
+        for number in range(count)
+    ]
+    payload = {"schema_version": 3, "incidents": items}
+    expected = json.dumps(payload, separators=(",", ":"), default=str)
+    encode = json.JSONEncoder.encode
+
+    def bounded(self, value):
+        # A single native JSON call over the full roster holds the GIL
+        # even when the recovery frame is produced on a worker thread.
+        if items:
+            assert value is not payload and value is not items
+        return encode(self, value)
+
+    monkeypatch.setattr(json.JSONEncoder, "encode", bounded)
+    frame = system_routes._sse_message("incident_notifications_state", payload, "cursor")
+    assert frame == f"id: cursor\nevent: incident_notifications_state\ndata: {expected}\n\n"
+
+
+def test_initial_sse_incident_projection_runs_off_the_loop(monkeypatch):
+    loop_thread = threading.get_ident()
+    called = []
+    encode = system_routes._sse_message
+
+    def checked_encode(name, *args, **kwargs):
+        if name == "incident_notifications_state":
+            called.append(threading.get_ident())
+        return encode(name, *args, **kwargs)
+
+    def project(item):
+        called.append(threading.get_ident())
+        return item
+
+    monkeypatch.setattr(system_routes, "_sse_message", checked_encode)
+    manager = SimpleNamespace(
+        state_events=StateEventBroker(), incident_notification_allowed=lambda item: True,
+        incident_notification_payload=project, incidents=SimpleNamespace(snapshot=lambda: [{"revision": 1}]),
+    )
+    request = StreamRequest()
+    request.query_params["incidents_only"] = "1"
+    chunks = asyncio.run(read_chunks(stream_handler(manager, Mock()), request, 3))
+    assert '"revision":1' in chunks[1]
+    assert len(called) == 2 and loop_thread not in called
+
+
+def test_server_drain_finishes_idle_sse_before_lifespan_shutdown(monkeypatch):
+    # Exercise Uvicorn's real drain with a Starlette response and an open peer.
+    # The broker is not closed until lifespan shutdown, after the HTTP drain.
+    async def run():
+        broker = StateEventBroker()
+        manager = SimpleNamespace(state_events=broker)
+        response = await stream_handler(manager, Mock())(StreamRequest(types="incident"))
+        server = uvicorn.Server(uvicorn.Config(app=response, log_config=None, timeout_graceful_shutdown=1))
+        server.servers = []
+        connected = asyncio.Event()
+        order = []
+
+        async def send(message):
+            if b"event: connected" in message.get("body", b""):
+                connected.set()
+            if message["type"] == "http.response.body" and not message.get("more_body"):
+                order.append("eof")
+
+        async def shutdown():
+            order.append("lifespan")
+            assert not broker._subscribers
+
+        server.lifespan = SimpleNamespace(shutdown=shutdown)
+        monkeypatch.setattr(process_exit, "_server", server)
+        monkeypatch.setattr(system_routes, "SSE_DISCONNECT_POLL_SECONDS", 0.01)
+        scope = {"type": "http", "asgi": {"spec_version": "2.3"}}
+        task = asyncio.create_task(response(scope, asyncio.Event().wait, send))
+        server.server_state.tasks.add(task)
+        task.add_done_callback(server.server_state.tasks.discard)
+        await asyncio.wait_for(connected.wait(), 2)
+        assert broker._subscribers
+        server.should_exit = True
+        await server.shutdown()
+        assert order == ["eof", "lifespan"]
+        await task
+
+    asyncio.run(run())
+
+
+def test_server_drain_ends_replay_but_keeps_the_broker_available(monkeypatch):
+    async def run():
+        server = SimpleNamespace(should_exit=False)
+        monkeypatch.setattr(process_exit, "_server", server)
+        broker = StateEventBroker()
+        cursor = broker.publish("incident", {})
+        event = broker.publish("incident", {})
+        manager = SimpleNamespace(state_events=broker)
+        handler = stream_handler(manager, Mock())
+        response = await handler(StreamRequest(header_cursor=cursor.id))
+        stream = response.body_iterator
+        assert "retry:" in await anext(stream)
+        server.should_exit = True
+        assert await anext(stream, None) is None
+        assert not broker._subscribers
+        assert broker.events_after(cursor.id) == [event]
+
+    asyncio.run(run())
+
+
+def test_drain_skips_pending_sse_snapshot_work(monkeypatch):
+    async def run():
+        server = SimpleNamespace(should_exit=False)
+        monkeypatch.setattr(process_exit, "_server", server)
+        broker = StateEventBroker()
+        manager = SimpleNamespace(state_events=broker, statuses=Mock(return_value=[]))
+        telemetry = SimpleNamespace(system_status=Mock(return_value={}))
+        response = await stream_handler(manager, telemetry)(StreamRequest())
+        stream = response.body_iterator
+        assert "retry:" in await anext(stream)
+        server.should_exit = True
+        assert await anext(stream, None) is None
+        manager.statuses.assert_not_called()
+        telemetry.system_status.assert_not_called()
+        assert not broker._subscribers
+
+    asyncio.run(run())
 
 
 def test_native_last_event_id_takes_precedence_over_query_cursor() -> None:
@@ -197,6 +348,51 @@ def test_motion_filter_applies_to_recovery_snapshot():
     assert '"incident_id":"person"' in chunks[1]
 
 
+def test_native_zone_alert_uses_its_own_camera_mute_and_survives_snapshot_race():
+    from survng.app.config import CameraConfig, DetectionZone
+
+    manager = notification_manager()
+    zone = DetectionZone(name="Driveway")
+    manager.config.cameras = [
+        CameraConfig(id="lower-garage", name="Lower Garage", stream_url="rtsp://example", zones=[zone]),
+        CameraConfig(id="gate", name="Gate", stream_url="rtsp://example", incident_notifications_enabled=False),
+    ]
+    confirmed_at = datetime(2026, 11, 27, 16, 0, 1, tzinfo=timezone.utc)
+
+    alert = {"alert_id": "alert-driveway", "camera_id": "lower-garage", "zone": "Driveway", "label": "car",
+             "observed_at": confirmed_at.isoformat(), "confirmed_at": confirmed_at.isoformat(),
+             "notifications_enabled": True}
+    payload = {"schema_version": 3, "revision": 4, "state": "active", "camera_id": "gate",
+               "incident_id": "new-driveway", "zone_alerts": [alert]}
+
+    manager.incidents.snapshot = lambda: [{key: value for key, value in payload.items() if key != "zone_alerts"}]
+    request = StreamRequest()
+    request.query_params["incidents_only"] = "1"
+
+    async def connect():
+        response = await stream_handler(manager, Mock())(request)
+        iterator = response.body_iterator
+        try:
+            retry = await anext(iterator)
+            manager.state_events.publish("incident_lifecycle", payload)
+            following = [await asyncio.wait_for(anext(iterator), 1) for _ in range(3)]
+            return [retry, *following]
+        finally:
+            await iterator.aclose()
+
+    chunks = asyncio.run(connect())
+    assert '"incidents":[]' in chunks[1]
+    assert "event: incident_lifecycle" in chunks[3]
+    update = json.loads(chunks[3].split("data: ", 1)[1])
+    assert update["notifications_enabled"] is False
+    assert update["zone_alerts"] == [alert]
+
+    manager.config.cameras[0].zones[0].notifications_enabled = False
+    request.headers["last-event-id"] = f"{manager.state_events.instance_id}:0"
+    chunks = asyncio.run(read_chunks(stream_handler(manager, Mock()), request, 2))
+    assert "alert-driveway" not in "".join(chunks)
+
+
 def test_native_stream_forwards_zone_occupancy_snapshots():
     manager = notification_manager()
     ignored = manager.state_events.publish("object", {
@@ -228,6 +424,71 @@ def test_native_stream_forwards_zone_occupancy_snapshots():
     assert f"id: {cleared.id}" in chunks[2]
     assert '"zones":[]' in chunks[2]
     assert "event: connected" in chunks[3]
+
+
+def test_native_zone_recovery_restores_latest_state_and_only_missed_fresh_alerts():
+    from survng.app.config import CameraConfig, DetectionZone
+
+    manager = notification_manager()
+    manager.config.cameras = [CameraConfig(
+        id="gate", name="Gate", stream_url="rtsp://example", zones=[DetectionZone(name="Driveway")],
+    )]
+    broker = manager.state_events
+    now = datetime.now(timezone.utc)
+    old = (now - timedelta(seconds=300)).isoformat()
+    occupied = {"camera_id": "gate", "timestamp": now.isoformat(), "fail_safe_seconds": 240,
+                "zones": [{"zone": "Driveway", "classes": ["car"]}]}
+    broker.publish("zone_occupancy", {**occupied, "zones": []})
+    broker.publish("zone_occupancy", occupied)
+    broker.publish("zone_occupancy", {**occupied, "camera_id": "expired", "timestamp": old})
+    broker.publish("zone_occupancy", {**occupied, "camera_id": "other"})
+    broker.publish("zone_occupancy", {**occupied, "camera_id": "other", "zones": []})
+    alert = {"alert_id": "missed", "camera_id": "gate", "zone": "Driveway", "label": "car",
+             "confirmed_at": now.isoformat(), "observed_at": now.isoformat(), "notifications_enabled": True}
+    payload = {"schema_version": 3, "incident_id": "i1", "camera_id": "gate", "revision": 5,
+               "state": "active", "objects": [{"label": "car"}]}
+    cursor = broker.publish("incident_lifecycle", {**payload, "zone_alerts": [{**alert, "alert_id": "seen"}]}).id
+    broker.publish("incident_lifecycle", {**payload, "zone_alerts": [
+        alert, {**alert, "alert_id": "expired", "confirmed_at": old},
+        {**alert, "alert_id": "muted", "notifications_enabled": False},
+    ]})
+    broker.publish("incident_lifecycle", {**payload, "historical": True, "zone_alerts": [alert]})
+    for _ in range(513):
+        broker.publish("unrelated", {})
+
+    async def recover(after):
+        request = StreamRequest(header_cursor=after)
+        request.query_params["incidents_only"] = "1"
+        response = await stream_handler(manager, Mock())(request)
+        iterator = response.body_iterator
+        try:
+            await anext(iterator)
+            assert "event: incident_notifications_state" in await anext(iterator)
+            chunks = []
+            while True:
+                chunk = await asyncio.wait_for(anext(iterator), 1)
+                if "event: connected" in chunk:
+                    assert f"id: {broker.cursor}" in chunk
+                    return chunks
+                assert not chunk.startswith("id:")
+                kind, raw = chunk.split("data: ", 1)
+                chunks.append((kind.strip(), json.loads(raw)))
+        finally:
+            await iterator.aclose()
+
+    baseline = [("event: zone_occupancy", occupied),
+                ("event: zone_occupancy", {**occupied, "camera_id": "other", "zones": []})]
+    for after in ("", "other-instance:0", f"{broker.instance_id}:99999"):
+        assert asyncio.run(recover(after)) == baseline
+    *state, (kind, recovered) = asyncio.run(recover(cursor))
+    assert state == baseline
+    assert kind == "event: zone_alert_replay"
+    assert recovered["zone_alerts"] == [alert]
+    assert recovered["incident_id"] == "i1"
+    assert recovered["event_url"].endswith("/incidents/i1")
+    assert "objects" not in recovered
+    manager.config.cameras[0].zones[0].notifications_enabled = False
+    assert asyncio.run(recover(cursor)) == baseline
 
 
 def test_motion_filter_applies_to_replay_and_advances_past_skipped_events():

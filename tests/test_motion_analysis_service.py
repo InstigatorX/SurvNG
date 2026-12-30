@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 import pytest
 
+from survng.app.events import EventStore
 from survng.app.motion import MotionQualificationResult
 from survng.app.motion_analysis import FairMotionAnalysisLimiter
 from survng.app.motion_analysis_service import (
@@ -264,7 +265,7 @@ def _submit_and_preprocess(
     service._preprocess_frame(
         submitted.image,
         submitted.captured_at_epoch,
-        captured_at_monotonic=submitted.captured_at_monotonic,
+        received_at_monotonic=submitted.received_at_monotonic,
         capture_sequence=submitted.capture_sequence,
         capture_generation=submitted.capture_generation,
         lifecycle_generation=submitted.lifecycle_generation,
@@ -312,6 +313,48 @@ def test_evidence_source_frames_respect_byte_budget(monkeypatch: pytest.MonkeyPa
     assert oldest.detection_image is oldest.image
 
 
+
+def test_live_frame_above_the_inference_limit_falls_back_to_the_analysis_copy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Inference rejects frames above MAX_INFERENCE_FRAME_BYTES (an ~8K BGR
+    # frame is 95 MB). Keeping such a frame would make the fast check fail
+    # with no fallback, although the analysis-width copy is right there.
+    live = np.full((360, 640, 3), 33, dtype=np.uint8)
+    live.setflags(write=False)
+    monkeypatch.setattr(
+        "survng.app.motion_analysis_service.MAX_INFERENCE_FRAME_BYTES", int(live.nbytes - 1),
+    )
+    service = _service(_hooks())
+
+    _submit_and_preprocess(service, live, clock=10.0, epoch=100.0, sequence=5)
+
+    selected = service.evidence_frame_near(
+        100.0, sequence=5, capture_generation=7, lifecycle_generation=3,
+    )
+    assert selected is not None
+    assert selected.source_image is None
+    assert selected.detection_image is selected.image
+    assert selected.detection_image.shape == (180, 320, 3)
+
+
+def test_detection_image_never_returns_a_frame_inference_rejects(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from survng.app.motion_analysis_service import MotionEvidenceFrame
+
+    analysis = np.zeros((180, 320, 3), dtype=np.uint8)
+    source = np.zeros((360, 640, 3), dtype=np.uint8)
+    frame = MotionEvidenceFrame(
+        image=analysis, captured_at_epoch=1.0, received_at_monotonic=1.0, sequence=1,
+        capture_generation=1, lifecycle_generation=1, source_image=source,
+    )
+    assert frame.detection_image is source
+    monkeypatch.setattr(
+        "survng.app.motion_analysis_service.MAX_INFERENCE_FRAME_BYTES", int(source.nbytes - 1),
+    )
+    assert frame.detection_image is analysis
+
 def test_evidence_frame_selection_is_nearest_and_generation_bounded() -> None:
     service = _service(_hooks())
     stop_event = threading.Event()
@@ -332,7 +375,7 @@ def test_evidence_frame_selection_is_nearest_and_generation_bounded() -> None:
     service._preprocess_frame(
         submitted.image,
         submitted.captured_at_epoch,
-        captured_at_monotonic=submitted.captured_at_monotonic,
+        received_at_monotonic=submitted.received_at_monotonic,
         capture_sequence=submitted.capture_sequence,
         capture_generation=submitted.capture_generation,
         lifecycle_generation=submitted.lifecycle_generation,
@@ -351,7 +394,7 @@ def test_evidence_frame_selection_is_nearest_and_generation_bounded() -> None:
     service._preprocess_frame(
         submitted.image,
         submitted.captured_at_epoch,
-        captured_at_monotonic=submitted.captured_at_monotonic,
+        received_at_monotonic=submitted.received_at_monotonic,
         capture_sequence=submitted.capture_sequence,
         capture_generation=submitted.capture_generation,
         lifecycle_generation=submitted.lifecycle_generation,
@@ -674,6 +717,28 @@ def test_fleet_contention_preserves_each_cameras_sampled_history() -> None:
     for worker in workers:
         worker.join(timeout=1.0)
         assert not worker.is_alive()
+
+
+def test_a_notice_is_matched_to_frames_by_when_both_were_received() -> None:
+    service = _service(_hooks())
+    now, wall = time.monotonic(), time.time()
+    assert service.first_captured_since_receipt(wall) == wall
+    # Video from 0.7 s before each frame was received, 0.2 s apart.
+    for index in range(5):
+        received = index * 0.2
+        assert service._preprocess_frame(
+            np.zeros((90, 160, 3), dtype=np.uint8), wall + received - 0.7,
+            received_at_monotonic=now + received,
+        )
+    assert service.first_captured_since_receipt(wall + 0.3) == pytest.approx(wall - 0.3)
+    assert service.first_captured_since_receipt(wall - 5) == pytest.approx(wall - 0.7)
+    assert service.first_captured_since_receipt(wall + 1.0) == float("inf")
+    result = MotionQualificationResult(True, 0.8, 0.5, "qualified", 4, {})
+    service.qualification_results.extend((wall + index * 0.2 - 0.7, result) for index in range(5))
+    since = service.first_captured_since_receipt(wall + 0.3)
+    assert len(service.qualification_results_since(since)) == 3
+    service.reset()
+    assert service.first_captured_since_receipt(wall) == wall
 
 
 def test_backward_wall_clock_step_resets_runtime_without_suspending_frames() -> None:
@@ -1409,6 +1474,66 @@ def test_route_watch_accelerates_below_score_ema_verification() -> None:
     onvif_observer.assert_not_called()
 
 
+def test_overlapping_route_replays_keep_their_own_durable_occurrences(tmp_path) -> None:
+    service = _service(_hooks())
+    store = EventStore(tmp_path)
+    service.events = MotionEventCoordinator(
+        camera_id="gate", queue_size=4, retry_limit=2, durable_store=store,
+    )
+    watches = RouteDetectionWatch([
+        CameraTransitionRoute(from_camera=source, to_camera="gate", max_seconds=30)
+        for source in ("garage", "drive")
+    ])
+    service.set_security_verification_context(route_watch=watches.match)
+    older, newer = [
+        watches.observe_incident(
+            camera_id=source, event_id=event_id, event_at=at, objects=[{"label": "car"}],
+        )[0]
+        for source, event_id, at in (("garage", 1, 100.0), ("drive", 2, 105.0))
+    ]
+    result = MotionQualificationResult(True, 0.56, 0.48, "qualified", 3, {})
+    service.recent_accepted_results.append((107.0, result))
+
+    assert watches.match("gate", 107.0) is newer
+    assert service.consider_route_watch(older)
+    assert service.consider_route_watch(newer)
+    assert service.consider_route_watch(older)
+    assert store.motion_trigger_status("gate") == {"queued": 2}
+    assert service.events.queue.qsize() == 2
+    for watch in (older, newer):
+        trigger = service.events.next_trigger(timeout=0.1)
+        assert trigger is not None
+        assert trigger.detection_intent_id == f"route:gate:{watch.source_camera_id}:{watch.source_event_id}"
+        assert trigger.prequalified.features["route_detection_watch"] == watch.as_dict()
+
+    # A consumed watch must not fall through to an unrelated live match.
+    assert watches.consume_origin("gate", "garage", 1) == (older,)
+    assert not service.consider_route_watch(older)
+    assert watches.match("gate", 107.0) is newer
+    # Expired watches stay expired even with historical samples in memory.
+    assert watches.snapshot(136.0) == ()
+    assert not service.consider_route_watch(newer)
+
+
+def test_route_replay_returns_false_when_queue_rejects_trigger() -> None:
+    service = _service(_hooks())
+    watches = RouteDetectionWatch([
+        CameraTransitionRoute(from_camera="garage", to_camera="gate", max_seconds=30)
+    ])
+    watch = watches.observe_incident(
+        camera_id="garage", event_id=1, event_at=100.0, objects=[{"label": "car"}],
+    )[0]
+    service.set_security_verification_context(route_watch=watches.match)
+    service.recent_accepted_results.append((
+        107.0, MotionQualificationResult(True, 0.56, 0.48, "qualified", 3, {}),
+    ))
+    service.events.enqueue = Mock(return_value=False)
+
+    assert not service.consider_route_watch(watch)
+    service.events.enqueue.assert_called_once()
+    service.state.publish_event.assert_not_called()
+
+
 def test_route_watch_replays_recent_accepted_ema_seen_before_confirmation() -> None:
     service = _service(_hooks())
     accepted = MotionQualificationResult(True, 0.56, 0.48, "qualified", 3, {})
@@ -1424,7 +1549,7 @@ def test_route_watch_replays_recent_accepted_ema_seen_before_confirmation() -> N
         },
     )
     service.set_security_verification_context(
-        route_watch=lambda _camera_id, captured_at: (
+        route_watch=lambda _camera_id, captured_at, _requested=None: (
             watch if 100.0 <= captured_at <= 110.0 else None
         ),
     )
@@ -1452,7 +1577,7 @@ def test_route_watch_replays_durable_ema_after_service_restart() -> None:
         },
     )
     service.set_security_verification_context(
-        route_watch=lambda _camera_id, captured_at: (
+        route_watch=lambda _camera_id, captured_at, _requested=None: (
             watch if 100.0 <= captured_at <= 110.0 else None
         ),
         load_ema_candidates=lambda _camera_id, _start, _end: [(
@@ -1724,3 +1849,67 @@ def test_visual_backup_does_not_audit_one_frame_below_gate_noise() -> None:
 
     service.audit_recorder.record_audit.assert_not_called()
     dependencies.media.sample_rejected_motion_frame.assert_not_called()
+
+
+def test_first_ema_candidate_persist_failure_is_logged_shortly_after_boot() -> None:
+    # time.monotonic() counts from boot on Linux; "never logged" must not be
+    # treated as monotonic time 0, or the first failure within 60 s of boot
+    # is silently dropped.
+    dependencies = _hooks()
+    service = _service(dependencies)
+    service.set_security_verification_context(
+        record_ema_candidate=Mock(side_effect=RuntimeError("ledger unavailable"))
+    )
+
+    with patch(
+        "survng.app.motion_analysis_service.time.monotonic",
+        side_effect=[5.0, 6.0],
+    ), patch("survng.app.motion_analysis_service.LOGGER") as logger:
+        result = MotionQualificationResult(True, 0.56, 0.48, "qualified", 3, {})
+        service._persist_ema_route_candidate(100.0, result)
+        service._persist_ema_route_candidate(101.0, result)
+
+    logger.exception.assert_called_once()
+
+
+def test_route_cache_targets_follow_reload_and_preserve_preconfirmation_evidence() -> None:
+    watches = RouteDetectionWatch()
+    outgoing = CameraTransitionRoute(from_camera="gate", to_camera="garage")
+    hooks = _hooks()
+    service = _service(hooks)
+    sink = Mock()
+    service.set_security_verification_context(
+        route_watch=watches.match, record_ema_candidate=sink,
+        is_route_target=watches.is_inbound_target,
+    )
+    accepted = MotionQualificationResult(True, 0.56, 0.48, "qualified", 3, {})
+    hooks.qualification.run_pipeline.return_value = accepted
+    frame = np.zeros((8, 8, 3), dtype=np.uint8)
+    service.color_frames.append((99.0, frame))
+
+    def sample(at: float) -> None:
+        service.color_frames.append((at, frame))
+        service.analyze_continuous(at)
+
+    sample(100.0)
+    watches.reconfigure([outgoing, CameraTransitionRoute(
+        from_camera="drive", to_camera="gate", enabled=False,
+    )])
+    sample(101.0)
+    sink.assert_not_called()
+    assert service._last_submitted_ema_candidate_at == 0.0
+    watches.reconfigure([outgoing.model_copy(update={"bidirectional": True})])
+    assert watches.is_inbound_target("garage")
+    assert watches.is_inbound_target("gate")
+    sample(102.0)
+    sink.assert_called_once()
+    assert sink.call_args.args[:2] == ("gate", 102.0)
+    watch, = watches.observe_incident(
+        camera_id="garage", event_id=7, event_at=101.5,
+        objects=[{"label": "car", "incident_eligible": True}],
+    )
+    assert service.consider_route_watch(watch)
+    assert service.events.queue.get_nowait().detection_intent_id == "route:gate:garage:7"
+    watches.reconfigure([])
+    sample(103.0)
+    sink.assert_called_once()

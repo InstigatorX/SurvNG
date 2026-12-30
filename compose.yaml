@@ -21,7 +21,8 @@ services:
       SURVNG_GID: ${SURVNG_GID:-1000}
       # Lab-only: allow host bind with auth off. Prefer enabling web_auth instead.
       SURVNG_ALLOW_OPEN_BIND: ${SURVNG_ALLOW_OPEN_BIND:-}
-      MALLOC_ARENA_MAX: ${MALLOC_ARENA_MAX:-16}
+      MALLOC_ARENA_MAX: ${MALLOC_ARENA_MAX:-4}
+      MALLOC_MMAP_THRESHOLD_: ${MALLOC_MMAP_THRESHOLD_:-1048576}
       OPENBLAS_NUM_THREADS: ${OPENBLAS_NUM_THREADS:-1}
       OPENCV_OPENCL_RUNTIME: disabled
     volumes:

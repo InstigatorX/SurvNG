@@ -64,19 +64,6 @@ def test_admission_rolls_back_event_if_obligation_outbox_fails(tmp_path, monkeyp
         assert conn.execute("select count(*) from event_cover_requirements").fetchone()[0] == 0
 
 
-def test_legacy_migration_does_not_schedule_historical_evidence(tmp_path):
-    # A pre-revision database with old provisional evidence remains historical.
-    with sqlite3.connect(tmp_path / "survng.sqlite3") as conn:
-        conn.execute("create table events(id integer primary key, camera_id text, kind text, topic text, message text, "
-                     "snapshot_path text, recording_path text, objects_json text, created_at text)")
-        conn.execute("insert into events values(1,'gate','motion','','','old.webp','',?,'2026-09-01T00:00:00+00:00')",
-                     (json.dumps([provisional()]),))
-    store = EventStore(tmp_path)
-    assert store.get(1)["evidence_revision"] == 0
-    assert store.cover_requirement(1) is None
-    assert store.pending_evidence_updates() == []
-
-
 def test_new_scene_observation_keeps_semantic_projection_durable(tmp_path):
     store = EventStore(tmp_path)
     event = add(store)
@@ -298,15 +285,6 @@ def test_requirement_state_is_exposed_without_private_payload(tmp_path):
     assert store.pending_evidence_updates()[-1]["kind"] == "cover_requirement_updated"
 
 
-def test_tracking_progress_does_not_churn_visual_revision(tmp_path):
-    store = EventStore(tmp_path)
-    event = add(store)
-    for observation_count in range(20):
-        store.update_object_tracking(event["id"], {"state": "active", "observations": observation_count})
-    assert store.get(event["id"])["evidence_revision"] == 1
-    assert [row["kind"] for row in store.pending_evidence_updates()] == ["evidence_updated", "cover_required"]
-
-
 def test_accepted_refinement_cannot_downgrade_an_already_improved_cover(tmp_path):
     store = EventStore(tmp_path)
     event = add(store)
@@ -409,8 +387,11 @@ def test_global_expiry_handles_stopped_cameras_and_preserves_live_leases(tmp_pat
     monkeypatch.setattr("survng.app.event_store.evidence.time.time", lambda: now[0])
     store = EventStore(tmp_path)
     idle = add(store)
+    # The live lease still has time left when the idle camera expires.
+    # Neither worker can publish after its own deadline.
+    now[0] += 30
     leased = add(store)
-    now[0] += 280
+    now[0] += 250
     with store._connect() as conn:
         conn.execute("update event_cover_requirements set available_at_epoch=2000 where event_id=?", (idle["id"],))
     assert store.claim_cover_requirement("gate", lease_owner="live")["event_id"] == leased["id"]
@@ -418,7 +399,7 @@ def test_global_expiry_handles_stopped_cameras_and_preserves_live_leases(tmp_pat
     assert store.expire_cover_requirements() == 1
     assert store.cover_requirement(idle["id"])["state"] == "exhausted"
     assert store.cover_requirement(leased["id"])["state"] == "pending"
-    now[0] += 40
+    now[0] += 29
     assert store.expire_cover_requirements() == 1
     assert store.cover_requirement(leased["id"])["state"] == "exhausted"
     assert store.expire_cover_requirements() == 0

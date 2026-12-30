@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import json
 import stat
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -39,13 +41,12 @@ def _manager(secret: str = "must-not-leak") -> SimpleNamespace:
             "onvif_connected": True,
             "last_error": secret,
             "stream_url": f"rtsp://admin:{secret}@camera/live",
-            "object_tracking": {
-                "active": True,
-                "running": True,
-                "capacity_requests": 7,
-                "capacity_waits": 2,
-                "capacity_timeouts": 1,
-                "capacity_wait_seconds_last": 0.5,
+            "incidents": {
+                "object_activity_attribution": {
+                    "mode": "enforce",
+                    "scene_context_memory_entries": 3,
+                    "enforced_suppressions": 2,
+                },
                 "private_key": secret,
             },
         }]),
@@ -90,30 +91,12 @@ def _manager(secret: str = "must-not-leak") -> SimpleNamespace:
                 "path": f"/storage/{secret}",
             },
         })),
-        inference=SimpleNamespace(tracking_limiter=SimpleNamespace(status=Mock(
-            return_value={
-                "active": 1,
-                "baseline": 3,
-                "burst_limit": 5,
-                "burst_enabled": True,
-                "burst_admissions": 4,
-                "burst_denials": 1,
-            }
-        ))),
     )
 
 
 def test_runtime_status_is_effective_and_strictly_allowlisted() -> None:
     secret = "secret-token-password"
     config = AppConfig(
-        detector={
-            "tracking": {
-                "analysis_mode": "on_demand",
-                "max_active_cameras": 3,
-                "burst_max_active_cameras": 5,
-                "capacity_wait_seconds": 8,
-            }
-        },
         cameras=[{
             "id": "gate",
             "name": "Gate",
@@ -129,15 +112,10 @@ def test_runtime_status_is_effective_and_strictly_allowlisted() -> None:
         stopping=False,
     )
 
-    assert payload["tracking"]["settings"]["max_active_cameras"] == 3
-    assert payload["tracking"]["settings"]["analysis_mode"] == "on_demand"
-    assert payload["tracking"]["settings"]["burst_max_active_cameras"] == 5
-    assert payload["tracking"]["settings"]["capacity_wait_seconds"] == 8
-    assert payload["tracking"]["capacity"]["active"] == 1
-    assert payload["tracking"]["activity_since_restart"] == {
-        "requests": 7,
-        "waits": 2,
-        "timeouts": 1,
+    assert payload["cameras"][0]["scene_context"] == {
+        "entries": 3,
+        "mode": "enforce",
+        "enforced_suppressions": 2,
     }
     assert payload["detector"]["ready"] is True
     assert payload["detector"]["recorded_decode"] == {
@@ -161,7 +139,7 @@ def test_runtime_status_is_effective_and_strictly_allowlisted() -> None:
     assert "private_key" not in encoded
 
 
-def test_device_gate_and_reid_execution_devices_are_allowlisted() -> None:
+def test_device_gate_is_allowlisted() -> None:
     secret = "secret-token-password"
     manager = _manager(secret)
     status = manager.detector_status.return_value
@@ -169,9 +147,13 @@ def test_device_gate_and_reid_execution_devices_are_allowlisted() -> None:
         "accepting": True,
         "security_active": 1,
         "optional_active": 0,
+        "optional_object_queue": {
+            "waiting": 1, "queued": 23, "expired": 2, "overflow": 3,
+            "cancelled": 4, "fenced": 5, "priority_deferred": 6, "error": secret,
+        },
         "private": secret,
         "classes": {
-            "tracking": {
+            "enrichment": {
                 "admitted": 40,
                 "completed": 40,
                 "shed": 6,
@@ -187,18 +169,6 @@ def test_device_gate_and_reid_execution_devices_are_allowlisted() -> None:
             f"rtsp://{secret}": {"admitted": 1, "rejected": 0},
         },
     }
-    status["reid"] = {
-        "enabled": True,
-        "model_path": f"/models/{secret}",
-        "person": {
-            "enabled": True,
-            "ready": True,
-            "device": "AUTO",
-            "execution_devices": ["GPU.0", f"rtsp://{secret}"],
-            "error": secret,
-            "model_path": f"/models/{secret}",
-        },
-    }
 
     detector = build_runtime_status(
         AppConfig(),
@@ -210,8 +180,12 @@ def test_device_gate_and_reid_execution_devices_are_allowlisted() -> None:
 
     assert detector["device_gate"]["accepting"] is True
     assert detector["device_gate"]["security_active"] == 1
+    assert detector["device_gate"]["optional_object_queue"] == {
+        "waiting": 1, "queued": 23, "expired": 2, "overflow": 3,
+        "cancelled": 4, "fenced": 5, "priority_deferred": 6,
+    }
     assert detector["device_gate"]["classes"] == {
-        "tracking": {
+        "enrichment": {
             "admitted": 40,
             "completed": 40,
             "shed": 6,
@@ -224,34 +198,18 @@ def test_device_gate_and_reid_execution_devices_are_allowlisted() -> None:
         "scene_confirmation": {"admitted": 30, "rejected": 2},
     }
     assert secret not in str(detector["device_gate"])
-    assert detector["reid"] == {
-        "enabled": True,
-        "person": {
-            "enabled": True,
-            "ready": True,
-            "device": "AUTO",
-            "execution_devices": ["GPU.0"],
-        },
-    }
     assert secret not in json.dumps(detector)
 
 
-def test_reid_execution_devices_follow_auto_handoff() -> None:
-    from survng.app.config import DetectorConfig
-    from survng.app.person_reidentification import OpenVinoPersonReidentifier
+def test_live_frame_times_are_reported_without_free_text() -> None:
+    from survng.app.local_observability import _camera_snapshot
 
-    engine = OpenVinoPersonReidentifier(DetectorConfig(enabled=False))
-    assert engine.status()["execution_devices"] == []
-    reported = iter((["(CPU)"], ["GPU.0"]))
-    engine._compiled = SimpleNamespace(get_property=lambda _name: next(reported))
-    assert engine.status()["execution_devices"] == ["(CPU)"]
-    assert engine.status()["execution_devices"] == ["GPU.0"]
-
-    def unsupported(_name):
-        raise RuntimeError("property not supported")
-
-    engine._compiled = SimpleNamespace(get_property=unsupported)
-    assert engine.status()["execution_devices"] == []
+    secret = "rtsp://viewer:secret@camera/main"
+    live = _camera_snapshot({"capture_stats": {"live": {
+        "frames_received": 9, "frames_timed_by_packet": 7, "capture_delay_last_ms": 412.5, "note": secret,
+    }}})["live_frames"]
+    assert live == {"received": 9, "timed_by_packet": 7, "out_of_order": 0, "capture_delay_ms": 412.5}
+    assert _camera_snapshot({})["live_frames"]["received"] == 0
 
 
 def test_runtime_status_log_tail_is_bounded_allowlisted_and_redacted() -> None:
@@ -337,7 +295,7 @@ def test_refinement_worker_timing_is_numeric_and_allowlisted() -> None:
     manager = _manager()
     raw = manager.statuses.return_value[0]
     raw["motion_qualification"] = {"mode": "camera_rescue"}
-    raw["object_tracking"].update({
+    raw["incidents"].update({
         "refinements_resumed": 3,
         "worker_stage_ms": {
             "refine": {"samples": 4, "p95_ms": 812.5, "last_error": "secret-payload"},
@@ -382,7 +340,7 @@ def test_owner_only_socket_serves_status_and_is_removed(tmp_path: Path) -> None:
     async def exercise() -> None:
         socket_path = tmp_path / "runtime" / "observability.sock"
         server = LocalObservabilityServer(
-            lambda: {"schema_version": 1, "tracking": {"capacity": {"active": 2}}},
+            lambda: {"schema_version": 1, "detector": {"ready": True}},
             socket_path,
         )
         await server.start()
@@ -390,12 +348,82 @@ def test_owner_only_socket_serves_status_and_is_removed(tmp_path: Path) -> None:
             assert stat.S_IMODE(socket_path.parent.stat().st_mode) == 0o700
             assert stat.S_IMODE(socket_path.stat().st_mode) == 0o600
             payload = await asyncio.to_thread(request_runtime_status, socket_path)
-            assert payload["tracking"]["capacity"]["active"] == 2
+            assert payload["detector"]["ready"] is True
             assert payload["event_loop"]["tasks"] >= 2
             assert payload["event_loop"]["probe_lag_ms"] >= 0
         finally:
             await server.stop()
         assert not socket_path.exists()
+
+    asyncio.run(exercise())
+
+
+def test_blocked_status_provider_does_not_fill_the_executor(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr("survng.app.local_observability.DEFAULT_IO_TIMEOUT_SECONDS", 0.1)
+
+    async def exercise() -> None:
+        path = tmp_path / "runtime" / "status.sock"
+        release = threading.Event()
+        calls = []
+
+        def blocked():
+            calls.append(1)
+            assert release.wait(3)
+            return {"released": True}
+
+        async def sample():
+            reader, writer = await asyncio.open_unix_connection(str(path))
+            try:
+                writer.write(b'{"command":"status","version":1}\n')
+                await writer.drain()
+                return json.loads(await asyncio.wait_for(reader.readline(), 1))
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        server = LocalObservabilityServer(blocked, path)
+        await server.start()
+        try:
+            replies = await asyncio.gather(*(sample() for _ in range(16)))
+            assert all(not reply["ok"] and reply["error"] for reply in replies)
+            assert len(calls) == 2
+            # Client timeouts cannot release a thread still using its manager.
+            assert not (await sample())["ok"]
+            assert len(calls) == 2
+            release.set()
+            async with asyncio.timeout(1):
+                while server._status_tasks:
+                    await asyncio.sleep(0.01)
+            assert (await sample())["status"]["released"]
+            assert len(calls) == 3
+        finally:
+            release.set()
+            await server.stop()
+        assert not server._clients
+
+    asyncio.run(exercise())
+
+
+def test_cancelled_status_does_not_begin_after_waiting_in_executor(tmp_path: Path) -> None:
+    async def exercise() -> None:
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+        release = threading.Event()
+        occupied = loop.run_in_executor(None, release.wait, 2)
+        provider = Mock(return_value={})
+        server = LocalObservabilityServer(provider, tmp_path / "status.sock")
+        try:
+            request = asyncio.create_task(server._read_status())
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            assert len(server._status_tasks) == 1
+            request.cancel()
+            await asyncio.gather(request, return_exceptions=True)
+        finally:
+            release.set()
+            await occupied
+        await asyncio.gather(*server._status_tasks)
+        provider.assert_not_called()
 
     asyncio.run(exercise())
 
@@ -412,6 +440,35 @@ def test_cli_status_prints_json(monkeypatch, capsys) -> None:
         "schema_version": 1,
         "process": {"stopping": False},
     }
+
+
+def test_cli_default_socket_prefers_env_then_existing_service_socket(tmp_path: Path, monkeypatch) -> None:
+    service_socket = tmp_path / "run-survng" / "observability.sock"
+    monkeypatch.setattr(ctl, "SERVICE_SOCKET_PATH", str(service_socket))
+    monkeypatch.setattr(ctl.os, "geteuid", lambda: 1000)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "xdg"))
+    monkeypatch.setenv("SURVNG_OBSERVABILITY_SOCKET", str(tmp_path / "configured.sock"))
+    assert ctl.default_socket_path() == tmp_path / "configured.sock"
+
+    monkeypatch.delenv("SURVNG_OBSERVABILITY_SOCKET")
+    # Service socket absent: the caller's development location.
+    assert ctl.default_socket_path() == tmp_path / "xdg" / "survng" / "observability.sock"
+
+    # The service user (any non-root euid) finds the unit's socket when it exists.
+    service_socket.parent.mkdir()
+    service_socket.touch()
+    assert ctl.default_socket_path() == service_socket
+
+    # A path that cannot be examined falls back instead of raising.
+    blocker = tmp_path / "not-a-directory"
+    blocker.touch()
+    monkeypatch.setattr(ctl, "SERVICE_SOCKET_PATH", str(blocker / "observability.sock"))
+    monkeypatch.delenv("XDG_RUNTIME_DIR")
+    assert ctl.default_socket_path() == Path("/tmp/survng-1000/observability.sock")
+
+    # Root keeps the service path even before the server has created it.
+    monkeypatch.setattr(ctl.os, "geteuid", lambda: 0)
+    assert ctl.default_socket_path() == blocker / "observability.sock"
 
 
 def test_server_refuses_insecure_parent_directory(tmp_path: Path) -> None:
@@ -463,17 +520,16 @@ def test_resource_processes_map_live_worker_roles(monkeypatch) -> None:
     monkeypatch.setattr("survng.app.local_observability.os.getpid", lambda: 10)
     raw = {"workers": {
         "object": {"worker_pids": [11, 12, None]},
-        "reid": {"worker_pid": 13},
-        "face": {"worker_pid": None},
-        "depth": {"worker_pid": "rtsp://secret"},
+        "face": {"worker_pid": "rtsp://secret"},
+        "depth": {"worker_pid": 13},
     }}
 
     assert _resource_processes(raw, 14) == [
         ("main", 10), ("object", 11), ("object", 12),
-        ("reid", 13), ("semantic_search", 14),
+        ("depth", 13), ("semantic_search", 14),
     ]
     # A stopped semantic worker, or a PID already listed, is not repeated.
-    assert _resource_processes(raw, 13)[-1] == ("reid", 13)
+    assert _resource_processes(raw, 13)[-1] == ("depth", 13)
 
 
 def _fake_proc(tmp_path: Path, pid: int, fds: dict[str, tuple[str, str]]) -> Path:
@@ -563,17 +619,28 @@ def test_runtime_status_includes_resources_without_semantic_service() -> None:
 
 def test_database_retention_status_is_allowlisted() -> None:
     secret = "rtsp://admin:secret@camera"
+    timing = {
+        "requests": 2, "wait_timeouts": 1, "error": secret,
+        "slowest_pass": {"duration_ms": 50, "logged_frames": secret, "path": secret},
+        "stages": {secret: {}, "motion_audits": {"peak_commit": {
+            "commit_ms": 5, "sql": secret, "next_pass": {"backlog_frames": 8, "path": secret},
+        }}},
+    }
     manager = _manager()
     manager.database_retention = SimpleNamespace(status=Mock(return_value={
         "enabled": True, "dry_run": True, "running": False, "runs": 2,
+        "current_checkpoint_timing": timing,
         "next_run_at": "2026-11-12T03:00:00+00:00",
         "policy": {"empty_discovery_hours": 24.0, "activity_days": 30,
-                   "motion_audit_days": 30, "interval_hours": 24.0, "path": secret},
+                   "motion_audit_days": 30, "interval_hours": 24.0, "run_at": "03:00",
+                   "path": secret},
         "last_run": {
             "started_at": "2026-11-11T03:00:00+00:00", "dry_run": True,
             "duration_seconds": 42.5, "error": secret,
+            "checkpoint_timing": timing,
             "steps": {"motion_audits": {"eligible": 7, "deleted": 0, "sql": secret}},
             "motion_sample_files_deleted": 0,
+            "motion_sample_file_failures": {"volume_unknown": 3, secret: 1, "os_error": secret},
         },
     }))
 
@@ -581,9 +648,19 @@ def test_database_retention_status_is_allowlisted() -> None:
         AppConfig(), manager, instance_id="one", uptime_seconds=1.0, stopping=False,
     )["database_retention"]
 
+    failures = status["last_run"]["motion_sample_file_failures"]
+    observed = status["last_run"]["checkpoint_timing"]
+    assert observed == status["current_checkpoint_timing"]
+    assert observed["wait_timeouts"] == 1
+    assert observed["slowest_pass"]["logged_frames"] is None
+    assert observed["stages"]["motion_audits"]["peak_commit"]["next_pass"]["backlog_frames"] == 8
+    assert failures["volume_unknown"] == 3
+    assert failures["os_error"] == 0
+    assert sum(failures.values()) == 3
     assert status["dry_run"] is True
     assert status["runs"] == 2
     assert status["policy"]["motion_audit_days"] == 30
+    assert status["policy"]["run_at"] == "03:00"
     assert status["last_run"]["steps"]["motion_audits"] == {
         "eligible": 7, "deleted": 0, "skipped_batches": None,
     }
@@ -591,3 +668,19 @@ def test_database_retention_status_is_allowlisted() -> None:
         "eligible": None, "deleted": None, "skipped_batches": None,
     }
     assert secret not in json.dumps(status)
+
+
+def test_database_retention_run_at_reports_only_a_clock_time() -> None:
+    from survng.app.local_observability import _retention_run_at
+
+    for value in ("rtsp://admin:secret@camera", "25:00", None, 3):
+        assert _retention_run_at(value) is None
+
+
+def test_database_retention_failure_reasons_match_the_retention_module() -> None:
+    from survng.app import database_retention, local_observability
+
+    assert (
+        local_observability._RETENTION_FILE_FAILURE_REASONS
+        == database_retention.MOTION_FILE_FAILURE_REASONS
+    )

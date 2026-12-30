@@ -104,8 +104,11 @@
     "siglip2_model_dir": "",
     "index_full_frame": true,
     "index_object_crops": true,
+    "person_attributes": true,
+    "attribute_calibration_path": "",
     "max_object_crops_per_event": 24,
     "max_results": 100,
+    "search_cache_days": 30,
     "backfill_batch_size": 25,
     "backfill_pause_seconds": 0.25,
     "worker_queue_size": 256
@@ -128,6 +131,8 @@
     "event_class_confidence_thresholds": {
       "robot_lawnmower": 0.75
     },
+    "stationary_person_suppression": "exempt",
+    "parked_double_check_seconds": 5,
     "labels": [],
     "depth": {
       "enabled": false,
@@ -139,30 +144,6 @@
       "max_incident_distance_m": null,
       "store_heatmap": false,
       "heatmap_max_width": 192
-    },
-    "tracking": {
-      "enabled": true,
-      "implementation": "survng_hybrid",
-      "excluded_labels": ["face"],
-      "sample_fps": 2.0,
-      "max_session_seconds": 15.0,
-      "lost_timeout_seconds": 3.0,
-      "min_confirmations": 2,
-      "low_confidence_threshold": 0.25,
-      "match_iou_threshold": 0.2,
-      "match_center_distance_ratio": 0.65,
-      "max_active_cameras": 2,
-      "max_tracks_per_session": 100,
-      "reid_enabled": false,
-      "reid_model_path": "",
-      "reid_device": "AUTO",
-      "reid_match_threshold": 0.7,
-      "reid_max_age_seconds": 30.0,
-      "reid_max_embeddings_per_frame": 8,
-      "reid_refresh_interval_frames": 8,
-      "botsort_match_threshold": 0.8,
-      "botsort_proximity_threshold": 0.1,
-      "botsort_fuse_score": true
     }
   },
   "cameras": []
