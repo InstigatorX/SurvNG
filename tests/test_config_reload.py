@@ -1360,6 +1360,31 @@ class ConfigReloadTest(unittest.TestCase):
         self.assertEqual(result["subsystems_restarted"], ["semantic_search"])
         self.assertFalse(result["camera_workers_restarted"])
 
+    def test_doorbell_notification_change_updates_alerts_in_place(self) -> None:
+        from survng.app.manager import AppManager
+
+        camera = CameraConfig(id="door", name="Door", stream_url="rtsp://fixture.invalid/main")
+        camera.onvif.enabled = camera.doorbell.enabled = True
+        camera.onvif.host = "fixture.invalid"
+        camera.onvif.transport = "push"
+        active = Mock()
+        active.config = main.config = AppConfig(cameras=[camera])
+        main.manager = active
+        incoming = main.config.model_copy(deep=True)
+        incoming.cameras[0].doorbell.notify = "never"
+        event = {"camera_id": camera.id, "trigger_source": "doorbell"}
+        self.assertTrue(AppManager._scene_alert_enabled(active, {}, event))
+
+        with patch.object(main, "reload_manager") as reload:
+            effective, result = main.apply_config_update(incoming, persist=False)
+
+        reload.assert_not_called()
+        self.assertIs(active.config, effective)
+        self.assertFalse(AppManager._scene_alert_enabled(active, {}, event))
+        self.assertEqual(result["apply_mode"], "hot")
+        self.assertIn("integration_notifications", result["hot_updated"])
+        self.assertFalse(result["camera_workers_restarted"])
+
     def test_camera_retention_override_hot_applies_only_retention(self) -> None:
         active = Mock()
         camera = CameraConfig(id="gate", name="Gate", stream_url="rtsp://camera/main")

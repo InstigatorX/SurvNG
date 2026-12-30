@@ -722,6 +722,10 @@ class CameraDoorbellConfig(BaseModel):
     # leaves notification to the objects the incident finds.
     notify: Literal["always", "motion", "never"] = "always"
 
+    def button_settings(self) -> dict[str, object]:
+        """Recognition and admission belong to the worker. Alerts use the current manager policy."""
+        return self.model_dump(mode="json", exclude={"notify"})
+
     @field_validator("topics")
     @classmethod
     def validate_topics(cls, value: list[str]) -> list[str]:
