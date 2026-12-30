@@ -41,6 +41,20 @@ _REOPEN_ROUTE_CHECK_SQL = (
     "payload_json=json_set(json_remove(payload_json,'$.route_skip_invalidated'),'$.refined_outcome',null) "
 )
 
+# Use the same anchor as expiry. A retry can change available_at without
+# buying more time. A route release or new evidence can move the anchor.
+_EVIDENCE_READY_SQL = (
+    "max(coalesce(json_extract(payload_json, '$.evidence_ready_epoch'), 0), "
+    "case when route_watch_id is null then 0 else coalesce(("
+    "select max(coalesce(w.lease_expires_at,w.released_at)) from detection_jobs w "
+    "where w.camera_id=detection_jobs.camera_id and w.route_watch_id=detection_jobs.route_watch_id),0) end)"
+)
+
+_STALE_EVENT_SQL = (
+    "state='failed' and last_error='stale_refinement' and attempts=0 "
+    "and json_extract(payload_json, '$.existing_event_id') is not null"
+)
+
 # A failed speech job remains an admission obligation until the main event
 # transaction has settled its pending look. Keep that obligation through pruning.
 _UNFINISHED_SPEECH_LOOK_SQL = (
@@ -360,6 +374,11 @@ class EventStoreJobsMixin:
             migrate_schema(conn, "jobs")
             self._records_motion_audits = conn.execute("pragma user_version").fetchone()[0] >= 3
             if self._records_motion_audits:
+                create_index_logged(
+                    conn, "idx_detection_jobs_stale_event",
+                    "create index if not exists idx_detection_jobs_stale_event "
+                    f"on detection_jobs(camera_id, released_at) where {_STALE_EVENT_SQL}",
+                )
                 create_index_logged(
                     conn, "idx_detection_jobs_unfinished_audit",
                     "create index if not exists idx_detection_jobs_unfinished_audit "
@@ -856,10 +875,11 @@ class EventStoreJobsMixin:
             if due is None:
                 return None
 
-        now = time.time()
-        now_iso = datetime.now(timezone.utc).isoformat()
         with self._jobs_lock, self._connect_jobs() as conn:
             conn.execute("begin immediate")
+            # A wait for the writer can cross a freshness or lease boundary.
+            now = time.time()
+            now_iso = datetime.fromtimestamp(now, timezone.utc).isoformat()
             # Admission must expire stale work in this transaction.  The
             # periodic maintenance pass is intentionally rate-limited, so it
             # cannot protect a fresh job arriving between maintenance ticks.
@@ -871,7 +891,6 @@ class EventStoreJobsMixin:
                 now=now,
                 now_iso=now_iso,
             )
-            last_route, last_watch = self._last_probe_turn.get(camera_id, (None, None))
             # Reclaim expired/owned running leases before LIFO queued work.
             # Otherwise continuous fresh enqueue can starve zombie running rows
             # forever (expire_stale only fails queued jobs).
@@ -882,29 +901,9 @@ class EventStoreJobsMixin:
                 (camera_id, now, lease_owner),
             ).fetchone()
             if row is None:
-                row = conn.execute(
-                    "select * from detection_jobs where camera_id = ? and "
-                    "state = 'queued' and available_at <= ? "
-                    # A security re-check of a live miss is the only path to an
-                    # incident that does not exist yet, and has the shortest
-                    # freshness window. Admitted events already alerted; their
-                    # refinement improves evidence. Legacy durable discovery
-                    # rows run last. Retain LIFO freshness within each class.
-                    "order by case "
-                    "when json_extract(payload_json, '$.qualification.scene_discovery') = 1 then 2 "
-                    "when json_extract(payload_json, '$.existing_event_id') is not null then 1 "
-                    "else 0 end, "
-                    # Alternate live misses with route checks when both are due.
-                    # Otherwise the newest handoff of one busy watch keeps
-                    # promoting its oldest sibling until unrelated misses expire.
-                    # Remember the previous watch across an ordinary turn.
-                    "(route_watch_id is not null) = ?, route_watch_id = ?, "
-                    # Refinement is time-sensitive evidence, not a FIFO batch.
-                    # After restart, processing an old backlog before a current
-                    # incident makes the current event unrecoverably stale.
-                    "created_at desc, id desc limit 1",
-                    (camera_id, now, last_route, last_watch),
-                ).fetchone()
+                row = self._next_queued_detection_job(
+                    conn, camera_id, now, maximum_age_seconds, event_maximum_age_seconds,
+                )
                 if row is not None:
                     row = self._first_due_check_of_route_watch(conn, row, now)
             result = None
@@ -923,7 +922,6 @@ class EventStoreJobsMixin:
                 result["attempts"] = int(row["attempts"]) + 1
                 result["payload"] = json.loads(str(row["payload_json"]))
                 watch = row["route_watch_id"]
-                self._last_probe_turn[camera_id] = (watch is not None, watch or last_watch)
                 if (
                     row["requested_from"] is not None and not result["payload"].get("refined_outcome")
                     and row["route_policy"] and row["route_policy"] == route_policy(result["payload"])
@@ -941,9 +939,72 @@ class EventStoreJobsMixin:
                     if previous and previous["sampled_look"]:
                         result["sampled_by"] = previous["id"]
                         result["sampled_look"] = json.loads(previous["sampled_look"])
+                # Advance the watch rotation only after the lease is durable.
+                conn.commit()
+                payload = result["payload"]
+                completion = isinstance(payload.get("refined_outcome"), dict)
+                qualification = payload.get("qualification")
+                discovery = isinstance(qualification, dict) and qualification.get("scene_discovery")
+                if payload.get("existing_event_id") is None and not discovery and not completion:
+                    _, last_watch = self._last_probe_turn.get(camera_id, (None, None))
+                    self._last_probe_turn[camera_id] = (watch is not None, watch or last_watch)
         if expired:
             self.reconcile_motion_audits()
         return result
+
+    def _next_queued_detection_job(
+        self, conn: sqlite3.Connection, camera_id: str, now: float,
+        maximum_age_seconds: float, event_maximum_age_seconds: float | None,
+    ) -> sqlite3.Row | None:
+        """Choose among due jobs on the same clock used to expire them.
+
+        Either a probe or a linked event can establish an incident. Once a
+        linked event has one probe window left, compare their claim deadlines.
+        A planned pause returns its attempt. A failed retry stays in normal
+        event order. For a shared watch, its earliest deadline competes for
+        the turn and the oldest due occurrence runs first. Probes win
+        ties, rotating between watches and ordinary notices on equal urgency.
+        """
+        last_route, last_watch = self._last_probe_turn.get(camera_id, (None, None))
+        probe_age = max(0.0, maximum_age_seconds)
+        event_age = event_maximum_age_seconds or 0.0
+        # Sort job keys only. The ledger writes created_at in UTC ISO format.
+        # Parse whole seconds and the fraction separately so SQLite's millisecond
+        # rounding cannot move a tie or the start of the final window.
+        return conn.execute(
+            f"""
+            with due as (
+                select id, created_at, route_watch_id, attempts, redelivery_deadline,
+                       max(unixepoch(substr(created_at, 1, 19)) +
+                           case when substr(created_at, 20, 1) = '.'
+                                then cast(substr(created_at, 20, 7) as real) else 0 end,
+                           {_EVIDENCE_READY_SQL}) as ready,
+                       case
+                           when json_type(payload_json, '$.refined_outcome') = 'object' then 3
+                           when json_extract(payload_json, '$.qualification.scene_discovery') = 1 then 2
+                           when json_extract(payload_json, '$.existing_event_id') is not null then 1
+                           else 0
+                       end as kind
+                from detection_jobs
+                where camera_id = :camera and state = 'queued' and available_at <= :now
+            )
+            select * from detection_jobs where id = (
+                select id from due
+                order by case
+                    when :event_age <= :probe_age then null
+                    when kind = 0 then min(coalesce(redelivery_deadline, 1e30), ready + :probe_age)
+                    when kind = 1 and attempts = 0 and ready + :event_age <= :now + :probe_age
+                        then ready + :event_age
+                end asc nulls last,
+                kind, (route_watch_id is not null) = :last_route, route_watch_id = :last_watch,
+                created_at desc, id desc limit 1
+            )
+            """,
+            {
+                "camera": camera_id, "now": now, "probe_age": probe_age, "event_age": event_age,
+                "last_route": last_route, "last_watch": last_watch,
+            },
+        ).fetchone()
 
     @staticmethod
     def _first_due_check_of_route_watch(
@@ -1022,12 +1083,6 @@ class EventStoreJobsMixin:
         # A crash can leave an active lease longer than the freshness
         # window. Its expiry replaces the missing release for the entire
         # watch. One indexed seek, with no edits to sibling evidence.
-        ready = (
-            "max(coalesce(json_extract(payload_json, '$.evidence_ready_epoch'), 0), "
-            "case when route_watch_id is null then 0 else coalesce(("
-            "select max(coalesce(w.lease_expires_at,w.released_at)) from detection_jobs w "
-            "where w.camera_id=detection_jobs.camera_id and w.route_watch_id=detection_jobs.route_watch_id),0) end)"
-        )
         cursor = conn.execute(
             "update detection_jobs set state = 'failed', lease_expires_at = null, "
             "lease_owner = '', last_error = case when "
@@ -1040,8 +1095,8 @@ class EventStoreJobsMixin:
             "when redelivery_deadline <= ? then 1 "
             "when json_extract(payload_json, '$.existing_event_id') is not null "
             "or json_extract(payload_json, '$.qualification.scene_discovery') = 1 "
-            f"then created_at <= ? and {ready} <= ? "
-            f"else created_at <= ? and {ready} <= ? end) and (state = 'queued' "
+            f"then created_at <= ? and {_EVIDENCE_READY_SQL} <= ? "
+            f"else created_at <= ? and {_EVIDENCE_READY_SQL} <= ? end) and (state = 'queued' "
             "or (state = 'running' and lease_expires_at <= ?))",
             (
                 now_iso, camera_id, completion_cutoff, now,
@@ -1320,11 +1375,23 @@ class EventStoreJobsMixin:
 
     def detection_job_status(self, camera_id: str) -> dict[str, int | float]:
         with self._connect_jobs() as conn:
+            # Read retained failure subsets and totals at the same WAL snapshot.
+            conn.execute("begin")
             rows = conn.execute(
                 "select state, count(*) as count from detection_jobs "
                 "where camera_id = ? group by state",
                 (camera_id,),
             ).fetchall()
+            # A pause returns its attempt. Only an untouched row also
+            # lacks a release. Counts follow terminal-job retention.
+            # Without statistics SQLite can prefer the claim index and parse
+            # every failed payload. Only audit-capable ledgers build this index.
+            index = "indexed by idx_detection_jobs_stale_event" if self._records_motion_audits else ""
+            stale = conn.execute(
+                "select count(*) as total, count(released_at) as released from detection_jobs "
+                f"{index} where camera_id = ? and {_STALE_EVENT_SQL}",
+                (camera_id,),
+            ).fetchone()
             oldest = conn.execute(
                 "select min(created_at) as created_at from detection_jobs "
                 "where camera_id = ? and state in ('queued', 'running')",
@@ -1334,6 +1401,8 @@ class EventStoreJobsMixin:
             str(row["state"]): int(row["count"])
             for row in rows
         }
+        result["stale_event_unclaimed"] = int(stale["total"]) - int(stale["released"])
+        result["stale_event_released"] = int(stale["released"])
         oldest_age_ms = 0.0
         created_at = oldest["created_at"] if oldest is not None else None
         if created_at:

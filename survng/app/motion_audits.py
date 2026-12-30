@@ -16,7 +16,12 @@ def refinement_audit(context: dict[str, Any], outcome: dict[str, Any]) -> dict[s
     result = context.get("result") or {}
     visual = bool(context.get("visual_backup"))
     followup = bool(context.get("active_followup"))
-    if not (visual or followup or (context.get("mode") in AUDITED_MODES and not result.get("accepted"))):
+    # Accepted events normally stand on their own. Keep a linked record when
+    # the recording job expired without a verdict, preserving the live look.
+    event_id = outcome.get("event_id") or context.get("live_event_id")
+    expired_event = event_id is not None and outcome.get("rejection_reason") == "stale_refinement"
+    qualification = context.get("mode") in AUDITED_MODES and (not result.get("accepted") or expired_event)
+    if not (visual or followup or qualification):
         return None
     reason = outcome.get("rejection_reason") or (
         "visual_backup_trigger" if visual else "active_event_followup" if followup else result.get("reason")
@@ -47,7 +52,7 @@ def refinement_audit(context: dict[str, Any], outcome: dict[str, Any]) -> dict[s
     if isinstance(outcome.get("depth_attribution"), dict):
         features["depth_attribution"] = outcome["depth_attribution"]
     return {
-        "event_id": outcome.get("event_id") or context.get("live_event_id"),
+        "event_id": event_id,
         "decision_id": str(context["decision_id"]),
         "snapshot_path": str(snapshot),
         "created_at": str(context["event_at"]),

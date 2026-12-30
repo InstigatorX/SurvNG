@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import threading
 import tempfile
 from datetime import datetime, timedelta, timezone
@@ -1290,3 +1291,48 @@ def test_camera_alarm_on_ignored_parked_car_does_not_require_an_object() -> None
 
     assert incidents.process.call_args.kwargs["require_eligible_object"] is False
     store.add_event.assert_called_once()
+
+
+@pytest.mark.parametrize("mode", ["camera", "camera_rescue", "adaptive"])
+def test_expired_accepted_refinement_preserves_live_detection(tmp_path: Path, mode: str) -> None:
+    store = EventStore(tmp_path)
+    event = store.add_event("gate", "motion", objects_json='[{"label":"person"}]')
+    original = store.get(event["id"])
+    store.enqueue_detection_job(
+        camera_id="gate", job_id="job", dedupe_key="job",
+        payload={
+            "existing_event_id": event["id"],
+            "completion_context": {
+                "decision_id": "live",
+                "event_at": event["created_at"],
+                "mode": mode,
+                "result": {"accepted": True},
+                "live_object_detected": True,
+                "live_event_id": event["id"],
+            },
+        },
+    )
+
+    assert store.expire_stale_detection_jobs("gate", maximum_age_seconds=0) == 1
+    assert store.reconcile_motion_audits() == 0
+    assert store.get(event["id"]) == original
+    audits, count = store.motion_audits(camera_id="gate")
+    assert count == 1
+    audit = audits[0]
+    assert audit["event_id"] == event["id"]
+    assert audit["reason"] == "stale_refinement"
+    assert audit["object_detected"] == 1
+    features = json.loads(audit["features_json"])
+    assert features["live_object_detected"] is True
+    assert features["recorded_object_detected"] is None
+    assert features["refinement_pending"] is False
+    assert features["refinement_attempt"] == 0
+
+
+def test_accepted_refinement_audit_exception_requires_expired_event() -> None:
+    from survng.app.motion_audits import refinement_audit
+
+    context = {"mode": "camera", "result": {"accepted": True}}
+    assert refinement_audit(context, {"event_id": 1, "object_detected": True}) is None
+    assert refinement_audit(context, {"event_id": 1, "rejection_reason": "camera_disabled"}) is None
+    assert refinement_audit(context, {"rejection_reason": "stale_refinement"}) is None
