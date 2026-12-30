@@ -177,7 +177,8 @@ def _compatible(listener, camera, cache_dir) -> bool:
         and current.onvif.enabled
         and current.onvif.transport == "push"
         and current.onvif == camera.onvif
-        and current.doorbell.button_settings() == camera.doorbell.button_settings()
+        # An alert preference does not change what the ONVIF listener recognizes.
+        and current.doorbell.model_dump(exclude={"notify"}) == camera.doorbell.model_dump(exclude={"notify"})
         and listener._cache_dir == cache_dir
     )
 

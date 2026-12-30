@@ -59,9 +59,8 @@ def manager_owned_config(config: AppConfig) -> dict:
     payload = config.model_dump(mode="json")
     for field in HOT_CONFIG_FIELDS | RECORDER_CONFIG_FIELDS:
         payload.pop(field, None)
-    for camera, settings in zip(payload["cameras"], config.cameras, strict=True):
+    for camera in payload.get("cameras", []):
         camera.pop("incident_notifications_enabled", None)
-        camera["doorbell"] = settings.doorbell.button_settings()
         camera.pop("retention", None)
         camera.pop("live_view", None)
         camera.pop("homekit", None)
@@ -175,14 +174,8 @@ def speech_config_changed(current: AppConfig, incoming: AppConfig) -> bool:
     } != {camera.id: camera.speech for camera in incoming.cameras}
 
 
-def _camera_notifications(config: AppConfig) -> dict[str, tuple[bool, str]]:
-    return {c.id: (c.incident_notifications_enabled, c.doorbell.notify) for c in config.cameras}
-
-
 def hot_config_changes(current: AppConfig, incoming: AppConfig) -> list[str]:
     changed = [field for field in sorted(HOT_CONFIG_FIELDS) if getattr(current, field) != getattr(incoming, field)]
-    if "integration_notifications" not in changed and _camera_notifications(current) != _camera_notifications(incoming):
-        changed.append("integration_notifications")
     if {c.id: c.retention for c in current.cameras} != {c.id: c.retention for c in incoming.cameras} and "retention" not in changed:
         changed.append("retention")
     if {c.id: c.homekit for c in current.cameras} != {c.id: c.homekit for c in incoming.cameras} and "homekit" not in changed:
