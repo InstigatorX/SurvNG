@@ -1620,7 +1620,7 @@ class RecordingIndexMixin:
                     closed = getattr(item[2], "closed_starts", None)
                     if duration and isinstance(closed, deque):
                         for name, corrected in list(closed):
-                            if path == name and abs(corrected - start) > 0.100001:
+                            if path == name:
                                 start = corrected
                     results[path] = (path, start, duration)
                 return
@@ -1815,7 +1815,10 @@ class RecordingIndexMixin:
         overrun = duration > self.segment_seconds + 0.1 and GENERATED_STEM.fullmatch(path.stem) is not None
         if overrun:
             opened = self.recording_start_epoch(path)
-            if opened is not None and abs(start - opened) <= 0.100001:
+            # An overrun already publishes its CSV start to recent readers.
+            # Persist that same origin even for sub-frame corrections, or
+            # a measured frame will move when the publisher history rotates.
+            if opened is not None and math.isclose(start, opened, rel_tol=0, abs_tol=1e-6):
                 self._checkpoint_closed_recordings([(camera_id, source, [path])])
                 return
             # Correct the start independently. The packet probe owns any

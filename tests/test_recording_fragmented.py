@@ -782,13 +782,13 @@ def long_cut(tmp_path, request):
     """A late keyframe at cut 321, with the preceding cut ending on time."""
     import json
 
-    nominal = getattr(request, "param", 10)
+    nominal, source = getattr(request, "param", (10, "live"))
     recorder = Recorder("ffmpeg", tmp_path, segment_seconds=nominal)
-    root = recorder._camera_dir("gate", "live")
+    root = recorder._camera_dir("gate", source)
     root.mkdir(parents=True)
     publisher = _timed_publisher(root)
     publisher.segment_seconds = recorder.segment_seconds
-    publisher.correct = lambda *args: recorder._store_segment_timing("gate", "live", *args)
+    publisher.correct = lambda *args: recorder._store_segment_timing("gate", source, *args)
     try:
         publisher.sequence = 321
         publisher.journal.write_text("000000320.mp4,3200,3210\n")
@@ -798,8 +798,8 @@ def long_cut(tmp_path, request):
         path = publisher.published_paths[-1]
         start = recorder.recording_start_epoch(path)
         os.utime(path, (start + 12, start + 12))
-        raw = recorder._recording_rows_for_files("gate", "live", [path])
-        recorder._store_recording_rows("gate", "live", raw)
+        raw = recorder._recording_rows_for_files("gate", source, [path])
+        recorder._store_recording_rows("gate", source, raw)
 
         def saved():
             with recorder._index_connection() as db:
@@ -816,8 +816,8 @@ def long_cut(tmp_path, request):
                 stream.write(f"000000321.mp4,{3210 + shift},{3210 + shift + duration}\n")
             _stage_cut(publisher, 322).write_bytes(b"next" * 500)
             publisher.publish()
-            rows = recorder._recording_rows_for_files("gate", "live", list(publisher.published_paths))
-            recorder._store_recording_rows("gate", "live", rows)
+            rows = recorder._recording_rows_for_files("gate", source, list(publisher.published_paths))
+            recorder._store_recording_rows("gate", source, rows)
             publisher.drain_timings()
 
         def result(fault=None):
@@ -856,7 +856,54 @@ def long_cut(tmp_path, request):
         publisher.close()
 
 
-@pytest.mark.parametrize("long_cut", [10, 8], indirect=True)
+@pytest.mark.parametrize("long_cut", [(10, "main")], indirect=True)
+@pytest.mark.parametrize("shift", [0, 0.021966, -0.022423, 0.100001, 1.4323])
+def test_long_cut_clock_agrees_with_recent_lookup_after_probe_and_restart(long_cut, shift, tmp_path):
+    q = long_cut
+    key = ("gate", "main")
+    process = Mock()
+    process.poll.return_value = None
+    q.recorder.processes[key] = (process, threading.Event(), q.publisher)
+    q.recorder._fragmented_keys.add(key)
+    q.close(shift=shift)
+    expected = q.start + shift
+    clocks = {str(q.path): expected}
+
+    def check(recorder):
+        assert recorder.recording_clocks_current("gate", clocks, fresh=True)
+        if shift:
+            assert not recorder.recording_clocks_current("gate", {str(q.path): q.start}, fresh=False)
+
+    # Before the final probe, the closed segment has a known start but
+    # its longer playable span still requires packet evidence.
+    check(q.recorder)
+    assert q.pending() and not q.saved()["validated"]
+    assert q.saved()["duration_seconds"] == 10
+    with (
+        patch("time.time", return_value=expected + 13),
+        patch("survng.app.recording_process.index.fragmented_readable_seconds", return_value=11.992),
+        patch("survng.app.recording_process.index.fragmented_readable_progress", return_value=(2, None)),
+    ):
+        for probed in (False, True):
+            if probed:
+                q.recorder._resume_final_index(recover=False)
+            recent = q.recorder.open_recording("gate", expected + 5, "main")
+            assert recent["path"] == str(q.path)
+            assert recent["start_epoch"] == pytest.approx(expected, rel=0, abs=1e-6)
+            check(q.recorder)
+    q.publisher.closed_starts.clear()
+    check(q.recorder)
+    assert not q.pending()
+    restarted = Recorder("ffmpeg", tmp_path, segment_seconds=10)
+    restarted._store_recording_rows("gate", "main", q.raw)
+    check(restarted)
+    row = q.saved()
+    assert row["validated"] and row["playable"]
+    assert row["start_epoch"] == pytest.approx(expected, rel=0, abs=1e-6)
+    assert row["end_epoch"] == pytest.approx(expected + 11.992, rel=0, abs=1e-6)
+
+
+@pytest.mark.parametrize("long_cut", [(10, "live"), (8, "live")], indirect=True)
 def test_long_cut_measured_tail_survives_rediscovery_and_restart(long_cut, tmp_path):
     q = long_cut
     assert q.saved()["playback_duration_seconds"] == 11.992
