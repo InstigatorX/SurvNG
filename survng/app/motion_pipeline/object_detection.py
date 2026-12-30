@@ -384,6 +384,9 @@ class _EventRecordedSampler:
         self.open_segment_pending = False
         self.open_segment_lookups = 0
         self._open_row: tuple[float, dict[str, Any]] | None = None
+        # The recorder can report a closed successor before it is indexed.
+        # It informs the wait decision without authorizing speculative reads.
+        self._recently_closed: dict[str, Any] | None = None
         # Reads of the open segment that came back short. The quick retry is
         # for a fragment about to land; a frame that still is not there after
         # a few tries (a very low frame rate, a damaged frame) is not helped
@@ -413,6 +416,15 @@ class _EventRecordedSampler:
                 return verdict
         return untrusted_recording_path(path)
 
+    def has_closed_successor(self, missing: float, through: float) -> bool:
+        """Use the same wait rule for prefetched and newly discovered cuts."""
+        return any(
+            row is not None and not row.get("open") and not row.get("timing_uncertain")
+            and missing < float(row.get("start_epoch") or 0) <= through
+            and not self.time_uncertain(row.get("path", ""))
+            for row in (*self._rows, self._recently_closed)
+        )
+
     def _lookup(self, epoch: float, *, indexed_only: bool) -> dict[str, Any] | None:
         # Match Recorder.recording_at(): at a shared segment boundary the
         # newest segment is preferred, avoiding an EOF decode from its predecessor.
@@ -439,6 +451,7 @@ class _EventRecordedSampler:
             # for the index (the next segment, or a hole before it).
             if epoch < float(open_row["end_epoch"]):
                 self.open_segment_lookups += 1
+                self._recently_closed = open_row
                 return open_row
         elif open_row is not None:
             # The segment being written is read directly and never indexed
@@ -2097,12 +2110,7 @@ class RecordedMotionObjectDetector:
                 settled_gap = (
                     last_missing is not None
                     and not sampler.open_segment_pending and not sampler.open_read_failed
-                    and any(
-                        not row.get("open") and not row.get("timing_uncertain")
-                        and last_missing < float(row.get("start_epoch") or 0) <= event_epoch + max(planned_offsets)
-                        and not sampler.time_uncertain(row.get("path", ""))
-                        for row in prefetched_rows
-                    )
+                    and sampler.has_closed_successor(last_missing, event_epoch + max(planned_offsets))
                 )
                 if (skip_missing_samples or settled_gap) and not future_sample:
                     # The whole plan was due before this look began. One more

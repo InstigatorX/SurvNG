@@ -195,6 +195,38 @@ class RecordedBatchPolicyTest(unittest.TestCase):
         self.assertIsNone(result.sampled_window)
         self.assertFalse(result.sampled_offsets)
 
+    def test_closed_segment_discovered_during_sampling_preserves_later_frames(self):
+        from survng.app.motion_pipeline.recorded_evidence import SamplingFailure
+
+        # A requested time falls between a measured video end and the next
+        # cut. The successor closes after the initial range lookup.
+        before = dict(path="first.mp4", start_epoch=990, end_epoch=999.972)
+        after = dict(path="next.mp4", start_epoch=1000.006, end_epoch=1009.972, open=False)
+
+        def lookup(camera_id, epoch, **kwargs):
+            return after if epoch >= after["start_epoch"] else None
+
+        for source in ("open_recording", "recording_at"):
+            with self.subTest(source=source):
+                backend = self.backend(stages=[[0, .5], [4, 4.5]], rows=[before])
+                setattr(backend.recorder, source, lookup)
+                now = 0.0
+
+                def advance(seconds):
+                    nonlocal now
+                    now += seconds
+
+                with (
+                    patch("survng.app.motion_pipeline.object_detection.time.monotonic", side_effect=lambda: now),
+                    patch("survng.app.motion_pipeline.object_detection.time.sleep", side_effect=advance) as wait,
+                ):
+                    result = backend.detect(self.event)
+
+                self.assertEqual(wait.call_count, 1)
+                self.assertTrue(any(item.get("label") == "person" for item in result.objects))
+                self.assertEqual(result.sampling_failure, SamplingFailure.INCOMPLETE)
+                self.assertFalse(result.sampled_offsets)
+
     def test_withdrawn_cut_and_settled_gap_do_not_starve_the_next_good_cut(self):
         from survng.app.motion_pipeline.recorded_evidence import SamplingFailure
 
