@@ -98,10 +98,47 @@ def test_worker_control_startup_and_health_deadlines(
     assert stops == [terminated_at]
 
 
+@pytest.mark.parametrize(
+    ("version", "expected_error"),
+    [
+        (b"v24.24.0\n", "encoder_unavailable"),
+        (b"v26.15.0\n", "encoder_unavailable"),
+        (b"v22.24.0\n", "node_version_unsupported"),
+        (b"v25.9.0\n", "node_version_unsupported"),
+        (b"v2.4.0\n", "node_version_unsupported"),
+        (b"", "node_version_unsupported"),
+    ],
+)
+def test_worker_preflight_accepts_node_24_and_26_only(tmp_path, monkeypatch, version, expected_error):
+    from survng.app import homekit
+
+    config = configuration(tmp_path)
+    service = HomeKitService(config, MediaSessionManager(), "test-generation", lambda _: True)
+    worker = CameraWorker(service, config, config.cameras[0])
+    monkeypatch.setattr(homekit, "socket", SimpleNamespace(
+        AF_INET=socket.AF_INET, SOCK_DGRAM=socket.SOCK_DGRAM, socket=MagicMock(),
+    ))
+    # FFmpeg without the required encoders stops preflight right after the Node.js check.
+    run = Mock(side_effect=[SimpleNamespace(stdout=version), SimpleNamespace(stdout=b"")])
+    monkeypatch.setattr(homekit, "subprocess", SimpleNamespace(
+        run=run, PIPE=subprocess.PIPE, DEVNULL=subprocess.DEVNULL, SubprocessError=subprocess.SubprocessError,
+    ))
+    try:
+        worker._run()
+    finally:
+        service.nodes.close()
+
+    assert worker.state["state"] == "blocked" and worker.state["error"] == expected_error
+    assert run.call_count == (2 if expected_error == "encoder_unavailable" else 1)
+
+
 def test_homekit_defaults_validation_and_stable_ports(tmp_path):
     assert not AppConfig().homekit.enabled
     assert not CameraHomeKitConfig().enabled
     assert not CameraHomeKitConfig().object_motion
+    assert CameraHomeKitConfig().motion_min_priority == "normal"
+    with pytest.raises(ValidationError):
+        CameraHomeKitConfig(motion_min_priority="urgent")
     with pytest.raises(ValidationError):
         AppConfig(homekit={"enabled": True})
     with pytest.raises(ValidationError):
@@ -160,6 +197,114 @@ def test_motion_is_opt_in_recent_object_evidence_and_expires(tmp_path):
     assert "private-password" not in json.dumps(service.status())
 
 
+@pytest.mark.parametrize(("minimum", "accepted"), [
+    ("low", {"low", "normal", "high"}),
+    ("normal", {"normal", "high"}),
+    ("high", {"high"}),
+])
+def test_motion_uses_current_incident_priority(tmp_path, minimum, accepted):
+    config = configuration(tmp_path)
+    config.cameras[0].homekit.motion_min_priority = minimum
+    lookup = Mock()
+    service = HomeKitService(config, MediaSessionManager(), "generation", lambda _: True, incident_priority=lookup)
+    payload = {"camera_id": "porch", "event_id": 42, "timestamp": datetime.now(timezone.utc).isoformat(),
+               "incident_objects": [{"label": "person"}]}
+    service.observe_objects({**payload, "camera_id": "yard"})
+    service.observe_objects({**payload, "historical": True})
+    lookup.assert_not_called()
+    for priority in ("low", "normal", "high"):
+        lookup.return_value = priority
+        service.observe_objects(payload)
+        lookup.assert_called_with(42)
+        assert service.motion_active("porch") == (priority in accepted)
+        service.clear_motion("porch")
+
+
+@pytest.mark.parametrize(("validated", "priority"), [(False, "low"), (True, "low"), (True, "normal"), (True, "high")])
+def test_motion_waits_for_priority_on_provisional_detection(tmp_path, validated, priority):
+    import numpy as np
+
+    from survng.app.detector import objects_to_json
+    from survng.app.events import EventStore
+    from survng.app.motion_pipeline import MotionDecisionHandler
+    from survng.app.motion_pipeline.object_detection import RecordedDetectionResult
+    from tests.test_scene_zone_admission import box, policy, recorded_frames, zone
+
+    store = EventStore(tmp_path)
+    if priority != "normal":
+        store.save_incident_priority_rule({"label": "car", "priority": priority,
+                                            "targets": [{"camera_id": "porch", "zone": "Road"}]})
+    service = HomeKitService(configuration(tmp_path), MediaSessionManager(), "generation", lambda _: True,
+                             incident_priority=store.incident_priority_for_event)
+    now = datetime.now(timezone.utc)
+    at = now.timestamp()
+    qualification = {
+        "trigger_source": "camera",
+        "establishment_zone_policy": policy(zone("Road", "incident", 0, 1)),
+        "camera_notice_admission": {"version": 1, "trigger_class": "generic_camera", "motion_validated": validated},
+        "features": {"motion_regions": [[0.1, 0.5, 0.3, 0.9]]},
+    }
+    frame = np.zeros((100, 160, 3), dtype=np.uint8)
+    live = {"label": "car", "confidence": 0.94, "box": box(20, 80), "zones": ["Road"],
+            "incident_eligible": True, "provisional_detection": True, "frame_geometry_trusted": True,
+            "detection_frame_width": 160, "detection_frame_height": 100}
+    samples = recorded_frames("porch", at, [[("car", box(x, 80))] for x in (20, 50)])
+    items = [item for sample in samples for item in sample["observations"]]
+    for item in items:
+        item.update(incident_eligible=True, temporal_consensus=True, activity_role="active", zones=["Road"])
+    batch = {"status": "scene_observations", "observations": items, "samples": samples}
+    handler = MotionDecisionHandler(
+        camera_id="porch", events=store, snapshot_writer=lambda *_: "", object_serializer=objects_to_json,
+        initial_detection_provider=lambda *_: RecordedDetectionResult(
+            frame, [live], "", {}, refinement_pending=True, frame_source="live_fast_path", frame_captured_at_epoch=at),
+        detection_provider=lambda *_: RecordedDetectionResult(
+            frame, [items[-1], batch], "", {}, frame_source="recorded_main", frame_captured_at_epoch=at + 1),
+        event_callback=lambda kind, payload: service.observe_objects(payload) if kind == "object" else None,
+    )
+    args = ("onvif/motion", "motion", now, qualification)
+    event_id = handler.handle(*args).event_id
+    # A validated notice can open a motion-only incident before the car is confirmed.
+    assert (store.scene_incident(event_id=event_id) is not None) == validated
+    assert not service.motion_active("porch")
+    handler.refine(*args, existing_event_id=event_id)
+    assert store.incident_priority_for_event(event_id) == priority
+    assert service.motion_active("porch") == (priority != "low")
+
+
+def test_unranked_motion_uses_low_only_while_provisional(tmp_path):
+    config = configuration(tmp_path)
+    lookup = Mock(return_value=None)
+    service = HomeKitService(config, MediaSessionManager(), "generation", lambda _: True, incident_priority=lookup)
+    payload = {"camera_id": "porch", "event_id": 1, "timestamp": datetime.now(timezone.utc).isoformat(),
+               "objects": [{"label": "car", "provisional_detection": True}]}
+    low = config.model_copy(deep=True)
+    low.cameras[0].homekit.motion_min_priority = "low"
+    service.reconfigure(low)
+    service.observe_objects(payload)
+    assert service.motion_active("porch")
+    service.reconfigure(config)
+    assert not service.motion_active("porch")
+    service.observe_objects({**payload, "objects": [{"label": "car"}]})
+    assert service.motion_active("porch")
+
+
+def test_raising_minimum_preserves_only_the_high_motion_deadline(tmp_path):
+    config = configuration(tmp_path)
+    service = HomeKitService(config, MediaSessionManager(), "generation", lambda _: True)
+    payload = {"camera_id": "porch", "timestamp": datetime.now(timezone.utc).isoformat(),
+               "objects": [{"label": "person"}]}
+    high_only = config.model_copy(deep=True)
+    high_only.cameras[0].homekit.motion_min_priority = "high"
+    with patch("survng.app.homekit.time.monotonic", return_value=100) as clock:
+        service.observe_objects({**payload, "priority": "high"})
+        clock.return_value = 105
+        service.observe_objects(payload)
+        service.reconfigure(high_only)
+        assert service.motion_active("porch")
+        clock.return_value = 111
+        assert not service.motion_active("porch")
+
+
 def test_media_admission_releases_only_on_child_release(tmp_path):
     config = configuration(tmp_path)
     manager = MediaSessionManager()
@@ -212,6 +357,16 @@ def test_per_camera_reconfiguration_preserves_other_workers_and_pairing(tmp_path
         next_config = next_config.model_copy(deep=True)
         next_config.cameras[1].homekit.object_motion = True
         service.reconfigure(next_config)
+        payload = {"camera_id": "yard", "timestamp": datetime.now(timezone.utc).isoformat(),
+                   "objects": [{"label": "person"}]}
+        service.observe_objects(payload)
+        assert service.motion_active("yard")
+        next_config = next_config.model_copy(deep=True)
+        next_config.cameras[1].homekit.motion_min_priority = "high"
+        service.reconfigure(next_config)
+        assert not service.motion_active("yard")
+        service.observe_objects(payload)
+        assert not service.motion_active("yard")
         assert service.workers["yard"] is other
         other.close.assert_not_called()
         service.close()
@@ -509,6 +664,51 @@ def test_ffmpeg_archive_ships_only_the_configured_tools(tmp_path):
     subprocess.run(["sh", "-n"], input=script, text=True, check=True)
 
 
+@pytest.mark.parametrize(
+    ("installed", "unpacked_node_is_first", "outcome"),
+    [
+        ("v24.24.0", True, "kept"),
+        ("v26.15.0", True, "kept"),
+        ("v22.24.0", True, "downloaded"),
+        ("v25.9.0", True, "downloaded"),
+        (None, True, "downloaded"),
+        # An older Node.js ahead of /usr/local/bin on PATH would run the encoder.
+        ("v22.24.0", False, "refused"),
+        (None, False, "refused"),
+    ],
+)
+def test_installer_keeps_node_24_or_26_and_otherwise_installs_node_26(tmp_path, installed, unpacked_node_is_first, outcome):
+    import shutil
+
+    script = install_script("https://fixture", "test-token")
+    start = script.index("node_major=")
+    block = script[start:script.index("\nfi\n", start) + len("\nfi\n")]
+    bin_dir = tmp_path / "commands"
+    bin_dir.mkdir()
+    (bin_dir / "cut").symlink_to(shutil.which("cut"))
+    unpack = f"printf '#!/bin/sh\\necho v26.15.0\\n' > '{bin_dir}/node'; chmod 755 '{bin_dir}/node'"
+    fakes = {"uname": "echo x86_64", "curl": 'echo "$2" >> "$FIXTURE/downloads"', "rm": "exit 0",
+        "chmod": f'exec {shutil.which("chmod")} "$@"', "tar": unpack if unpacked_node_is_first else "exit 0"}
+    if installed:
+        fakes["node"] = f"echo {installed}"
+    for name, body in fakes.items():
+        command = bin_dir / name
+        command.write_text("#!/bin/sh\n" + body + "\n")
+        command.chmod(0o755)
+    result = subprocess.run([shutil.which("sh"), "-eu"], input=f'work="{tmp_path}"\n' + block + "echo continued\n",
+        text=True, capture_output=True, env={"PATH": str(bin_dir), "FIXTURE": str(tmp_path)}, timeout=10)
+
+    log = tmp_path / "downloads"
+    if outcome == "kept":
+        assert result.returncode == 0 and result.stdout == "continued\n" and not log.exists()
+    else:
+        assert log.read_text().split() == ["https://nodejs.org/dist/v26.15.0/node-v26.15.0-linux-x64.tar.xz"]
+        if outcome == "downloaded":
+            assert result.returncode == 0 and result.stdout == "continued\n"
+        else:
+            assert result.returncode == 1 and result.stdout == "" and "another node comes first on PATH" in result.stderr
+
+
 @pytest.mark.parametrize("failure", [None, "enrollment", "enrollment-timeout", "agent", "ffmpeg", "runtime", "start"])
 def test_installer_verifies_pinned_bundle_before_enabling_service(tmp_path, failure):
     import shutil
@@ -671,7 +871,7 @@ def test_homekit_encoder_must_be_local_or_a_node_id():
         CameraHomeKitConfig(encoder="../other")
 
 
-@pytest.mark.skipif(os.environ.get("HKSV_CAMERA_RUNTIME_TESTS") != "1", reason="optional Node 24 lifecycle integration")
+@pytest.mark.skipif(os.environ.get("HKSV_CAMERA_RUNTIME_TESTS") != "1", reason="optional Node.js lifecycle integration")
 def test_real_workers_keep_identity_reconfigure_independently_and_reset(tmp_path):
     def until(predicate):
         deadline = time.monotonic() + 30

@@ -29,7 +29,6 @@
     "test:recording-playback": "node tests/recording-playback.mjs",
     "test:recording-grid": "node tests/recording-grid.mjs",
     "test:timeline-workspace": "node tests/timeline-workspace.mjs",
-    "test:object-tracks": "node tests/object-track-replay.mjs",
     "test:incident-navigation": "node tests/incident-navigation.mjs",
     "test:semantic-search": "node tests/semantic-search-state.mjs",
     "test:incident-semantic-search": "node tests/incident-semantic-search.mjs",
@@ -47,15 +46,19 @@
     "preview:workspace": "node tools/camera-workspace-preview.mjs"
   },
   "dependencies": {
-    "@fontsource-variable/inter": "^5.3.0",
-    "@vitejs/plugin-react": "^6.3.0",
-    "lucide-react": "^1.72.0",
+    "@fontsource-variable/dm-sans": "^5.3.1",
+    "@fontsource-variable/figtree": "^5.3.1",
+    "@fontsource-variable/inter": "^5.3.2",
+    "@fontsource-variable/manrope": "^5.3.2",
+    "@fontsource-variable/source-sans-3": "^5.3.2",
+    "@vitejs/plugin-react": "^6.3.1",
+    "lucide-react": "^1.93.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
-    "shaka-player": "^5.3.4",
-    "vite": "^8.3.8"
+    "shaka-player": "^5.3.8",
+    "vite": "^8.4.4"
   },
   "devDependencies": {
-    "playwright": "^1.65.0"
+    "playwright": "^1.66.0"
   }
 }

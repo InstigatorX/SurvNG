@@ -1,14 +1,19 @@
 from __future__ import annotations
 
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 import threading
 import time
 from typing import Any
 
 import numpy as np
 
-from ..evidence_work import EvidenceWorkPreempted, check_evidence_cancellation, evidence_wait_timeout, inference_source, optional_evidence_work_active
+from ..evidence_work import (
+    EvidenceWorkPreempted, admission_budget, check_evidence_cancellation,
+    evidence_wait_timeout, inference_source, optional_evidence_work_active,
+)
 from ..config import DetectorConfig
 from ..perf_samples import RollingLatencySamples
 from .process import load_detector_labels, stop_multiprocessing_resource_tracker
@@ -19,7 +24,6 @@ from .types import (
     INFERENCE_STATUS_TIMEOUT_SECONDS,
     LOGGER,
     MAX_INFERENCE_FRAME_BYTES,
-    PERSON_REID_REQUEST_TIMEOUT_SECONDS,
     InferenceRollbackIncomplete,
     InferenceShed,
     InferenceUnavailable,
@@ -29,6 +33,36 @@ from .worker import _InferenceWorker
 
 # Source names are code constants; the cap only guards against misuse.
 MAX_ENRICHMENT_SOURCES = 16
+
+# At the measured ~35 ms per inference this accommodates a ten-frame burst
+# and a short incident drain. Bound both the frame references and their age.
+MAX_OPTIONAL_OBJECT_WAITERS = 16
+OPTIONAL_OBJECT_WAIT_SECONDS = 0.65
+# Ignore peer notifications during the first cancellation interval.
+PRODUCER_HOLD_SECONDS = 0.05
+
+
+@dataclass
+class _OptionalObjectRoute:
+    """Eligible peers left for this frame, plus its one reserved worker."""
+
+    candidates: list[_InferenceWorker] = field(default_factory=list)
+    worker: _InferenceWorker | None = None
+
+    def reserve(self, occupied: set[_InferenceWorker]) -> bool:
+        # Busy peers remain eligible if this attempt fails. Only remove
+        # the peer actually reserved, so each worker is tried at most once.
+        for index, candidate in enumerate(self.candidates):
+            if candidate not in occupied:
+                occupied.add(candidate)
+                self.worker = self.candidates.pop(index)
+                return True
+        return False
+
+    def release(self, occupied: set[_InferenceWorker]) -> None:
+        if self.worker is not None:
+            occupied.remove(self.worker)
+            self.worker = None
 
 
 class InferenceSupervisor:
@@ -44,6 +78,8 @@ class InferenceSupervisor:
         self._object_route_cursor = 0
         self._device_condition = threading.Condition(threading.Lock())
         self._device_accepting = True
+        self._face_capture_generation = object()
+        self._object_model_unavailable = False
         self._stopping = False
         # Only restoration of every affected role may release a rollback fence.
         self._recovery_roles: set[str] = set()
@@ -53,6 +89,16 @@ class InferenceSupervisor:
         self._initial_active = 0
         self._refinement_active = 0
         self._optional_active = 0
+        self._optional_object_workers: set[_InferenceWorker] = set()
+        self._optional_object_waiters: list[object] = []
+        self._optional_queue_stats = {
+            "queued": 0,
+            "expired": 0,
+            "overflow": 0,
+            "cancelled": 0,
+            "fenced": 0,
+            "priority_deferred": 0,
+        }
         self._interactive_active = 0
         self._offline_active = 0
         self._device_workload_stats: dict[InferenceWorkload, dict[str, float | int]] = {
@@ -61,6 +107,8 @@ class InferenceSupervisor:
                 "completed": 0,
                 "shed": 0,
                 "timed_out": 0,
+                "waited": 0,
+                "blocked_ms": 0.0,
                 "wait_total_ms": 0.0,
                 "wait_max_ms": 0.0,
             }
@@ -83,12 +131,6 @@ class InferenceSupervisor:
             self._base_face_status(),
             start_enabled=config.face_worker_enabled(),
         )
-        self._reid = _InferenceWorker(
-            config,
-            "reid",
-            self._base_reid_status(),
-            start_enabled=bool(config.tracking.appearance_reid_enabled),
-        )
         self._depth = _InferenceWorker(
             config,
             "depth",
@@ -96,7 +138,7 @@ class InferenceSupervisor:
             start_enabled=bool(config.depth.enabled and config.depth.resolved_model_path()),
         )
         # The depth role has one process/infer request. Do not let optional
-        # tracking or replay callers build a FIFO in front of later security
+        # enrichment or replay callers build a FIFO in front of later security
         # inference; callers can retry with a fresh frame.
         self._depth_optional_slot = threading.BoundedSemaphore(1)
 
@@ -110,6 +152,12 @@ class InferenceSupervisor:
             for _index in range(self._effective_object_worker_count(config))
         ]
 
+    @staticmethod
+    def _object_pool_ready(config: DetectorConfig, workers: list[_InferenceWorker]) -> bool:
+        # IPC readiness alone is sufficient for disabled detector probes.
+        # For detection, one loaded peer suffices for request failover.
+        return not config.enabled or any(worker.object_model_loaded() for worker in workers)
+
     def _ordered_object_workers(
         self,
         workload: InferenceWorkload = InferenceWorkload.INCIDENT_INITIAL,
@@ -118,7 +166,7 @@ class InferenceSupervisor:
         with self._config_lock:
             workers = list(self._object_workers)
         with self._object_route_lock:
-            if workload >= InferenceWorkload.TRACKING and len(workers) > 1:
+            if workload >= InferenceWorkload.ENRICHMENT and len(workers) > 1:
                 # Worker zero is the protected incident lane. Lower-priority
                 # work remains on the rest of the pool and cannot queue ahead
                 # of a newly received security event.
@@ -150,6 +198,7 @@ class InferenceSupervisor:
         shed_optional: bool = True,
         timeout: float = INFERENCE_REQUEST_TIMEOUT_SECONDS,
         source: str = "",
+        route: _OptionalObjectRoute | None = None,
     ) -> bool:
         """Admit device work; attribute enrichment admissions to their job.
 
@@ -157,15 +206,20 @@ class InferenceSupervisor:
         confirmation, cover retry, backfill) takes precedence over it.
         """
         admitted = False
+        cancelled = False
         try:
             admitted = self._admit_device_workload(
                 workload,
                 shed_optional=shed_optional,
                 timeout=timeout,
+                route=route,
             )
             return admitted
+        except EvidenceWorkPreempted:
+            cancelled = True
+            raise
         finally:
-            if workload is InferenceWorkload.ENRICHMENT:
+            if workload is InferenceWorkload.ENRICHMENT and not cancelled:
                 self._count_enrichment_source(
                     inference_source() or source or "unattributed",
                     admitted,
@@ -179,12 +233,116 @@ class InferenceSupervisor:
             counts = stats.setdefault(source, {"admitted": 0, "rejected": 0})
             counts["admitted" if admitted else "rejected"] += 1
 
+    @contextmanager
+    def _optional_wait_locked(self, workload: InferenceWorkload, deadline: float):
+        """One wait per admission, including both priority and peer contention.
+
+        Only a blocked admission consumes the caller's budget. Callbacks may
+        read application state or close a producer outside the gate.
+        """
+        budget = admission_budget() if workload is InferenceWorkload.ENRICHMENT else None
+        started = None
+        if budget is not None:
+            deadline = time.monotonic() + budget.remaining
+
+        def wait():
+            nonlocal started
+            now = time.monotonic()
+            remaining = deadline - now
+            if remaining <= 0:
+                return False
+            # The next wake may be for another worker. Bound the hold by
+            # elapsed time so brief contention does not restart a decoder.
+            release = None
+            if started is None:
+                started = now
+            if budget is not None and budget.on_blocked is not None:
+                release_at = started + PRODUCER_HOLD_SECONDS
+                if now >= release_at:
+                    release, budget.on_blocked = budget.on_blocked, None
+                else:
+                    remaining = min(remaining, release_at - now)
+            if release is None:
+                self._device_condition.wait(evidence_wait_timeout(remaining))
+            self._device_condition.release()
+            try:
+                if release is not None:
+                    release()
+                check_evidence_cancellation()
+            finally:
+                self._device_condition.acquire()
+            # Recheck both the admission predicate and the generation after
+            # every unlock. Capacity signalled exactly at the budget boundary
+            # can be used immediately but there is no further wait.
+            now = time.monotonic()
+            return now < deadline or (budget is not None and now == deadline)
+
+        try:
+            yield wait
+        finally:
+            if started is not None:
+                elapsed = max(0.0, time.monotonic() - started)
+                stats = self._device_workload_stats[workload]
+                stats["waited"] += 1
+                stats["blocked_ms"] += elapsed * 1000
+                if budget is not None:
+                    budget.remaining = max(0.0, budget.remaining - elapsed)
+
+    def _reserve_optional_object_locked(
+        self, workload: InferenceWorkload, route: _OptionalObjectRoute, wait: Callable[[], bool],
+    ) -> bool:
+        """Reserve a peer in FIFO order without blocking incident admission."""
+        waiters = self._optional_object_waiters
+        route.candidates = self._ordered_object_workers(workload)
+        interactive = workload is InferenceWorkload.INTERACTIVE
+        if (
+            not (self._security_waiting or self._security_active or self._offline_active)
+            and (interactive or not waiters) and route.reserve(self._optional_object_workers)
+        ):
+            return True
+        # Interactive probes stay opportunistic. Evidence jobs take their turn:
+        # face search asks again and again, so a job that gave up at once here
+        # would hardly ever get one.
+        if interactive:
+            return False
+
+        stats = self._optional_queue_stats
+        if len(waiters) >= MAX_OPTIONAL_OBJECT_WAITERS:
+            stats["overflow"] += 1
+            return False
+        token = object()
+        waiters.append(token)
+        stats["queued"] += 1
+        try:
+            while True:
+                if waiters is not self._optional_object_waiters or not self._device_accepting:
+                    stats["fenced"] += 1
+                    return False
+                if (
+                    waiters[0] is token
+                    and not self._security_waiting
+                    and not self._security_active
+                    and not self._offline_active
+                    and route.reserve(self._optional_object_workers)
+                ):
+                    return True
+                if not wait():
+                    stats["expired"] += 1
+                    return False
+        except EvidenceWorkPreempted:
+            stats["cancelled"] += 1
+            raise
+        finally:
+            waiters.remove(token)
+            self._device_condition.notify_all()
+
     def _admit_device_workload(
         self,
         workload: InferenceWorkload,
         *,
         shed_optional: bool,
         timeout: float,
+        route: _OptionalObjectRoute | None = None,
     ) -> bool:
         """Cooperatively keep optional GPU work behind security inference."""
         check_evidence_cancellation()
@@ -242,29 +400,39 @@ class InferenceSupervisor:
             else:
                 offline = workload is InferenceWorkload.OFFLINE
                 interactive = workload is InferenceWorkload.INTERACTIVE
-                if shed_optional and (
+                can_wait = workload is InferenceWorkload.ENRICHMENT and admission_budget() is not None
+                if shed_optional and not can_wait and (
                     self._security_waiting
                     or self._security_active
                     or self._offline_active
                     or (interactive and self._interactive_active)
                 ):
+                    if route is not None and (self._security_waiting or self._security_active):
+                        self._optional_queue_stats["priority_deferred"] += 1
                     self._device_workload_stats[workload]["shed"] += 1
                     return False
-                while (
-                    self._security_waiting
-                    or self._security_active
-                    or (offline and self._optional_active)
-                    or (not offline and self._offline_active)
-                ):
-                    check_evidence_cancellation()
-                    if not self._device_accepting:
-                        self._device_workload_stats[workload]["shed"] += 1
-                        return False
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        self._device_workload_stats[workload]["timed_out"] += 1
-                        return False
-                    self._device_condition.wait(evidence_wait_timeout(remaining))
+                # A waiting caller holds neither the device nor a worker.
+                # A pool fence invalidates all pending reservations.
+                generation = self._optional_object_waiters
+                if route is not None:
+                    deadline = min(deadline, started + OPTIONAL_OBJECT_WAIT_SECONDS)
+                with self._optional_wait_locked(workload, deadline) as wait:
+                    if route is not None:
+                        if not self._reserve_optional_object_locked(workload, route, wait):
+                            self._device_workload_stats[workload]["shed"] += 1
+                            return False
+                    else:
+                        while (
+                            self._security_waiting or self._security_active
+                            or (offline and self._optional_active)
+                            or (not offline and self._offline_active)
+                        ):
+                            if not wait():
+                                self._device_workload_stats[workload]["timed_out"] += 1
+                                return False
+                            if not self._device_accepting or generation is not self._optional_object_waiters:
+                                self._device_workload_stats[workload]["shed"] += 1
+                                return False
                 self._optional_active += 1
                 if interactive:
                     self._interactive_active += 1
@@ -278,8 +446,12 @@ class InferenceSupervisor:
             self._device_wait_samples[workload].add(wait_ms)
             return True
 
-    def _leave_device_workload(self, workload: InferenceWorkload) -> None:
+    def _leave_device_workload(
+        self, workload: InferenceWorkload, route: _OptionalObjectRoute | None = None,
+    ) -> None:
         with self._device_condition:
+            if route is not None:
+                route.release(self._optional_object_workers)
             if self._security_workload(workload):
                 self._security_active = max(0, self._security_active - 1)
                 if workload is InferenceWorkload.INCIDENT_INITIAL:
@@ -316,6 +488,10 @@ class InferenceSupervisor:
                 "refinement_active": self._refinement_active,
                 "max_concurrent_refinements": self._max_concurrent_refinements(),
                 "optional_active": self._optional_active,
+                "optional_object_queue": {
+                    "waiting": len(self._optional_object_waiters),
+                    **self._optional_queue_stats,
+                },
                 "interactive_active": self._interactive_active,
                 "offline_active": self._offline_active,
                 "accepting": self._device_accepting,
@@ -329,6 +505,8 @@ class InferenceSupervisor:
                     "completed": int(raw["completed"]),
                     "shed": int(raw["shed"]),
                     "timed_out": int(raw["timed_out"]),
+                    "waited": int(raw["waited"]),
+                    "blocked_ms": round(raw["blocked_ms"], 3),
                     "average_wait_ms": round(
                         float(raw["wait_total_ms"]) / max(1, admitted), 3
                     ),
@@ -396,26 +574,39 @@ class InferenceSupervisor:
             )
         )
         with self._config_lock:
-            for worker in (*self._object_workers, self._face, self._reid, self._depth):
+            for worker in (*self._object_workers, self._face, self._depth):
                 worker.update_config_reference(next_config)
             self.config = next_config
             self.labels = next_labels
             self.enabled = next_enabled
 
+    def object_model_unavailable(self) -> bool:
+        with self._device_condition:
+            return self._object_model_unavailable
+
+    def _fence_device_locked(self) -> None:
+        self._device_accepting = False
+        # Invalidate queued routes even if admission reopens before wakeup.
+        self._optional_object_waiters = []
+        self._face_capture_generation = object()
+        self._device_condition.notify_all()
+
     def reconfigure_roles(
         self,
         config: DetectorConfig,
         roles: set[str],
+        *,
+        restore_degraded: bool = False,
     ) -> None:
         """Fence new inference while replacing process generations."""
         with self._device_condition:
             previously_accepting = self._device_accepting
-            self._device_accepting = False
-            self._device_condition.notify_all()
+            self._fence_device_locked()
         resume_admission = previously_accepting
         completed = False
         try:
-            self._reconfigure_roles_unfenced(config, roles)
+            self._reconfigure_roles_unfenced(config, roles, restore_degraded=restore_degraded)
+            unavailable = restore_degraded and not self._object_pool_ready(config, self._object_workers)
             completed = True
         except InferenceRollbackIncomplete:
             # A partially restored pool must remain fenced until an explicit
@@ -427,6 +618,8 @@ class InferenceSupervisor:
             raise
         finally:
             with self._device_condition:
+                if completed and "object" in roles:
+                    self._object_model_unavailable = unavailable
                 if completed and self._recovery_roles:
                     self._recovery_roles.difference_update(roles)
                     resume_admission = not self._recovery_roles
@@ -437,9 +630,11 @@ class InferenceSupervisor:
         self,
         config: DetectorConfig,
         roles: set[str],
+        *,
+        restore_degraded: bool,
     ) -> None:
         """Restart only selected inference processes, transactionally."""
-        invalid = roles - {"object", "face", "reid", "depth"}
+        invalid = roles - {"object", "face", "depth"}
         if invalid:
             raise ValueError(f"unknown inference roles: {', '.join(sorted(invalid))}")
         if not roles:
@@ -461,6 +656,9 @@ class InferenceSupervisor:
             previous_config = self.config.model_copy(deep=True)
             previous_labels = list(self.labels)
             previous_enabled = self.enabled
+            restore_object_engine = "object" in roles and self._object_pool_ready(
+                previous_config, self._object_workers,
+            )
             completed: list[str] = []
 
             def apply_supervisor_config(
@@ -473,36 +671,28 @@ class InferenceSupervisor:
                 self.enabled = enabled
 
             def role_settings(role: str) -> tuple[_InferenceWorker, dict[str, Any], bool]:
-                if role == "object":
-                    return self._object, self._base_detector_status(), True
                 if role == "face":
                     return (
                         self._face,
                         self._base_face_status(),
                         self.config.face_worker_enabled(),
                     )
-                if role == "depth":
-                    return (
-                        self._depth,
-                        self._base_depth_status(),
-                        bool(
-                            self.config.depth.enabled
-                            and self.config.depth.resolved_model_path()
-                        ),
-                    )
                 return (
-                    self._reid,
-                    self._base_reid_status(),
-                    bool(self.config.tracking.appearance_reid_enabled),
+                    self._depth,
+                    self._base_depth_status(),
+                    bool(
+                        self.config.depth.enabled
+                        and self.config.depth.resolved_model_path()
+                    ),
                 )
 
             apply_supervisor_config(next_config, next_labels, next_enabled)
             try:
-                for role in ("object", "face", "reid", "depth"):
+                for role in ("object", "face", "depth"):
                     if role not in roles:
                         continue
                     if role == "object":
-                        self._reconfigure_object_workers(next_config)
+                        self._reconfigure_object_workers(next_config, require_loaded=not restore_degraded)
                     else:
                         worker, status, start_enabled = role_settings(role)
                         worker.reconfigure(
@@ -516,8 +706,6 @@ class InferenceSupervisor:
                         worker.update_config_reference(next_config)
                 if "face" not in roles:
                     self._face.update_config_reference(next_config)
-                if "reid" not in roles:
-                    self._reid.update_config_reference(next_config)
                 if "depth" not in roles:
                     self._depth.update_config_reference(next_config)
             except BaseException as reconfigure_error:
@@ -530,7 +718,7 @@ class InferenceSupervisor:
                 for role in reversed(completed):
                     try:
                         if role == "object":
-                            self._reconfigure_object_workers(previous_config)
+                            self._reconfigure_object_workers(previous_config, require_loaded=restore_object_engine)
                         else:
                             worker, status, start_enabled = role_settings(role)
                             worker.reconfigure(
@@ -548,10 +736,10 @@ class InferenceSupervisor:
                 if "object" not in completed:
                     for worker in self._object_workers:
                         worker.update_config_reference(previous_config)
+                if restore_object_engine and not self._object_pool_ready(previous_config, self._object_workers):
+                    rollback_failures.append("object model")
                 if "face" not in completed:
                     self._face.update_config_reference(previous_config)
-                if "reid" not in completed:
-                    self._reid.update_config_reference(previous_config)
                 if "depth" not in completed:
                     self._depth.update_config_reference(previous_config)
                 if rollback_failures:
@@ -561,7 +749,7 @@ class InferenceSupervisor:
                     ) from reconfigure_error
                 raise
 
-    def _reconfigure_object_workers(self, config: DetectorConfig) -> None:
+    def _reconfigure_object_workers(self, config: DetectorConfig, *, require_loaded: bool) -> None:
         """Transactionally apply object-engine settings, including pool size."""
         expected = self._effective_object_worker_count(config)
         current = list(self._object_workers)
@@ -576,6 +764,8 @@ class InferenceSupervisor:
                         start_enabled=True,
                     )
                     completed.append(worker)
+                if require_loaded and not self._object_pool_ready(config, current):
+                    raise InferenceUnavailable("No object inference worker loaded the configured model.")
             except BaseException as error:
                 rollback_errors: list[BaseException] = []
                 for worker in reversed(completed):
@@ -627,6 +817,8 @@ class InferenceSupervisor:
                         worker.isolation_status().get("last_error")
                         or "object inference worker failed to start"
                     )
+            if require_loaded and not self._object_pool_ready(config, replacements):
+                raise InferenceUnavailable("No object inference worker loaded the configured model.")
         except BaseException as error:
             for worker in reversed(replacements):
                 try:
@@ -656,55 +848,9 @@ class InferenceSupervisor:
 
     def _base_face_status(self) -> dict[str, Any]:
         return {
-            "enabled": bool(self.config.face_recognition_enabled),
+            "enabled": bool(self.config.face_capture_enabled),
             "ready": False,
             "error": "Face inference worker has not started.",
-            "device": self.config.face_recognition_device,
-            "model_path": self.config.face_embedding_model_path,
-            "landmark_model_path": self.config.face_landmark_model_path,
-            "embedding_profile": self.config.face_embedding_profile,
-            "detector": {
-                "enabled": bool(self.config.face_detection_model_path),
-                "ready": False,
-                "error": "Face inference worker has not started.",
-                "model_path": self.config.face_detection_model_path,
-                "threshold": self.config.face_detection_threshold,
-            },
-            "alignment_enabled": False,
-            "landmark_input_shape": [],
-            "model_fingerprint": "",
-            "input_shape": [],
-            "input_color_order": "",
-            "embedding_size": 0,
-            "model_load_ms": None,
-            "match_threshold": self.config.face_match_threshold,
-        }
-
-    def _base_reid_status(self) -> dict[str, Any]:
-        return {
-            "enabled": bool(self.config.tracking.appearance_reid_enabled),
-            "ready": False,
-            "error": "Person ReID inference worker has not started.",
-            "device": self.config.tracking.reid_device,
-            "model_path": self.config.tracking.reid_model_path,
-            "model_fingerprint": "",
-            "input_shape": [],
-            "embedding_size": 0,
-            "model_load_ms": None,
-            "match_threshold": self.config.tracking.reid_match_threshold,
-            "person": {
-                "enabled": bool(self.config.tracking.reid_enabled),
-                "ready": False,
-                "model_path": self.config.tracking.reid_model_path,
-            },
-            "vehicle": {
-                "enabled": bool(self.config.tracking.vehicle_reid_enabled),
-                "ready": False,
-                "device": self.config.tracking.vehicle_reid_device,
-                "model_path": self.config.tracking.vehicle_reid_model_path,
-                "labels": list(self.config.tracking.vehicle_reid_labels),
-                "match_threshold": self.config.tracking.vehicle_reid_match_threshold,
-            },
         }
 
     def _base_depth_status(self) -> dict[str, Any]:
@@ -725,19 +871,44 @@ class InferenceSupervisor:
             "store_heatmap": depth.store_heatmap,
         }
 
+    def maintenance_retry_needed(self, *, core_ready: bool) -> bool:
+        """Recheck model readiness after a request-driven worker restart."""
+        with self._device_condition:
+            if self._stopping or self._recovery_roles:
+                return False
+            if not core_ready:
+                return True
+            if not self._device_accepting or not self.config.enabled:
+                return False
+            if not all(worker.live_object_model_unloaded() for worker in self._object_workers):
+                return False
+            self._object_model_unavailable = True
+            return True
+
     def start(self) -> bool:
+        with self._device_condition:
+            retry_model = self._object_model_unavailable
+            self._fence_device_locked()
         object_ready = True
         for worker in self._object_workers:
+            if retry_model:
+                # A live, unloaded worker can inspect models but will not
+                # reload one until the next maintenance attempt respawns it.
+                worker.stop()
             object_ready = worker.start() and object_ready
+        model_ready = self._object_pool_ready(self.config, self._object_workers)
         face_ready = self._face.start()
-        reid_ready = self._reid.start()
         depth_ready = self._depth.start()
-        ready = object_ready and face_ready and reid_ready and depth_ready
+        transport_ready = object_ready and face_ready and depth_ready
+        ready = transport_ready and model_ready
         with self._device_condition:
             self._stopping = False
+            self._object_model_unavailable = not model_ready
             if ready:
                 self._recovery_roles.clear()
-            self._device_accepting = bool(ready)
+            # Do not strand model inspection, device probes or unrelated
+            # inference roles when only the configured object model failed.
+            self._device_accepting = bool(transport_ready and not self._recovery_roles)
             self._device_condition.notify_all()
         return ready
 
@@ -745,12 +916,10 @@ class InferenceSupervisor:
         with self._device_condition:
             self._stopping = True
             self._recovery_roles.clear()
-            self._device_accepting = False
-            self._device_condition.notify_all()
+            self._fence_device_locked()
         failures: list[tuple[str, BaseException]] = []
         workers = [
             ("depth", self._depth),
-            ("reid", self._reid),
             ("face", self._face),
             *(
                 (f"object-{index + 1}", worker)
@@ -825,17 +994,6 @@ class InferenceSupervisor:
     ) -> list[dict[str, Any]]:
         return self.detect(frame, confidence_threshold)
 
-    def detect_tracking(
-        self,
-        frame: np.ndarray,
-        confidence_threshold: float | None = None,
-    ) -> list[dict[str, Any]]:
-        return self._detect_for_workload(
-            frame,
-            confidence_threshold,
-            InferenceWorkload.TRACKING,
-        )
-
     def detect_enrichment(
         self,
         frame: np.ndarray,
@@ -845,7 +1003,7 @@ class InferenceSupervisor:
             frame,
             confidence_threshold,
             InferenceWorkload.ENRICHMENT,
-            source="tracking_cover_verification",
+            source="person_detection",
         )
 
     def _detect_for_workload(
@@ -856,6 +1014,8 @@ class InferenceSupervisor:
         *,
         source: str = "",
     ) -> list[dict[str, Any]]:
+        if self.object_model_unavailable():
+            return [{"status": "detector_unavailable"}]
         recovering_cover = optional_evidence_work_active()
         if recovering_cover:
             # Cover recovery shares the sampler, but must yield to security
@@ -864,37 +1024,28 @@ class InferenceSupervisor:
             source = "evidence_unattributed"
         shed_optional = workload in {
             InferenceWorkload.INTERACTIVE,
-            InferenceWorkload.TRACKING,
             InferenceWorkload.ENRICHMENT,
         }
+        route = _OptionalObjectRoute() if shed_optional else None
         if not self._enter_device_workload(
             workload,
             shed_optional=shed_optional,
             source=source,
+            route=route,
         ):
-            if recovering_cover:
-                raise EvidenceWorkPreempted()
-            # Optional consumers process timestamped samples. Once security
-            # work is pending, retaining that old sample is worse than
-            # dropping it and allowing the next fresh sample to recover.
-            if workload >= InferenceWorkload.TRACKING:
-                return [{
-                    "status": "inference_deferred",
-                    "error": f"{workload.name.lower()} inference deferred for security work",
-                }]
-            return [{
-                "status": "detector_unavailable",
-                "error": f"{workload.name.lower()} inference admission timed out",
-            }]
+            return self._deferred_detection(workload, recovering_cover)
         unavailable: list[str] = []
         engine_unavailable = False
         try:
-            workers = self._ordered_object_workers(workload)
-            fast_failover = bool(
-                workload is InferenceWorkload.INCIDENT_INITIAL
-                and len(workers) > 1
-            )
-            for worker in workers:
+            attempts: Iterator[_InferenceWorker]
+            if route is None:
+                workers = self._ordered_object_workers(workload)
+                fast_failover = workload is InferenceWorkload.INCIDENT_INITIAL and len(workers) > 1
+                attempts = iter(workers)
+            else:
+                fast_failover = False
+                attempts = self._optional_object_attempts(route)
+            for worker in attempts:
                 check_evidence_cancellation()
                 try:
                     result = list(
@@ -945,20 +1096,47 @@ class InferenceSupervisor:
             error = "; ".join(dict.fromkeys(unavailable)) or "all object inference workers unavailable"
             LOGGER.error("Isolated object detection unavailable: %s", error)
             return [{"status": "detector_unavailable", "error": error}]
+        except InferenceShed:
+            return self._deferred_detection(workload, recovering_cover)
         finally:
-            self._leave_device_workload(workload)
+            self._leave_device_workload(workload, route)
 
-    def embed(self, face: np.ndarray) -> np.ndarray:
-        if not self.config.face_recognition_enabled:
-            raise InferenceUnavailable("Face recognition is disabled.")
-        workload = InferenceWorkload.ENRICHMENT
-        if not self._enter_device_workload(workload, source="face_embedding"):
-            raise InferenceUnavailable("face embedding shed for incident inference")
-        try:
-            result = self._face.request("embed", frame=face, workload=workload)
-            return np.asarray(result, dtype=np.float32)
-        finally:
-            self._leave_device_workload(workload)
+    def _optional_object_attempts(self, route: _OptionalObjectRoute) -> Iterator[_InferenceWorker]:
+        while route.worker is not None:
+            yield route.worker
+            if not route.candidates:
+                return
+            # A failed peer is not permission to queue on a busy peer or
+            # prolong an incident's wait. Transfer the reservation atomically.
+            with self._device_condition:
+                route.release(self._optional_object_workers)
+                if (
+                    not self._device_accepting
+                    or self._security_waiting
+                    or not route.reserve(self._optional_object_workers)
+                ):
+                    raise InferenceShed("optional object failover deferred")
+
+    @staticmethod
+    def _deferred_detection(
+        workload: InferenceWorkload, recovering_cover: bool,
+    ) -> list[dict[str, Any]]:
+        if recovering_cover:
+            raise EvidenceWorkPreempted()
+        if workload >= InferenceWorkload.ENRICHMENT:
+            return [{
+                "status": "inference_deferred",
+                "error": f"{workload.name.lower()} inference deferred for device capacity",
+            }]
+        return [{
+            "status": "detector_unavailable",
+            "error": f"{workload.name.lower()} inference admission timed out",
+        }]
+
+    @property
+    def face_capture_generation(self) -> object:
+        """Opaque identity of the currently admitted set of inference roles."""
+        return self._face_capture_generation
 
     def face_capture_unavailable(self) -> str:
         """Why face capture cannot run, from the face worker's last status; "" when it may.
@@ -987,70 +1165,6 @@ class InferenceSupervisor:
             raise InferenceShed("face capture shed for incident inference")
         try:
             return list(self._face.request("capture_faces", frame=crop, embed=embed, workload=workload) or [])
-        finally:
-            self._leave_device_workload(workload)
-
-    def detect_faces(self, frame: np.ndarray) -> list[dict[str, Any]]:
-        if (
-            not self.config.face_recognition_enabled
-            or not self.config.face_detection_model_path
-        ):
-            return []
-        workload = InferenceWorkload.ENRICHMENT
-        if not self._enter_device_workload(workload, source="face_detection"):
-            return []
-        try:
-            return list(
-                self._face.request(
-                    "detect_faces",
-                    frame=frame,
-                    confidence_threshold=self.config.face_detection_threshold,
-                    workload=workload,
-                )
-                or []
-            )
-        except EvidenceWorkPreempted:
-            raise
-        except Exception as exc:
-            LOGGER.warning("Dedicated face detection unavailable: %s", exc)
-            return []
-        finally:
-            self._leave_device_workload(workload)
-
-    def embed_person(self, person: np.ndarray) -> np.ndarray:
-        if not self.config.tracking.reid_enabled:
-            raise InferenceUnavailable("Person ReID is disabled.")
-        workload = InferenceWorkload.ENRICHMENT
-        if not self._enter_device_workload(workload, source="person_reid"):
-            raise InferenceUnavailable("person ReID shed for incident inference")
-        try:
-            result = self._reid.request(
-                "embed_person",
-                frame=person,
-                timeout=PERSON_REID_REQUEST_TIMEOUT_SECONDS,
-                workload=workload,
-            )
-            return np.asarray(result, dtype=np.float32)
-        finally:
-            self._leave_device_workload(workload)
-
-    def embed_reid(self, label: str, crop: np.ndarray) -> np.ndarray:
-        label = str(label or "").strip().lower()
-        if not self.config.tracking.reid_enabled_for_label(label):
-            raise InferenceUnavailable(f"ReID is disabled for label {label!r}.")
-        workload = InferenceWorkload.ENRICHMENT
-        source = "person_reid" if label == "person" else "vehicle_reid"
-        if not self._enter_device_workload(workload, source=source):
-            raise InferenceUnavailable("object ReID shed for incident inference")
-        try:
-            result = self._reid.request(
-                "embed_reid",
-                frame=crop,
-                label=label,
-                timeout=PERSON_REID_REQUEST_TIMEOUT_SECONDS,
-                workload=workload,
-            )
-            return np.asarray(result, dtype=np.float32)
         finally:
             self._leave_device_workload(workload)
 
@@ -1230,15 +1344,11 @@ class InferenceSupervisor:
         # rather than multiplying that delay by the configured worker count.
         with self._config_lock:
             object_workers = tuple(self._object_workers)
-            reid_worker = self._reid
         with ThreadPoolExecutor(
-            max_workers=len(object_workers) + 1,
+            max_workers=len(object_workers),
             thread_name_prefix="inference-status",
         ) as executor:
-            object_futures = [executor.submit(worker.status) for worker in object_workers]
-            reid_future = executor.submit(reid_worker.status)
-            statuses = [future.result() for future in object_futures]
-            reid_status = reid_future.result()
+            statuses = list(executor.map(lambda worker: worker.status(), object_workers))
         status = self._aggregate_object_status(statuses)
         runtime = dict(status.get("runtime") or {})
         isolation = self.isolation_status()
@@ -1249,12 +1359,11 @@ class InferenceSupervisor:
         status["runtime"] = runtime
         status["isolation"] = isolation
         status["configured_device"] = self.config.device
-        status["reid"] = self._current_reid_status(reid_status)
         status["workers"] = self.worker_status()
         return status
 
     def cached_object_status(self) -> dict[str, Any]:
-        """Read the last object-worker status without IPC from scheduling hot paths."""
+        """Read cached diagnostics without waiting on a worker."""
         statuses = [worker.cached_status() for worker in self._object_workers]
         status = self._aggregate_object_status(statuses)
         runtime = dict(status.get("runtime") or {})
@@ -1264,43 +1373,6 @@ class InferenceSupervisor:
         runtime["workloads"] = self.workload_status()
         status["runtime"] = runtime
         return status
-
-    def face_status(self) -> dict[str, Any]:
-        status = self._face.status()
-        status["enabled"] = bool(self.config.face_recognition_enabled)
-        status["match_threshold"] = self.config.face_match_threshold
-        detector = dict(status.get("detector") or {})
-        detector["threshold"] = self.config.face_detection_threshold
-        status["detector"] = detector
-        return status
-
-    def reid_status(self) -> dict[str, Any]:
-        return self._current_reid_status(self._reid.status())
-
-    def cached_reid_status(self) -> dict[str, Any]:
-        return self._current_reid_status(self._reid.cached_status())
-
-    def _current_reid_status(self, status: dict[str, Any]) -> dict[str, Any]:
-        """Overlay hot matching policy on engine-owned worker status."""
-        current = dict(status)
-        current["enabled"] = bool(self.config.tracking.appearance_reid_enabled)
-        current["match_threshold"] = self.config.tracking.reid_match_threshold
-        person = current.get("person")
-        if isinstance(person, dict):
-            current["person"] = {
-                **person,
-                "enabled": bool(self.config.tracking.reid_enabled),
-                "match_threshold": self.config.tracking.reid_match_threshold,
-            }
-        vehicle = current.get("vehicle")
-        if isinstance(vehicle, dict):
-            current["vehicle"] = {
-                **vehicle,
-                "enabled": bool(self.config.tracking.vehicle_reid_enabled),
-                "labels": list(self.config.tracking.vehicle_reid_labels),
-                "match_threshold": self.config.tracking.vehicle_reid_match_threshold,
-            }
-        return current
 
     def probe_devices(self) -> dict[str, Any]:
         try:
@@ -1374,6 +1446,5 @@ class InferenceSupervisor:
         return {
             "object": self.isolation_status(),
             "face": self._face.isolation_status(),
-            "reid": self._reid.isolation_status(),
             "depth": self._depth.isolation_status(),
         }

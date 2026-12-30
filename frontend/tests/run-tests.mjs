@@ -1,10 +1,12 @@
 import { readFileSync, readdirSync } from "node:fs";
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { createServer } from "node:net";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 
-// node tests/run-tests.mjs unit|browser [--offline]
+// node tests/run-tests.mjs unit|browser [--offline] [--jobs=N]
+// --jobs=N runs up to N test files at once (default 1). Each file's output is
+// then printed in one piece when the file finishes.
 // A file that imports Playwright is a browser test. A browser test may say
 // what it needs on a line of its own:
 //   // browser-test: preview-server [NAME=value ...]
@@ -16,6 +18,9 @@ const directory = dirname(fileURLToPath(import.meta.url));
 const mode = process.argv[2] || "unit";
 const offline = process.argv.includes("--offline");
 if (!new Set(["unit", "browser"]).has(mode)) throw new Error(`Unknown test mode: ${mode}`);
+const jobsOption = process.argv.find((argument) => argument.startsWith("--jobs="));
+const jobs = jobsOption ? Number(jobsOption.slice("--jobs=".length)) : 1;
+if (!Number.isInteger(jobs) || jobs < 1) throw new Error(`--jobs needs a positive whole number: ${jobsOption}`);
 
 const files = readdirSync(directory)
   .filter((name) => name.endsWith(".mjs") && name !== "run-tests.mjs")
@@ -65,25 +70,63 @@ async function stopPreview(child) {
   if (child.exitCode === null) child.kill("SIGKILL");
 }
 
-let ran = 0;
+// Runs one test file to completion. With more than one job its output is
+// collected and returned, so that files running together do not interleave.
+function runFile(file, env, running) {
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [join(directory, file.name)], { env, stdio: jobs === 1 ? "inherit" : ["ignore", "pipe", "pipe"] });
+    const output = [];
+    child.stdout?.on("data", (chunk) => output.push(chunk));
+    child.stderr?.on("data", (chunk) => output.push(chunk));
+    running.add(child);
+    child.once("error", (error) => { running.delete(child); resolve({ status: 1, output: `${error.stack}\n` }); });
+    child.once("close", (status) => { running.delete(child); resolve({ status: status ?? 1, output: Buffer.concat(output).toString() }); });
+  });
+}
+
 const skipped = [];
+const queue = [];
 for (const file of files) {
-  if (file.need === "live-survng" && offline) {
-    skipped.push(file.name);
-    continue;
-  }
   if (file.need && !new Set(["preview-server", "live-survng"]).has(file.need)) throw new Error(`${file.name}: unknown browser-test need "${file.need}"`);
-  process.stdout.write(`\n[${mode}] ${file.name}\n`);
-  const preview = file.need === "preview-server" ? await startPreview(file.settings) : null;
-  let result;
-  try {
-    const env = preview ? { ...process.env, LIVE_PREVIEW_URL: preview.url } : process.env;
-    result = spawnSync(process.execPath, [join(directory, file.name)], { stdio: "inherit", env });
-  } finally {
-    if (preview) await stopPreview(preview.child);
+  if (file.need === "live-survng" && offline) skipped.push(file.name);
+  else queue.push(file);
+}
+
+let ran = 0;
+let failure = null;
+const running = new Set();
+async function worker() {
+  while (queue.length && !failure) {
+    const file = queue.shift();
+    if (jobs === 1) process.stdout.write(`\n[${mode}] ${file.name}\n`);
+    const started = Date.now();
+    let preview = null;
+    let result;
+    try {
+      preview = file.need === "preview-server" ? await startPreview(file.settings) : null;
+      const env = preview ? { ...process.env, LIVE_PREVIEW_URL: preview.url } : process.env;
+      result = await runFile(file, env, running);
+    } catch (error) {
+      result = { status: 1, output: `${error.stack}\n` };
+      if (jobs === 1) process.stderr.write(result.output);
+    } finally {
+      if (preview) await stopPreview(preview.child);
+    }
+    // A file stopped because another one failed has nothing to report.
+    if (failure) return;
+    if (jobs > 1) process.stdout.write(`\n[${mode}] ${file.name} (${((Date.now() - started) / 1000).toFixed(1)} s)\n${result.output}`);
+    if (result.status !== 0) {
+      failure = { name: file.name, status: result.status };
+      for (const child of running) child.kill("SIGTERM");
+      return;
+    }
+    ran += 1;
   }
-  if (result.status !== 0) process.exit(result.status ?? 1);
-  ran += 1;
+}
+await Promise.all(Array.from({ length: Math.min(jobs, queue.length) }, worker));
+if (failure) {
+  if (jobs > 1) console.error(`\n${failure.name} failed`);
+  process.exit(failure.status);
 }
 
 console.log(`\n${ran} ${mode} frontend test files passed`);

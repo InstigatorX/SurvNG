@@ -116,7 +116,6 @@ class OperationalTelemetryCollector:
             event_runtime = motion.get("event_runtime") or {}
             episode = event_runtime.get("episode") or {}
             decisions = episode.get("decision_counts") or {}
-            tracking = status.get("object_tracking") or {}
             counters = {
                 "capture_interruptions": int(live.get("read_failures") or 0)
                 + int(live.get("open_failures") or 0)
@@ -128,9 +127,6 @@ class OperationalTelemetryCollector:
                 "object_checks_admitted": int(decisions.get("request_admitted") or 0),
                 "object_checks_completed": int(decisions.get("request_completed") or 0),
                 "object_check_failures": int(decisions.get("detector_failed") or 0),
-                "tracking_requested": int(tracking.get("capacity_requests") or 0),
-                "tracking_delayed": int(tracking.get("capacity_waits") or 0),
-                "tracking_skipped": int(tracking.get("capacity_timeouts") or 0),
             }
             previous = self._camera_counters.get(camera_id, {})
             deltas = {
@@ -205,8 +201,10 @@ class ApplicationRuntimeMonitor:
         *,
         inference: InferenceLifecycle,
         telemetry_store: TelemetryStore | None = None,
+        sample_database_sizes: Callable[[float], None] | None = None,
         state_events: StateEventBroker,
         camera_statuses: Callable[[], list[dict[str, Any]]],
+        reap_detection_stops: Callable[[], None] | None = None,
         storage_status: Callable[[], dict[str, Any]] | None = None,
         camera_startup_status: Callable[[], dict[str, Any]] | None = None,
         sample_interval_seconds: float = 60.0,
@@ -215,6 +213,7 @@ class ApplicationRuntimeMonitor:
     ) -> None:
         self._inference = inference
         self._telemetry_store = telemetry_store
+        self._sample_database_sizes = sample_database_sizes
         self._telemetry_collector = OperationalTelemetryCollector()
         self._diagnostics = (
             DiagnosticTelemetryController(telemetry_store)
@@ -223,6 +222,7 @@ class ApplicationRuntimeMonitor:
         )
         self._state_events = state_events
         self._camera_statuses = camera_statuses
+        self._reap_detection_stops = reap_detection_stops
         self._storage_status = storage_status or (lambda: {})
         self._camera_startup_status = camera_startup_status or (lambda: {"complete": True})
         self._sample_interval_seconds = max(0.01, float(sample_interval_seconds))
@@ -278,14 +278,22 @@ class ApplicationRuntimeMonitor:
         self,
         *,
         detector_status: dict[str, Any] | None = None,
+        semantic_status: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Return current isolated-inference worker memory without shelling out."""
+        """Return current isolated-inference worker memory without shelling out.
+
+        Reuse supplied status snapshots. Periodic memory sampling only needs
+        the ready worker PID and must not count the embeddings table.
+        """
         detector = detector_status or self._detector_status()
         workers = dict(detector.get("workers") or {})
-        semantic = self._inference.semantic_search.status()
+        if semantic_status is None:
+            semantic_pid = self._inference.semantic_search.ready_worker_pid()
+        else:
+            semantic_pid = semantic_status.get("worker_pid") if semantic_status.get("state") == "ready" else None
         workers["semantic"] = {
-            "worker_pid": semantic.get("worker_pid"),
-            "worker_alive": semantic.get("state") == "ready",
+            "worker_pid": semantic_pid,
+            "worker_alive": semantic_pid is not None,
         }
         result: dict[str, dict[str, Any]] = {}
         total_rss = 0
@@ -330,6 +338,8 @@ class ApplicationRuntimeMonitor:
         telemetry_sample_at = 0.0
         while not self._stop.is_set():
             try:
+                if self._reap_detection_stops is not None:
+                    self._reap_detection_stops()
                 statuses = self._camera_statuses()
                 for status in statuses:
                     camera_id = str(status.get("id") or "")
@@ -353,7 +363,7 @@ class ApplicationRuntimeMonitor:
                         if now - self._last_diagnostic_error_log >= 60.0:
                             LOGGER.exception("diagnostic telemetry sampling failed")
                             self._last_diagnostic_error_log = now
-                allocator_idle = self.allocator_trim_safe(statuses, detector_runtime)
+                allocator_idle = self.allocator_trim_safe(detector_runtime)
                 self._memory_trimmer.observe_idle(allocator_idle, now=now)
                 if now - telemetry_sample_at >= self._sample_interval_seconds:
                     # A telemetry-store failure must not turn into a one-second
@@ -392,6 +402,8 @@ class ApplicationRuntimeMonitor:
                         self._telemetry_store.refresh_rollups(sampled_at=sampled_at)
                         self._telemetry_store.enforce_retention(now=sampled_at)
                         self._telemetry_store.enforce_operational_budget()
+                        if self._sample_database_sizes is not None:
+                            self._sample_database_sizes(sampled_at.timestamp())
             except Exception:
                 LOGGER.exception("application runtime monitor failed")
             self._stop.wait(self._poll_interval_seconds)
@@ -424,22 +436,14 @@ class ApplicationRuntimeMonitor:
         return self._diagnostics.export_stream(session_id) if self._diagnostics else None
 
     @staticmethod
-    def allocator_trim_safe(
-        statuses: list[dict[str, Any]],
-        detector_runtime: dict[str, Any],
-    ) -> bool:
-        """Allow arena reclamation outside inference and tracking work."""
-        tracking_busy = any(
-            bool((status.get("object_tracking") or {}).get("active"))
-            or bool((status.get("object_tracking") or {}).get("worker_running"))
-            for status in statuses
-        )
+    def allocator_trim_safe(detector_runtime: dict[str, Any]) -> bool:
+        """Allow arena reclamation outside inference work."""
         inference_busy = (
             int(detector_runtime.get("queue_depth") or 0) > 0
             or int(detector_runtime.get("pending_frames") or 0) > 0
             or int(detector_runtime.get("active_inferences") or 0) > 0
         )
-        return not tracking_busy and not inference_busy
+        return not inference_busy
 
     @staticmethod
     def camera_state_fingerprint(status: dict[str, Any]) -> tuple[Any, ...]:

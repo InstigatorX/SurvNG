@@ -12,6 +12,8 @@ from pathlib import Path
 
 import numpy as np
 
+from .recording_media import recording_decode_seek
+from .recording_names import untrusted_recording_path
 from .recorded_decoder import (
     DecodePlan,
     StreamingDecode,
@@ -54,6 +56,9 @@ def sampled_video_frames(
     """
     if not ffmpeg_path:
         raise ValueError("ffmpeg_path is required for video frame sampling")
+    if untrusted_recording_path(path) or (probe_path is not None and probe_path != path
+                                          and untrusted_recording_path(probe_path)):
+        raise RuntimeError("recording clock is uncertain")
     yield from _ffmpeg_sampled_video_frames(
         path,
         start_epoch=start_epoch,
@@ -89,7 +94,7 @@ def _ffmpeg_sampled_video_frames(
         ffmpeg_path,
     )
     if source_width <= 0 or source_height <= 0:
-        raise RuntimeError("comparison video dimensions are unavailable")
+        raise RuntimeError("recorded video dimensions are unavailable")
     output_width = max(2, min(source_width, max(64, int(maximum_width))))
     output_height = max(2, int(round(source_height * output_width / source_width)))
     output_width -= output_width % 2
@@ -102,7 +107,8 @@ def _ffmpeg_sampled_video_frames(
         # segment from its beginning. -copyts keeps the source timeline, so
         # trim, showinfo PTS and frame references are unchanged; a container
         # start offset would shift that timeline, so only zero-start files seek.
-        seek = f"{offset - INPUT_SEEK_MARGIN_SECONDS:.6f}"
+        position = recording_decode_seek(path, offset, offset - INPUT_SEEK_MARGIN_SECONDS)
+        seek = f"{position:.6f}" if position else None
     trim = f"trim=start={offset:.6f}:end={offset + duration:.6f}"
     sampling = (
         f"showinfo@source,fps={max(0.1, float(sample_fps)):.6f},showinfo@sampled"
@@ -322,14 +328,14 @@ def _run_sampled_decoder(
             if not payload:
                 break
             if len(payload) != frame_bytes:
-                raise RuntimeError("comparison decoder returned a partial frame")
+                raise RuntimeError("recorded video decoder returned a partial frame")
             frame = np.frombuffer(payload, dtype=np.uint8).reshape((output_height, output_width, 3)).copy()
             try:
                 timestamp = timestamps.queue.get(timeout=5.0)
             except queue.Empty as exc:
-                raise RuntimeError("comparison decoder frame timestamp timed out") from exc
+                raise RuntimeError("recorded video decoder frame timestamp timed out") from exc
             if timestamp is None:
-                raise RuntimeError("comparison decoder frame timestamp is unavailable")
+                raise RuntimeError("recorded video decoder frame timestamp is unavailable")
             pts, pts_seconds, exact = timestamp
             captured_at = start_epoch + pts_seconds - offset
             yield DecodedVideoFrame(
@@ -354,11 +360,11 @@ def _run_sampled_decoder(
                 timestamps.inexact,
             )
         warn_decoder_errors(
-            "tracking", path, plan.backend, result.stderr,
+            "best-cover", path, plan.backend, result.stderr,
             interleaved_lines=timestamps.torn,
         )
         if not result.ok:
-            raise RuntimeError(f"comparison video decoder failed ({result.describe()})")
+            raise RuntimeError(f"recorded video decoder failed ({result.describe()})")
     finally:
         decoder.close()
 
@@ -401,7 +407,7 @@ def _ffprobe_video_metadata(
                 return width, height, time_base_num, max(1, time_base_den), start
     except (json.JSONDecodeError, OSError, TypeError, ValueError, subprocess.TimeoutExpired):
         pass
-    raise RuntimeError("comparison video dimensions are unavailable")
+    raise RuntimeError("recorded video dimensions are unavailable")
 
 
 def video_frame_at_reference(
@@ -411,7 +417,7 @@ def video_frame_at_reference(
     maximum_width: int,
 ) -> DecodedVideoFrame | None:
     """Re-decode the exact source PTS identified during recorded sampling."""
-    if not reference.exact or maximum_width <= 0:
+    if not reference.exact or maximum_width <= 0 or untrusted_recording_path(reference.source_path):
         return None
     source_width, source_height, _time_base_num, _time_base_den, _start = (
         _ffprobe_video_metadata(reference.source_path, ffmpeg_path)
@@ -433,12 +439,12 @@ def video_frame_at_reference(
         transport="raw",
     )
     result = run_decoder(command, backend=plan.backend, timeout=10.0)
-    warn_decoder_errors("tracking-exact-frame", reference.source_path, plan.backend, result.stderr)
+    warn_decoder_errors("best-cover-exact-frame", reference.source_path, plan.backend, result.stderr)
     if not result.ok:
-        warn_decoder_failure("tracking-exact-frame", reference.source_path, result)
+        warn_decoder_failure("best-cover-exact-frame", reference.source_path, result)
         return None
     expected_bytes = output_width * output_height * 3
-    if len(result.output or b"") != expected_bytes:
+    if len(result.output or b"") != expected_bytes or untrusted_recording_path(reference.source_path):
         return None
     frame = np.frombuffer(result.output, dtype=np.uint8).reshape(
         (output_height, output_width, 3)

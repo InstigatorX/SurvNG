@@ -88,6 +88,8 @@ def _event_pages(database: Path, page_size: int) -> Iterator[list[dict[str, Any]
             connection.execute("pragma busy_timeout = 30000")
             columns = {row["name"] for row in connection.execute("pragma table_info(events)")}
             selected_columns = EventStore.COMPACT_COLUMNS
+            if "evidence_at" not in columns:
+                selected_columns = selected_columns.replace("evidence_at", "null as evidence_at")
             if "evidence_revision" not in columns:
                 selected_columns = selected_columns.replace("evidence_revision", "0 as evidence_revision")
             if before_created_at is None or before_id is None:

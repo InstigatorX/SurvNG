@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+import uuid
 from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
@@ -12,7 +13,7 @@ import numpy as np
 import cv2
 
 from .activity_events import ActivityEventBus
-from .scene_zone_admission import establishment_zone_policy
+from .scene_zone_admission import effective_stationary_person_suppression, establishment_zone_policy
 from .camera_capture import (
     CaptureBackend,
     CameraCaptureService,
@@ -34,6 +35,7 @@ from .media_storage import MediaStorageRegistry
 from .media_sessions import MediaSessionManager
 from .onvif_events import OnvifEventListener, OnvifStopTicket
 from .motion_analysis import FairMotionAnalysisLimiter
+from .detection_watch import RouteWatchProvider
 from .motion_analysis_service import MotionAnalysisService
 from .motion_qualification_service import MotionQualificationService
 from .motion_events import MotionEventCoordinator
@@ -41,12 +43,11 @@ from .motion_decisions import MotionDecisionOrchestrator
 from .motion_incidents import MotionIncidentService
 from .motion_ingress import MotionEventIngressService
 from .recorded_decoder import decode_recording_still
+from .recording_media import recording_video_lead
 from .security import redact_secret_text
 from .motion_runtime import CameraMotionState, MotionRuntimeService
-from .object_tracking import ObjectTrackingSession, ObjectTrackingSessionFactory
-from .object_tracking_lifecycle import ObjectTrackingLifecycle
 from .object_activity import AttributionMode, ObjectActivityAttributor
-from .tracking_frames import CameraFrameTimeline, TrackingFrameBatch
+from .best_cover import BestCoverPass, RecordedBestCoverFrames
 from .motion_pipeline import (
     MotionDecisionHandlerFactory,
     MotionDebugSnapshotStore,
@@ -61,12 +62,20 @@ MOTION_ANALYSIS_QUEUE_SIZE = 1
 MOTION_EVENT_MAX_RETRIES = 2
 # Wait for live + a stable recording still before scoring. Do not wake main capture.
 SPATIAL_ALIGNMENT_STARTUP_READY_SECONDS = 45.0
-SPATIAL_ALIGNMENT_STARTUP_SCORE_SECONDS = 20.0
+# Long enough for three strikes on three different segments (10 s cuts).
+SPATIAL_ALIGNMENT_STARTUP_SCORE_SECONDS = 40.0
 SPATIAL_ALIGNMENT_STARTUP_POLL_SECONDS = 0.5
 SPATIAL_ALIGNMENT_REQUIRED_STABLE_SAMPLES = 3
 SPATIAL_ALIGNMENT_FAILURE_LIMIT = 3
 SPATIAL_ALIGNMENT_ATTEMPT_INTERVAL_SECONDS = 3.0
 SPATIAL_ALIGNMENT_RECORDING_FINALIZE_GRACE_SECONDS = 2.0
+# Calibration compares live against a main still. An older still can be from
+# other lighting (day colour vs night IR) and fail on an unchanged view, so
+# calibration waits for a segment that closed this recently. It also waits
+# for a segment that began after the worker started or detection turned on:
+# right after a restart the previous process's last segment is seconds old,
+# but the scene can change before the first new one closes.
+SPATIAL_ALIGNMENT_REFERENCE_MAX_AGE_SECONDS = 300.0
 LOGGER = logging.getLogger(__name__)
 
 
@@ -122,8 +131,11 @@ class _AutoStreamAlignment:
             return False
         return str(alignment.get("mode") or "") != "untrusted"
 
-    def reset_attempt_state(self) -> None:
-        """Clear sample/failure counters for a fresh calibration attempt."""
+    def reset_attempt_state(self, *, new_generation: bool = False) -> None:
+        """Keep the current pair for a retry, never across detection generations."""
+        if new_generation:
+            self._frames.clear()
+            self._streams_ready = False
         self._samples.clear()
         self._failures = 0
         self._last_attempt = 0.0
@@ -293,13 +305,12 @@ class CameraWorker:
         motion_pipeline_origins: dict[str, str],
         motion_decision_handler_factory: MotionDecisionHandlerFactory,
         motion_object_detector_factory: RecordedMotionObjectDetectorFactory,
-        object_tracking_session_factory: ObjectTrackingSessionFactory,
         motion_analysis_limiter: FairMotionAnalysisLimiter,
         image_writer: DurableImageWriter,
         onvif_cache_dir: Path | None = None,
         capture_backend: CaptureBackend | None = None,
         media_storage: MediaStorageRegistry | None = None,
-        route_detection_watch: Callable[[str, float], Any | None] | None = None,
+        route_detection_watch: RouteWatchProvider | None = None,
         route_target_admitted: Callable[[str, str, int], object] | None = None,
         record_ema_route_candidate: (
             Callable[[str, float, dict[str, Any]], object] | None
@@ -307,6 +318,7 @@ class CameraWorker:
         load_ema_route_candidates: (
             Callable[[str, float, float], list[tuple[float, dict[str, Any]]]] | None
         ) = None,
+        is_route_target: Callable[[str], bool] | None = None,
     ) -> None:
         self.camera = camera
         self.storage_dir = storage_dir
@@ -325,8 +337,7 @@ class CameraWorker:
             event_callback=event_callback,
             activity_events=activity_events,
         )
-        # Runtime-state reads are independent from tracking-session operations;
-        # neither lock is held while camera lifecycle I/O is blocking.
+        # Runtime-state reads never wait on camera lifecycle I/O.
         self._stop = self.runtime_state.stop_event
         self._lifecycle_lock = threading.RLock()
         self._frame_lock = threading.Lock()
@@ -336,12 +347,16 @@ class CameraWorker:
         self._spatial_alignment_startup_lock = threading.Lock()
         self._spatial_alignment_recheck_armed = False
         self._spatial_alignment_recheck_used = False
+        self._spatial_alignment_next_reference_check = 0.0
+        # Epoch after which a reference segment must begin; 0 means no bound.
+        self._spatial_alignment_reference_after_epoch = 0.0
+        self._spatial_alignment_reference_path: Path | None = None
         effective_capture_backend = capture_backend or FfmpegCaptureBackend(
             CaptureOpenLimiter()
         )
         self.motion_debug = MotionDebugSnapshotStore()
-        # One attributor per camera, shared by the decision handler, recorded
-        # refinement and tracking sessions. Built before its consumers so each
+        # One attributor per camera, shared by the decision handler and recorded
+        # refinement. Built before its consumers so each
         # receives it at construction.
         self.activity_attributor = self._build_activity_attributor(
             detector_config=motion_object_detector_factory.detector.config,
@@ -349,7 +364,6 @@ class CameraWorker:
         )
         self.motion_object_detector = motion_object_detector_factory.create(
             camera=camera,
-            live_frame_provider=lambda: self._get_latest_frame(),
             timestamped_live_frame_provider=self._get_latest_detection_frame,
             timestamped_evidence_frame_provider=self._get_evidence_detection_frame,
             stop_requested=lambda: (
@@ -366,37 +380,6 @@ class CameraWorker:
             rejected_sample_rate=lambda: self.motion_config.rejected_sample_rate,
             stop_requested=self._stop.is_set,
             media_storage=media_storage,
-        )
-        self.tracking_lifecycle = ObjectTrackingLifecycle(
-            camera=camera,
-            factory=object_tracking_session_factory,
-            frame_provider=self._get_latest_tracking_frame_with_fallback,
-            catchup_frame_provider=self._recorded_tracking_frames,
-            prewarm_frame_provider=lambda: self._get_latest_tracking_frame("main"),
-            history=lambda: self.tracking_frames,
-            accepting=lambda: (
-                self.motion_state.detection_enabled() and not self._stop.is_set()
-            ),
-            lifecycle_lock=self._lifecycle_lock,
-            recorded_available=self.recorded_analysis_available,
-            activity_attributor=self.activity_attributor,
-            cover_frame_provider=lambda captured_at, width, reference: (
-                self.tracking_frames.recorded_frame_at(
-                    captured_at,
-                    width,
-                    reference,
-                )
-            ),
-            snapshot_writer=lambda frame, event_at: self.media.write_snapshot(
-                frame,
-                event_at,
-            ),
-            scene_job_store=(motion_decision_handler_factory.events if callable(getattr(
-                type(motion_decision_handler_factory.events), "enqueue_scene_tracking", None,
-            )) else None),
-            drain_cutoff=lambda: (
-                None if self._stop.is_set() else self.motion_incidents.drain_cutoff()
-            ),
         )
         detector_factory = motion_object_detector_factory
 
@@ -436,30 +419,27 @@ class CameraWorker:
             spatial_alignment=self._effective_spatial_alignment,
             route_admission_callback=route_target_admitted,
         )
+        def sampled_look_current(at, qualification, look):
+            # A replaced detector must validate the earlier detector's work.
+            validate = getattr(self.motion_object_detector, "sampled_look_current", None)
+            return callable(validate) and validate(at, qualification, look) is True
+
         self.motion_incidents = MotionIncidentService(
             camera_id=camera.id,
             decision_processor=self.motion_decision_handler,
-            tracking_enabled=self.tracking_lifecycle.enabled,
-            scene_analysis_enabled=lambda: (
-                self.tracking_lifecycle.scene_job_store is not None
-                and self.tracking_lifecycle.enabled()
-            ),
-            resume_scene_analysis=self.tracking_lifecycle.resume_pending_scene,
+            sampled_look_current=sampled_look_current,
             evidence_ready_at=getattr(
                 self.motion_object_detector, "recorded_evidence_ready_at", None,
             ),
-            scene_analysis_pending=self.tracking_lifecycle.scene_work_pending,
-            recorded_analysis_available=self.recorded_analysis_available,
-            close_out_scene_analysis=self.tracking_lifecycle.abort_scene_work,
-            has_trackable_objects=self.tracking_lifecycle.has_trackable_objects,
-            start_tracking=self.tracking_lifecycle.start_incident,
-            prewarm_tracking=self.tracking_lifecycle.prewarm,
-            image_reader=self.media.read_image,
             refinement_store=motion_decision_handler_factory.events,
+            best_cover_pass=self._build_best_cover_pass(
+                motion_decision_handler_factory.events, detector_factory, establishment_zones,
+            ),
         )
         ring_size = self.motion_config.motion_ring_size()
         self.motion_events = MotionEventCoordinator(
             queue_size=MOTION_QUEUE_SIZE,
+            recorded_window=getattr(self.motion_object_detector, "recorded_look_covers", None),
             retry_limit=MOTION_EVENT_MAX_RETRIES,
             camera_id=camera.id,
             durable_store=(
@@ -542,41 +522,31 @@ class CameraWorker:
             source_url=camera.source_url,
             backend=effective_capture_backend,
             frame_observer=self._capture_frame,
-            source_started_observer=self._capture_source_started,
-            source_stopped_observer=self._capture_source_stopped,
             media_sessions=media_sessions,
             owner_generation=media_session_generation,
         )
-        self.tracking_frames = CameraFrameTimeline(
-            camera=camera,
-            capture=self.capture,
-            recorder=self.motion_object_detector.recorder,
-            stop_event=self._stop,
-            sample_fps=self.tracking_lifecycle.sample_fps,
-        )
-        self.onvif = OnvifEventListener(
+        onvif = OnvifEventListener(
             camera,
             self.handle_motion_event,
             cache_dir=onvif_cache_dir or storage_dir / "onvif",
             on_doorbell=self.handle_doorbell_press,
         )
         self.motion_analysis.set_onvif_effectiveness_observer(
-            self.onvif.record_ema_observation
+            lambda *args, **kwargs: self.onvif.record_ema_observation(*args, **kwargs)
         )
         self.motion_analysis.set_security_verification_context(
-            onvif_effectiveness=self.onvif.effectiveness_snapshot,
+            onvif_effectiveness=lambda: self.onvif.effectiveness_snapshot(),
             route_watch=route_detection_watch,
             record_ema_candidate=record_ema_route_candidate,
             load_ema_candidates=load_ema_route_candidates,
+            is_route_target=is_route_target,
         )
         self.lifecycle = CameraLifecycleService(
             camera_id=camera.id,
             state=self.runtime_state,
             capture=self.capture,
-            onvif=self.onvif,
-            tracking=self.tracking_lifecycle,
+            onvif=onvif,
             motion_runtime=self.motion_runtime,
-            tracking_frames=self.tracking_frames,
         )
         self.status_reporter = CameraStatusService(
             camera=camera,
@@ -584,7 +554,6 @@ class CameraWorker:
             capture=self.capture,
             motion_analysis=self.motion_analysis,
             motion_evidence=self.motion_evidence,
-            onvif=self.onvif,
             qualification_pipeline=self.motion_pipeline,
             observation_pipeline=self.motion_observation_pipeline,
             fusion_pipeline=self.motion_fusion_pipeline,
@@ -594,7 +563,6 @@ class CameraWorker:
             motion_state=self.motion_state,
             qualification=self.motion_qualification,
             motion_runtime=self.motion_runtime,
-            object_tracking=self.tracking_lifecycle,
             incidents=self.motion_incidents,
             lifecycle=self.lifecycle,
             spatial_alignment=lambda: {
@@ -633,14 +601,21 @@ class CameraWorker:
         with self.runtime_state.lock:
             already_running = self.runtime_state.phase is CameraLifecyclePhase.RUNNING
             detection_enabled = self.runtime_state.detection_enabled
+        if not already_running and self._stream_alignment.is_pending(self._effective_spatial_alignment):
+            self._reset_spatial_alignment_attempts()
         self.lifecycle.start()
         if not already_running and detection_enabled:
             self._spawn_startup_spatial_alignment()
-        elif not already_running:
-            self._drain_pending_detection_work()
 
     def consider_route_detection_watch(self, watch: Any) -> bool:
         return self.motion_analysis.consider_route_watch(watch)
+
+    def _reset_spatial_alignment_attempts(self) -> None:
+        self._spatial_alignment_reference_after_epoch = time.time()
+        self._spatial_alignment_recheck_armed = False
+        self._spatial_alignment_recheck_used = False
+        self._spatial_alignment_next_reference_check = 0.0
+        self._stream_alignment.reset_attempt_state(new_generation=True)
 
     def _request_spatial_alignment_calibration(self, *, reason: str) -> None:
         """Start (or restart) FOV calibration when geometry is still unresolved."""
@@ -653,9 +628,7 @@ class CameraWorker:
                 return
             # Detection may turn on after a detection-off boot burned the one-shot
             # recheck. Allow a fresh attempt for this enablement.
-            self._spatial_alignment_recheck_armed = False
-            self._spatial_alignment_recheck_used = False
-            self._stream_alignment.reset_attempt_state()
+            self._reset_spatial_alignment_attempts()
             if str(self._effective_spatial_alignment.get("mode") or "") == "untrusted":
                 pending = {
                     "mode": "auto",
@@ -713,8 +686,17 @@ class CameraWorker:
         if bool(calibrated.get("reliable")) or str(calibrated.get("mode") or "") == "untrusted":
             self._spatial_alignment_recheck_armed = False
 
-    def _stable_recording_candidates(self) -> list[tuple[Path, float]]:
-        """Newest-first closed main recording paths with a seek offset."""
+    def _stable_recording_candidates(
+        self,
+        *,
+        max_age_seconds: float | None = None,
+        min_start_epoch: float | None = None,
+    ) -> list[tuple[Path, float]]:
+        """Newest-first closed main recording paths with a seek offset.
+
+        ``max_age_seconds`` drops segments that ended longer ago than that;
+        ``min_start_epoch`` drops segments that began before it.
+        """
         recorder = getattr(self.motion_object_detector, "recorder", None)
         if recorder is None:
             return []
@@ -742,6 +724,10 @@ class CameraWorker:
             end_epoch = float(row.get("end_epoch") or (start_epoch + duration))
             if end_epoch and now_epoch < end_epoch + SPATIAL_ALIGNMENT_RECORDING_FINALIZE_GRACE_SECONDS:
                 continue
+            if max_age_seconds is not None and (not end_epoch or now_epoch - end_epoch > max_age_seconds):
+                continue
+            if min_start_epoch and start_epoch < min_start_epoch:
+                continue
             is_stable = getattr(recorder, "_recording_file_is_stable", None)
             if callable(is_stable):
                 try:
@@ -752,7 +738,7 @@ class CameraWorker:
             seek = 1.0
             if duration > 0:
                 seek = max(0.5, min(duration * 0.5, max(0.0, duration - 0.5)))
-            candidates.append((path, seek))
+            candidates.append((path, recording_video_lead(row) + seek))
         return candidates
 
     def latest_closed_main_recording(self) -> Path | None:
@@ -764,11 +750,27 @@ class CameraWorker:
         recorder = getattr(self.motion_object_detector, "recorder", None)
         return str(getattr(recorder, "ffmpeg_path", "") or "ffmpeg")
 
-    def _latest_stable_recording_still(self) -> np.ndarray | None:
-        """Return one still from the newest closed, playable main recording."""
+    def _reference_candidates(self) -> list[tuple[Path, float]]:
+        return self._stable_recording_candidates(
+            max_age_seconds=SPATIAL_ALIGNMENT_REFERENCE_MAX_AGE_SECONDS,
+            min_start_epoch=self._spatial_alignment_reference_after_epoch or None,
+        )
+
+    def _latest_stable_recording_still(self, *, skip: Path | None = None) -> np.ndarray | None:
+        """Return one still from a recently closed, playable main recording.
+
+        Returns None until such a segment exists, for example just after
+        recording is turned on or the service restarted, rather than using a
+        still from before. ``skip`` is a segment whose still already failed:
+        while it is still the newest, wait for the next one. The chosen
+        segment is kept in ``_spatial_alignment_reference_path``.
+        """
+        self._spatial_alignment_reference_path = None
         recorder = getattr(self.motion_object_detector, "recorder", None)
         ffmpeg_path = str(getattr(recorder, "ffmpeg_path", "") or "ffmpeg")
-        for path, seek in self._stable_recording_candidates():
+        for path, seek in self._reference_candidates():
+            if skip is not None and path == skip:
+                return None
             if not self.motion_state.detection_enabled():
                 return None
             still = decode_recording_still(
@@ -778,6 +780,7 @@ class CameraWorker:
                 consumer="stream-alignment",
             )
             if still is not None:
+                self._spatial_alignment_reference_path = path
                 return still
         return None
 
@@ -789,6 +792,8 @@ class CameraWorker:
         ready_deadline = time.monotonic() + SPATIAL_ALIGNMENT_STARTUP_READY_SECONDS
         score_deadline: float | None = None
         recording_still: np.ndarray | None = None
+        reference_path: Path | None = None
+        failed_reference: Path | None = None
         try:
             while True:
                 now = time.monotonic()
@@ -815,7 +820,8 @@ class CameraWorker:
                             redact_secret_text(error)[:300],
                         )
                     if recording_still is None:
-                        recording_still = self._latest_stable_recording_still()
+                        recording_still = self._latest_stable_recording_still(skip=failed_reference)
+                        reference_path = self._spatial_alignment_reference_path
                     if (
                         self.motion_state.detection_enabled()
                         and self.runtime_state.detection_generation == detection_generation
@@ -823,11 +829,17 @@ class CameraWorker:
                         and live is not None
                         and _AutoStreamAlignment._frame_usable(live)
                     ):
+                        failures = self._stream_alignment._failures
                         calibrated = self._stream_alignment.calibrate_with_main_image(
                             live,
                             recording_still,
                             reference_source="recording",
                         )
+                        if self._stream_alignment._failures > failures and reference_path is not None:
+                            # The scene may have changed since this still: score
+                            # the next segment rather than this one again.
+                            failed_reference = reference_path
+                            recording_still = None
                         if calibrated is not None:
                             self._apply_spatial_alignment(calibrated)
                             if not self._stream_alignment.is_pending(calibrated):
@@ -858,7 +870,7 @@ class CameraWorker:
                 "FOV alignment attempt timed out for %s; leaving Checking%s%s",
                 self.camera.id,
                 " (recording still unavailable)"
-                if recording_still is None
+                if recording_still is None and failed_reference is None
                 else "",
                 " (will recheck once when live/recording are healthy)"
                 if self._spatial_alignment_recheck_armed
@@ -885,17 +897,18 @@ class CameraWorker:
         if not self._stream_alignment.is_pending(self._effective_spatial_alignment):
             self._spatial_alignment_recheck_armed = False
             return
-        live = self._stream_alignment._frames.get("live")
-        live_ok = _AutoStreamAlignment._frame_usable(live)
-        recording_ready = bool(self._stable_recording_candidates())
-        if not (
-            self._stream_alignment.streams_ready
-            or live_ok
-            or recording_ready
-        ):
+        # A brief main capture can leave streams_ready set long before a
+        # recording closes. observe() scores capture pairs independently.
+        # Reserve the retry for a current live frame and a fresh recording.
+        with self._spatial_alignment_startup_lock:
+            now = time.monotonic()
+            if now < self._spatial_alignment_next_reference_check:
+                return
+            self._spatial_alignment_next_reference_check = now + SPATIAL_ALIGNMENT_ATTEMPT_INTERVAL_SECONDS
+        if not self._reference_candidates() or not _AutoStreamAlignment._frame_usable(self.capture.latest("live")):
             return
         with self._spatial_alignment_startup_lock:
-            if self._spatial_alignment_startup_active:
+            if self._spatial_alignment_startup_active or not self._spatial_alignment_recheck_armed:
                 return
             if self._spatial_alignment_recheck_used:
                 return
@@ -923,6 +936,11 @@ class CameraWorker:
 
     def active_workers(self) -> list[str]:
         return self.lifecycle.active_workers()
+
+    @property
+    def onvif(self) -> OnvifEventListener:
+        """The lifecycle service owns the current listener across reloads."""
+        return self.lifecycle.onvif
 
     def stop_onvif_events(self) -> None:
         """Release the camera's ONVIF subscription without stopping video."""
@@ -969,6 +987,7 @@ class CameraWorker:
             stationary_tolerance=tolerance,
             memory=memory,
             camera_id=self.camera.id,
+            person_suppression=effective_stationary_person_suppression(self.camera, detector_config),
         )
         return attributor
 
@@ -979,12 +998,17 @@ class CameraWorker:
         """Apply scene-context enforcement and presence without rebuilding the camera."""
         self.camera.object_activity_attribution = camera.object_activity_attribution
         self.camera.stationary_subject_presence = camera.stationary_subject_presence
+        self.camera.stationary_person_suppression = camera.stationary_person_suppression
+        self.camera.parked_double_check_seconds = camera.parked_double_check_seconds
         mode = (
             detector.object_activity_attribution
             if camera.object_activity_attribution == "inherit"
             else camera.object_activity_attribution
         )
         self.reconfigure_object_activity_attribution(mode)
+        self.motion_decision_handler.reconfigure_stationary_person_suppression(
+            effective_stationary_person_suppression(camera, detector)
+        )
 
     def reconfigure_motion_policy(
         self,
@@ -1022,47 +1046,8 @@ class CameraWorker:
         with self.runtime_state.lock:
             previously_enabled = bool(self.runtime_state.detection_enabled)
         self.lifecycle.set_detection_enabled(enabled)
-        with self.runtime_state.lock:
-            running = self.runtime_state.phase is CameraLifecyclePhase.RUNNING
         if bool(enabled) and not previously_enabled:
             self._request_spatial_alignment_calibration(reason="detection_enabled")
-        elif not enabled and previously_enabled and running:
-            self._drain_pending_detection_work()
-
-    def recorded_analysis_available(self) -> bool:
-        """Saved evidence can be reviewed without enabling live detection."""
-        with self.runtime_state.lock:
-            return (self.runtime_state.phase is CameraLifecyclePhase.RUNNING
-                    and not self._stop.is_set())
-
-    def _drain_pending_detection_work(self) -> None:
-        """Finish work for footage recorded before detection turned off."""
-        try:
-            self.motion_incidents.start_drain(time.time())
-        except Exception:
-            LOGGER.exception("pending detection drain failed to start for %s", self.camera.id)
-
-    def create_object_tracking_session(
-        self,
-        factory: ObjectTrackingSessionFactory,
-    ) -> ObjectTrackingSession:
-        """Build a replacement tracking session without changing camera I/O."""
-        return self.tracking_lifecycle.create(factory)
-
-    def pause_object_tracking_session(self) -> None:
-        """Quiesce tracking before an inference engine transition."""
-        self.tracking_lifecycle.pause()
-
-    def resume_object_tracking_session(self) -> None:
-        """Restore tracking eligibility after a cancelled transition."""
-        self.tracking_lifecycle.sync_accepting()
-
-    def replace_object_tracking_session(
-        self,
-        replacement: ObjectTrackingSession,
-    ) -> ObjectTrackingSession:
-        """Atomically replace tracking while preserving capture and ONVIF state."""
-        return self.tracking_lifecycle.replace(replacement)
 
     def snapshot(self, source: str = "live") -> bytes | None:
         return self.media.snapshot(source)
@@ -1077,14 +1062,21 @@ class CameraWorker:
         event_at: datetime | None = None,
         *,
         active: bool = True,
+        received_epoch: float | None = None,
     ) -> None:
-        self.motion_runtime.handle_event(topic, message, event_at, active=active)
+        if received_epoch is None:
+            self.motion_runtime.handle_event(topic, message, event_at, active=active)
+        else:
+            self.motion_runtime.handle_event(topic, message, event_at, active=active, received_epoch=received_epoch)
 
     def handle_doorbell_press(
         self,
         topic: str,
         message: str = "",
         event_at: datetime | None = None,
+        *,
+        received_epoch: float | None = None,
+        received_monotonic: float | None = None,
     ) -> bool:
         """Queue an incident check for a doorbell press (not camera motion)."""
         doorbell = self.camera.doorbell
@@ -1094,6 +1086,8 @@ class CameraWorker:
             message=message,
             cooldown_seconds=doorbell.cooldown_seconds,
             max_per_5m=doorbell.max_per_5m,
+            **({} if received_epoch is None else {"received_epoch": received_epoch}),
+            **({} if received_monotonic is None else {"received_monotonic": received_monotonic}),
         )
         LOGGER.info(
             "Doorbell press on %s (%s): %s",
@@ -1136,22 +1130,16 @@ class CameraWorker:
                     lifecycle_generation = self.runtime_state.generation
                 self.motion_runtime.submit_frame(
                     frame.image,
-                    frame.captured_at_monotonic,
+                    frame.received_at_monotonic,
                     frame.captured_at_epoch,
                     capture_sequence=frame.sequence,
                     capture_generation=frame.generation,
                     lifecycle_generation=lifecycle_generation,
                 )
-                # Keep timestamped live history for bridging open main segments.
-                self._remember_tracking_frame(
-                    frame.image,
-                    frame.captured_at_epoch,
-                    source="live",
-                )
                 detector_config = self.motion_object_detector.detector.config
                 discovery_interval = detector_config.scene_discovery_interval_seconds
                 discovery_heartbeat = detector_config.scene_discovery_heartbeat_seconds
-                since_discovery = frame.captured_at_monotonic - self._last_scene_discovery_at
+                since_discovery = frame.received_at_monotonic - self._last_scene_discovery_at
                 if (
                     detector_config.scene_discovery_enabled
                     and (
@@ -1164,12 +1152,12 @@ class CameraWorker:
                         )
                     )
                 ):
-                    self._last_scene_discovery_at = frame.captured_at_monotonic
+                    self._last_scene_discovery_at = frame.received_at_monotonic
                     self._last_scene_discovery_epoch = frame.captured_at_epoch
                     height, width = frame.image.shape[:2]
                     self.motion_object_detector.remember_scene_frame(TimestampedLiveFrame(
                         frame=frame.image, captured_at_epoch=frame.captured_at_epoch,
-                        captured_at_monotonic=frame.captured_at_monotonic,
+                        received_at_monotonic=frame.received_at_monotonic,
                         sequence=frame.sequence, camera_generation=lifecycle_generation,
                         capture_generation=frame.generation, source=frame.source,
                         geometry_trusted=bool(self._effective_spatial_alignment.get("reliable", False)),
@@ -1178,30 +1166,18 @@ class CameraWorker:
                     self.motion_incidents.offer_scene_discovery(
                         datetime.fromtimestamp(frame.captured_at_epoch, timezone.utc)
                     )
-            elif frame.source == "main":
-                self._remember_tracking_frame(
-                    frame.image,
-                    frame.captured_at_epoch,
-                    source="main",
-                )
 
-    def _capture_source_started(self, source: str) -> None:
-        if source in {"main", "live"}:
-            self.tracking_frames.clear(source)
-
-    def _capture_source_stopped(self, source: str) -> None:
-        if source in {"main", "live"}:
-            self.tracking_frames.clear(source)
-
-    def _get_latest_frame(self, source: str = "live") -> Any:
-        source = self.camera.normalized_source(source)
+    def _latest_captured_frame(self, source: str = "live") -> CapturedFrame | None:
         if self._stop.is_set():
             return None
-        frame = self.capture.request_frame(source)
+        return self.capture.request_frame(self.camera.normalized_source(source))
+
+    def _get_latest_frame(self, source: str = "live") -> Any:
+        frame = self._latest_captured_frame(source)
         return frame.image if frame is not None else None
 
     def _get_latest_detection_frame(self) -> TimestampedLiveFrame | None:
-        frame = self.tracking_frames.captured("live")
+        frame = self._latest_captured_frame("live")
         if frame is None:
             return None
         with self.runtime_state.lock:
@@ -1211,7 +1187,7 @@ class CameraWorker:
         return TimestampedLiveFrame(
             frame=frame.image,
             captured_at_epoch=frame.captured_at_epoch,
-            captured_at_monotonic=frame.captured_at_monotonic,
+            received_at_monotonic=frame.received_at_monotonic,
             sequence=frame.sequence,
             camera_generation=generation,
             capture_generation=frame.generation,
@@ -1255,7 +1231,7 @@ class CameraWorker:
         return TimestampedLiveFrame(
             frame=image,
             captured_at_epoch=selected.captured_at_epoch,
-            captured_at_monotonic=selected.captured_at_monotonic,
+            received_at_monotonic=selected.received_at_monotonic,
             sequence=selected.sequence,
             camera_generation=selected.lifecycle_generation,
             capture_generation=selected.capture_generation,
@@ -1265,44 +1241,29 @@ class CameraWorker:
             height=height,
         )
 
-    def _get_latest_tracking_frame(
-        self,
-        source: str = "main",
-    ) -> tuple[np.ndarray, float, float] | None:
-        return self.tracking_frames.latest(source)
-
-    def _get_latest_tracking_frame_with_fallback(
-        self,
-    ) -> tuple[np.ndarray, float, float] | None:
-        return self._get_latest_tracking_frame("main") or self._get_latest_tracking_frame(
-            "live"
+    def _build_best_cover_pass(
+        self, store: Any, detector_factory: RecordedMotionObjectDetectorFactory,
+        zone_policy: Callable[[], dict[str, Any]],
+    ) -> Callable[[Callable[[], bool]], bool] | None:
+        """Whole-episode cover search on this camera's refinement worker."""
+        if not callable(getattr(type(store), "claim_best_cover", None)):
+            return None
+        cover_pass = BestCoverPass(
+            camera_id=self.camera.id, store=store,
+            # Resolved per call: the detector and its configuration reload.
+            detector=lambda: detector_factory.detector,
+            frames=RecordedBestCoverFrames(
+                camera_id=self.camera.id,
+                recorder=lambda: self.motion_object_detector.recorder,
+                stopped=self._stop.is_set,
+            ),
+            snapshot_writer=lambda frame, event_at: self.media.write_snapshot(frame, event_at),
+            config=lambda: detector_factory.detector.config,
+            camera=lambda: self.camera,
+            zone_policy=zone_policy,
+            lease_owner=uuid.uuid4().hex,
         )
-
-    def _remember_tracking_frame(
-        self,
-        frame: np.ndarray,
-        captured_at: float,
-        *,
-        source: str = "main",
-    ) -> None:
-        self.tracking_frames.remember(frame, captured_at, source=source)
-
-    def _recorded_tracking_frames(
-        self,
-        start_epoch: float,
-        end_epoch: float,
-        sample_fps: float,
-        frame_width: int,
-        *,
-        after_epoch: float | None = None,
-    ) -> TrackingFrameBatch:
-        return self.tracking_frames.read_recorded_frames(
-            start_epoch,
-            end_epoch,
-            sample_fps,
-            frame_width,
-            after_epoch=after_epoch,
-        )
+        return cover_pass.run
 
     def _write_snapshot(self, frame: Any, event_at: datetime | None = None) -> str:
         return self.media.write_snapshot(frame, event_at)

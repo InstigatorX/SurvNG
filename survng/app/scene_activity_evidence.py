@@ -1,4 +1,4 @@
-"""Physical scene-change measurements shared by acquisition and tracking."""
+"""Physical scene-change measurements used by scene acquisition."""
 import hashlib
 import json
 import math
@@ -9,6 +9,39 @@ import numpy as np
 from .detector import detection_failure
 from .scene_identity import observation_identity
 from .scene_activity import LOCALIZED_CHANGE_POLICY_VERSION, localized_change_supported
+
+
+# A camera in infrared night view sends grey frames whose colour channels
+# differ only by compression noise (about 1 level on 0-255). A frame counts
+# as coloured once at least 2% of its pixels differ between channels by more
+# than 6 levels: a porch-lit band of a few percent in an otherwise dark
+# colour frame is enough, where a whole-frame mean would average it away.
+COLOUR_PIXEL_SPREAD = 6.0
+COLOUR_PIXEL_FRACTION = 0.02
+
+
+def frame_is_monochrome(frame) -> bool:
+    """Whether a decoded frame is grey, as a camera's infrared night view is."""
+    if frame is None:
+        return False
+    if frame.ndim == 2 or (frame.ndim == 3 and frame.shape[2] == 1):
+        return True
+    if frame.ndim != 3 or frame.shape[2] < 3:
+        return False
+    channels = frame[..., :3].astype(np.int16)
+    spread = (np.abs(channels[..., 0] - channels[..., 1])
+              + np.abs(channels[..., 1] - channels[..., 2])) / 2.0
+    return bool(float(np.mean(spread > COLOUR_PIXEL_SPREAD)) < COLOUR_PIXEL_FRACTION)
+
+
+def _comparison_pixels(frame: np.ndarray) -> tuple[bool, np.ndarray]:
+    """Whether the frame is grey, and its small blurred copy for comparison."""
+    height, width = frame.shape[:2]
+    scaled_width = min(320, width)
+    small = cv2.resize(frame, (scaled_width, max(1, round(height * scaled_width / width))))
+    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY) if small.ndim == 3 else small
+    gray = cv2.GaussianBlur(gray, (3, 3), 0).astype(np.float32)
+    return frame_is_monochrome(small), gray
 
 
 def scene_sample_records(samples, observations, event_epoch, camera_id, confirmation_offsets=None, *, source="recorded_main"):
@@ -26,8 +59,9 @@ def scene_sample_records(samples, observations, event_epoch, camera_id, confirma
     available=[]
     for sample in sorted(samples,key=lambda item:item.offset):
         captured=round(event_epoch+sample.offset,6)
-        good=sample.frame is not None and not detection_failure(sample.objects)
-        height,width=sample.frame.shape[:2] if sample.frame is not None else (0,0)
+        damaged = bool(getattr(sample, "decoder_damage", False))
+        good=sample.frame is not None and not damaged and not detection_failure(sample.objects)
+        height, width = sample.frame.shape[:2] if sample.frame is not None else (0, 0)
         frame_observations=[o for o in observations if abs(o["captured_at_epoch"]-captured)<1e-6]
         # An analysis variant retains its own detections. The activity evaluator
         # still counts camera/capture time, never analysis IDs, as distinct frames.
@@ -38,13 +72,14 @@ def scene_sample_records(samples, observations, event_epoch, camera_id, confirma
                 "metadata":{"source":source,"recording_path":sample.recording_path,
                             "frame_width":width,"frame_height":height,"frame_timestamp_exact":sample.exact_timestamp,
                             "activity_witnesses":[],"confirmation_complete":confirmation_offsets is not None}}
+        if damaged:
+            record["metadata"].update(decoder_damage=True, reason="recording_decode_failed")
+            for observation in frame_observations:
+                observation["decoder_damage"] = True
         records.append(record)
         if good:
-            scaled_width=min(320,width)
-            small=cv2.resize(sample.frame,(scaled_width,max(1,round(height*scaled_width/width))))
-            gray=cv2.cvtColor(small,cv2.COLOR_BGR2GRAY) if small.ndim==3 else small
-            gray=cv2.GaussianBlur(gray,(3,3),0).astype(np.float32)
-            available.append((record,gray))
+            record["metadata"]["frame_monochrome"], gray = _comparison_pixels(sample.frame)
+            available.append((record, gray))
     for (previous,a),(current,b) in zip(available,available[1:]):
         elapsed=current["captured_epoch"]-previous["captured_epoch"]
         if not .05<=elapsed<=10 or a.shape!=b.shape:

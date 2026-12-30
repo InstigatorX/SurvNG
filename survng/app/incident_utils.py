@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import os
 import sqlite3
 from datetime import datetime, timezone
@@ -17,26 +18,76 @@ SNAPSHOT_MEDIA_TYPES = {
 DEFAULT_INCIDENT_GAP_SECONDS = 45
 
 
-def media_path_aliases(storage_dir: Path, raw_path: str | Path) -> tuple[str, ...]:
-    """Compare portable and absolute media references without filesystem I/O."""
+def display_confidence(item: dict[str, Any]) -> bool:
+    """Hide below-threshold detections, without changing retained evidence or alert policy."""
+    if item.get("confidence_eligible") is False:
+        return False
+    threshold = item.get("confidence_threshold")
+    if threshold is None:
+        return True  # Legacy evidence did not retain its confidence policy.
+    try:
+        score, threshold = float(item.get("confidence", 0)), float(threshold)
+    except (TypeError, ValueError):
+        return False
+    return math.isfinite(score) and math.isfinite(threshold) and score >= threshold
+
+
+def incident_subject(item: dict[str, Any]) -> bool:
+    """Whether a detection is what an incident is about rather than a bystander.
+
+    A bystander is excluded by zone or confidence policy, or was attributed as
+    stationary scene context (a parked car beside the person who walked in).
+    """
+    return item.get("incident_eligible") is not False and item.get("activity_role") != "scene_context"
+
+
+def media_path_aliases(
+    storage_dir: Path, raw_path: str | Path, *, resolved_root: Path | None = None,
+    linked_roots: tuple[tuple[Path, Path], ...] = (),
+) -> tuple[str, ...]:
+    """Match portable, configured and resolved spellings without filesystem I/O."""
     if not str(raw_path):
         return ()
     path = Path(os.path.normpath(str(raw_path)))
     root = Path(os.path.abspath(storage_dir))
-    absolute = path if path.is_absolute() else root / path
-    aliases = {str(path), str(absolute)}
-    try:
-        aliases.add(absolute.relative_to(root).as_posix())
-    except ValueError:
-        pass
+    aliases = {str(path)}
+
+    def add(absolute: Path) -> None:
+        aliases.add(str(absolute))
+        if absolute.is_relative_to(root):
+            relative = absolute.relative_to(root)
+            aliases.add(relative.as_posix())
+            if resolved_root is not None and resolved_root != root:
+                aliases.add(str(resolved_root / relative))
+        elif resolved_root is not None and absolute.is_relative_to(resolved_root):
+            relative = absolute.relative_to(resolved_root)
+            aliases.update((relative.as_posix(), str(root / relative)))
+
+    add(path if path.is_absolute() else root / path)
+    if linked_roots:
+        # External volumes only own their registered role directories. Never
+        # use a volume-relative name as a storage-relative database key.
+        for name in tuple(aliases):
+            if not os.path.isabs(name):
+                continue
+            absolute = Path(name)
+            for configured, resolved in linked_roots:
+                if absolute.is_relative_to(configured):
+                    add(resolved / absolute.relative_to(configured))
+                elif absolute.is_relative_to(resolved):
+                    add(configured / absolute.relative_to(resolved))
     return tuple(sorted(aliases))
 
 
 def snapshot_deletion_claimed(
     connection: sqlite3.Connection, storage_dir: Path, raw_path: str | Path,
+    *, resolved_root: Path | None = None,
+    linked_roots: tuple[tuple[Path, Path], ...] = (),
 ) -> bool:
     """Check deletion ownership inside the adopting caller's write transaction."""
-    aliases = media_path_aliases(storage_dir, raw_path)
+    aliases = media_path_aliases(
+        storage_dir, raw_path, resolved_root=resolved_root, linked_roots=linked_roots,
+    )
     return bool(aliases and connection.execute(
         f"select 1 from media_deletion_claims where path in ({','.join('?' for _ in aliases)})",
         aliases,

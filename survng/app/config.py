@@ -126,6 +126,10 @@ class TlsConfig(BaseModel):
 
 class OnvifConfig(BaseModel):
     enabled: bool = False
+    transport: Literal["pullpoint", "push"] = "pullpoint"
+    push_lease_seconds: Literal[105, 300, 600] = 105
+    # Read old trial configs without silently changing an experimental policy.
+    push_renewal_profile: Literal["standard"] = Field(default="standard", exclude=True)
     host: str = Field(default="", max_length=255)
     port: int = Field(default=8000, ge=1, le=65535)
     username: str = Field(default="", max_length=256)
@@ -148,6 +152,9 @@ class DetectionZone(BaseModel):
     max_depth_m: float | None = Field(default=None, ge=0.01, le=500.0)
     behavior: Literal["incident", "ignore", "none"] = "incident"
     exclude_from_ema: bool = False
+    # False is "Detect only": motion here still feeds motion analysis and helps
+    # find objects, but never opens a motion incident by itself.
+    motion_incidents: bool = True
     notifications_enabled: bool = True
     trigger: Literal["bottom_center"] = "bottom_center"
 
@@ -248,6 +255,7 @@ class AuditAiConfig(BaseModel):
     # Opt-in: word incident titles with the provider. The built-in title from
     # objects, cameras and zones stays the default and the fallback.
     incident_titles_enabled: bool = False
+    incident_reviews_enabled: bool = False  # Automatically review evidence when an incident is opened.
 
 
 class SemanticSearchConfig(BaseModel):
@@ -266,13 +274,29 @@ class SemanticSearchConfig(BaseModel):
     ollama_timeout_seconds: float = Field(default=60.0, ge=5.0, le=180.0)
     index_full_frame: bool = True
     index_object_crops: bool = True
+    # Zero-shot person attribute filters over indexed person crops. Offered
+    # only for attributes with a calibration for the active model generation.
+    person_attributes: bool = True
+    # User-trained object classifiers over indexed crops (Delivery vehicle
+    # and any the operator creates). Off: nothing new is scored; stored
+    # results and tags still show (docs/engineering/vehicle-classification-design.md).
+    object_classifiers: bool = True
+    # Calibration from scripts/calibrate-semantic-attributes.py report. Empty
+    # reads semantic-attributes.json beside the database; a relative path is
+    # read from the SurvNG folder.
+    attribute_calibration_path: str = Field(default="", max_length=4096)
     max_object_crops_per_event: int = Field(default=24, ge=1, le=100)
     max_results: int = Field(default=100, ge=10, le=500)
+    # Days of recent vectors Smart Search scores from memory (float16, about
+    # 1.7 MB per 1,000 vectors at 768 dimensions). Searches reaching further
+    # back also read the older vectors from the database, which takes longer.
+    # 0 keeps every vector in memory, within the cache's fixed memory limit.
+    search_cache_days: int = Field(default=30, ge=0, le=3650)
     backfill_batch_size: int = Field(default=25, ge=1, le=250)
     backfill_pause_seconds: float = Field(default=0.25, ge=0.01, le=5.0)
     worker_queue_size: int = Field(default=256, ge=16, le=4096)
 
-    @field_validator("model_dir", "siglip2_model_dir", mode="before")
+    @field_validator("model_dir", "siglip2_model_dir", "attribute_calibration_path", mode="before")
     @classmethod
     def normalize_model_dir(cls, value: object) -> str:
         return str(value or "").strip()
@@ -603,11 +627,36 @@ class CameraViewFrameConfig(BaseModel):
     zoom: float = Field(default=1.0, ge=1.0, le=3.0)
 
 
+class CameraLensConfig(BaseModel):
+    """Display-only lens description for a camera whose picture is not flat.
+
+    ``fisheye`` is a round image circle; ``panorama`` is a wide stitched strip
+    in which angle grows evenly across and up the frame.
+
+    The viewer flattens the picture in the browser. Recordings, snapshots and
+    detection keep the image exactly as the camera sends it.
+    """
+
+    projection: Literal["standard", "fisheye", "panorama"] = "standard"
+    # Angle the image circle, or the width of a panorama, covers edge to edge.
+    fov_degrees: float = Field(default=180.0, ge=90.0, le=220.0)
+    # Image circle centre and radius, as percentages of the frame width
+    # (centre_y of the frame height). A 180-degree circle that spans the
+    # frame width and is cut at the top and bottom has radius 50.
+    center_x: float = Field(default=50.0, ge=0.0, le=100.0)
+    center_y: float = Field(default=50.0, ge=0.0, le=100.0)
+    radius: float = Field(default=50.0, ge=10.0, le=100.0)
+    # Angle a panorama covers top to bottom. None derives it from the frame
+    # shape, taking a degree to be as tall as it is wide.
+    vertical_fov_degrees: float | None = Field(default=None, ge=20.0, le=180.0)
+
+
 class CameraLiveViewConfig(BaseModel):
     """Presentation framing kept separate for Main and Sub streams."""
 
     main: CameraViewFrameConfig = Field(default_factory=CameraViewFrameConfig)
     live: CameraViewFrameConfig = Field(default_factory=CameraViewFrameConfig)
+    lens: CameraLensConfig = Field(default_factory=CameraLensConfig)
 
 
 WHISPER_DEFAULT_MODEL_BY_DEVICE: dict[str, str] = {"CPU": "base.en", "GPU": "small.en"}
@@ -728,6 +777,7 @@ class CameraHomeKitConfig(BaseModel):
     source: Literal["main", "live"] = "live"
     audio: bool = False
     object_motion: bool = False
+    motion_min_priority: Literal["low", "normal", "high"] = "normal"
     port: int = Field(default=0, ge=0, le=65535)
     encoder: str = "local"
 
@@ -796,6 +846,11 @@ class CameraConfig(BaseModel):
     require_incident_zone: bool | None = None
     object_activity_attribution: Literal["inherit", "off", "shadow", "enforce"] = "inherit"
     stationary_subject_presence: Literal["inherit", "ignore", "activity"] = "inherit"
+    # Whether a still person is suppressed like other stationary subjects.
+    stationary_person_suppression: Literal["inherit", "suppress", "exempt"] = "inherit"
+    # Seconds of footage to wait for a clearer look when the only sign of
+    # activity is a remembered parked vehicle looking different; 0 is off.
+    parked_double_check_seconds: Literal["inherit", 0, 3, 5, 10, 30] = "inherit"
     motion_qualification: CameraMotionQualificationConfig = Field(default_factory=CameraMotionQualificationConfig)
     onvif: OnvifConfig = Field(default_factory=OnvifConfig)
     speech: CameraSpeechConfig = Field(default_factory=CameraSpeechConfig)
@@ -891,128 +946,21 @@ class DepthConfig(BaseModel):
         return str(self.model_path or "").strip()
 
 
-class ObjectTrackingConfig(BaseModel):
-    # Experimental: initial incident verification stays immediate; only the
-    # optional detailed recorded tracking is admitted by an incident viewer.
-    analysis_mode: Literal["eager", "on_demand"] = "eager"
-    visit_auto_link_enabled: bool = False
-    visit_match_threshold: float = Field(default=0.85, ge=0.0, le=1.0)
-    visit_top_two_margin: float = Field(default=0.08, ge=0.0, le=1.0)
-    visit_min_quality: float = Field(default=0.4, ge=0.0, le=1.0)
-    visit_max_seconds: float = Field(default=1200.0, ge=30.0, le=7200.0)
-    enabled: bool = True
-    implementation: Literal["survng_sparse_identity", "survng_hybrid"] = "survng_sparse_identity"
-    excluded_labels: list[str] = Field(default_factory=lambda: ["face"], max_length=128)
-    sample_fps: float = Field(default=2.0, ge=0.5, le=5.0)
-    adaptive_sampling_enabled: bool = True
-    stable_sample_fps: float = Field(default=0.75, ge=0.5, le=1.0)
-    adaptive_stable_frames: int = Field(default=3, ge=1, le=30)
-    max_catchup_frames_per_tick: int = Field(default=8, ge=1, le=120)
-    persist_interval_seconds: float = Field(default=1.0, ge=0.0, le=60.0)
-    max_session_seconds: float = Field(default=15.0, ge=3.0, le=120.0)
-    recorded_processing_budget_seconds: float = Field(default=60.0, ge=3.0, le=300.0)
-    lost_timeout_seconds: float = Field(default=3.0, ge=0.5, le=15.0)
-    min_confirmations: int = Field(default=2, ge=1, le=10)
-    low_confidence_threshold: float = Field(default=0.25, ge=0.01, le=0.95)
-    confirmation_confidence_threshold: float = Field(default=0.45, ge=0.01, le=0.99)
-    match_iou_threshold: float = Field(default=0.20, ge=0.05, le=0.90)
-    match_center_distance_ratio: float = Field(default=0.65, ge=0.1, le=2.0)
-    max_active_cameras: int = Field(default=2, ge=1, le=16)
-    adaptive_burst_enabled: bool = True
-    burst_max_active_cameras: int = Field(default=3, ge=1, le=16)
-    capacity_wait_seconds: float = Field(default=5.0, ge=0.0, le=30.0)
-    deferred_reid_enabled: bool = True
-    deferred_reid_delay_seconds: float = Field(default=20.0, ge=0.0, le=300.0)
-    deferred_reid_min_crop_pixels: int = Field(default=4096, ge=256, le=10_000_000)
-    deferred_reid_rate_per_minute: int = Field(default=6, ge=1, le=120)
-    related_sequence_window_seconds: float = Field(default=30.0, ge=1.0, le=300.0)
-    camera_transition_routes: list[CameraTransitionRoute] = Field(
-        default_factory=list,
-        max_length=256,
-    )
-    max_tracks_per_session: int = Field(default=100, ge=1, le=1000)
-    reid_enabled: bool = False
-    reid_model_path: str = Field(default="", max_length=4096)
-    reid_device: str = Field(default="AUTO", min_length=1, max_length=64)
-    reid_match_threshold: float = Field(default=0.70, ge=0.0, le=1.0)
-    reid_max_age_seconds: float = Field(default=30.0, ge=1.0, le=300.0)
-    reid_max_embeddings_per_frame: int = Field(default=8, ge=1, le=64)
-    reid_refresh_interval_frames: int = Field(default=8, ge=1, le=120)
-    vehicle_reid_enabled: bool = False
-    vehicle_reid_model_path: str = Field(default="", max_length=4096)
-    vehicle_reid_device: str = Field(default="AUTO", min_length=1, max_length=64)
-    vehicle_reid_match_threshold: float = Field(default=0.80, ge=0.0, le=1.0)
-    vehicle_reid_labels: list[str] = Field(
-        default_factory=lambda: ["car", "truck", "bus", "motorcycle"],
-        max_length=32,
-    )
-    tracking_profile: Literal["default", "person_retention"] = "default"
-    reid_spatial_gate_ratio: float = Field(default=1.35, ge=0.2, le=4.0)
-    reid_top_two_margin: float = Field(default=0.05, ge=0.0, le=0.5)
-    reid_gallery_size: int = Field(default=5, ge=1, le=16)
-    reid_provisional_hits: int = Field(default=2, ge=0, le=10)
-    sparse_buffer_iou_small: float = Field(default=0.08, ge=0.0, le=0.5)
-    sparse_buffer_iou_large: float = Field(default=0.20, ge=0.0, le=0.8)
-    entity_relink_enabled: bool = False
-    ambiguity_min_person_tracks: int = Field(default=2, ge=1, le=32)
-
-
-    @model_validator(mode="after")
-    def validate_reid_model(self) -> "ObjectTrackingConfig":
-        if self.reid_enabled and not self.reid_model_path.strip():
-            raise ValueError("reid_model_path is required when person ReID is enabled")
-        if self.vehicle_reid_enabled and not self.vehicle_reid_model_path.strip():
-            raise ValueError(
-                "vehicle_reid_model_path is required when vehicle ReID is enabled"
-            )
-        self.vehicle_reid_labels = list(dict.fromkeys(
-            label
-            for value in self.vehicle_reid_labels
-            if (label := str(value).strip().lower())
-        ))
-        self.excluded_labels = list(dict.fromkeys(
-            label
-            for value in self.excluded_labels
-            if (label := str(value).strip().lower())
-        ))
-        if self.vehicle_reid_enabled and not self.vehicle_reid_labels:
-            raise ValueError("vehicle_reid_labels must contain at least one label")
-        if self.burst_max_active_cameras < self.max_active_cameras:
-            raise ValueError(
-                "burst_max_active_cameras cannot be lower than max_active_cameras"
-            )
-        if self.sparse_buffer_iou_large < self.sparse_buffer_iou_small:
-            raise ValueError(
-                "sparse_buffer_iou_large cannot be lower than sparse_buffer_iou_small"
-            )
-        if self.tracking_profile == "person_retention":
-            # Raise floors only; operators can still set higher values.
-            self.lost_timeout_seconds = max(self.lost_timeout_seconds, 5.0)
-            self.reid_max_age_seconds = max(self.reid_max_age_seconds, 30.0)
-            self.reid_match_threshold = max(self.reid_match_threshold, 0.72)
-            self.entity_relink_enabled = True
-        return self
-
-    def tracks_label(self, label: object) -> bool:
-        normalized = str(label or "").strip().lower()
-        return bool(normalized and normalized not in self.excluded_labels)
-
-    @property
-    def appearance_reid_enabled(self) -> bool:
-        return self.reid_enabled or self.vehicle_reid_enabled
-
-    def reid_enabled_for_label(self, label: str) -> bool:
-        normalized = str(label or "").strip().lower()
-        if normalized == "person":
-            return self.reid_enabled
-        return self.vehicle_reid_enabled and normalized in self.vehicle_reid_labels
-
-    def reid_threshold_for_label(self, label: str) -> float:
-        return (
-            self.reid_match_threshold
-            if str(label or "").strip().lower() == "person"
-            else self.vehicle_reid_match_threshold
-        )
+RECORDED_EVENT_FRAME_STAGES = (
+    (-1.0, -0.5, 0.0, 0.5, 1.0),
+    (1.5, 2.0, 2.5, 3.0),
+    (3.5, 4.0, 4.5),
+    (8.0, 8.5),
+    (12.0, 12.5),
+)
+RECORDED_ROUTE_DENSE_EVENT_FRAME_STAGES = (
+    (-1.0, -0.5, 0.0, 0.5, 1.0),
+    (1.5, 2.0, 2.5, 3.0),
+    (3.5, 4.0, 4.5, 5.0, 5.5, 6.0),
+    (6.5, 7.0, 7.5),
+    (8.0, 8.5),
+    (12.0, 12.5),
+)
 
 
 class DetectorConfig(BaseModel):
@@ -1032,28 +980,9 @@ class DetectorConfig(BaseModel):
     cache_enabled: bool = True
     cache_dir: str = ".cache/openvino"
     warmup_enabled: bool = True
-    face_max_observations: int = Field(default=1000, ge=100, le=100000)
-    face_recognition_enabled: bool = False
-    face_embedding_profile: Literal["openvino_raw", "adaface", "arcface"] = "openvino_raw"
-    face_evidence_enabled: bool = True
-    face_evidence_max_extra_frames: int = Field(default=4, ge=0, le=8)
-    face_evidence_timeout_seconds: float = Field(default=4.0, ge=0.5, le=10.0)
-    face_embedding_model_path: str = Field(default="", max_length=4096)
-    face_landmark_model_path: str = Field(default="", max_length=4096)
-    face_detection_model_path: str = Field(default="", max_length=4096)
-    face_recognition_device: str = Field(default="AUTO", min_length=1, max_length=64)
-    face_detection_threshold: float = Field(default=0.60, ge=0.01, le=0.99)
-    face_enrich_max_people: int = Field(default=4, ge=1, le=16)
-    face_match_threshold: float = Field(default=0.30, ge=0.0, le=1.0)
-    face_unknown_cluster_threshold: float = Field(default=0.55, ge=0.20, le=0.90)
-    face_auto_identify_enabled: bool = False
-    face_auto_identify_threshold: float = Field(default=0.55, ge=0.0, le=1.0)
-    face_auto_identify_margin: float = Field(default=0.12, ge=0.0, le=1.0)
-    face_min_size: int = Field(default=48, ge=16, le=1024)
-    face_max_references: int = Field(default=20, ge=1, le=200)
     # Face capture: a deferred job per recorded person event that finds each
     # person's closest moments on the sub-stream and keeps the best faces
-    # from the main stream around them (docs/face-capture-design.md).
+    # from the main stream around them (docs/engineering/face-capture-design.md).
     face_capture_enabled: bool = False
     face_capture_detector_model_path: str = Field(
         default="models/face_detector/yunet/face_detection_yunet_2023mar.onnx", max_length=4096,
@@ -1069,7 +998,7 @@ class DetectorConfig(BaseModel):
     face_capture_margin_seconds: float = Field(default=3.0, ge=0.0, le=15.0)
     face_capture_moment_radius_seconds: float = Field(default=0.5, ge=0.05, le=2.0)
     # Cosine similarity a person's faces in one event need to the mean face of
-    # a group to join it (docs/face-capture-design.md, grouping).
+    # a group to join it (docs/engineering/face-capture-design.md, grouping).
     face_group_threshold: float = Field(default=0.40, ge=0.20, le=0.90)
     # The whole look-back window: it must reach past the recording settle time
     # (minutes), or no event is ever old enough and young enough to capture.
@@ -1086,25 +1015,12 @@ class DetectorConfig(BaseModel):
     # Recorded refinement occupancy budgets. The bridge after the initial
     # window confirms subjects that enter or become clear a few seconds late.
     event_refinement_stages: list[list[float]] = Field(
-        default_factory=lambda: [
-            [-1.0, -0.5, 0.0, 0.5, 1.0],
-            [1.5, 2.0, 2.5, 3.0],
-            [3.5, 4.0, 4.5],
-            [8.0, 8.5],
-            [12.0, 12.5],
-        ]
+        default_factory=lambda: [list(stage) for stage in RECORDED_EVENT_FRAME_STAGES]
     )
     # Route-confirmed motion gets denser coverage during the likely transit
     # window, while retaining the ordinary refinement plan for all other work.
     event_route_refinement_stages: list[list[float]] = Field(
-        default_factory=lambda: [
-            [-1.0, -0.5, 0.0, 0.5, 1.0],
-            [1.5, 2.0, 2.5, 3.0],
-            [3.5, 4.0, 4.5, 5.0, 5.5, 6.0],
-            [6.5, 7.0, 7.5],
-            [8.0, 8.5],
-            [12.0, 12.5],
-        ]
+        default_factory=lambda: [list(stage) for stage in RECORDED_ROUTE_DENSE_EVENT_FRAME_STAGES]
     )
     event_refinement_retry_seconds: float = Field(default=24.0, ge=0.0, le=120.0)
     event_refinement_settle_seconds: float = Field(default=0.75, ge=0.0, le=5.0)
@@ -1118,19 +1034,58 @@ class DetectorConfig(BaseModel):
         ge=0.0,
         le=60.0,
     )
+    # Background whole-episode cover search once an episode has closed. Off by
+    # default: it adds detector work (at most best_cover_max_frames + a few
+    # verification frames per episode) on the refinement worker.
+    best_cover_pass_enabled: bool = False
+    best_cover_max_frames: int = Field(default=12, ge=1, le=60)
+    best_cover_sample_interval_seconds: float = Field(default=1.5, ge=0.5, le=10.0)
     object_activity_attribution: Literal["off", "shadow", "enforce"] = "enforce"
     stationary_subject_presence: Literal["ignore", "activity"] = "ignore"
+    # "exempt": a person proven stationary still establishes incidents and
+    # alerts; "suppress": it is suppressed like any other stationary subject.
+    stationary_person_suppression: Literal["suppress", "exempt"] = "exempt"
+    # A decision resting only on a remembered parked vehicle looking different
+    # (snow, rain, a light switching) waits this many seconds of footage for
+    # a clearer look; if the vehicle is still in its place, nothing is raised.
+    # People, arrivals and vehicles driving away are never delayed. 0 is off.
+    parked_double_check_seconds: Literal[0, 3, 5, 10, 30] = 5
     require_incident_zone: bool = True
     labels: list[str] = Field(default_factory=list)
     depth: DepthConfig = Field(default_factory=DepthConfig)
-    tracking: ObjectTrackingConfig = Field(default_factory=ObjectTrackingConfig)
+    # Detector confidence a scene sighting needs before it counts as confirmed.
+    scene_confirmation_confidence_threshold: float = Field(default=0.45, ge=0.01, le=0.99)
+    # Seconds either side of an incident searched for nearby-camera activity.
+    related_sequence_window_seconds: float = Field(default=30.0, ge=1.0, le=300.0)
+    camera_transition_routes: list[CameraTransitionRoute] = Field(
+        default_factory=list,
+        max_length=256,
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def adopt_settings_saved_under_tracking(cls, value: object) -> object:
+        """Keep camera routes and two limits saved under the removed ``tracking`` section."""
+        if not isinstance(value, dict) or not isinstance(value.get("tracking"), dict):
+            return value
+        saved = value["tracking"]
+        adopted = {
+            name: saved[old_name]
+            for name, old_name in (
+                ("scene_confirmation_confidence_threshold", "confirmation_confidence_threshold"),
+                ("related_sequence_window_seconds", "related_sequence_window_seconds"),
+                ("camera_transition_routes", "camera_transition_routes"),
+            )
+            if old_name in saved
+        }
+        return {**adopted, **{key: item for key, item in value.items() if key != "tracking"}}
 
     @staticmethod
     def _normalize_refinement_stages(
         value: object,
         *,
         field_name: str,
-        default: list[list[float]],
+        default: tuple[tuple[float, ...], ...],
     ) -> list[list[float]]:
         if value in (None, ""):
             return [list(stage) for stage in default]
@@ -1180,13 +1135,7 @@ class DetectorConfig(BaseModel):
         return cls._normalize_refinement_stages(
             value,
             field_name="event_refinement_stages",
-            default=[
-                [-1.0, -0.5, 0.0, 0.5, 1.0],
-                [1.5, 2.0, 2.5, 3.0],
-                [3.5, 4.0, 4.5],
-                [8.0, 8.5],
-                [12.0, 12.5],
-            ],
+            default=RECORDED_EVENT_FRAME_STAGES,
         )
 
     @field_validator("event_route_refinement_stages", mode="before")
@@ -1195,14 +1144,7 @@ class DetectorConfig(BaseModel):
         return cls._normalize_refinement_stages(
             value,
             field_name="event_route_refinement_stages",
-            default=[
-                [-1.0, -0.5, 0.0, 0.5, 1.0],
-                [1.5, 2.0, 2.5, 3.0],
-                [3.5, 4.0, 4.5, 5.0, 5.5, 6.0],
-                [6.5, 7.0, 7.5],
-                [8.0, 8.5],
-                [12.0, 12.5],
-            ],
+            default=RECORDED_ROUTE_DENSE_EVENT_FRAME_STAGES,
         )
 
     @field_validator("event_class_confirmation_frames", mode="before")
@@ -1262,34 +1204,14 @@ class DetectorConfig(BaseModel):
             normalized[label] = threshold
         return normalized
 
-    @model_validator(mode="after")
-    def ensure_tracking_protected_incident_lane(self) -> "DetectorConfig":
-        """Keep a dedicated object worker when tracking shares the accelerator.
-
-        Tracking reuses the object detector. With one worker, an in-flight
-        tracking frame can occupy the only lane long enough for a new live
-        incident check to miss its admission window. A second OpenVINO worker
-        is the protected incident lane already assumed by the supervisor.
-        The stored default is therefore 2 whenever tracking is enabled.
-        """
-        if (
-            self.backend == "openvino"
-            and self.tracking.enabled
-            and self.object_worker_count < 2
-        ):
-            self.object_worker_count = 2
-        return self
-
     def face_worker_enabled(self) -> bool:
-        """The isolated face worker runs for recognition or for face capture."""
-        return bool(self.face_recognition_enabled or self.face_capture_enabled)
+        """The isolated face worker runs only for face capture."""
+        return bool(self.face_capture_enabled)
 
     def effective_object_worker_count(self) -> int:
         """Worker processes actually spawned for object inference."""
         if self.backend != "openvino":
             return 1
-        if self.tracking.enabled:
-            return max(int(self.object_worker_count), 2)
         return int(self.object_worker_count)
 
     def resolved_model_path(self) -> str:
@@ -1465,7 +1387,7 @@ class AppConfig(BaseModel):
             raise ValueError("camera ids must be unique")
         known_camera_ids = set(camera_ids)
         route_edges: set[tuple[str, str]] = set()
-        for route in self.detector.tracking.camera_transition_routes:
+        for route in self.detector.camera_transition_routes:
             unknown = {route.from_camera, route.to_camera} - known_camera_ids
             if unknown:
                 raise ValueError(

@@ -3,14 +3,89 @@ from __future__ import annotations
 import hashlib
 import math
 import struct
+import subprocess
+from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 from .recording_mp4 import iter_mp4_boxes
+from .recording_names import GENERATED_STEM
 
 # Bump when fragment bytes change so disk and browser caches expire together.
 RECORDING_FMP4_VERSION = 8
+MAX_VIDEO_LEAD_SECONDS = 900  # Three times the largest configurable segment.
+
+
+def first_cut_epoch(path: Path) -> float | None:
+    """The file clock origin for a recorder generation's first MP4."""
+    if not path.name.endswith("-000000000.mp4"):
+        return None
+    match = GENERATED_STEM.fullmatch(path.stem)
+    if match is not None:
+        try:
+            return datetime.strptime(match["stamp"], "%Y%m%d-%H%M%S.%f%z").timestamp()
+        except (ValueError, OverflowError, OSError):
+            pass
+    return None
+
+
+def recording_video_lead(row: dict[str, Any]) -> float:
+    """Seconds to skip in the original MP4 to reach indexed video time zero.
+
+    Only cut zero's name is the file clock origin. A later cut's difference
+    from its published name can be a real muxer gap, never a seek offset.
+    """
+    path = str(row.get("path") or "")
+    if not path.endswith("-000000000.mp4"):
+        return 0.0
+    origin = first_cut_epoch(Path(path))
+    if origin is None or row.get("start_epoch") is None:
+        return 0.0
+    lead = round(float(row["start_epoch"]) - origin, 6)
+    return lead if 0 < lead <= MAX_VIDEO_LEAD_SECONDS else 0.0
+
+
+def recording_concat_window(row: dict[str, Any]) -> tuple[float, float] | None:
+    """The measured video window relative to the beginning of the file."""
+    path = str(row.get("path") or "")
+    if not path.endswith("-000000000.mp4") or first_cut_epoch(Path(path)) is None:
+        return None
+    lead = recording_video_lead(row)
+    duration = float(row.get("duration_seconds") or 0)
+    if not (0 < duration <= 900) or not (lead or row.get("playback_duration_seconds") == duration):
+        return None
+    return lead, duration
+
+
+def recording_concat_timing(row: dict[str, Any], path: Path, ffprobe: str) -> str:
+    """ffconcat's explicit in/out points use absolute input timestamps."""
+    window = recording_concat_window(row)
+    if window is None:
+        return ""
+    lead, duration = window
+    try:
+        result = subprocess.run(
+            [ffprobe, "-v", "error", "-show_entries", "format=start_time",
+             "-of", "default=nw=1:nk=1", str(path)],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=8, check=True,
+        )
+        origin = float(result.stdout)
+        if not math.isfinite(origin):
+            raise ValueError("non-finite container start")
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        raise RuntimeError("Could not determine first recording timestamp") from exc
+    start = origin + lead
+    return f"inpoint {start:.6f}\noutpoint {start + duration:.6f}\nduration {duration:.6f}\n"
+
+
+def recording_concat_input_args(rows: list[dict[str, Any]]) -> list[str]:
+    """Retain video time zero when a concat inpoint yields AAC preroll.
+
+    A negative audio timestamp can otherwise move the entire concat forward
+    by a frame, losing the last video frame to the requested output duration.
+    """
+    return ["-copyts"] if any(recording_video_lead(row) for row in rows) else []
 
 
 def event_clip_window(
@@ -230,7 +305,7 @@ def _track_stream_descriptor(data: bytes, payload: int, box_end: int) -> bytes:
     return handler + timescale + sample_description
 
 
-def _track_video_dimensions(data: bytes, payload: int, box_end: int) -> tuple[int, int] | None:
+def _track_video_description(data: bytes, payload: int, box_end: int) -> tuple[int, int, bytes] | None:
     handler = b""
     sample_description_box: tuple[int, int] | None = None
     for box_type, _, child_payload, child_end in iter_mp4_boxes(data, payload, box_end):
@@ -256,14 +331,14 @@ def _track_video_dimensions(data: bytes, payload: int, box_end: int) -> tuple[in
     if handler != b"vide" or sample_description_box is None:
         return None
     stsd_payload, stsd_end = sample_description_box
-    for _entry_type, _, entry_payload, entry_end in iter_mp4_boxes(
+    for entry_type, _, entry_payload, entry_end in iter_mp4_boxes(
         data, stsd_payload + 8, stsd_end
     ):
         if entry_payload + 28 > entry_end:
             continue
         width, height = struct.unpack_from(">HH", data, entry_payload + 24)
         if width > 0 and height > 0:
-            return width, height
+            return width, height, entry_type
     return None
 
 
@@ -525,6 +600,10 @@ _MAX_FRAGMENTED_DURATION_SECONDS = 900.0
 @lru_cache(maxsize=4096)
 def _cached_playback_metadata(path_value: str, modified_ns: int, size: int) -> tuple[str, float | None]:
     del modified_ns, size
+    return _read_playback_metadata(path_value)
+
+
+def _read_playback_metadata(path_value: str) -> tuple[str, float | None]:
     moov = _read_mp4_box(Path(path_value), b"moov")
     if not moov:
         return "", None
@@ -559,8 +638,14 @@ def mp4_stream_fingerprint(path: Path) -> str:
     return mp4_playback_metadata(path)[0]
 
 
-def mp4_playback_metadata(path: Path) -> tuple[str, float | None]:
-    """Read cached stream identity and video duration from MP4 headers only."""
+def mp4_playback_metadata(path: Path, *, fresh: bool = False) -> tuple[str, float | None]:
+    """Read stream identity and video duration from MP4 headers only.
+
+    A final first-cut probe must recover from even a cached failed read:
+    another write to a closed file won't change the cache key.
+    """
+    if fresh:
+        return _read_playback_metadata(str(path))
     try:
         stat = path.stat()
     except OSError:
@@ -569,12 +654,14 @@ def mp4_playback_metadata(path: Path) -> tuple[str, float | None]:
 
 
 @lru_cache(maxsize=4096)
-def _cached_mp4_video_dimensions(
+def _cached_mp4_video_description(
     path_value: str,
     modified_ns: int,
     size: int,
-) -> tuple[int, int] | None:
-    del modified_ns, size
+    inode: int,
+    changed_ns: int,
+) -> tuple[int, int, bytes] | None:
+    del modified_ns, size, inode, changed_ns
     moov = _read_mp4_box(Path(path_value), b"moov")
     if not moov:
         return None
@@ -584,21 +671,41 @@ def _cached_mp4_video_dimensions(
         for child_type, _, child_payload, child_end in iter_mp4_boxes(moov, payload, box_end):
             if child_type != b"trak":
                 continue
-            dimensions = _track_video_dimensions(moov, child_payload, child_end)
-            if dimensions is not None:
-                return dimensions
+            description = _track_video_description(moov, child_payload, child_end)
+            if description is not None:
+                return description
     return None
 
 
-def mp4_video_dimensions(path: Path) -> tuple[int, int] | None:
-    """Return cached video dimensions from a finalized MP4, if available."""
+def _mp4_video_description(path: Path) -> tuple[int, int, bytes] | None:
     try:
         stat = path.stat()
     except OSError:
         return None
-    return _cached_mp4_video_dimensions(
-        str(path.resolve()), stat.st_mtime_ns, stat.st_size
+    return _cached_mp4_video_description(
+        str(path.absolute()), stat.st_mtime_ns, stat.st_size, stat.st_ino, stat.st_ctime_ns,
     )
+
+
+def mp4_video_dimensions(path: Path) -> tuple[int, int] | None:
+    """Return cached video dimensions from a finalized MP4, if available."""
+    description = _mp4_video_description(path)
+    return description[:2] if description else None
+
+
+def recording_decode_seek(path: Path, target: float, seek: float) -> float:
+    """Allow one second of decoder history on HEVC before selecting a frame.
+
+    A seek just after a random access point can produce different pixels
+    with the right PTS and no FFmpeg warning. Start decoding earlier while
+    keeping the caller's precise trim or selection on the source clock.
+    """
+    if seek <= 0 or target - seek >= 1.0:
+        return max(0.0, seek)
+    description = _mp4_video_description(path)
+    if description and description[2] in (b"hev1", b"hvc1"):
+        return max(0.0, target - 1.0)
+    return seek
 
 
 def resolve_stream_fingerprints(values: list[str | None]) -> list[str]:

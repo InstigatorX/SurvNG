@@ -109,6 +109,13 @@ class SemanticVisualFrameRouteTests(TestCase):
     def tearDown(self) -> None:
         self.temporary.cleanup()
 
+    def test_text_search_passes_priority_to_ranking(self) -> None:
+        for priority in ("high", "low,high"):
+            self.text_handler(SemanticSearchRequest(query="car", priority=priority))
+            self.assertEqual(self.search_text.call_args.kwargs["priority"], priority)
+        with self.assertRaises(ValidationError):
+            SemanticSearchRequest(query="car", priority="urgent")
+
     def test_crop_math_clamps_epsilon_at_image_edge(self) -> None:
         self.assertEqual(
             normalized_crop_bounds(

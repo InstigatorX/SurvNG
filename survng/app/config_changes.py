@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import AppConfig, config_path
-from .config_secrets import mask_url_password
+from .config_secrets import SECRET_PLACEHOLDER, mask_url_password
 
 LOGGER = logging.getLogger(__name__)
 
@@ -30,6 +30,7 @@ LOG_FILENAME = "config-changes.jsonl"
 MAX_ENTRIES = 200
 MAX_CHANGES_PER_ENTRY = 40
 MAX_VALUE_LENGTH = 120
+MASKED_SECRET = "***"
 PRIVATE_FILE_MODE = 0o600
 
 _SECRET_KEY = re.compile(
@@ -72,8 +73,12 @@ def _display(value: Any, path: tuple[str, ...]) -> str:
     if isinstance(value, str):
         if not value:
             return "empty"
+        if path[-2:] == ("homekit", "motion_min_priority") and value in ("low", "normal", "high"):
+            return "Medium" if value == "normal" else value.title()
         text = mask_url_password(value) if "://" in value else value
-        text = str(text)
+        # The placeholder is a wire token for the editor's round-trip, not
+        # something to show a person; replace it before truncation can split it.
+        text = str(text).replace(SECRET_PLACEHOLDER, MASKED_SECRET)
         return text if len(text) <= MAX_VALUE_LENGTH else f"{text[:MAX_VALUE_LENGTH - 1]}…"
     if isinstance(value, list):
         if not value:
@@ -225,6 +230,17 @@ class ConfigChangeLog:
     @property
     def path(self) -> Path:
         return self._path_factory()
+
+    def seed(self, config: AppConfig) -> None:
+        """Diff the first save against the configuration loaded at startup.
+
+        Without this the first save diffs against the caller's live config,
+        and camera workers share and update parts of it before saving (a zone
+        edit reaches the worker first), so that change would go unrecorded.
+        """
+        with self._state_lock:
+            if self._last_saved is None:
+                self._last_saved = config.model_copy(deep=True)
 
     def record(self, previous: AppConfig | None, current: AppConfig) -> dict[str, Any] | None:
         """Append the differences between two configurations. Never raises."""

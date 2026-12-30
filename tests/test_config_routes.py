@@ -168,7 +168,29 @@ class ConfigRoutesTest(unittest.TestCase):
         self.assertEqual(payload["cameras"][0]["live_view"], {
             "main": {"fit": "cover", "focal_x": 50.0, "focal_y": 50.0, "zoom": 1.0},
             "live": {"fit": "cover", "focal_x": 50.0, "focal_y": 50.0, "zoom": 1.0},
+            "lens": {"projection": "standard", "fov_degrees": 180.0, "center_x": 50.0, "center_y": 50.0, "radius": 50.0, "vertical_fov_degrees": None},
         })
+
+    def test_onvif_transport_is_opt_in_and_survives_camera_save(self) -> None:
+        from pydantic import ValidationError
+        from survng.app.config_application import manager_owned_config
+
+        self.config.cameras[0].onvif = OnvifConfig(enabled=True, password="saved-password")
+        camera = self.endpoint("/api/config", "GET")()["cameras"][0]
+        self.assertEqual(camera["onvif"]["transport"], "pullpoint")
+        camera["onvif"]["transport"] = "push"
+        result = self.endpoint("/api/config/cameras/{camera_id}", "PUT")(
+            "gate", CameraConfig.model_validate(camera),
+        )
+        applied = self.apply.call_args.args[0]
+        self.assertEqual(applied.cameras[0].onvif.transport, "push")
+        self.assertEqual(applied.cameras[0].onvif.password, "saved-password")
+        self.assertNotEqual(manager_owned_config(self.config), manager_owned_config(applied))
+        self.assertEqual(result["camera"]["onvif"]["transport"], "push")
+        self.assertEqual(result["camera"]["onvif"]["password"], SECRET_PLACEHOLDER)
+        camera["onvif"]["transport"] = "auto"
+        with self.assertRaises(ValidationError):
+            CameraConfig.model_validate(camera)
 
     def test_multiple_masked_api_tokens_round_trip_through_config_put(self) -> None:
         self.config.api_auth.tokens = [
@@ -214,6 +236,47 @@ class ConfigRoutesTest(unittest.TestCase):
         body.id = "gate"
         with self.assertRaises(HTTPException):
             self.endpoint("/api/config/cameras/{camera_id}", "PUT")("gate", body)
+
+    def test_unresolved_placeholder_is_rejected_instead_of_saved(self) -> None:
+        """Placeholder text left after restoration would stop the next startup."""
+        from survng.app.config_routes import CameraBatchUpdate
+
+        camera = self.endpoint("/api/config", "GET")()["cameras"][0]
+        partial = CameraConfig.model_validate({
+            **camera, "stream_url": f"rtsp://admin:{SECRET_PLACEHOLDER}x@gate/main",
+        })
+        with self.assertRaises(HTTPException) as raised:
+            self.endpoint("/api/config/cameras/{camera_id}", "PUT")("gate", partial)
+        self.assertEqual(raised.exception.status_code, 422)
+        self.assertIn("cameras.gate.stream_url", raised.exception.detail)
+        self.assertNotIn("camera-secret", raised.exception.detail)
+
+        payload = self.endpoint("/api/config", "GET")()
+        payload["cameras"][0]["live_stream_url"] = f"http://gate/sub?password={SECRET_PLACEHOLDER}z"
+        with self.assertRaises(HTTPException) as raised:
+            self.endpoint("/api/config", "PUT")(AppConfig.model_validate(payload))
+        self.assertEqual(raised.exception.status_code, 422)
+        self.assertIn("cameras.gate.live_stream_url", raised.exception.detail)
+
+        in_path = CameraConfig.model_validate({
+            **camera, "stream_url": f"rtsp://admin:new-secret@gate/{SECRET_PLACEHOLDER}",
+        })
+        with self.assertRaises(HTTPException) as raised:
+            self.endpoint("/api/config/cameras", "PUT")(CameraBatchUpdate(cameras=[in_path]))
+        self.assertEqual(raised.exception.status_code, 422)
+        self.apply.assert_not_called()
+
+        # An untouched masked URL, or one edited elsewhere, still saves.
+        edited = CameraConfig.model_validate({
+            **camera, "stream_url": camera["stream_url"].replace("/main", "/main2"),
+        })
+        self.endpoint("/api/config/cameras", "PUT")(CameraBatchUpdate(cameras=[edited]))
+        self.assertEqual(
+            self.apply.call_args.args[0].cameras[0].stream_url,
+            "rtsp://admin:camera-secret@gate/main2",
+        )
+        self.endpoint("/api/config", "PUT")(AppConfig.model_validate(self.endpoint("/api/config", "GET")()))
+        self.assertEqual(self.apply.call_count, 2)
 
     def test_config_cannot_expose_or_clear_persisted_revocations(self) -> None:
         self.config.web_auth.revoked_sessions = {"a" * 64: 2_000_000_000}

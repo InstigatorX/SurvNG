@@ -3,6 +3,7 @@
 // scene payload, so the view and its tests share one source of truth.
 import { incidentSceneObjects } from "./incidentScene.mjs";
 import { formatTimeOnly } from "./shared/format.js";
+import { kindHeadline } from "./incidentKind.mjs";
 
 const VEHICLES = new Set(["car", "truck", "bus", "motorcycle", "van", "vehicle", "boat", "bicycle", "suv", "pickup"]);
 
@@ -46,7 +47,8 @@ export function formatSpan(seconds) {
 export function objectIntervals(object) {
   if (Array.isArray(object?.visible_intervals) && object.visible_intervals.length) {
     return object.visible_intervals.map((interval) => ({ ...interval, start: epochOf(interval.start_at), end: epochOf(interval.end_at) }))
-      .filter((interval) => Number.isFinite(interval.start) && Number.isFinite(interval.end));
+      .filter((interval) => Number.isFinite(interval.start) && Number.isFinite(interval.end))
+      .sort((left, right) => left.start - right.start);
   }
   const byCamera = new Map();
   for (const observation of object?.observations || []) {
@@ -63,14 +65,6 @@ export function objectIntervals(object) {
     return [{ camera_id: object.camera_id || "", episode_id: null, start: epochOf(object.first_seen_at), end: epochOf(object.last_seen_at || object.first_seen_at), state: "observed", zones: [] }];
   }
   return [...byCamera.values()].sort((left, right) => left.start - right.start);
-}
-
-const KIND_ORDER = { person: 0, vehicle: 1, other: 2, uncertain: 3 };
-
-// Card order: people, vehicles, other objects, then uncertain ones; each by first sighting.
-export function cardOrder(objects) {
-  return [...objects].sort((left, right) => (KIND_ORDER[left.kind] - KIND_ORDER[right.kind])
-    || ((left.intervals[0]?.start ?? Infinity) - (right.intervals[0]?.start ?? Infinity)));
 }
 
 export function storyObjects(incident) {
@@ -192,9 +186,19 @@ export function objectSummary(object, { cameraName, timeZone, identities = null 
   return [...names, first && cameraLabel(first.camera_id, cameraName), first && formatTimeOnly(first.start, timeZone)].filter(Boolean).join(" · ");
 }
 
+function headlineClass(objects) {
+  const names = new Set();
+  for (const object of objects) {
+    for (const item of object.classifications || []) {
+      if (item.label) names.add([item.label, item.noun].filter(Boolean).join(" "));
+    }
+  }
+  return names.size === 1 ? [...names][0] : "";
+}
+
 function clause(object, cameraName, person = "") {
   const intervals = object.intervals;
-  const label = object.kind === "person" && person ? person : String(object.label || "object").replaceAll("_", " ");
+  const label = object.kind === "person" && person ? person : headlineClass([object]) || String(object.label || "object").replaceAll("_", " ");
   const cameras = [...new Set(intervals.map((item) => item.camera_id))];
   const states = intervals.map((item) => item.state);
   const lastCamera = cameraLabel(cameras[cameras.length - 1], cameraName);
@@ -208,6 +212,7 @@ function clause(object, cameraName, person = "") {
 // Deterministic plain-language title from objects, cameras and zones.
 // A single recognized name stands in for the one person; an existing summary
 // is kept for incidents without observed objects (motion-only, historical).
+// A motion incident that saw objects that did not qualify says so first.
 export function incidentStoryTitle(incident, { cameraName, objects = storyObjects(incident), people = [], fallback = "" } = {}) {
   const certain = objects.filter((object) => object.kind !== "uncertain" && object.intervals.length);
   const persons = certain.filter((object) => object.kind === "person");
@@ -217,7 +222,8 @@ export function incidentStoryTitle(incident, { cameraName, objects = storyObject
     const labels = new Set(certain.map((object) => object.label));
     const cameras = new Set(certain.flatMap((object) => object.intervals.map((interval) => interval.camera_id)));
     if (certain.length > 1 && labels.size === 1 && cameras.size === 1) {
-      text = `${objectName(certain[0])} activity in ${cameraLabel(cameras.values().next().value, cameraName)}`;
+      const subject = headlineClass(certain) || objectName(certain[0]);
+      text = `${subject} activity in ${cameraLabel(cameras.values().next().value, cameraName)}`;
     } else {
       const clauses = [...new Set(certain.map((object) => clause(object, cameraName, name)))];
       text = clauses.slice(0, 2).join(", ");
@@ -226,13 +232,14 @@ export function incidentStoryTitle(incident, { cameraName, objects = storyObject
   } else if (objects.length) {
     const object = objects[0];
     const zone = object.intervals.flatMap((item) => item.zones || [])[0];
-    text = `possible ${String(object.label || "object").replaceAll("_", " ")} ${zone ? `in ${zone}` : `at ${cameraLabel(object.intervals[0]?.camera_id || incident?.camera_id, cameraName)}`}`;
+    const subject = headlineClass([object]) || String(object.label || "object").replaceAll("_", " ");
+    text = `possible ${subject} ${zone ? `in ${zone}` : `at ${cameraLabel(object.intervals[0]?.camera_id || incident?.camera_id, cameraName)}`}`;
   } else if (fallback) {
     return fallback;
   } else {
     text = `motion at ${cameraLabel(incident?.camera_id, cameraName)}`;
   }
-  return text.charAt(0).toUpperCase() + text.slice(1);
+  return kindHeadline(incident, text, objects.length > 0);
 }
 
 // Playback plan that follows one object: one segment per path step,
@@ -279,6 +286,43 @@ export function frameBoxes(objects, anchor) {
     .map((observation) => ({ object, observation })));
 }
 
+// Where the object's box would be at ``epoch`` on one camera, when no analysed
+// frame matches the shown picture. Bracketing observations are interpolated;
+// a lone neighbour is only trusted when it is very close in time. The result is
+// an estimate and callers must present it as one.
+export const ESTIMATE_BRACKET_SECONDS = 20;
+export const ESTIMATE_SIGHTING_SECONDS = 60;
+export const ESTIMATE_NEAR_SECONDS = 3;
+export function estimatedBox(object, cameraId, epoch) {
+  if (!Number.isFinite(epoch)) return null;
+  const usable = (object?.observations || [])
+    .filter((item) => item.camera_id === cameraId && item.box && Number(item.detection_frame_width) > 0 && Number(item.detection_frame_height) > 0)
+    .map((item) => ({ item, at: epochOf(item.captured_at) }))
+    .filter(({ at }) => Number.isFinite(at))
+    .sort((left, right) => left.at - right.at);
+  let before = null, after = null;
+  for (const entry of usable) {
+    if (entry.at <= epoch) before = entry;
+    else { after = entry; break; }
+  }
+  const frame = (entry) => ({ detection_frame_width: Number(entry.item.detection_frame_width), detection_frame_height: Number(entry.item.detection_frame_height) });
+  const sameFrame = before && after && frame(before).detection_frame_width === frame(after).detection_frame_width
+    && frame(before).detection_frame_height === frame(after).detection_frame_height;
+  // Inside one continuous sighting the object was in view the whole time, so a
+  // wider gap between analysed frames can still be bridged.
+  const continuous = (object?.intervals || []).some((interval) => interval.camera_id === cameraId && interval.start <= epoch && epoch <= interval.end);
+  if (sameFrame && after.at - before.at <= (continuous ? ESTIMATE_SIGHTING_SECONDS : ESTIMATE_BRACKET_SECONDS)) {
+    const t = after.at === before.at ? 0 : (epoch - before.at) / (after.at - before.at);
+    const mix = (key) => Number(before.item.box[key]) + (Number(after.item.box[key]) - Number(before.item.box[key])) * t;
+    const box = { x1: mix("x1"), y1: mix("y1"), x2: mix("x2"), y2: mix("y2") };
+    if (!Object.values(box).every(Number.isFinite)) return null;
+    return { id: `estimate-${object.id}-${cameraId}`, camera_id: cameraId, box, ...frame(before), estimated: true };
+  }
+  const near = [before, after].filter(Boolean).sort((left, right) => Math.abs(left.at - epoch) - Math.abs(right.at - epoch))[0];
+  if (!near || Math.abs(near.at - epoch) > ESTIMATE_NEAR_SECONDS) return null;
+  return { id: `estimate-${object.id}-${cameraId}`, camera_id: cameraId, box: near.item.box, ...frame(near), estimated: true };
+}
+
 export function findObservation(objects, observationId) {
   for (const object of objects) {
     const observation = (object.observations || []).find((item) => String(item.id) === String(observationId));
@@ -294,7 +338,7 @@ export function reviewKeyAction(event) {
   if (!event || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.repeat) return null;
   const target = event.target;
   const tag = String(target?.tagName || "").toLowerCase();
-  if (target?.isContentEditable || ["input", "textarea", "select"].includes(tag) || target?.closest?.("dialog[open]")) return null;
+  if (target?.isContentEditable || ["input", "textarea", "select"].includes(tag) || target?.closest?.('dialog[open], [role="dialog"], #survng-assistant, .assistant-launcher-wrap')) return null;
   return REVIEW_KEYS[String(event.key || "").toLowerCase()] || null;
 }
 
@@ -349,5 +393,38 @@ export function cropBackgroundStyle(observation, aspect = 1, padding = 0.25) {
   return {
     backgroundSize: `${100 / fw}% ${100 / fh}%`,
     backgroundPosition: `${fw < 1 ? (left / width) / (1 - fw) * 100 : 0}% ${fh < 1 ? (top / height) / (1 - fh) * 100 : 0}%`,
+  };
+}
+
+// Find similar starts from the object's own detection: its source event and
+// its index there. A sighting card and a click on its box both need this.
+export function canFindSimilar(object) {
+  return Boolean(object?.source_event_id) && Number.isInteger(object?.object_index);
+}
+
+// A box on the picture opens Find similar for its sighting. Uncertain sightings
+// open their correction instead, which has no Find similar.
+export function boxFindsSimilar(object) {
+  return canFindSimilar(object) && objectKind(object) !== "uncertain";
+}
+
+// The event whose saved snapshot the picture's download button offers: the
+// incident's representative event, when the incident has a saved snapshot.
+// No version is sent, so the download is always the current file.
+export function snapshotDownloadEvent(incident) {
+  const id = Number(incident?.representative_event_id);
+  if (!Number.isInteger(id) || id <= 0) return null;
+  const event = (incident.events || []).find((item) => Number(item?.id) === id);
+  return incident.snapshot_path || incident.image_available || event?.snapshot_path ? { id } : null;
+}
+
+// What the assistant is told when asked about this incident from its page.
+export function incidentAssistantContext(incident) {
+  const eventId = Number(incident?.representative_event_id || incident?.events?.[0]?.id);
+  return {
+    page: "incidents",
+    camera_id: String(incident?.camera_id || ""),
+    incident_event_id: Number.isInteger(eventId) && eventId > 0 ? eventId : null,
+    filters: incident?.incident_id ? { incident_id: String(incident.incident_id) } : {},
   };
 }

@@ -47,21 +47,12 @@ DETECTOR_SETTINGS = {
     "event_confirmation_frames": (1, 5),
     "require_incident_zone": None,
 }
-TRACKING_SETTINGS = {
-    "sample_fps": (0.5, 5.0),
-    "lost_timeout_seconds": (0.5, 15.0),
-    "capacity_wait_seconds": (0.0, 30.0),
-    "reid_match_threshold": (0.0, 1.0),
-    "vehicle_reid_match_threshold": (0.0, 1.0),
-    "max_active_cameras": (1, 16),
-}
 _CLASS_LABEL_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,127}$")
 
 
 def calibration_configuration_payload(config: AppConfig) -> dict[str, Any]:
     """Return only tunable, non-secret configuration for conflict detection."""
     detector = config.detector
-    tracking = detector.tracking
     return {
         "motion": config.motion_qualification.model_dump(mode="json"),
         "detector": {
@@ -70,9 +61,6 @@ def calibration_configuration_payload(config: AppConfig) -> dict[str, Any]:
             "event_class_confirmation_frames": detector.event_class_confirmation_frames,
             "event_class_confidence_thresholds": detector.event_class_confidence_thresholds,
             "require_incident_zone": detector.require_incident_zone,
-        },
-        "tracking": {
-            name: getattr(tracking, name) for name in sorted(TRACKING_SETTINGS)
         },
         "cameras": {
             camera.id: {
@@ -110,6 +98,15 @@ def _motion_effective_value(
     return global_value if override is None or override == "inherit" else override
 
 
+def calibration_setting_exists(setting: str) -> bool:
+    """False for a setting an older version changed and this one no longer has."""
+    if setting.startswith(("detector.class_confidence.", "detector.class_confirmations.")):
+        return True
+    if setting.startswith("motion."):
+        return setting.removeprefix("motion.") in MOTION_SETTINGS
+    return setting.startswith("detector.") and setting.removeprefix("detector.") in DETECTOR_SETTINGS
+
+
 def calibration_setting_value(
     config: AppConfig,
     *,
@@ -130,8 +127,6 @@ def calibration_setting_value(
         raise ValueError("calibration scope must be global or camera")
     if setting.startswith("motion."):
         return getattr(config.motion_qualification, setting.removeprefix("motion."))
-    if setting.startswith("detector.tracking."):
-        return getattr(config.detector.tracking, setting.removeprefix("detector.tracking."))
     if setting.startswith("detector.class_confidence."):
         label = setting.removeprefix("detector.class_confidence.")
         return config.detector.event_class_confidence_thresholds.get(label)
@@ -194,20 +189,6 @@ def _normalized_calibration_value(
         ):
             raise ValueError("per-class confirmations must be between 1 and 5")
         return number
-    if setting.startswith("detector.tracking."):
-        name = setting.removeprefix("detector.tracking.")
-        bounds = TRACKING_SETTINGS.get(name)
-        if bounds is None:
-            raise ValueError(f"unsupported tracking calibration setting: {name}")
-        try:
-            number = float(value)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f"{name} must be a number") from exc
-        if not math.isfinite(number):
-            raise ValueError(f"{name} must be finite")
-        if not bounds[0] <= number <= bounds[1]:
-            raise ValueError(f"{name} must be between {bounds[0]:g} and {bounds[1]:g}")
-        return int(number) if name == "max_active_cameras" else number
     if setting.startswith("detector."):
         name = setting.removeprefix("detector.")
         bounds = DETECTOR_SETTINGS.get(name)
@@ -245,12 +226,6 @@ def _validate_bounded_step(setting: str, before: Any, after: Any) -> None:
         "motion.borderline_margin": 0.04,
         "detector.confidence_threshold": 0.05,
         "detector.event_confirmation_frames": 1.0,
-        "detector.tracking.sample_fps": 1.0,
-        "detector.tracking.lost_timeout_seconds": 2.0,
-        "detector.tracking.capacity_wait_seconds": 5.0,
-        "detector.tracking.reid_match_threshold": 0.10,
-        "detector.tracking.vehicle_reid_match_threshold": 0.10,
-        "detector.tracking.max_active_cameras": 2.0,
     }.get(setting)
     if (
         maximum_delta is None
@@ -333,8 +308,6 @@ def apply_calibration_changes(
                 camera.require_incident_zone = proposed
         elif setting.startswith("motion."):
             setattr(candidate.motion_qualification, setting.removeprefix("motion."), proposed)
-        elif setting.startswith("detector.tracking."):
-            setattr(candidate.detector.tracking, setting.removeprefix("detector.tracking."), proposed)
         elif setting.startswith("detector.class_confidence."):
             label = setting.removeprefix("detector.class_confidence.")
             candidate.detector.event_class_confidence_thresholds[label] = proposed
@@ -390,7 +363,6 @@ def build_calibration_report(
             "failed": int(report.get("failed") or 0),
             "verdict_counts": report.get("verdict_counts") or {},
             "detector_assessments": report.get("detector_assessments") or {},
-            "tracking_assessments": report.get("tracking_assessments") or {},
             "stream_health": (stream_health or {}).get(camera_id, {}),
         })
         for item in report.get("recommendations") or []:
@@ -549,12 +521,10 @@ def build_calibration_report(
 
     total_analyzed = sum(int(report.get("analyzed") or 0) for report in camera_reports.values())
     verdicts: Counter[str] = Counter()
-    tracking: Counter[str] = Counter()
     for report in camera_reports.values():
         verdicts.update(report.get("verdict_counts") or {})
-        tracking.update(report.get("tracking_assessments") or {})
 
-    # Object/tracking changes require materially more evidence than motion.
+    # Object changes require materially more evidence than motion.
     object_advisory = "No broad detector adjustment was justified."
     if total_analyzed >= 20 and verdicts["likely_misclassification"] >= 4:
         object_advisory = (
@@ -562,28 +532,6 @@ def build_calibration_report(
             "an automatic remedy for a consistently wrong label. Review class-specific "
             "confidence evidence before changing detector policy."
         )
-    tracking_issues = sum(
-        count for name, count in tracking.items()
-        if name in {"late", "lost", "duplicate"}
-    )
-    if population_reviewed and total_analyzed >= 12 and tracking_issues >= 4:
-        current = config.detector.tracking.sample_fps
-        proposed = min(5.0, round(current + 0.5, 1))
-        if proposed != current:
-            payload = {"scope": "global", "camera_id": "", "setting": "detector.tracking.sample_fps", "current": current, "proposed": proposed}
-            recommendations.append({
-                **payload,
-                "id": _recommendation_id(payload),
-                "subsystem": "tracking",
-                "expected_benefit": "Reduce acquisition delay and gaps between track observations.",
-                "downside": "Raises detector and tracking compute while incidents are active.",
-                "evidence_strength": "strong",
-                "support_count": tracking_issues,
-                "affected_cameras": [camera.id for camera in config.cameras],
-                "evidence": [],
-                "compute_impact": "Moderate increase during active tracking sessions.",
-            })
-
     validated_recommendations: list[dict[str, Any]] = []
     for recommendation in recommendations:
         try:

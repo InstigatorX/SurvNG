@@ -16,6 +16,7 @@ from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
+from . import crop_files
 from .groups import GroupNotFound
 from .store import SeedConflict
 
@@ -106,7 +107,8 @@ def create_face_capture_router(deps: FaceCaptureRouteDependencies) -> APIRouter:
         status = capture.status()
         if not status.get("seeds"):
             status["seeds"] = capture.store.seeds(10) if status.get("enabled") else []
-        return {**status, "cameras": cameras()}
+        backlog = capture.backlog() if status.get("enabled") else None
+        return {**status, "backlog": backlog, "cameras": cameras()}
 
     @router.post("/api/face-capture/seeds", status_code=201)
     def create_seed(request: SeedRequest) -> dict[str, Any]:
@@ -233,11 +235,11 @@ def create_face_capture_router(deps: FaceCaptureRouteDependencies) -> APIRouter:
         path = capture.groups.face_crop_path(face_id)
         if not path:
             raise HTTPException(status_code=404, detail="face not found")
-        resolved = Path(path).resolve()
-        # Only crops the store wrote are served.
-        if not resolved.is_relative_to(capture.store.crop_dir.resolve()) or not resolved.is_file():
+        # Rows from earlier releases keep the configured spelling of the data folder.
+        direct = crop_files.located(capture.store.crop_dir, Path(path))
+        if direct is None or not crop_files.servable(capture.store.crop_dir, direct):
             raise HTTPException(status_code=404, detail="face image not found")
-        return FileResponse(resolved, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=86400"})
+        return FileResponse(direct, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=86400"})
 
     @router.get("/api/face-names")
     def list_names() -> dict[str, Any]:

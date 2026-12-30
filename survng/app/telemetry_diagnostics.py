@@ -70,7 +70,7 @@ class DiagnosticTelemetryController:
                 "analysis_runtime": motion.get("analysis_runtime") or {},
                 "event_runtime": motion.get("event_runtime") or {},
             },
-            "tracking": status.get("object_tracking") or {},
+            "incidents": status.get("incidents") or {},
             "lifecycle": status.get("lifecycle") or {},
         }
 

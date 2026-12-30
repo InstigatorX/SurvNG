@@ -11,12 +11,14 @@ import re
 import socket
 import stat
 import struct
+import threading
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
 from .main_database import database_metrics_snapshot
+from .perf_samples import ACQUISITION_PROFILE_FIELDS
 from .runtime_metrics import EventLoopLagMonitor
 from .security import redact_secret_text
 from .runtime_directory import SERVICE_RUNTIME_DIRECTORY, prepare_private_directory
@@ -30,6 +32,9 @@ PROTOCOL_VERSION = 1
 MAX_REQUEST_BYTES = 4096
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 DEFAULT_IO_TIMEOUT_SECONDS = 5.0
+# Allow an interactive check alongside a sampler, including providers whose
+# clients have timed out while the underlying thread still holds a lease.
+MAX_STATUS_PROVIDERS = 2
 SOCKET_ENVIRONMENT_VARIABLE = "SURVNG_OBSERVABILITY_SOCKET"
 MAX_RECENT_LOG_ROWS = 100
 MAX_RECENT_LOG_BYTES = 32 * 1024
@@ -46,9 +51,11 @@ _LOG_URL_RE = re.compile(
 def default_socket_path() -> Path:
     """Return the deterministic per-service local socket path.
 
-    Native SurvNG runs as root by default and uses ``/run/survng``.  A
-    non-root development process gets a private directory in its runtime
-    directory, or a UID-specific private directory under ``/tmp``.
+    ``SURVNG_OBSERVABILITY_SOCKET`` wins; the installed systemd unit sets it
+    to ``/run/survng/observability.sock`` for its ``survng`` service user.
+    Without it, a root process uses ``/run/survng`` and any other process
+    gets a private directory in its runtime directory, or a UID-specific
+    private directory under ``/tmp``.
     """
     configured = os.environ.get(SOCKET_ENVIRONMENT_VARIABLE, "").strip()
     if configured:
@@ -240,9 +247,28 @@ _SLOW_SITE_RE = re.compile(r"[A-Za-z0-9_./:<> -]{1,160}")
 _SLOW_SITE_FIELDS = (
     "count", "total_ms", "max_ms", "last_ms", "last_at_epoch_seconds",
     "max_write_lock_ms", "last_write_lock_ms",
+    "max_write_lock_wait_ms", "last_write_lock_wait_ms",
     "max_statements_ms", "last_statements_ms",
+    "max_statement_calls", "last_statement_calls",
+    "max_episode_lookup_calls", "last_episode_lookup_calls",
+    "max_episode_lookup_ms", "last_episode_lookup_ms",
+    "max_association_lookup_calls", "last_association_lookup_calls",
+    "max_association_lookup_ms", "last_association_lookup_ms",
+    "max_scene_ingest_ms", "last_scene_ingest_ms",
+    "max_scene_ingest_sql_ms", "last_scene_ingest_sql_ms",
+    "max_scene_project_ms", "last_scene_project_ms",
+    "max_scene_project_sql_ms", "last_scene_project_sql_ms",
+    "max_sample_load_ms", "last_sample_load_ms",
+    "max_sample_load_sql_ms", "last_sample_load_sql_ms",
+    *(prefix + field for field in ACQUISITION_PROFILE_FIELDS for prefix in ("last_", "max_")),
+    "max_loaded_samples_count", "last_loaded_samples_count",
+    "max_projection_candidates_count", "last_projection_candidates_count",
     "max_slowest_statement_ms", "last_slowest_statement_ms",
     "max_commit_ms", "last_commit_ms",
+    "max_sample_recheck_ms", "last_sample_recheck_ms",
+    "max_delete_measurements_ms", "last_delete_measurements_ms",
+    "max_delete_sample_observations_ms", "last_delete_sample_observations_ms",
+    "max_delete_samples_ms", "last_delete_samples_ms",
 )
 
 
@@ -313,26 +339,36 @@ def _database_snapshot(
         "domains": {
             name: {
                 **_numeric_fields(value, ("transactions_failed", "busy_errors")),
-                "transaction_ms": _histogram_snapshot(
-                    value.get("transaction_ms") if isinstance(value, dict) else None
-                ),
+                **{
+                    key: _histogram_snapshot(value.get(key) if isinstance(value, dict) else None)
+                    for key in (
+                        "transaction_ms", "statements_ms", "commit_ms",
+                        "write_lock_wait_ms", "write_lock_hold_ms",
+                    )
+                },
             }
             for name, value in list(domains.items())[:MAX_DATABASE_DOMAINS]
             if _motion_identifier(name) is not None
         },
         "main_write_lock": _write_lock_snapshot(write_lock),
         "slow_transactions": _slow_sites_snapshot(raw.get("slow_transactions")),
+        "subsecond_transactions": _slow_sites_snapshot(raw.get("subsecond_transactions")),
         "event_store_locks": _event_store_locks_snapshot(event_store),
     }
 
 
 def _camera_snapshot(raw: dict[str, Any]) -> dict[str, Any]:
-    tracking = raw.get("object_tracking")
-    tracking = tracking if isinstance(tracking, dict) else {}
+    incidents = raw.get("incidents")
+    incidents = incidents if isinstance(incidents, dict) else {}
+    activity = incidents.get("object_activity_attribution")
+    activity = activity if isinstance(activity, dict) else {}
     lifecycle = raw.get("lifecycle")
     lifecycle = lifecycle if isinstance(lifecycle, dict) else {}
     alignment = raw.get("spatial_alignment")
     alignment = alignment if isinstance(alignment, dict) else {}
+    live_stats = raw.get("capture_stats")
+    live_stats = live_stats.get("live") if isinstance(live_stats, dict) else None
+    live_stats = live_stats if isinstance(live_stats, dict) else {}
     return {
         "id": str(raw.get("id") or ""),
         "name": str(raw.get("name") or ""),
@@ -348,8 +384,23 @@ def _camera_snapshot(raw: dict[str, Any]) -> dict[str, Any]:
         "onvif_connected": bool(raw.get("onvif_connected")),
         "onvif_unreachable": bool(raw.get("onvif_unreachable")),
         "onvif_abandoned_workers": int(_number(raw.get("onvif_abandoned_workers"))),
+        "onvif_resubscriptions": int(_number(raw.get("onvif_resubscriptions"))),
+        "onvif_poll_connection_drops": int(_number(raw.get("onvif_poll_connection_drops"))),
+        "onvif_poll_drops_recovered": int(_number(raw.get("onvif_poll_drops_recovered"))),
+        "onvif_notifications_received": int(_number(raw.get("onvif_notifications_received"))),
+        "onvif_motion_events_received": int(_number(raw.get("onvif_motion_events_received"))),
+        "onvif_duplicate_notifications": int(_number(raw.get("onvif_duplicate_notifications"))),
+        "onvif_prompt_empty_poll_pauses": int(
+            _number(raw.get("onvif_prompt_empty_poll_pauses"))
+        ),
         "lifecycle_generation": _optional_number(lifecycle.get("generation")),
-        "motion": _motion_snapshot(raw.get("motion_qualification"), tracking),
+        "live_frames": {
+            "received": int(_number(live_stats.get("frames_received"))),
+            "timed_by_packet": int(_number(live_stats.get("frames_timed_by_packet"))),
+            "out_of_order": int(_number(live_stats.get("frames_out_of_order"))),
+            "capture_delay_ms": _number(live_stats.get("capture_delay_last_ms")),
+        },
+        "motion": _motion_snapshot(raw.get("motion_qualification"), incidents),
         "spatial_alignment": {
             "mode": str(alignment.get("mode") or "untrusted"),
             "reliable": bool(alignment.get("reliable")),
@@ -362,33 +413,10 @@ def _camera_snapshot(raw: dict[str, Any]) -> dict[str, Any]:
             "failed_samples": int(_number(alignment.get("failed_samples"))),
             "last_attempt_seconds_ago": _optional_number(alignment.get("last_attempt_seconds_ago")),
         },
-        "tracking": {
-            "active": bool(tracking.get("active")),
-            "running": bool(tracking.get("running")),
-            "capacity_requests": int(_number(tracking.get("capacity_requests"))),
-            "capacity_waits": int(_number(tracking.get("capacity_waits"))),
-            "capacity_timeouts": int(_number(tracking.get("capacity_timeouts"))),
-            "capacity_wait_seconds_last": float(
-                _number(tracking.get("capacity_wait_seconds_last"))
-            ),
-            "coverage_gap_count": int(_number(tracking.get("coverage_gap_count"))),
-            "coverage_interruption": tracking.get("coverage_interruption"),
-            "coverage_interruption_counts": dict(
-                tracking.get("coverage_interruption_counts") or {}
-            ),
-            "scene_context_entries": int(_number(
-                (tracking.get("object_activity_attribution") or {}).get("scene_context_memory_entries")
-                if isinstance(tracking.get("object_activity_attribution"), dict)
-                else 0
-            )),
-            "scene_context_mode": str(
-                (tracking.get("object_activity_attribution") or {}).get("mode") or ""
-            ) if isinstance(tracking.get("object_activity_attribution"), dict) else "",
-            "scene_context_enforced_suppressions": int(_number(
-                (tracking.get("object_activity_attribution") or {}).get("enforced_suppressions")
-                if isinstance(tracking.get("object_activity_attribution"), dict)
-                else 0
-            )),
+        "scene_context": {
+            "entries": int(_number(activity.get("scene_context_memory_entries"))),
+            "mode": str(activity.get("mode") or ""),
+            "enforced_suppressions": int(_number(activity.get("enforced_suppressions"))),
         },
     }
 
@@ -476,7 +504,6 @@ def _detector_snapshot(config: AppConfig, raw: dict[str, Any]) -> dict[str, Any]
             "closed": bool(lifecycle.get("closed")),
         },
         "device_gate": _device_gate_snapshot(runtime.get("workloads")),
-        "reid": _reid_snapshot(raw.get("reid")),
     }
 
 
@@ -487,6 +514,9 @@ _DEVICE_GATE_COUNTS = (
     "initial_active",
     "refinement_active",
     "optional_active",
+)
+_OPTIONAL_OBJECT_QUEUE_COUNTS = (
+    "waiting", "queued", "expired", "overflow", "cancelled", "fenced", "priority_deferred",
 )
 _DEVICE_GATE_CLASS_FIELDS = (
     "admitted",
@@ -504,8 +534,12 @@ def _device_gate_snapshot(raw: object) -> dict[str, Any]:
     if not isinstance(raw, dict):
         return {}
     classes = raw.get("classes")
+    queue = raw.get("optional_object_queue")
     return {
         "accepting": bool(raw.get("accepting")),
+        "optional_object_queue": {
+            name: int(_number(queue.get(name))) for name in _OPTIONAL_OBJECT_QUEUE_COUNTS
+        } if isinstance(queue, dict) else {},
         **{name: int(_number(raw.get(name))) for name in _DEVICE_GATE_COUNTS},
         "classes": {
             key: {
@@ -539,32 +573,34 @@ def _enrichment_sources_snapshot(raw: object) -> dict[str, Any]:
     }
 
 
-def _device_name(value: object) -> str:
-    text = str(value or "")[:32]
-    return text if all(char.isalnum() or char in "._:()-," for char in text) else ""
-
-
-def _reid_snapshot(raw: object) -> dict[str, Any]:
-    """Report where ReID actually executes; AUTO may move from CPU to GPU."""
-    if not isinstance(raw, dict):
-        return {}
-    engines: dict[str, Any] = {}
-    for kind in ("person", "vehicle"):
-        engine = raw.get(kind)
-        if not isinstance(engine, dict):
-            continue
-        devices = engine.get("execution_devices")
-        engines[kind] = {
-            "enabled": bool(engine.get("enabled")),
-            "ready": bool(engine.get("ready")),
-            "device": _device_name(engine.get("device")),
-            "execution_devices": [
-                name
-                for name in (_device_name(item) for item in list(devices)[:4])
-                if name
-            ] if isinstance(devices, (list, tuple)) else [],
-        }
-    return {"enabled": bool(raw.get("enabled")), **engines}
+def _retention_timing_snapshot(manager: Any) -> dict[str, Any]:
+    """Project numeric stages only. Missing providers or stages remain unavailable."""
+    sources = (
+        ("recording_cleanup", lambda: manager.recorder.retention.cleanup_timing, (
+            "selection_ms", "probe_ms", "ownership_ms", "recheck_ms", "identity_ms",
+            "media_ms", "index_commit_ms", "directories_ms", "snapshot_cleanup_ms",
+        )),
+        ("snapshot_rollup", lambda: manager.events.snapshot_rollup_timing, (
+            "reader_ms", "events_ms", "assets_ms", "merge_ms", "fallback_ms",
+        )),
+    )
+    result = {}
+    for name, source, stages in sources:
+        try:
+            raw = source().snapshot()
+            if not isinstance(raw, dict):
+                continue
+            entry = _numeric_fields(raw, ("attempts", "failed", "cancelled", "metric_failures"))
+            for key in ("last", "slowest"):
+                if isinstance(raw.get(key), dict):
+                    fields = ("at_epoch_seconds", "failed", "cancelled", "total_ms", *stages)
+                    entry[key] = {k: v for k, v in _numeric_fields(raw[key], fields).items() if v is not None}
+            result[name] = entry
+        except AttributeError:
+            continue  # Older or partially initialized service.
+        except Exception:
+            LOGGER.debug("retention timing unavailable for %s", name)
+    return result
 
 
 def _storage_snapshot(raw: dict[str, Any]) -> dict[str, Any]:
@@ -763,7 +799,7 @@ def _resource_processes(raw_detector: dict[str, Any], semantic_pid: object) -> l
     objects = workers.get("object") if isinstance(workers.get("object"), dict) else {}
     for pid in objects.get("worker_pids") or ():
         processes.append(("object", pid))
-    for role in ("reid", "face", "depth"):
+    for role in ("face", "depth"):
         worker = workers.get(role)
         if isinstance(worker, dict):
             processes.append((role, worker.get("worker_pid")))
@@ -874,6 +910,45 @@ def _retention_run_at(value: object) -> str | None:
     return text if re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", text) else None
 
 
+def _checkpoint_pass_snapshot(raw: object) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    return _numeric_fields(raw, (
+        "at_epoch_seconds", "duration_ms", "requested", "failed",
+        "logged_frames", "copied_frames", "backlog_frames",
+    ))
+
+
+def _checkpoint_timing_snapshot(raw: object) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    result = _numeric_fields(raw, (
+        "requests", "declined", "interrupted_waits", "wait_timeouts", "max_wait_ms",
+        "last_timeout_at_epoch_seconds", "passes", "requested_passes", "failed_passes",
+        "unknown_passes", "incomplete_passes", "max_backlog_frames", "metric_failures",
+    ))
+    result["slowest_pass"] = _checkpoint_pass_snapshot(raw.get("slowest_pass"))
+    stages = raw.get("stages") if isinstance(raw.get("stages"), dict) else {}
+    result["stages"] = {}
+    for name in _RETENTION_STEPS:
+        row = stages.get(name)
+        if not isinstance(row, dict):
+            continue
+        stage = _numeric_fields(row, ("batches", "slow_holds", "max_hold_ms"))
+        peak = row.get("peak_commit")
+        if isinstance(peak, dict):
+            stage["peak_commit"] = {
+                **_numeric_fields(peak, (
+                    "at_epoch_seconds", "commit_ms", "writer_hold_ms", "statements_ms",
+                    "changes", "changes_since_request", "worker_active",
+                )),
+                "last_pass": _checkpoint_pass_snapshot(peak.get("last_pass")),
+                "next_pass": _checkpoint_pass_snapshot(peak.get("next_pass")),
+            }
+        result["stages"][name] = stage
+    return result
+
+
 def _database_retention_snapshot(service: Any) -> dict[str, Any]:
     """Report pruning policy and the last run's per-table counts."""
     status_source = getattr(service, "status", None)
@@ -893,6 +968,8 @@ def _database_retention_snapshot(service: Any) -> dict[str, Any]:
         "dry_run": bool(raw.get("dry_run")),
         "running": bool(raw.get("running")),
         "runs": int(_number(raw.get("runs"))),
+        "current_checkpoint_timing": _checkpoint_timing_snapshot(raw.get("current_checkpoint_timing")),
+        "late_checkpoint": _checkpoint_pass_snapshot(raw.get("late_checkpoint")),
         "next_run_at": str(raw.get("next_run_at") or "")[:40],
         "policy": {
             **_numeric_fields(policy, (
@@ -913,6 +990,7 @@ def _database_retention_snapshot(service: Any) -> dict[str, Any]:
             "dry_run": bool(last.get("dry_run")),
             "interrupted": bool(last.get("interrupted")),
             "duration_seconds": _optional_number(last.get("duration_seconds")),
+            "checkpoint_timing": _checkpoint_timing_snapshot(last.get("checkpoint_timing")),
             "steps": {
                 name: _numeric_fields(steps.get(name), ("eligible", "deleted", "skipped_batches"))
                 for name in _RETENTION_STEPS
@@ -969,16 +1047,6 @@ def build_runtime_status(
         raw_retention = {}
 
     try:
-        limiter = manager.inference.tracking_limiter.status()
-        limiter = limiter if isinstance(limiter, dict) else {}
-    except Exception as error:
-        LOGGER.warning(
-            "local observability could not read tracking capacity (%s)",
-            type(error).__name__,
-        )
-        limiter = {}
-
-    try:
         raw_speech = manager.speech_status()
     except Exception as error:
         LOGGER.warning(
@@ -989,7 +1057,7 @@ def build_runtime_status(
 
     try:
         databases = _database_snapshot(
-            database_metrics_snapshot(),
+            database_metrics_snapshot(include_subsecond=True),
             getattr(manager, "database_write_lock", None),
             getattr(manager, "events", None),
         )
@@ -1000,10 +1068,7 @@ def build_runtime_status(
         )
         databases = {}
 
-    tracking_config = config.detector.tracking
-    active_camera_ids = [
-        camera["id"] for camera in cameras if camera["tracking"]["active"]
-    ]
+    retention_timing = _retention_timing_snapshot(manager)
     return {
         "schema_version": PROTOCOL_VERSION,
         "generated_at": datetime.now(timezone.utc).isoformat(),
@@ -1013,52 +1078,13 @@ def build_runtime_status(
             "uptime_seconds": round(max(0.0, float(uptime_seconds)), 1),
             "stopping": bool(stopping),
         },
-        "tracking": {
-            "settings": {
-                "enabled": bool(tracking_config.enabled),
-                "analysis_mode": tracking_config.analysis_mode,
-                "max_active_cameras": int(tracking_config.max_active_cameras),
-                "adaptive_burst_enabled": bool(tracking_config.adaptive_burst_enabled),
-                "burst_max_active_cameras": int(
-                    tracking_config.burst_max_active_cameras
-                ),
-                "capacity_wait_seconds": float(tracking_config.capacity_wait_seconds),
-                "deferred_reid_enabled": bool(tracking_config.deferred_reid_enabled),
-            },
-            "capacity": {
-                "active": int(_number(limiter.get("active"))),
-                "baseline": int(
-                    _number(limiter.get("baseline"), tracking_config.max_active_cameras)
-                ),
-                "burst_limit": int(
-                    _number(
-                        limiter.get("burst_limit"),
-                        tracking_config.burst_max_active_cameras,
-                    )
-                ),
-                "burst_enabled": bool(
-                    limiter.get("burst_enabled", tracking_config.adaptive_burst_enabled)
-                ),
-                "burst_admissions": int(_number(limiter.get("burst_admissions"))),
-                "burst_denials": int(_number(limiter.get("burst_denials"))),
-                "active_camera_ids": active_camera_ids,
-            },
-            "activity_since_restart": {
-                "requests": sum(
-                    camera["tracking"]["capacity_requests"] for camera in cameras
-                ),
-                "waits": sum(camera["tracking"]["capacity_waits"] for camera in cameras),
-                "timeouts": sum(
-                    camera["tracking"]["capacity_timeouts"] for camera in cameras
-                ),
-            },
-        },
         "detector": _detector_snapshot(config, raw_detector),
         "resources": _resources_snapshot(
             raw_detector,
             getattr(getattr(manager, "inference", None), "semantic_search", None),
         ),
         "storage": _storage_snapshot(raw_retention),
+        **({"retention_timing": retention_timing} if retention_timing else {}),
         "database_retention": _database_retention_snapshot(
             getattr(manager, "database_retention", None)
         ),
@@ -1067,6 +1093,35 @@ def build_runtime_status(
         "cameras": cameras,
         "recent_logs": _recent_log_snapshot(log_rows),
     }
+
+
+def _encode_response(response: dict[str, Any]) -> bytes:
+    def encode(value: dict[str, Any]) -> bytes:
+        return json.dumps(value, separators=(",", ":"), allow_nan=False).encode("utf-8")
+
+    encoded = encode(response) + b"\n"
+    if len(encoded) <= MAX_RESPONSE_BYTES:
+        return encoded
+    status = response.get("status")
+    if not isinstance(status, dict):
+        return encoded
+    if "retention_timing" in status:
+        # Drop only the optional timing first, without changing the shared snapshot.
+        reduced = status.copy()
+        del reduced["retention_timing"]
+        return _encode_response({**response, "status": reduced})
+    databases = status.get("databases")
+    key = "subsecond_transactions"
+    if not isinstance(databases, dict) or key not in databases:
+        return encoded
+    # Only re-encode if the optional field alone pushed this response over
+    # the client limit. Count its compact JSON and any separating comma.
+    added = len(encode({key: databases[key]})) - len(b"{}") + int(len(databases) > 1)
+    if len(encoded) - added > MAX_RESPONSE_BYTES:
+        return encoded
+    reduced = databases.copy()
+    del reduced[key]
+    return encode({**response, "status": {**status, "databases": reduced}}) + b"\n"
 
 
 class LocalObservabilityServer:
@@ -1085,6 +1140,7 @@ class LocalObservabilityServer:
         self.socket_path = Path(socket_path) if socket_path is not None else default_socket_path()
         self._server: asyncio.AbstractServer | None = None
         self._clients: set[asyncio.Task[None]] = set()
+        self._status_tasks: set[asyncio.Task[dict[str, Any]]] = set()
         self._socket_identity: tuple[int, int] | None = None
 
     @staticmethod
@@ -1142,6 +1198,35 @@ class LocalObservabilityServer:
             return False
         return peer_uid in {0, os.geteuid()}
 
+    async def _read_status(self) -> dict[str, Any]:
+        if len(self._status_tasks) >= MAX_STATUS_PROVIDERS:
+            raise ValueError("runtime status is busy")
+        abandoned = threading.Event()
+
+        def read() -> dict[str, Any]:
+            # A queued executor call might otherwise first touch the manager
+            # after its client and the observability server have shut down.
+            if abandoned.is_set():
+                return {}
+            return self.status_provider()
+
+        task = asyncio.create_task(asyncio.to_thread(read))
+        self._status_tasks.add(task)
+        task.add_done_callback(self._status_tasks.discard)
+        try:
+            # Cancelling the await cannot stop a running thread. Keep the
+            # provider counted until it has actually returned its lease.
+            return await asyncio.wait_for(asyncio.shield(task), DEFAULT_IO_TIMEOUT_SECONDS)
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            abandoned.set()
+            task.add_done_callback(self._observe_late_result)
+            raise
+
+    @staticmethod
+    def _observe_late_result(task: asyncio.Task[dict[str, Any]]) -> None:
+        if not task.cancelled() and (error := task.exception()) is not None:
+            LOGGER.warning("late local status provider failed (%s)", type(error).__name__)
+
     async def _handle(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
@@ -1164,7 +1249,7 @@ class LocalObservabilityServer:
                 probe_started = loop.time()
                 await asyncio.sleep(0.01)
                 probe_lag_ms = max(0.0, (loop.time() - probe_started - 0.01) * 1000)
-                status_payload = await asyncio.to_thread(self.status_provider)
+                status_payload = await self._read_status()
                 status_payload = {
                     **status_payload,
                     "event_loop": {
@@ -1174,9 +1259,12 @@ class LocalObservabilityServer:
                     },
                 }
                 response = {"ok": True, "status": status_payload}
-        except (ValueError, json.JSONDecodeError, asyncio.TimeoutError) as error:
+        except asyncio.TimeoutError:
+            response = {"ok": False, "error": "runtime status timed out"}
+        except (ValueError, json.JSONDecodeError) as error:
             response = {"ok": False, "error": str(error)}
         except asyncio.CancelledError:
+            writer.close()
             raise
         except Exception as error:
             LOGGER.warning(
@@ -1184,10 +1272,7 @@ class LocalObservabilityServer:
             )
             response = {"ok": False, "error": "runtime status is unavailable"}
         try:
-            encoded = json.dumps(
-                response, separators=(",", ":"), allow_nan=False
-            ).encode("utf-8") + b"\n"
-            writer.write(encoded)
+            writer.write(_encode_response(response))
             await writer.drain()
         except (ConnectionError, BrokenPipeError):
             pass

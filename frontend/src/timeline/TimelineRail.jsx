@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { CarFront, ChevronDown, ChevronUp, ChevronsDown, Footprints, Radar, ScanSearch, UserRound } from "lucide-react";
-import { eventThumbnailUrl, recordingPreviewUrl } from "../shared/mediaUrls.js";
+import { eventThumbnailUrl, recordingPreviewUrl, recordingSegmentUrl } from "../shared/mediaUrls.js";
 import { formatDuration } from "../shared/format.js";
 import { useViewportQuery } from "../shared/hooks.js";
 import {
@@ -200,9 +200,9 @@ function scrubKeyHandler(lineEpoch, spanSeconds, bottomEpoch, topEpoch, scrollTo
 
 /** Option A: the vertical Event Rail. */
 export function EventRail({
-  cameraId, source, dayStart, dayEnd, topEpoch, playhead, recordings, events, densityEvents,
+  cameraId, source, dayStart, dayEnd, topEpoch, playhead, recordings, events, densityEvents, approximateClips = [],
   spanMinutes, onSpanChange, filter, onFilterChange, selectedEventId, onEventSelect, onSeek, timeZone,
-  onPreviousDay = null, onNextDay = null, cameraNames = null, onScrub = null,
+  onPreviousDay = null, onNextDay = null, cameraNames = null, onScrub = null, dayControls = null,
 }) {
   const spanSeconds = spanMinutes * 60;
   const scrub = useVerticalScrub({ topEpoch, bottomEpoch: dayStart, spanSeconds, playhead, onSeek, onScrub });
@@ -260,12 +260,26 @@ export function EventRail({
             ))}
           </div>
         </div>
+        {dayControls}
         <div className="event-rail-filters" role="group" aria-label="Event type">
           {filters.map(([value, label]) => (
             <button key={value} type="button" aria-pressed={filter === value} onClick={() => onFilterChange(value)}>{label}</button>
           ))}
         </div>
       </div>
+      {approximateClips.length > 0 && (
+        <details className="event-rail-clips">
+          <summary>Clips with approximate times ({approximateClips.length})</summary>
+          <div>
+            {approximateClips.map((clip) => (
+              <a key={clip.name} target="_blank" rel="noopener noreferrer"
+                href={recordingSegmentUrl(cameraId, clip.start_epoch, clip.source, false, clip.name)}>
+                {bubble.format(clip.start_epoch * 1000)} · {clip.source === "live" ? "Sub" : "Main"} · {formatDuration(clip.end_epoch - clip.start_epoch)} ↗
+              </a>
+            ))}
+          </div>
+        </details>
+      )}
       <div className="event-rail-body">
         <div
           className="event-rail-scroller"
@@ -599,7 +613,7 @@ function CameraColumns({ lanes, byCamera, dayStart, topEpoch, playhead, onSeek, 
 /** Option D: the condensed story. Quiet stretches collapse; events come first. */
 export function CatchUpStory({
   events, dayStart, endEpoch, playhead, selectedEventId, onPlayEvent, onShowRealTime, cameraNames, timeZone,
-  quietMinutes, onQuietMinutesChange, filter = "all", onFilterChange = null,
+  quietMinutes, onQuietMinutesChange, filter = "all", onFilterChange = null, dayControls = null,
 }) {
   const items = useMemo(() => condenseStory(events, { quietSeconds: quietMinutes * 60, startEpoch: dayStart, endEpoch }), [dayStart, endEpoch, events, quietMinutes]);
   const short = useMemo(() => clockFormatter(timeZone, false), [timeZone]);
@@ -626,6 +640,7 @@ export function CatchUpStory({
             ))}
           </div>
         </div>
+        {dayControls}
         <div className="event-rail-filters" role="group" aria-label="Event type">
           {onFilterChange ? EVENT_FILTERS.map(([value, label]) => (
             <button key={value} type="button" aria-pressed={filter === value} onClick={() => onFilterChange(value)}>{label}</button>

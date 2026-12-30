@@ -130,71 +130,19 @@ try {
   await preview.waitFor({ state: "hidden" });
   missingRecordingCameras.clear();
   page.off("request", recordPreviewRequests);
-  assert.ok(!previewRequests.some((path) => path.endsWith("/analysis") || path.includes("/speech/segments")), "Live preview opens without requesting analysis or transcripts");
+  assert.ok(!previewRequests.some((path) => path.includes("/speech/segments")), "Live preview opens without requesting transcripts");
   await page.setViewportSize({ width: 1600, height: 1000 });
-  await page.goto(`http://127.0.0.1:${server.address().port}/survng/incidents?incident_id=scene-1`);
-  const inspector = page.locator("#incident-inspector");
-  await inspector.getByRole("heading", { name: "Observed objects" }).waitFor();
-  assert.equal(await inspector.getByRole("heading", { name: "Current incident" }).count(), 0);
-  assert.equal(await inspector.locator(".incident-scene-activity, .incident-scene-panel").count(), 0);
-  const inspectorObjects = inspector.locator(".incident-observed-objects li");
-  assert.equal(await inspectorObjects.count(), 2);
-  assert.equal(await inspectorObjects.nth(0).textContent(), "person75%");
-  assert.equal(await inspectorObjects.nth(1).textContent(), "car75%");
-  assert.doesNotMatch(await inspector.locator(".incident-observed-objects ul").textContent(), /Uncertain|Possible|first observed|Activity established|missing video/);
-  const retainedCover = page.locator('.incident-card img[src*="/incidents/observations/obs-1/snapshot"]').first();
-  await retainedCover.waitFor();
-  assert.equal(await retainedCover.evaluate((img) => img.closest(".snapshot-frame").classList.contains("object-focus-crop")), false,
-    "retained observation images use client framing instead of assuming a server crop");
-  const viewToggle = page.locator(".incident-desktop-focus .incident-workspace-view-toggle");
-  const zoneButton = viewToggle.locator("button", { hasText: "Zones" });
-  await zoneButton.waitFor();
-  assert.equal(await viewToggle.locator("button").last().innerText(), "Zones");
-  assert.equal(await zoneButton.locator("svg").count(), 1);
-  assert.equal(await zoneButton.getAttribute("aria-pressed"), "false");
-  assert.equal(await page.locator(".incident-desktop-focus .snapshot-zone-layer").count(), 0);
-  await zoneButton.click();
-  assert.equal(await zoneButton.getAttribute("aria-pressed"), "true");
-  assert.equal(await page.locator(".incident-desktop-focus .snapshot-zone-layer polygon").count(), 1);
-  await zoneButton.click();
-  assert.equal(await page.locator(".incident-desktop-focus .snapshot-zone-layer").count(), 0);
-  // On the detail page the primary inventory owns browsing, while a compact
-  // picker lets the operator inspect observations and make advanced corrections.
-  const openDetails = () => page.getByText("Activity, alert policy and corrections", { exact: true }).click();
   await page.goto(`http://127.0.0.1:${server.address().port}/survng/incidents/incident-scene-1`);
-  await openDetails();
-  const panel = page.locator(".incident-story-page .incident-scene-panel");
-  const cards = page.locator(".incident-story-page .story-card");
-  const picker = panel.getByLabel("Inspect sighting");
-  await picker.waitFor();
-  assert.equal(await panel.locator(".incident-scene-summary").count(), 0);
-  assert.equal(await panel.getByText("supported movement", { exact: true }).isVisible(), false);
-  assert.equal(await panel.locator(".incident-scene-objects").count(), 0);
-  assert.equal(await panel.locator(".incident-scene-activity").evaluate((el) => el.open), false);
-  for (const selector of [".incident-establishment details", ".incident-scene-coverage", ".incident-scene-alerts", ".incident-scene-recordings"]) {
-    assert.equal(await panel.locator(selector).evaluate(el => el.open), false, "review details stay collapsed");
-  }
-  assert.equal(await panel.getByText("The retained evidence supports an episode of activity.", { exact: true }).isVisible(), false);
-  assert.equal(await panel.locator(".incident-scene-activity li").first().isVisible(), false);
-  await panel.getByText("Activity", { exact: true }).click();
-  assert.equal(await panel.locator(".incident-scene-activity li").first().isVisible(), true);
+  const detail = page.locator(".incident-story-page");
+  await detail.getByRole("button", { name: "Sightings (2)" }).click();
+  const cards = detail.locator(".story-card");
+  await cards.first().waitFor();
+  assert.equal(await detail.getByText("Activity, alert policy and corrections", { exact: true }).count(), 0);
+  assert.equal(await detail.getByText("Storyline", { exact: true }).count(), 0);
   assert.equal(await cards.count(), 2);
   assert.equal(await cards.filter({ hasText: "uncertain" }).count(), 1);
-  assert.match((await picker.locator("option").allTextContents()).join(" "), /Possible car/i);
   assert.equal(await page.getByText("Some sightings may show the same subject.", { exact: true }).count(), 1);
-  assert.match(await panel.textContent(), /missing video/);
   assert.doesNotMatch(await cards.allTextContents().then((items) => items.join(" ")), /% cover|qualifying detection|outside incident zone|excluded/i);
-  assert.match(await panel.locator(".incident-scene-activity li").first().textContent(), /person first observed/);
-  assert.match(await panel.locator(".incident-scene-activity li").last().textContent(), /person last observed/);
-  assert.doesNotMatch(await panel.locator(".incident-scene-activity").textContent(), /disappeared|vanished|left the scene/);
-  await panel.getByText("Notification policy", { exact: true }).click();
-  await panel.getByText("No observations met the notification criteria.", { exact: true }).waitFor();
-  assert.equal(await panel.getByText("outside incident zone", { exact: true }).isVisible(), false);
-  await panel.getByText("Policy decision details", { exact: true }).click();
-  await panel.getByText("Technical policy reasons", { exact: true }).click();
-  assert.equal(await panel.getByText("outside incident zone", { exact: true }).isVisible(), true);
-  assert.equal(await cards.count(), 2, "notification decisions never filter the roster");
-  await panel.getByText("Policy decision details", { exact: true }).click();
   async function verifyScenePlayback(owner, playerSelector, primary = false) {
     const play = primary ? page.getByRole("button", { name: "Play incident", exact: true }) : owner.getByRole("button", { name: "Play whole incident", exact: true });
     const roster = primary ? cards : owner.locator(".inspector-detection");
@@ -210,18 +158,45 @@ try {
     await page.waitForFunction((selector) => document.querySelector(selector)?.getAttribute("data-camera-id") === "driveway", playerSelector);
     assert.equal(Number(await player.getAttribute("data-end-epoch")) - Number(await player.getAttribute("data-start-epoch")), 12, "second camera gets its own bounded recording");
     assert.equal(await roster.count(), 2);
-    await owner.getByRole("button", { name: "Stop scene playback", exact: true }).click();
+    await player.getByRole("button", { name: "Close playback", exact: true }).click();
     await player.waitFor({ state: "detached" });
-    await owner.getByText("Camera recordings", { exact: true }).click();
-    await owner.getByRole("button", { name: "Play driveway episode", exact: true }).click();
-    await page.waitForFunction((selector) => document.querySelector(selector)?.getAttribute("data-camera-id") === "driveway", playerSelector);
-    await page.locator(`${playerSelector} video`).first().dispatchEvent("error");
-    assert.equal(await roster.count(), 2, "missing footage never removes observations");
-    await owner.getByRole("button", { name: "Stop scene playback", exact: true }).click();
+    if (!primary) {
+      await owner.getByText("Camera recordings", { exact: true }).click();
+      await owner.getByRole("button", { name: "Play driveway episode", exact: true }).click();
+      await page.waitForFunction((selector) => document.querySelector(selector)?.getAttribute("data-camera-id") === "driveway", playerSelector);
+      await page.locator(`${playerSelector} video`).first().dispatchEvent("error");
+      assert.equal(await roster.count(), 2, "missing footage never removes observations");
+      await owner.getByRole("button", { name: "Stop scene playback", exact: true }).click();
+    }
     assert.equal(clipRequests.length, 0, "incident playback does not build a clip");
   }
-  await verifyScenePlayback(panel, ".incident-story-page .incident-recording-player", true);
-  await picker.selectOption("object-1");
+  await verifyScenePlayback(detail, ".incident-story-page .incident-recording-player", true);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto(`http://127.0.0.1:${server.address().port}/survng/incidents?incident_id=scene-1`);
+  const panel = page.locator(".event-overlay .incident-scene-panel");
+  await panel.getByText("Observed objects", { exact: true }).waitFor();
+  for (const selector of [".incident-scene-objects", ".incident-scene-activity", ".incident-scene-recordings", ".incident-scene-coverage", ".incident-scene-alerts"]) {
+    assert.equal(await panel.locator(selector).evaluate(el => el.open), false, "mobile starts with a concise review");
+  }
+  assert.equal(await panel.getByText("Some sightings may show the same subject. The list does not establish a count of unique identities.", { exact: true }).isVisible(), false);
+  assert.equal(await panel.locator(".inspector-detection").count(), 2, "mobile deep links retain the same whole-scene inventory");
+  await verifyScenePlayback(panel, ".event-overlay .incident-recording-player");
+  const roster = panel.locator(".inspector-detection");
+  assert.match(await panel.textContent(), /missing video/);
+  await panel.getByText("Activity", { exact: true }).click();
+  assert.match(await panel.locator(".incident-scene-activity li").first().textContent(), /person first observed/);
+  assert.match(await panel.locator(".incident-scene-activity li").last().textContent(), /person last observed/);
+  assert.doesNotMatch(await panel.locator(".incident-scene-activity").textContent(), /disappeared|vanished|left the scene/);
+  await panel.getByText("Notification policy", { exact: true }).click();
+  await panel.getByText("No observations met the notification criteria.", { exact: true }).waitFor();
+  assert.equal(await panel.getByText("outside incident zone", { exact: true }).isVisible(), false);
+  await panel.getByText("Policy decision details", { exact: true }).click();
+  await panel.getByText("Technical policy reasons", { exact: true }).click();
+  assert.equal(await panel.getByText("outside incident zone", { exact: true }).isVisible(), true);
+  assert.equal(await roster.count(), 2, "notification decisions never filter the roster");
+  await panel.getByText("Policy decision details", { exact: true }).click();
+  await panel.getByText("Observed objects", { exact: true }).click();
+  await roster.filter({ hasText: /person/i }).getByRole("button").click();
   const observationButtons = panel.locator(".incident-observation-list button");
   await observationButtons.first().click();
   await panel.locator('.incident-observation-image img').waitFor();
@@ -233,7 +208,7 @@ try {
   assert.equal(await panel.locator(".incident-review-image img").isVisible(), true);
   assert.equal(await panel.locator(".incident-review-image .incident-observation-box").count(), 0, "additional review frames never inherit detection geometry");
   assert.match(await panel.locator(".incident-review-image").textContent(), /2560 × 1600.*not the analyzed frame/);
-  assert.equal(await cards.count(), 2, "changing source frame must retain whole-scene inventory");
+  assert.equal(await roster.count(), 2, "changing source frame must retain whole-scene inventory");
   await observationButtons.nth(1).click();
   await panel.getByText(/Supporting image unavailable/).waitFor();
   assert.equal(await panel.locator(".incident-observation-image img").count(), 0, "never substitute unrelated cover imagery");
@@ -242,7 +217,7 @@ try {
   const form = panel.locator("form");
   await form.getByRole("textbox").fill("cyclist");
   await form.getByRole("button", { name: "Save correction" }).click();
-  await cards.filter({ hasText: "Cyclist" }).waitFor();
+  await roster.filter({ hasText: /cyclist/i }).waitFor();
   assert.deepEqual(corrections[0], { expected_revision: 4, operation: "label", object_id: "object-1", label: "cyclist" });
   await form.getByRole("combobox").selectOption("associate");
   for (const checkbox of await form.getByRole("checkbox").all()) await checkbox.check();
@@ -269,23 +244,10 @@ try {
   await form.getByRole("alert").waitFor();
   assert.match(await form.getByRole("alert").textContent(), /changed/);
   assert.deepEqual(corrections.at(-1).episode_ids, ["episode-1"]);
-  assert.equal(await cards.count(), 2, "conflict must preserve visible evidence");
-  assert.match(page.url(), /incidents\/incident-scene-1/);
-  await page.setViewportSize({ width: 390, height: 844 });
-  await page.goto(`http://127.0.0.1:${server.address().port}/survng/incidents?incident_id=scene-1`);
-  const mobilePanel = page.locator(".event-overlay .incident-scene-panel");
-  await mobilePanel.getByText("Observed objects", { exact: true }).waitFor();
-  for (const selector of [".incident-scene-objects", ".incident-scene-activity", ".incident-scene-recordings", ".incident-scene-coverage", ".incident-scene-alerts"]) {
-    assert.equal(await mobilePanel.locator(selector).evaluate(el => el.open), false, "mobile starts with a concise review");
-  }
-  assert.equal(await mobilePanel.getByText("Some sightings may show the same subject. The list does not establish a count of unique identities.", { exact: true }).isVisible(), false);
-  assert.equal(await mobilePanel.locator(".inspector-detection").count(), 2, "mobile deep links retain the same whole-scene inventory");
-  await verifyScenePlayback(mobilePanel, ".event-overlay .incident-recording-player");
+  assert.equal(await roster.count(), 2, "conflict must preserve visible evidence");
   await page.goto(`http://127.0.0.1:${server.address().port}/survng/incidents/incident-scene-1`);
-  await openDetails();
-  const detailPanel = page.locator(".incident-story-page .incident-scene-panel");
-  await detailPanel.getByLabel("Inspect sighting").waitFor();
-  await verifyScenePlayback(detailPanel, ".incident-story-page .incident-recording-player", true);
+  await detail.getByRole("button", { name: "Sightings (2)" }).click();
+  await verifyScenePlayback(detail, ".incident-story-page .incident-recording-player", true);
   const longStart = Date.parse(first.created_at) / 1000;
   second.created_at = new Date((longStart + 7260) * 1000).toISOString();
   incident = { ...incident, revision: incident.revision + 1, episodes: [
@@ -293,7 +255,7 @@ try {
     { ...incident.episodes[1], start_at: second.created_at, end_at: new Date((longStart + 7272) * 1000).toISOString() },
   ] };
   await page.reload();
-  await openDetails();
+  await detail.getByRole("button", { name: "Sightings (2)" }).click();
   await page.getByRole("button", { name: "Play incident", exact: true }).click();
   for (let part = 0; part < 8; part += 1) {
     const expected = longStart + part * 900;
@@ -305,12 +267,12 @@ try {
   }
   await page.waitForFunction(() => document.querySelector(".incident-story-page .incident-recording-player")?.getAttribute("data-camera-id") === "driveway");
   assert.equal(await cards.count(), 2);
-  await detailPanel.getByRole("button", { name: "Stop scene playback", exact: true }).click();
+  await detail.getByRole("button", { name: "Close playback", exact: true }).click();
   incident = { ...incident, establishment: { status: "not_established", reason: "candidate_churn_only", supporting_observation_ids: [], policy_version: 1 } };
   await page.reload();
-  await openDetails();
   await page.getByRole("heading", { name: "Activity was not established" }).waitFor();
-  assert.equal(await detailPanel.locator(".incident-scene-summary").count(), 0, "unsupported historical record must not repeat its old confident scene summary");
+  assert.equal(await detail.getByText(incident.summary, { exact: true }).count(), 0, "unsupported historical record must not repeat its old confident scene summary");
+  await detail.getByRole("button", { name: "Sightings (2)" }).click();
   assert.equal(await cards.count(), 2, "legacy review retains all evidence");
   assert.match(await page.getByRole("link", { name: "Review observations" }).getAttribute("href"), /\/observations$/);
   incident = { ...incident, evidence_images: [1, 2].map((i) => ({
@@ -322,16 +284,6 @@ try {
       box: { x1: 10, y1: 20, x2: 40, y2: 60 }, detection_frame_width: 1280, detection_frame_height: 800 }],
   })) };
   await page.setViewportSize({ width: 1600, height: 1000 });
-  await page.goto(`http://127.0.0.1:${server.address().port}/survng/incidents?incident_id=scene-1`);
-  await page.locator(".incident-desktop-focus .incident-workspace-view-toggle").getByRole("button", { name: "Evidence", exact: true }).click();
-  const strip = page.locator(".incident-evidence-strip");
-  assert.equal(await strip.locator("button").count(), 4, "two event covers plus two additional images");
-  for (const i of [1, 2]) {
-    const button = strip.locator("button").filter({ has: page.locator(`img[src*="/evidence/gallery-${i}/snapshot"]`) });
-    await button.click();
-    await page.locator(`.incident-evidence-hero img[src*="/evidence/gallery-${i}/snapshot"]`).waitFor();
-    assert.equal(await button.getAttribute("aria-pressed"), "true", "different images of the same event remain selectable");
-  }
   await page.goto(`http://127.0.0.1:${server.address().port}/survng/incidents/incident-scene-1`);
   await page.getByText(/^Evidence images/).click();
   for (const i of [1, 2]) {
@@ -339,6 +291,10 @@ try {
     await image.waitFor();
     await image.evaluate((img) => img.decode());
   }
+  await page.locator('.incident-detail-frames img[src*="/evidence/gallery-1/snapshot"]').click();
+  const galleryRows = page.locator(".story-object-scores tbody tr");
+  await galleryRows.filter({ hasText: "Cat52%" }).waitFor();
+  assert.equal(await galleryRows.count(), 1, "the gallery has its own frame-specific objects");
   assert.equal(await page.locator('.incident-detail-frames img[src*="/evidence/gallery-"]').count(), 2);
   assert.deepEqual(errors, []);
   console.log("canonical scene, corrections, source evidence, and multi-camera/long-episode playback browser tests passed");

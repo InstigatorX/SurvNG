@@ -517,12 +517,12 @@ def required_api_scope(method: str, path: str) -> ApiScope:
         return "admin"
     # Process logs can contain operationally sensitive context even after
     # redaction, so they are not part of the integration-facing read surface.
-    if path == "/api/logs":
+    if path == "/api/logs" or path.startswith("/api/maintenance/databases"):
         return "admin"
     if path == "/api/support-bundle":
         return "admin"
-    # Who changed which setting and when is administrative history.
-    if path == "/api/config/changes":
+    # Configuration history and the rule editor are administrative surfaces.
+    if path == "/api/config/changes" or path.startswith("/api/incident-priority-rules"):
         return "admin"
     if path.startswith("/api/tls"):
         return "admin"
@@ -538,11 +538,9 @@ def required_api_scope(method: str, path: str) -> ApiScope:
         return "read"
     if normalized_method == "POST" and path in _READ_ONLY_POST_PATHS:
         return "read"
-    # A deliberate viewer capability, NOT a read-only query: this endpoint
-    # admits only server-selected incident windows, with durable deduplication,
-    # expiring requests and a global one-job optional-work cap.
-    if (normalized_method == "POST"
-            and re.fullmatch(r"/api/incidents/[^/]+/analysis", path)):
+    # Reviewers can analyze only server-selected evidence. In-flight and cached
+    # revisions are deduplicated and provider generation is globally bounded.
+    if normalized_method == "POST" and re.fullmatch(r"/api/incidents/[^/]+/ai-review", path):
         return "read"
     if normalized_method == "PUT" and path == "/api/incident-notifications":
         return "camera:control"

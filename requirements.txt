@@ -1,20 +1,28 @@
 # Human-edited runtime dependency ranges. After changing them, refresh the
 # hash-locked resolution with scripts/lock-requirements.sh (writes requirements.lock).
-fastapi>=0.162.5,<1
-uvicorn[standard]>=0.54.0,<1
-python-multipart>=0.0.33,<1
+fastapi>=0.168.1,<1
+uvicorn[standard]>=0.58.0,<1
+python-multipart>=0.0.34,<1
 websockets>=17.4,<18
-opencv-python==5.0.0.93
-openvino==2026.4.1
+# The 5.1 macOS wheels need macOS 15 or later.
+opencv-python==5.1.0.95
+openvino==2026.5.1
+# OpenVINO only asks for a much older telemetry package, which reports each
+# import and has no switch. This is the first line with OPENVINO_TELEMETRY_OPTOUT,
+# which survng/__init__.py sets; pip keeps an installed older one otherwise.
+openvino-telemetry>=2026.5.1,<2027
 # Whisper speech transcription; these three builds must match.
-openvino-genai==2026.4.1.0
-openvino-tokenizers==2026.4.1.0
-tokenizers>=0.23.3,<0.24
+openvino-genai==2026.5.1.0
+openvino-tokenizers==2026.5.1.0
+# Before raising the cap, run tests/test_siglip2_semantic.py with
+# SURVNG_SIGLIP2_TOKENIZER set to an installed SigLIP 2 tokenizer.json: token ids
+# from the pinned file must not move.
+tokenizers>=1.0.0,<1.1
 ftfy>=6.3.1,<7
-regex>=2026.11.9,<2027
+regex>=2026.12.10,<2027
 coremltools>=9.0,<10; platform_system=="Darwin"
 Pillow>=13.0.0,<14; platform_system=="Darwin"
 onvif-zeep==0.2.12
-pydantic>=2.14.3,<3
+pydantic>=2.14.4,<3
 paho-mqtt>=2.2.0,<3
-cryptography>=50.0.2,<51
+cryptography>=51.0.1,<52

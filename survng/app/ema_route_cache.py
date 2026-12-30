@@ -14,6 +14,9 @@ from pathlib import Path
 from typing import Any
 
 from .durable_payload import durable_json_dumps
+from .main_database import ClosingDatabaseConnection, connect_database
+from .schema_bootstrap import schema_bootstrap
+from .schema_migrations import migrate_schema, preflight_schema
 
 LOGGER = logging.getLogger(__name__)
 
@@ -279,19 +282,20 @@ class EmaRouteCandidateCache:
             )
             return result
 
-    def _connect(self, *, timeout: float) -> sqlite3.Connection:
-        connection = sqlite3.connect(self.path, timeout=timeout)
-        connection.row_factory = sqlite3.Row
-        connection.execute(f"pragma busy_timeout = {max(1, int(timeout * 1000))}")
-        connection.execute("pragma synchronous = full")
-        return connection
+    def _connect(self, *, timeout: float) -> ClosingDatabaseConnection:
+        return connect_database(self.path, "ema", timeout=timeout)
 
     def _run(self) -> None:
         try:
             connection = self._connect(timeout=0.025)
+            # The worker owns a single connection until its finally block.
+            connection.close_on_exit = False
             try:
-                connection.execute("pragma journal_mode = wal")
-                self._initialize(connection)
+                with schema_bootstrap(self.path, timeout=3.0):
+                    preflight_schema(connection, "ema")
+                    connection.execute("pragma journal_mode = wal")
+                    self._initialize(connection)
+                    migrate_schema(connection, "ema")
                 with self._condition:
                     self._status["alive"] = True
                     self._ready.set()

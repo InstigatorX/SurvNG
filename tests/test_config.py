@@ -17,7 +17,6 @@ from survng.app.config import (
     CameraTransitionRoute,
     DetectionZone,
     MqttConfig,
-    ObjectTrackingConfig,
     MotionQualificationConfig,
     load_config,
     normalize_config,
@@ -66,21 +65,21 @@ class AppConfigTest(unittest.TestCase):
                 {"id": "back-left", "name": "Back Left", "stream_url": "rtsp://example.invalid/a"},
                 {"id": "gate", "name": "Gate", "stream_url": "rtsp://example.invalid/b"},
             ],
-            "detector": {"tracking": {"camera_transition_routes": [{
+            "detector": {"camera_transition_routes": [{
                 "from_camera": "back-left",
                 "to_camera": "gate",
                 "min_seconds": 2,
                 "max_seconds": 12,
-            }]}},
+            }]},
         })
-        self.assertEqual(config.detector.tracking.camera_transition_routes[0].to_camera, "gate")
+        self.assertEqual(config.detector.camera_transition_routes[0].to_camera, "gate")
         with self.assertRaisesRegex(ValidationError, "unknown camera"):
             AppConfig.model_validate({
                 "cameras": [{"id": "gate", "name": "Gate", "stream_url": "rtsp://example.invalid/a"}],
-                "detector": {"tracking": {"camera_transition_routes": [{
+                "detector": {"camera_transition_routes": [{
                     "from_camera": "missing",
                     "to_camera": "gate",
-                }]}},
+                }]},
             })
         with self.assertRaisesRegex(ValidationError, "maximum time"):
             CameraTransitionRoute(
@@ -95,44 +94,6 @@ class AppConfigTest(unittest.TestCase):
 
         self.assertEqual(config.image_storage.format, "webp")
         self.assertEqual(config.image_storage.quality, 95)
-
-    def test_object_tracking_excludes_faces_by_default_and_normalizes_overrides(self) -> None:
-        defaults = ObjectTrackingConfig()
-        self.assertFalse(defaults.tracks_label("face"))
-        self.assertTrue(defaults.tracks_label("person"))
-
-        tracking = ObjectTrackingConfig(excluded_labels=[" Face ", "FACE", "bird", ""])
-        self.assertEqual(tracking.excluded_labels, ["face", "bird"])
-        self.assertFalse(tracking.tracks_label("BIRD"))
-
-    def test_person_reid_uses_conservative_similarity_default(self) -> None:
-        self.assertEqual(ObjectTrackingConfig().reid_match_threshold, 0.70)
-
-    def test_person_reid_requires_a_model_when_enabled(self) -> None:
-        with self.assertRaisesRegex(ValidationError, "reid_model_path"):
-            ObjectTrackingConfig(reid_enabled=True)
-
-        tracking = ObjectTrackingConfig(
-            reid_enabled=True,
-            reid_model_path="person-reid.xml",
-        )
-        self.assertEqual(tracking.reid_max_embeddings_per_frame, 8)
-        self.assertEqual(tracking.reid_refresh_interval_frames, 8)
-
-    def test_vehicle_reid_requires_model_and_normalizes_labels(self) -> None:
-        with self.assertRaisesRegex(ValidationError, "vehicle_reid_model_path"):
-            ObjectTrackingConfig(vehicle_reid_enabled=True)
-
-        tracking = ObjectTrackingConfig(
-            vehicle_reid_enabled=True,
-            vehicle_reid_model_path="vehicle-reid.xml",
-            vehicle_reid_labels=["Car", " truck ", "car", ""],
-        )
-
-        self.assertTrue(tracking.appearance_reid_enabled)
-        self.assertEqual(tracking.vehicle_reid_labels, ["car", "truck"])
-        self.assertTrue(tracking.reid_enabled_for_label("CAR"))
-        self.assertFalse(tracking.reid_enabled_for_label("person"))
 
     def test_base_path_defaults_to_survng(self) -> None:
         self.assertEqual(AppConfig().base_path, "/survng")
@@ -503,6 +464,34 @@ class AppConfigTest(unittest.TestCase):
                     stream_url="rtsp://camera/main",
                     live_view=invalid,
                 )
+
+    def test_camera_lens_defaults_to_standard_and_bounds_a_fisheye(self) -> None:
+        def camera(lens: dict | None = None) -> CameraConfig:
+            return CameraConfig(
+                id="door",
+                name="Door",
+                stream_url="rtsp://camera/main",
+                live_view={"lens": lens} if lens is not None else {},
+            )
+
+        self.assertEqual(camera().live_view.lens.model_dump(), {
+            "projection": "standard", "fov_degrees": 180.0, "center_x": 50.0, "center_y": 50.0, "radius": 50.0,
+            "vertical_fov_degrees": None,
+        })
+        panorama = camera({"projection": "panorama", "vertical_fov_degrees": 75}).live_view.lens
+        self.assertEqual((panorama.projection, panorama.fov_degrees, panorama.vertical_fov_degrees), ("panorama", 180, 75))
+        fisheye = camera({"projection": "fisheye", "fov_degrees": 190, "radius": 48.5}).live_view.lens
+        self.assertEqual((fisheye.projection, fisheye.fov_degrees, fisheye.radius), ("fisheye", 190, 48.5))
+        for invalid in (
+            {"projection": "panoramic"},
+            {"fov_degrees": 60},
+            {"fov_degrees": 300},
+            {"center_x": 101},
+            {"radius": 5},
+            {"vertical_fov_degrees": 10},
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(ValidationError):
+                camera(invalid)
 
     def test_duplicate_camera_ids_are_rejected(self) -> None:
         camera = {

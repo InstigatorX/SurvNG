@@ -144,7 +144,9 @@ assert.match(recordingsSource, /<TimelineCameraPicker/);
 assert.match(recordingsSource, /MobileCameraSelect/);
 assert.match(recordingsSource, /timeline-mobile-camera-select/);
 assert.match(appSource, /search-mobile-camera-select/);
-assert.match(stylesSource, /\.timeline-camera-picker,\s*\.search-camera-list/);
+// Phones hide the Timeline camera list; Search keeps its list in the side menu.
+assert.match(stylesSource, /\.mobile-camera-picker,\s*\.timeline-camera-picker \{\s*display: none !important;/);
+assert.match(stylesSource, /\.search-scope-panel \.search-camera-list \{\s*display: grid !important;/);
 assert.match(stylesSource, /\.timeline-mobile-camera-select/);
 assert.match(stylesSource, /\.search-mobile-camera-select/);
 assert.match(stylesSource, /\.workspace-system-bar \{\s*display: none !important;\s*\}/);

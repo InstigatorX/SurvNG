@@ -46,13 +46,19 @@ from .growing_playlists import (
     day_playlist_entry_lines,
     merge_rows,
 )
-from .media_exports import MediaExportManager
-from .manager_access import ManagerAccessCoordinator, guard_manager_generation
+from .media_exports import ExportDeletionConflict, MediaExportManager
+from .manager_access import (
+    ManagerAccessCoordinator,
+    guard_manager_generation,
+    manager_generation_lease,
+)
 from .recording_frame_steps import FRAME_STEP_CONTIGUOUS_SECONDS
 from .recording_media import (
     RECORDING_FMP4_VERSION,
+    first_cut_epoch,
     hls_map_transition,
     playback_segment_duration,
+    recording_video_lead,
     resolve_stream_fingerprints,
 )
 
@@ -88,6 +94,23 @@ class MediaExportBatchRequest(BaseModel):
 
 
 @dataclass(frozen=True, slots=True)
+class PendingEventClip:
+    """A clip resolved under the manager lease whose transcode has not run.
+
+    ``build`` runs ffmpeg (up to 600 s) and returns the clip path; callers run
+    it after releasing the lease, so a configuration save is not held up.
+    """
+
+    path: Path
+    build: Callable[[], Path]
+
+
+def built_event_clip(clip: Path | PendingEventClip) -> Path:
+    """Run a deferred clip build; call it only after the manager lease ends."""
+    return clip.build() if isinstance(clip, PendingEventClip) else clip
+
+
+@dataclass(frozen=True, slots=True)
 class RecordingRouteDependencies:
     get_manager: Callable[[], Any]
     get_config: Callable[[], Any]
@@ -101,7 +124,8 @@ class RecordingRouteDependencies:
     recording_day_fmp4_paths: Callable[..., tuple[Path, Path]]
     recording_file_response: Callable[[Path, str], FileResponse]
     event_clip_window: Callable[..., tuple[float, float]]
-    ensure_event_clip: Callable[..., Path]
+    # Returns the clip, or a PendingEventClip to build outside the lease.
+    ensure_event_clip: Callable[..., Path | PendingEventClip]
     manager_lock: threading.RLock | None = None
     recording_preview_strip: Callable[..., tuple[Path, dict]] | None = None
     recording_segment_frames: Callable[..., Any] | None = None
@@ -199,7 +223,13 @@ def _identity_hydrated_recording_incidents(
 
 def _public_recording_row(row: dict) -> dict:
     payload = dict(row)
-    payload.pop("path", None)
+    path = str(payload.pop("path", None) or "")
+    if path.endswith("-000000000.mp4") and first_cut_epoch(Path(path)) is not None:
+        lead = recording_video_lead(row)
+        # Zero still marks a measured cut, whose audio may outlast video.
+        if lead or (row.get("playback_duration_seconds") is not None
+                    and row["playback_duration_seconds"] == row.get("duration_seconds")):
+            payload["video_lead_seconds"] = lead
     return payload
 
 
@@ -370,6 +400,10 @@ def create_recording_router(deps: RecordingRouteDependencies) -> RecordingRouteB
             )
             selected = replace(
                 selected,
+                # The original start also determines how much leading
+                # audio the already published fragment skipped.
+                wall_start_epoch=served.start_epoch,
+                wall_end_epoch=served.start_epoch + served.duration_seconds,
                 media_duration_seconds=served.duration_seconds,
             )
         # The manifest owns the compact media timeline. Index changes between
@@ -447,6 +481,7 @@ def create_recording_router(deps: RecordingRouteDependencies) -> RecordingRouteB
             limit=RECORDING_LOOKUP_LIMIT,
             source=recording_source(source),
         )
+        rows = [row for row in rows if not row.get("timing_uncertain")]
         if not rows:
             return []
         start_epoch = rows[0].get("start_epoch")
@@ -508,6 +543,10 @@ def create_recording_router(deps: RecordingRouteDependencies) -> RecordingRouteB
             "start_epoch": start_epoch,
             "end_epoch": end_epoch,
             "recordings": availability["ranges"],
+            "approximate_clips": sorted(
+                (clip for stream in source_availability.values() for clip in stream.get("approximate_clips", [])),
+                key=lambda clip: clip["start_epoch"],
+            ),
             "availability": availability["ranges"],
             "recording_count": availability["segment_count"],
             "events": public_events,
@@ -860,6 +899,8 @@ def create_recording_router(deps: RecordingRouteDependencies) -> RecordingRouteB
             return _public_media_export(
                 deps.get_media_exports().set_protected(job_id, request.protected)
             )
+        except ExportDeletionConflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
         except KeyError:
             raise HTTPException(status_code=404, detail="export not found") from None
 
@@ -921,24 +962,58 @@ def create_recording_router(deps: RecordingRouteDependencies) -> RecordingRouteB
 
 
     @router.get("/api/cameras/{camera_id}/recordings/segment.mp4")
-    @guard_manager_generation(deps.manager_access, deps.manager_lock, deps.get_manager)
     def recording_segment(
         camera_id: str,
         epoch: float,
         source: str = "main",
         mobile: bool = False,
+        approximate: str | None = None,
     ) -> FileResponse:
-        """Serve one indexed recording segment for native browser playback."""
+        """Serve one indexed recording segment for native browser playback.
+
+        The manager lease covers the lookup only; a mobile transcode runs after
+        it, while the playback lease keeps the source segment from retention.
+        """
+        with manager_generation_lease(deps.manager_access, deps.manager_lock, deps.get_manager):
+            resolved = _resolve_recording_segment(camera_id, epoch, source, mobile, approximate)
+        path, lease_token, release = resolved
+        try:
+            path = built_event_clip(path)
+            background = BackgroundTask(release, lease_token) if callable(release) and lease_token else None
+            # FileResponse provides byte-range requests needed by native MP4 seeking.
+            # Do not use the fMP4 cache response helper: this is the source recording.
+            return FileResponse(
+                path,
+                media_type="video/mp4",
+                headers={"Cache-Control": "private, no-store" if approximate is not None else "private, max-age=3600"},
+                background=background,
+            )
+        except BaseException:
+            if callable(release) and lease_token:
+                release(lease_token)
+            raise
+
+    def _resolve_recording_segment(
+        camera_id: str,
+        epoch: float,
+        source: str,
+        mobile: bool,
+        approximate: str | None,
+    ) -> tuple[Path | PendingEventClip, Any, Any]:
         active_manager = _require_recording_camera(deps, camera_id)
         if not math.isfinite(epoch) or epoch <= 0:
             raise HTTPException(status_code=400, detail="invalid recording segment time")
+        if mobile and approximate is not None:
+            raise HTTPException(status_code=400, detail="approximate clips require original playback")
         leased = deps.recording_segment_path(
             active_manager,
             camera_id,
             epoch,
             recording_source(source),
+            **({"approximate": approximate} if approximate is not None else {}),
         )
-        path = getattr(leased, "path", leased)
+        path: Path = getattr(leased, "path", leased)
+        clip: Path | PendingEventClip = path
         lease_token = getattr(leased, "lease_token", None)
         release = getattr(active_manager.recorder, "release_recording_playback", None)
         try:
@@ -952,7 +1027,7 @@ def create_recording_router(deps: RecordingRouteDependencies) -> RecordingRouteB
                 if row is None:
                     raise HTTPException(status_code=404, detail="recording segment metadata is unavailable")
                 start = float(row["start_epoch"])
-                path = deps.ensure_event_clip(
+                clip = deps.ensure_event_clip(
                     active_manager,
                     {"id": int(start * 1000), "camera_id": camera_id,
                      "created_at": datetime.fromtimestamp(start, timezone.utc).isoformat(),
@@ -960,19 +1035,11 @@ def create_recording_router(deps: RecordingRouteDependencies) -> RecordingRouteB
                     before=0.0, after=float(row["end_epoch"]) - start,
                     source=recording_source(source),
                 )
-            background = BackgroundTask(release, lease_token) if callable(release) and lease_token else None
-            # FileResponse provides byte-range requests needed by native MP4 seeking.
-            # Do not use the fMP4 cache response helper: this is the source recording.
-            return FileResponse(
-                path,
-                media_type="video/mp4",
-                headers={"Cache-Control": "private, max-age=3600"},
-                background=background,
-            )
-        except Exception:
+        except BaseException:
             if callable(release) and lease_token:
                 release(lease_token)
             raise
+        return clip, lease_token, release
 
 
     @router.get("/api/cameras/{camera_id}/recordings/preview.jpg")
@@ -1064,15 +1131,16 @@ def create_recording_router(deps: RecordingRouteDependencies) -> RecordingRouteB
         start = float(row["start_epoch"])
         end = float(row["end_epoch"])
         frames = deps.recording_segment_frames(active_manager, row)
+        lead = recording_video_lead(row)
         # Only times this segment answers for: frame.jpg finds a frame by
         # the segment that holds its time.
         times = [
-            round(start + offset, 6) for offset in frames.times
-            if start <= start + offset < end
+            round(start + (offset - lead), 6) for offset in frames.times
+            if 0 <= offset - lead < end - start
         ]
         if not times:
             # The video lies outside the indexed span: show its first frame.
-            times = [round(start + max(0.0, min(frames.times[0], end - start - 0.001)), 6)]
+            times = [round(start + max(0.0, min(frames.times[0] - lead, end - start - 0.001)), 6)]
         previous = None
         following = None
         for nearby in active_manager.recorder.recording_rows_between(
@@ -1272,7 +1340,7 @@ def create_recording_router(deps: RecordingRouteDependencies) -> RecordingRouteB
             float(DEFAULT_INCIDENT_GAP_SECONDS) * 2,
         )
         update_start = max(start_epoch, min(end_epoch, after_epoch) - overlap_seconds)
-        # Object analysis and tracking can finish after the recording edge moves.
+        # Object analysis can finish after the recording edge moves.
         # Re-read a wider event window so late-persisted incidents still appear in
         # an already-open recording page without widening the recording-index scan.
         event_update_start = max(
@@ -1311,6 +1379,7 @@ def create_recording_router(deps: RecordingRouteDependencies) -> RecordingRouteB
             "source": selected_source,
             "start_epoch": update_start,
             "end_epoch": end_epoch,
+            "approximate_clips": availability.get("approximate_clips", []),
             "availability": availability["ranges"],
             "events": public_events,
             "incidents": [
@@ -1860,7 +1929,6 @@ def create_recording_router(deps: RecordingRouteDependencies) -> RecordingRouteB
         return 0.0, end_epoch - start_epoch
 
     @router.get("/api/events/{event_id}/clip.mp4")
-    @guard_manager_generation(deps.manager_access, deps.manager_lock, deps.get_manager)
     def event_clip(
         event_id: int,
         before: float | None = None,
@@ -1870,25 +1938,30 @@ def create_recording_router(deps: RecordingRouteDependencies) -> RecordingRouteB
         start_epoch: float | None = None,
         end_epoch: float | None = None,
     ) -> FileResponse:
-        active_manager = deps.get_manager()
-        event = active_manager.events.get(event_id)
-        if event is None:
-            raise HTTPException(status_code=404, detail="event not found")
-        enriched = _event_row(event)
-        before_seconds, after_seconds = episode_clip_window(
-            active_manager, enriched, episode_id, start_epoch, end_epoch
-        ) or deps.event_clip_window(
-            active_manager,
-            before,
-            after,
-        )
-        clip_path = deps.ensure_event_clip(
-            active_manager,
-            enriched,
-            before=before_seconds,
-            after=after_seconds,
-            source=recording_source(source),
-        )
+        # The manager lease covers resolving the clip; its transcode (up to
+        # 600 s) runs after, so a configuration save is not held up.
+        with manager_generation_lease(
+            deps.manager_access, deps.manager_lock, deps.get_manager,
+        ) as active_manager:
+            event = active_manager.events.get(event_id)
+            if event is None:
+                raise HTTPException(status_code=404, detail="event not found")
+            enriched = _event_row(event)
+            before_seconds, after_seconds = episode_clip_window(
+                active_manager, enriched, episode_id, start_epoch, end_epoch
+            ) or deps.event_clip_window(
+                active_manager,
+                before,
+                after,
+            )
+            clip = deps.ensure_event_clip(
+                active_manager,
+                enriched,
+                before=before_seconds,
+                after=after_seconds,
+                source=recording_source(source),
+            )
+        clip_path = built_event_clip(clip)
         return FileResponse(
             clip_path,
             media_type="video/mp4",

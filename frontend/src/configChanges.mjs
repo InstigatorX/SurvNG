@@ -2,6 +2,8 @@
 // change at a time. Used by the "Review before saving" panel and the camera
 // list's unsaved markers. Values are redacted before display.
 
+import { priorityNames } from "./incidentPriority.mjs";
+
 const SECRET_KEY = /(password|secret|token|api_?key|private_?key|credential)/i;
 const URL_CREDENTIALS = /(\b[a-z][a-z0-9+.-]*:\/\/)([^/@\s]+)@/gi;
 const SECRET_QUERY = /([?&;](?:password|passwd|pwd|pass|token|api_?key|key|secret|auth|signature)[^=&;#]*=)[^&;#]*/gi;
@@ -39,6 +41,7 @@ export function formatChangeValue(value, path = []) {
   if (value === null || value === "") return "empty";
   if (typeof value === "boolean") return value ? "On" : "Off";
   if (typeof value === "number") return Number.isInteger(value) ? String(value) : String(Number(value.toFixed(4)));
+  if (path.at(-2) === "homekit" && path.at(-1) === "motion_min_priority" && Object.hasOwn(priorityNames, value)) return priorityNames[value];
   if (typeof value === "string") return value.replace(URL_CREDENTIALS, "$1***@").replace(SECRET_QUERY, "$1***");
   if (Array.isArray(value)) {
     if (!value.length) return "none";

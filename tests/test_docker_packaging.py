@@ -127,11 +127,11 @@ class DockerPackagingTest(unittest.TestCase):
         dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
 
         self.assertIn("FROM ubuntu:24.04 AS runtime-base", dockerfile)
-        self.assertIn("INTEL_COMPUTE_VERSION=26.40.40196.15-1~24.04~ppa1", dockerfile)
-        self.assertIn("INTEL_IGC_VERSION=2.42.14-1~24.04", dockerfile)
+        self.assertIn("INTEL_COMPUTE_VERSION=26.44.40734.11-1~24.04~ppa1", dockerfile)
+        self.assertIn("INTEL_IGC_VERSION=2.43.10-1~24.04", dockerfile)
         self.assertIn("INTEL_GMMLIB_VERSION=22.10.2-1~24.04~ppa1", dockerfile)
         self.assertIn("INTEL_LEVEL_ZERO_VERSION=1.34.0-1~24.04~ppa1", dockerfile)
-        self.assertIn("INTEL_MEDIA_VERSION=26.4.1-1~24.04~ppa1", dockerfile)
+        self.assertIn("INTEL_MEDIA_VERSION=26.4.3-1~24.04~ppa1", dockerfile)
         self.assertIn("INTEL_VPL_VERSION=1:2.17.0-1~24.04~ppa1", dockerfile)
         self.assertIn("ppa:kobuk-team/intel-graphics", dockerfile)
         self.assertIn('"libze-intel-gpu1=${INTEL_COMPUTE_VERSION}"', dockerfile)
@@ -176,18 +176,6 @@ class DockerPackagingTest(unittest.TestCase):
         self.assertTrue(script.is_file())
         self.assertTrue(os.access(script, os.X_OK))
         text = script.read_text(encoding="utf-8")
-        self.assertIn(
-            "https://storage.openvinotoolkit.org/repositories/open_model_zoo/2023.0/models_bin/1/person-reidentification-retail-0286/FP16",
-            text,
-        )
-        self.assertIn(
-            "https://storage.openvinotoolkit.org/repositories/open_model_zoo/public/2022.1/vehicle-reid-0001/osnet_ain_x1_0_vehicle_reid.onnx",
-            text,
-        )
-        self.assertIn(
-            "4aaad3e5db648618b0df3d2ff21c61323985ff9e50194c3d2edd4fb87c92d91f",
-            text,
-        )
         self.assertIn("yolo26s_openvino_model", text)
         self.assertIn("/models/", text)
         self.assertIn("mobileclip2-b-openvino-fp16", text)
@@ -196,7 +184,8 @@ class DockerPackagingTest(unittest.TestCase):
         self.assertIn("No SurvNG Git checkout is required", text)
         self.assertIn("raw.githubusercontent.com/InstigatorX/SurvNG", text)
         self.assertIn("--native", text)
-        self.assertIn("survng:v1.2-model-installer", text)
+        self.assertIn('SURVNG_INSTALLER_REF:-v3.1}', text)
+        self.assertIn('SURVNG_MODEL_INSTALLER_IMAGE:-ghcr.io/instigatorx/survng:v3.1-model-installer}', text)
         self.assertIn("--lxc", text)
         self.assertIn("apparmor=unconfined", text)
         self.assertIn("download.pytorch.org/whl/cpu", text)
@@ -206,11 +195,74 @@ class DockerPackagingTest(unittest.TestCase):
         self.assertIn("ensure_models_readable", text)
         self.assertIn("--skip-face", text)
         self.assertIn("--skip-depth", text)
-        self.assertIn("face-recognition-resnet100-arcface-onnx", text)
-        self.assertIn("face-detection-retail-0004", text)
+        self.assertNotIn("face-recognition-resnet100-arcface-onnx", text)
+        self.assertNotIn("face-detection-retail-0004", text)
         self.assertIn("THIRD_PARTY_MODELS.md", text)
         self.assertIn("quantize=16", text)
         self.assertNotIn("resolve_survng_root", text)
+
+    @staticmethod
+    def _installer_functions(*names: str) -> str:
+        """Extract top-level shell functions from the installer without running it."""
+        lines = (ROOT / "scripts" / "install-docker-models.sh").read_text(encoding="utf-8").splitlines()
+        chunks: list[str] = []
+        for name in names:
+            start = lines.index(f"{name}() {{")
+            end = lines.index("}", start)
+            chunks.append("\n".join(lines[start : end + 1]))
+        return "\n".join(chunks)
+
+    def test_install_step_failure_inside_function_is_reported(self) -> None:
+        # Regression: `install_semantic || note_step_failure` disabled set -e
+        # inside the step, so a failed export still logged success.
+        script = "\n".join(
+            [
+                "set -euo pipefail",
+                "INSTALL_FAILURES=0",
+                "err() { printf '%s\\n' \"$*\" >&2; }",
+                self._installer_functions("note_step_failure", "run_step"),
+                "failing_step() { false; echo 'step reported success'; }",
+                "passing_step() { echo 'passing step ran'; }",
+                'run_step "failing" failing_step',
+                'run_step "passing" passing_step',
+                'echo "failures=$INSTALL_FAILURES"',
+            ]
+        )
+        completed = subprocess.run(
+            ["bash", "-c", script], check=True, capture_output=True, text=True
+        )
+        self.assertNotIn("step reported success", completed.stdout)
+        self.assertIn("passing step ran", completed.stdout)
+        self.assertIn("failures=1", completed.stdout)
+        self.assertIn("FAILED: failing", completed.stderr)
+
+    def test_installer_keeps_tool_caches_off_unwritable_home(self) -> None:
+        # Regression: `docker run --user UID` leaves HOME=/ and pip/HF/Xet
+        # wrote to /.cache, failing the MobileCLIP2 download.
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp) / "cache"
+            cache.mkdir()
+            script = "\n".join(
+                [
+                    "set -euo pipefail",
+                    f"CACHE_DIR={cache}",
+                    "IN_CONTAINER=1",
+                    "HOME=/",
+                    "unset HF_HOME",
+                    self._installer_functions("configure_tool_caches"),
+                    "configure_tool_caches",
+                    'printf "%s\\n" "$HOME" "$XDG_CACHE_HOME" "$PIP_CACHE_DIR" "$HF_HOME"',
+                ]
+            )
+            completed = subprocess.run(
+                ["bash", "-c", script], check=True, capture_output=True, text=True
+            )
+            paths = completed.stdout.split()
+            self.assertEqual(len(paths), 4)
+            for value in paths:
+                self.assertTrue(value.startswith(str(cache)), value)
+                self.assertTrue(Path(value).is_dir(), value)
+            self.assertEqual(paths[3], str(cache / "hf"))
 
     def test_install_docker_models_runs_with_packaged_config_tooling_without_repo_checkout(self) -> None:
         script = ROOT / "scripts" / "install-docker-models.sh"
@@ -249,7 +301,6 @@ class DockerPackagingTest(unittest.TestCase):
                     str(tmp_path / "cache"),
                     "--skip-detector",
                     "--skip-depth",
-                    "--skip-reid",
                     "--skip-semantic",
                     "--skip-face",
                 ],
@@ -275,25 +326,16 @@ class DockerPackagingTest(unittest.TestCase):
             models = tmp_path / "models"
             config_path = tmp_path / "config" / "config.json"
             detector = models / "yolo26s_openvino_model"
-            person = models / "person_reid_model"
-            vehicle = models / "vehicle_reid_model"
             semantic = models / "mobileclip2-b-openvino-fp16"
             face = models / "face_model"
             face_det = models / "face_detector"
             detector.mkdir(parents=True)
-            person.mkdir()
-            vehicle.mkdir()
             semantic.mkdir()
             face.mkdir()
             face_det.mkdir()
             (detector / "yolo26s.xml").write_text("<net name='det'></net>\n", encoding="utf-8")
             (detector / "yolo26s.bin").write_bytes(b"det")
             (detector / "classes.txt").write_text("person\ncar\n", encoding="utf-8")
-            (person / "person-reidentification-retail-0286.xml").write_text(
-                "<net name='reid'></net>\n", encoding="utf-8"
-            )
-            (person / "person-reidentification-retail-0286.bin").write_bytes(b"reid")
-            (vehicle / "vehicle-reid-0001.onnx").write_bytes(b"onnx")
             (semantic / "semantic_model.json").write_text("{}\n", encoding="utf-8")
             (semantic / "image_encoder.xml").write_text("<net></net>\n", encoding="utf-8")
             (face / "face-recognition-resnet100-arcface-onnx.xml").write_text(
@@ -351,36 +393,17 @@ class DockerPackagingTest(unittest.TestCase):
             )
             self.assertEqual(updated["detector"]["device"], "GPU")
             self.assertEqual(updated["detector"]["cache_dir"], "/data/openvino-cache")
-            tracking = updated["detector"]["tracking"]
-            self.assertTrue(tracking["reid_enabled"])
-            self.assertEqual(
-                tracking["reid_model_path"],
-                "/models/person_reid_model/person-reidentification-retail-0286.xml",
-            )
-            self.assertTrue(tracking["vehicle_reid_enabled"])
-            self.assertEqual(
-                tracking["vehicle_reid_model_path"],
-                "/models/vehicle_reid_model/vehicle-reid-0001.onnx",
-            )
+            self.assertNotIn("tracking", updated["detector"])
             self.assertTrue(updated["semantic_search"]["enabled"])
             self.assertEqual(
                 updated["semantic_search"]["model_dir"],
                 "/models/mobileclip2-b-openvino-fp16",
             )
             self.assertEqual(updated["semantic_search"]["device"], "GPU")
-            self.assertTrue(updated["detector"]["face_recognition_enabled"])
-            self.assertEqual(
-                updated["detector"]["face_embedding_model_path"],
-                "/models/face_model/face-recognition-resnet100-arcface-onnx.xml",
-            )
-            self.assertEqual(
-                updated["detector"]["face_landmark_model_path"],
-                "/models/face_model/landmarks-regression-retail-0009.xml",
-            )
-            self.assertEqual(
-                updated["detector"]["face_detection_model_path"],
-                "/models/face_detector/face-detection-retail-0004.xml",
-            )
+            # Models of the retired face pipeline left on disk are not configured.
+            for retired in ("face_recognition_enabled", "face_embedding_model_path",
+                            "face_landmark_model_path", "face_detection_model_path"):
+                self.assertNotIn(retired, updated["detector"])
             mode = stat.S_IMODE(config_path.stat().st_mode)
             self.assertEqual(mode, 0o600)
 
@@ -391,19 +414,10 @@ class DockerPackagingTest(unittest.TestCase):
             models = tmp_path / "models"
             config_path = tmp_path / "config" / "config.json"
             detector = models / "yolo26s_openvino_model"
-            person = models / "person_reid_model"
-            vehicle = models / "vehicle_reid_model"
             detector.mkdir(parents=True)
-            person.mkdir()
-            vehicle.mkdir()
             (detector / "yolo26s.xml").write_text("<net name='det'></net>\n", encoding="utf-8")
             (detector / "yolo26s.bin").write_bytes(b"det")
             (detector / "classes.txt").write_text("person\ncar\n", encoding="utf-8")
-            (person / "person-reidentification-retail-0286.xml").write_text(
-                "<net name='reid'></net>\n", encoding="utf-8"
-            )
-            (person / "person-reidentification-retail-0286.bin").write_bytes(b"reid")
-            (vehicle / "vehicle-reid-0001.onnx").write_bytes(b"onnx")
 
             completed = subprocess.run(
                 [
@@ -417,7 +431,6 @@ class DockerPackagingTest(unittest.TestCase):
                     str(tmp_path / "cache"),
                     "--skip-detector",
                     "--skip-depth",
-                    "--skip-reid",
                     "--skip-semantic",
                     "--skip-face",
                 ],
@@ -432,9 +445,7 @@ class DockerPackagingTest(unittest.TestCase):
                 updated["detector"]["model_path"],
                 "/models/yolo26s_openvino_model/yolo26s.xml",
             )
-            tracking = updated["detector"]["tracking"]
-            self.assertTrue(tracking["reid_enabled"])
-            self.assertTrue(tracking["vehicle_reid_enabled"])
+            self.assertNotIn("tracking", updated["detector"])
             self.assertFalse(updated["semantic_search"]["enabled"])
             self.assertEqual(updated["semantic_search"]["model_dir"], "")
             self.assertFalse(updated["detector"].get("face_recognition_enabled", False))
@@ -452,9 +463,125 @@ class DockerPackagingTest(unittest.TestCase):
         models_doc = ROOT / "docker" / "model-installer" / "THIRD_PARTY_MODELS.md"
         self.assertTrue(notice.is_file())
         self.assertTrue(models_doc.is_file())
-        self.assertIn("vehicle-reid-0001", models_doc.read_text(encoding="utf-8"))
         self.assertIn("ONNX", models_doc.read_text(encoding="utf-8"))
-        self.assertIn("ArcFace", models_doc.read_text(encoding="utf-8"))
+
+
+    def _lxc_installer_text(self) -> str:
+        return (ROOT / "scripts" / "install-ubuntu-lxc.sh").read_text(encoding="utf-8")
+
+    def test_lxc_installer_unit_starts_the_guarded_entrypoint(self) -> None:
+        text = self._lxc_installer_text()
+        readme = (ROOT / "README.install.systemd.md").read_text(encoding="utf-8")
+
+        def exec_start(source: str) -> str:
+            lines = [line for line in source.splitlines() if line.startswith("ExecStart=${SURVNG_ROOT}")]
+            self.assertEqual(len(lines), 1, lines)
+            return lines[0]
+
+        unit_exec = exec_start(text)
+        self.assertIn("/.venv/bin/python -m survng.app --host 0.0.0.0 --port 8088", unit_exec)
+        self.assertNotIn("uvicorn", unit_exec)
+        self.assertEqual(unit_exec, exec_start(readme))
+        self.assertIn("Environment=SURVNG_OBSERVABILITY_SOCKET=/run/survng/observability.sock", text)
+        self.assertIn("Restart=on-failure", text)
+        self.assertNotIn("SURVNG_ALLOW_OPEN_BIND=1\n", text.split("[Service]")[-1].split("EOF")[0])
+        self.assertIn('listen: "127.0.0.1:8554"', text)
+        # The health check follows the configured scheme and port.
+        self.assertNotIn("http://127.0.0.1:8088", text)
+        self.assertIn('health_url="${web_scheme}://127.0.0.1:${web_port}/api/health"', text)
+        self.assertIn("bootstrap.token", text)
+
+    def test_lxc_installer_defaults_to_current_release(self) -> None:
+        text = self._lxc_installer_text()
+        self.assertIn('SURVNG_GIT_BRANCH="${SURVNG_GIT_BRANCH:-v3.1}"', text)
+        self.assertIn("raw.githubusercontent.com/InstigatorX/SurvNG/v3.1/scripts/install-ubuntu-lxc.sh", text)
+        self.assertIn("(default: v3.1)", text)
+        self.assertNotRegex(text, r"\bv[12]\.\d")
+        self.assertIn('remote set-branches --add origin "$SURVNG_GIT_BRANCH"', text)
+
+    def test_lxc_installer_refuses_sign_in_off_before_changing_the_install(self) -> None:
+        text = self._lxc_installer_text()
+        start = "<<'PREFLIGHT_SIGN_IN' || preflight_status=$?\n"
+        self.assertEqual(text.count(start), 1)
+        # The preflight runs before the checkout, pip install and frontend build.
+        preflight_at = text.index(start)
+        for step in ('log "Checking out', "pip\" install -r", "npm run build"):
+            self.assertLess(preflight_at, text.index(step), step)
+        self.assertLess(text.index("unit_open_bind=\"$(systemctl show"), preflight_at)
+        snippet = text.split(start, 1)[1].split("\nPREFLIGHT_SIGN_IN\n", 1)[0]
+        self.assertNotIn("survng", snippet)  # needs only the standard library
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            script = Path(tmpdir) / "preflight.py"
+            script.write_text(snippet, encoding="utf-8")
+            config = Path(tmpdir) / "config.json"
+
+            def run(raw: object | str, open_bind: str = "") -> int:
+                config.write_text(raw if isinstance(raw, str) else json.dumps(raw), encoding="utf-8")
+                result = subprocess.run(
+                    [sys.executable, "-I", str(script), str(config), open_bind],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                return result.returncode
+
+            self.assertEqual(run({}), 3)
+            self.assertEqual(run({"web_auth": {"enabled": False}, "api_auth": {"enabled": False}}), 3)
+            self.assertEqual(run({"web_auth": {"enabled": "false"}}), 3)
+            self.assertEqual(run({"web_auth": {"enabled": True}}), 0)
+            self.assertEqual(run({"api_auth": {"enabled": True}}), 0)
+            self.assertEqual(run({"web_auth": {"enabled": "true"}}), 0)
+            self.assertEqual(run({}, open_bind="1"), 0)
+            self.assertEqual(run({}, open_bind="0"), 3)
+            self.assertEqual(run("{not json"), 2)
+            self.assertEqual(run([]), 2)
+
+            example = json.loads((ROOT / "config.example.json").read_text(encoding="utf-8"))
+            self.assertEqual(run(example), 3)
+
+    def test_lxc_installer_config_step_turns_on_sign_in_and_checks_bind_policy(self) -> None:
+        text = self._lxc_installer_text()
+        start = "<<'PREPARE_CONFIG' || config_status=$?\n"
+        self.assertEqual(text.count(start), 1)
+        snippet = text.split(start, 1)[1].split("\nPREPARE_CONFIG\n", 1)[0]
+        environ = {key: value for key, value in os.environ.items() if key != "SURVNG_ALLOW_OPEN_BIND"}
+        environ["PYTHONPATH"] = str(ROOT)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            script = Path(tmpdir) / "prepare_config.py"
+            script.write_text(snippet, encoding="utf-8")
+
+            def run(config: Path, new_config: str, enable: str, open_bind: str = "") -> int:
+                result = subprocess.run(
+                    [sys.executable, str(script), str(config), new_config, enable],
+                    env={**environ, "SURVNG_ALLOW_OPEN_BIND": open_bind},
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                return result.returncode
+
+            fresh = Path(tmpdir) / "fresh" / "config.json"
+            fresh.parent.mkdir()
+            initialize_config(ROOT / "config.example.json", fresh, storage_dir="/srv/survng/media")
+            self.assertEqual(run(fresh, "1", "0"), 0)
+            config = load_config(fresh)
+            self.assertTrue(config.web_auth.enabled)
+            self.assertEqual(config.database_dir, "/var/lib/survng/database")
+            self.assertEqual(config.recording_index_dir, "/var/lib/survng/recording-index")
+            self.assertEqual(stat.S_IMODE(fresh.stat().st_mode), 0o600)
+
+            existing = Path(tmpdir) / "existing" / "config.json"
+            existing.parent.mkdir()
+            initialize_config(ROOT / "config.example.json", existing, storage_dir="/srv/survng/media")
+            before = existing.read_text(encoding="utf-8")
+            self.assertEqual(run(existing, "0", "0"), 3)
+            self.assertEqual(run(existing, "0", "0", open_bind="1"), 0)
+            self.assertEqual(existing.read_text(encoding="utf-8"), before)
+            self.assertEqual(run(existing, "0", "1"), 0)
+            self.assertTrue(load_config(existing).web_auth.enabled)
+            self.assertEqual(load_config(existing).database_dir, "")
 
 
 if __name__ == "__main__":

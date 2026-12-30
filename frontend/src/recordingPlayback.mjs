@@ -326,7 +326,30 @@ export function recordingPlaybackTimeline(rows) {
 export function recordingSegmentAt(rows, epoch) {
   if (!Number.isFinite(epoch)) return null;
   const row = (rows || []).find((item) => Number(item.start_epoch) <= epoch && epoch < Number(item.end_epoch));
-  return row ? { start_epoch: Number(row.start_epoch), end_epoch: Number(row.end_epoch) } : null;
+  if (!row) return null;
+  const segment = { start_epoch: Number(row.start_epoch), end_epoch: Number(row.end_epoch) };
+  if (Number.isFinite(row.video_lead_seconds) && row.video_lead_seconds >= 0) {
+    segment.video_lead_seconds = row.video_lead_seconds;
+  }
+  return segment;
+}
+
+// Only the original MP4 retains its audio preroll. Derive the current
+// clock from the selected row again whenever a compatibility fallback runs.
+export function recordingSegmentForTransport(segment, transport) {
+  if (!segment || transport === "original") return segment;
+  return { start_epoch: segment.start_epoch, end_epoch: segment.end_epoch };
+}
+
+export function recordingSegmentVideoEnd(segment) {
+  if (!Number.isFinite(segment?.video_lead_seconds)) return null;
+  return segment.video_lead_seconds + (segment.end_epoch - segment.start_epoch);
+}
+
+export function recordingSegmentEpoch(segment, mediaTime) {
+  if (!segment || !Number.isFinite(mediaTime)) return null;
+  const elapsed = Math.max(0, mediaTime - (segment.video_lead_seconds || 0));
+  return Math.min(segment.end_epoch, segment.start_epoch + elapsed);
 }
 
 export function recordingPlayableEpoch(rows, epoch) {
@@ -345,10 +368,12 @@ export function recordingPlayableEpoch(rows, epoch) {
 
 export function recordingSegmentLocalTime(segment, epoch, video = null) {
   if (!segment || !Number.isFinite(epoch)) return null;
+  const lead = segment.video_lead_seconds || 0;
   const indexedDuration = Math.max(0, segment.end_epoch - segment.start_epoch);
   const mediaDuration = Number(video?.duration);
-  const duration = Number.isFinite(mediaDuration) && mediaDuration > 0 ? mediaDuration : indexedDuration;
-  return Math.max(0, Math.min(Math.max(0, duration - 0.01), epoch - segment.start_epoch));
+  const mediaEnd = Number.isFinite(mediaDuration) && mediaDuration > 0 ? mediaDuration : lead + indexedDuration;
+  const end = Math.min(mediaEnd, recordingSegmentVideoEnd(segment) ?? mediaEnd);
+  return Math.max(lead, Math.min(end - 0.01, lead + (epoch - segment.start_epoch)));
 }
 
 // Seeking to the end of the newest footage starts this far before it.

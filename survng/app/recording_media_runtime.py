@@ -37,8 +37,22 @@ from .media_sessions import (
     MediaSessionLease,
     MediaSessionRequest,
 )
-from .recording_media import RECORDING_FMP4_VERSION, concatenated_clip_timing, event_clip_window, mp4_video_dimensions, playback_segment_duration
+from .recording_media import (
+    MAX_VIDEO_LEAD_SECONDS,
+    RECORDING_FMP4_VERSION,
+    concatenated_clip_timing,
+    event_clip_window,
+    first_cut_epoch,
+    mp4_video_dimensions,
+    playback_segment_duration,
+    recording_concat_input_args,
+    recording_concat_timing,
+    recording_concat_window,
+    recording_decode_seek,
+    recording_video_lead,
+)
 from .recording_mp4 import offset_fmp4_timestamps
+from .recording_names import untrusted_recording_path
 from .recorded_decoder import (
     FAILURE_TIMEOUT,
     DecodePlan,
@@ -52,7 +66,7 @@ from .recording_frame_steps import (
     parse_packet_listing,
     scaled_size,
 )
-from .recording_routes import recording_source
+from .recording_routes import PendingEventClip, recording_source
 from .security import redact_secret_text
 
 LOGGER = logging.getLogger(__name__)
@@ -218,6 +232,9 @@ class RecordingMediaRuntime:
                     media_offset,
                     active_manager=selected_manager,
                 )
+            ),
+            remuxer_with_lead=lambda path, duration, media_offset, lead: self._recording_fmp4_files(
+                path, duration, media_offset, video_lead=lead, active_manager=selected_manager,
             ),
         )
 
@@ -412,6 +429,19 @@ class RecordingMediaRuntime:
                 selected = self.media_exports
         return selected
 
+    def start_media_exports(self) -> None:
+        self._media_export_manager().start()
+
+    def stop_media_exports(self, timeout: float) -> bool:
+        """Stop the current export worker; True when none is left running.
+
+        A manager reload replaces the export manager, so callers must not keep
+        the one they started: it holds the manager generation it was built for.
+        """
+        with self.media_exports_lock:
+            current = self.media_exports
+        return current is None or current.stop(timeout=timeout)
+
     def _new_media_export_manager(
         self, active_manager: AppManager | None = None
     ) -> MediaExportManager:
@@ -537,7 +567,7 @@ class RecordingMediaRuntime:
             cache_seconds = self.recording_near_live_cache_seconds if near_live else self.recording_day_cache_seconds
             if cached is not None and now - cached[0] < cache_seconds:
                 rows = [dict(row) for row in cached[1]]
-                selected_manager.recorder.lease_recordings_for_playback(rows)
+                rows = selected_manager.recorder.lease_recordings_for_playback(rows)
                 selected_manager.recorder.resolve_recording_playback_metadata(rows)
                 return rows
         rows = [row for row in selected_manager.recorder.recording_rows_between(camera_id, start_epoch, end_epoch, selected_source, discover_missing=False) if int(row.get('size_bytes') or 0) > 1024]
@@ -547,13 +577,14 @@ class RecordingMediaRuntime:
             rows = selected_manager.recorder.discard_missing_recording_rows(rows, keep_unknown=True)
         elif fresh:
             rows = selected_manager.recorder.discard_missing_recording_rows(rows)
-        selected_manager.recorder.lease_recordings_for_playback(rows)
+        requested = len(rows)
+        rows = selected_manager.recorder.lease_recordings_for_playback(rows)
         # The index retains exact video sample durations separately from its
         # availability estimates. Unknown legacy files are resolved once here.
         selected_manager.recorder.resolve_recording_playback_metadata(rows)
         selected_manager.recorder.queue_stream_fingerprints(rows)
-        if keep_unknown:
-            # Marked rows must never reach the shared row cache.
+        if keep_unknown or len(rows) != requested:
+            # Never cache marked rows or a temporary gap from a busy segment.
             return rows
         with self.recording_day_cache_lock:
             self.recording_day_cache[cache_key] = (now, rows)
@@ -644,12 +675,15 @@ class RecordingMediaRuntime:
         media_offset: float,
         origin: str = 'playback',
         *,
+        video_lead: float = 0.0,
         active_manager: AppManager | None = None,
     ) -> tuple[Path, Path]:
         selected_manager = active_manager or self.manager
         selected_config = getattr(selected_manager, 'config', self.config)
         stat = path.stat()
         fingerprint = f'v{RECORDING_FMP4_VERSION}:{path.resolve()}:{stat.st_mtime_ns}:{stat.st_size}:{duration:.3f}:{media_offset:.3f}'
+        if video_lead:
+            fingerprint += f':lead={video_lead:.6f}'
         cache_key = hashlib.sha256(fingerprint.encode('utf-8')).hexdigest()[:24]
         cache_dir = selected_manager.storage_dir / 'playback-cache' / 'fmp4' / cache_key
         init_path = cache_dir / 'init.mp4'
@@ -674,7 +708,8 @@ class RecordingMediaRuntime:
             # own init (for example, after a codec change).
             # Preserve decoder preroll too: automatic negative-timestamp shifting
             # adds per-source A/V edit offsets that native HLS can turn into gaps.
-            command = [selected_config.ffmpeg_path, '-hide_banner', '-loglevel', 'warning', '-i', str(path), '-t', f'{duration:.3f}', '-map', '0:v:0', '-map', '0:a:0?', '-c', 'copy', '-avoid_negative_ts', 'disabled']
+            seek = ['-ss', f'{video_lead:.6f}'] if video_lead else []
+            command = [selected_config.ffmpeg_path, '-hide_banner', '-loglevel', 'warning', *seek, '-i', str(path), '-t', f'{duration:.3f}', '-map', '0:v:0', '-map', '0:a:0?', '-c', 'copy', '-avoid_negative_ts', 'disabled']
             if codec in {'hevc', 'h265'}:
                 command.extend(['-tag:v', 'hvc1'])
             # Let native HLS preroll audio and video together after a seek.
@@ -789,6 +824,20 @@ class RecordingMediaRuntime:
             raise HTTPException(status_code=404, detail='recording fragment cache entry disappeared')
         return FileResponse(path, media_type=media_type, headers={'Cache-Control': 'private, max-age=86400'})
 
+    @staticmethod
+    def _check_recording_clock(row: dict, path: Path, manager: AppManager) -> None:
+        # A frozen row may predate the recorder's warning. Check both
+        # in-memory withdrawal and the marker recovered on the volume.
+        lookup = getattr(getattr(manager, "recorder", None), "recording_time_uncertain", None)
+        if (row.get("timing_uncertain") or (callable(lookup) and lookup(path) is True)
+                or untrusted_recording_path(path)):
+            raise HTTPException(status_code=409, detail="recording clock is uncertain")
+
+    def _timed_recording_path(self, row: dict, manager: AppManager) -> Path:
+        path = self._recording_storage_path(row.get("path"), active_manager=manager)
+        self._check_recording_clock(row, path, manager)
+        return path
+
     def _recording_preview_path(
         self,
         row: dict,
@@ -802,13 +851,14 @@ class RecordingMediaRuntime:
         """Return a cached JPEG, optionally at native training resolution."""
         selected_manager = active_manager or self.manager
         selected_config = getattr(selected_manager, 'config', self.config)
-        source_path = self._recording_storage_path(row.get('path'), active_manager=selected_manager)
+        source_path = self._timed_recording_path(row, selected_manager)
         start_epoch = float(row.get('start_epoch') or 0)
         end_epoch = float(row.get('end_epoch') or start_epoch)
         if not start_epoch <= epoch < end_epoch:
             raise HTTPException(status_code=404, detail='no recording exists at this time')
         duration = max(0.05, end_epoch - start_epoch)
         raw_offset = max(0.0, epoch - start_epoch)
+        video_lead = recording_video_lead(row)
         requested_width = 0 if native_resolution else max(320, min(1920, int(width)))
         preview_offset = min(
             max(
@@ -824,10 +874,25 @@ class RecordingMediaRuntime:
             stat = source_path.stat()
         except OSError as exc:
             raise HTTPException(status_code=404, detail='recording file not found') from exc
+        # Round once, after converting to the source clock. The decoder,
+        # cache identity and recovered source timestamp must agree.
+        source_seek = round(preview_offset + video_lead, 6)
+        position = recording_decode_seek(source_path, source_seek, source_seek)
+        seek = f'{position:.3f}' if position == round(position, 3) else f'{position:.6f}'
+        trim = round(source_seek - position, 6)
+        version = 'v4' if exact or video_lead else 'v3'
         fingerprint = (
-            f'v3:{source_path}:{stat.st_mtime_ns}:{stat.st_size}:'
-            f'{preview_offset:.3f}:{requested_width}:{int(exact)}'
+            f'{version}:{source_path}:{stat.st_mtime_ns}:{stat.st_size}:'
+            f'{seek}:{requested_width}:{int(exact)}'
         )
+        if video_lead:
+            fingerprint += f':lead={video_lead:.6f}'
+        if trim:
+            fingerprint += f':trim={trim:.6f}'
+        if exact:
+            # The sidecar carries an absolute timestamp. A late index
+            # correction can move it without changing the file or seek.
+            fingerprint += f':start={start_epoch!r}'
         cache_key = hashlib.sha256(fingerprint.encode('utf-8')).hexdigest()[:32]
         cache_dir = selected_manager.database_dir / 'recording-preview-cache'
         preview_path = cache_dir / f'{cache_key}.jpg'
@@ -842,6 +907,7 @@ class RecordingMediaRuntime:
             if self._recording_preview_ready(preview_path, touch=True) and (
                 not exact or metadata_path.is_file()
             ):
+                self._check_recording_clock(row, source_path, selected_manager)
                 return preview_path
             if not self.recording_preview_build_limiter.acquire(timeout=3.0):
                 raise HTTPException(status_code=429, detail='recording preview generator is busy', headers={'Retry-After': '1'})
@@ -871,14 +937,16 @@ class RecordingMediaRuntime:
                         ) from exc
                 cache_dir.mkdir(parents=True, exist_ok=True)
                 jpeg_quality = 3 if native_resolution or requested_width > 480 else 5
-                filters = ['showinfo@preview'] if exact else []
+                filters = [f'trim=start={trim:.6f}'] if trim else []
+                if exact:
+                    filters.append('showinfo@preview')
                 if not native_resolution:
                     filters.append(f"scale='min({requested_width},iw)':-2")
                 command = [
                     selected_config.ffmpeg_path, '-hide_banner',
                     '-loglevel', 'info' if exact else 'error',
                     *RECORDED_FRAME_INPUT_THREAD_ARGS,
-                    '-ss', f'{preview_offset:.3f}', '-i', str(source_path),
+                    '-ss', seek, '-i', str(source_path),
                     '-map', '0:v:0', '-frames:v', '1',
                     *RECORDED_FRAME_OUTPUT_THREAD_ARGS,
                     *(['-vf', ','.join(filters)] if filters else []),
@@ -898,6 +966,7 @@ class RecordingMediaRuntime:
                     error = (result.stderr or b'').decode('utf-8', errors='replace').strip()
                     LOGGER.warning('recording preview failed for %s at %.3f: %s', source_path.name, preview_offset, redact_secret_text(error[-300:]))
                     raise HTTPException(status_code=500, detail='recording preview failed')
+                self._check_recording_clock(row, source_path, selected_manager)
                 os.replace(temporary, preview_path)
                 if exact:
                     timestamp_match = re.search(
@@ -907,7 +976,7 @@ class RecordingMediaRuntime:
                     actual_epoch = None
                     timestamp_source = 'requested_offset'
                     if timestamp_match is not None:
-                        actual_epoch = start_epoch + preview_offset + float(
+                        actual_epoch = start_epoch + (position - video_lead) + float(
                             timestamp_match.group(1)
                         )
                         timestamp_source = 'source_pts'
@@ -940,10 +1009,11 @@ class RecordingMediaRuntime:
         """
         selected_manager = active_manager or self.manager
         selected_config = getattr(selected_manager, 'config', self.config)
-        source_path = self._recording_storage_path(row.get('path'), active_manager=selected_manager)
+        source_path = self._timed_recording_path(row, selected_manager)
         start_epoch = float(row.get('start_epoch') or 0)
         end_epoch = float(row.get('end_epoch') or start_epoch)
         duration = max(0.05, end_epoch - start_epoch)
+        video_lead = recording_video_lead(row)
         tile_width = max(160, min(640, int(width)))
         # One frame a second; a long segment is thinned to at most 60 tiles.
         step = max(1, math.ceil(duration / RECORDING_STRIP_MAX_TILES))
@@ -958,6 +1028,8 @@ class RecordingMediaRuntime:
             f'strip-v1:{source_path}:{stat.st_mtime_ns}:{stat.st_size}:'
             f'{duration:.3f}:{tile_width}:{step}:{columns}x{rows}'
         )
+        if video_lead:
+            fingerprint += f':lead={video_lead:.6f}'
         cache_key = hashlib.sha256(fingerprint.encode('utf-8')).hexdigest()[:32]
         cache_dir = selected_manager.database_dir / 'recording-preview-cache'
         strip_path = cache_dir / f'{cache_key}.jpg'
@@ -980,6 +1052,7 @@ class RecordingMediaRuntime:
         with lock:
             layout = cached()
             if layout is not None:
+                self._check_recording_clock(row, source_path, selected_manager)
                 return strip_path, layout
             # A large frame costs most of its time in the decoder, so only
             # its keyframes are decoded: the frame for a second with no
@@ -1026,6 +1099,7 @@ class RecordingMediaRuntime:
                     selected_config.ffmpeg_path, '-hide_banner', '-loglevel', 'info', '-nostdin',
                     *decode,
                     *(['-skip_frame', 'nokey'] if keyframes_only else []),
+                    *(['-ss', f'{video_lead:.6f}'] if video_lead else []),
                     '-i', str(source_path),
                     '-map', '0:v:0', '-an', '-frames:v', '1',
                     *RECORDED_FRAME_OUTPUT_THREAD_ARGS,
@@ -1124,6 +1198,7 @@ class RecordingMediaRuntime:
                     'hardware': hardware,
                 }
                 # The layout first: an image without one is never served.
+                self._check_recording_clock(row, source_path, selected_manager)
                 metadata_path.write_text(json.dumps(layout, separators=(',', ':')), encoding='utf-8')
                 os.replace(temporary, strip_path)
             finally:
@@ -1144,7 +1219,7 @@ class RecordingMediaRuntime:
         segment); remembered per file version, for a bounded number of files.
         """
         selected_manager = active_manager or self.manager
-        source_path = self._recording_storage_path(row.get('path'), active_manager=selected_manager)
+        source_path = self._timed_recording_path(row, selected_manager)
         try:
             stat = source_path.stat()
         except OSError as exc:
@@ -1170,6 +1245,7 @@ class RecordingMediaRuntime:
             raise HTTPException(status_code=500, detail='recording frame list failed') from exc
         finally:
             self.recording_frame_list_limiter.release()
+        self._check_recording_clock(row, source_path, selected_manager)
         frames = parse_packet_listing((result.stdout or b'').decode('utf-8', errors='replace'))
         if result.returncode != 0 or not frames.times:
             error = (result.stderr or b'').decode('utf-8', errors='replace').strip()
@@ -1202,8 +1278,9 @@ class RecordingMediaRuntime:
         """
         selected_manager = active_manager or self.manager
         selected_config = getattr(selected_manager, 'config', self.config)
-        source_path = self._recording_storage_path(row.get('path'), active_manager=selected_manager)
-        start_epoch = float(row.get('start_epoch') or 0)
+        source_path = self._timed_recording_path(row, selected_manager)
+        # Packet times are file-relative, including any leading audio.
+        start_epoch = float(row.get('start_epoch') or 0) - recording_video_lead(row)
         frames = self._recording_segment_frames(row, active_manager=selected_manager)
         index = frame_index_at(frames.times, epoch - start_epoch)
         run_start, run_stop = frame_run(frames, index)
@@ -1214,7 +1291,7 @@ class RecordingMediaRuntime:
         except OSError as exc:
             raise HTTPException(status_code=404, detail='recording file not found') from exc
         fingerprint = (
-            f'frame-run-v3:{source_path}:{stat.st_mtime_ns}:{stat.st_size}:'
+            f'frame-run-v4:{source_path}:{stat.st_mtime_ns}:{stat.st_size}:'
             f'{frames.times[run_start]:.6f}:{run_stop - run_start}:{output_width}'
         )
         cache_key = hashlib.sha256(fingerprint.encode('utf-8')).hexdigest()[:32]
@@ -1248,6 +1325,7 @@ class RecordingMediaRuntime:
                 # The decoder did not produce this frame (a damaged or
                 # truncated stream): never stand another frame in for it.
                 raise HTTPException(status_code=500, detail='recording frame could not be decoded')
+            self._check_recording_clock(row, source_path, selected_manager)
             return path, start_epoch + times[number]
 
         found = cached()
@@ -1612,7 +1690,10 @@ class RecordingMediaRuntime:
                                 continue
                             warmed.add(target_path)
                             media_offset = sum((float(item['duration_seconds']) for item in rows[:index]))
-                            self._recording_fmp4_files(Path(target_path), float(target['duration_seconds']), media_offset, origin='prewarm')
+                            self._recording_fmp4_files(
+                                Path(target_path), float(target['duration_seconds']), media_offset,
+                                origin='prewarm', video_lead=recording_video_lead(target),
+                            )
                     except RecordingPrewarmCancelled:
                         return
                     except Exception:
@@ -1641,41 +1722,51 @@ class RecordingMediaRuntime:
             path,
             segment_duration,
             media_offset,
+            video_lead=recording_video_lead(row),
             active_manager=selected_manager,
         )
 
-    def _recording_segment_path(self, camera_id: str, epoch: float, source: str='main', *, active_manager: AppManager | None=None) -> LeasedRecordingSegment:
+    def _recording_segment_path(
+        self, camera_id: str, epoch: float, source: str = 'main', *,
+        active_manager: AppManager | None = None, approximate: str | None = None,
+    ) -> LeasedRecordingSegment:
         """Resolve the indexed source MP4 containing an epoch for native playback."""
         selected_manager = active_manager or self.manager
         if selected_manager.camera(camera_id) is None:
             raise HTTPException(status_code=404, detail='camera not found')
         if not math.isfinite(epoch) or epoch <= 0:
             raise HTTPException(status_code=400, detail='invalid recording segment time')
+        clips: list[dict] = []
+        # A link issued before the closing probe uses the file origin. The
+        # first video keyframe can subsequently move the index start forward.
+        at_origin = approximate is not None and first_cut_epoch(Path(approximate)) == epoch
         rows = selected_manager.recorder.recording_rows_between(
             camera_id,
             epoch - 0.001,
-            epoch + 0.001,
+            epoch + 0.001 + (MAX_VIDEO_LEAD_SECONDS if at_origin else 0),
             recording_source(source),
             discover_missing=False,
+            approximate_clips=clips if approximate is not None else None,
         )
-        row = next(
-            (
-                candidate for candidate in rows
-                if float(candidate.get('start_epoch') or 0) <= epoch
-                < float(candidate.get('end_epoch') or candidate.get('start_epoch') or 0)
-            ),
-            None,
-        )
+        if approximate is not None:
+            # The estimated time is only a lookup hint. Never substitute a nearby timed segment.
+            row = next((r for r in clips if r["name"] == approximate and (at_origin or r["start_epoch"] == epoch)), None)
+        else:
+            row = next((r for r in rows if float(r["start_epoch"]) <= epoch < float(r["end_epoch"])), None)
         if row is None:
             raise HTTPException(status_code=404, detail='no recording exists at this time')
         token = selected_manager.recorder.acquire_recording_for_playback(row)
         if token is None:
             raise HTTPException(status_code=404, detail='recording is being removed')
         try:
-            path = self._recording_storage_path(
-                row.get('path'),
-                active_manager=selected_manager,
-            )
+            if approximate is None:
+                path = self._timed_recording_path(row, selected_manager)
+            else:
+                path = self._recording_storage_path(row["path"], active_manager=selected_manager)
+                if (path.name != approximate
+                        or selected_manager.recorder.recording_time_uncertain(path, allow_approximate=True)
+                        or untrusted_recording_path(path, allow_approximate=True)):
+                    raise HTTPException(status_code=409, detail="recording clock is invalid")
             return LeasedRecordingSegment(path, token)
         except Exception:
             selected_manager.recorder.release_recording_playback(token)
@@ -1733,7 +1824,17 @@ class RecordingMediaRuntime:
         suffix = f'-scene-{int(float(anchor) * 1000)}' if anchor is not None else ''
         return clip_dir / f'{event_id}-{safe_before}-{safe_after}-a3-{accel_mode}{suffix}.mp4'
 
-    def _ensure_event_clip(self, event: dict, *, before: float, after: float, source: str='main', active_manager: AppManager | None=None) -> Path:
+    def _ensure_event_clip(self, event: dict, *, before: float, after: float, source: str='main', active_manager: AppManager | None=None, defer_build: bool=False) -> Path | PendingEventClip:
+        """Return the cached clip, building it first when it is missing.
+
+        Resolving the recording rows and paths needs the manager generation;
+        the transcode (up to 600 s) does not. With ``defer_build`` a missing
+        clip comes back as a PendingEventClip whose ``build`` the caller runs
+        after releasing its manager lease, so a configuration save can retire
+        the generation meanwhile. The build then uses only what was resolved
+        here: path checks against that generation's media storage (never
+        closed) and the process-wide media-session admission.
+        """
         selected_manager = active_manager or self.manager
         clip_source = recording_source(source)
         # Freeze the same input rows for the cache identity and the builder.
@@ -1756,24 +1857,44 @@ class RecordingMediaRuntime:
         available = []
         for row in rows:
             try:
-                path = self._recording_storage_path(row.get("path"), active_manager=selected_manager)
+                path = self._timed_recording_path(row, selected_manager)
             except HTTPException:
                 continue
             available.append({**row, "path": str(path)})
         rows = available
         event = {**event, "_recording_rows": rows}
-        revision = hashlib.sha256(json.dumps([
-            [row.get(key) for key in ("path", "size_bytes", "modified_at", "start_epoch", "end_epoch", "duration_seconds")]
-            for row in rows
-        ], separators=(",", ":")).encode()).hexdigest()[:24]
+        inputs = []
+        for row in rows:
+            identity = [row.get(key) for key in (
+                "path", "size_bytes", "modified_at", "start_epoch", "end_epoch", "duration_seconds",
+            )]
+            window = recording_concat_window(row)
+            if window is not None:
+                identity.append(("absolute-video-v1", window))
+            inputs.append(identity)
+        revision = hashlib.sha256(json.dumps(inputs, separators=(",", ":")).encode()).hexdigest()[:24]
         base_path = self._event_clip_path(event, before=before, after=after, source=clip_source, active_manager=selected_manager)
         clip_path = base_path.with_name(f"{base_path.stem}-r{revision}{base_path.suffix}")
         if clip_path.exists() and clip_path.stat().st_size > 0:
             return clip_path
+
+        def build() -> Path:
+            return self._build_missing_event_clip(
+                event, before=before, after=after, clip_source=clip_source,
+                clip_path=clip_path, selected_manager=selected_manager,
+            )
+
+        if defer_build:
+            return PendingEventClip(path=clip_path, build=build)
+        return build()
+
+    def _build_missing_event_clip(self, event: dict, *, before: float, after: float, clip_source: str, clip_path: Path, selected_manager: AppManager) -> Path:
         cache_key = str(clip_path)
         with self.event_clip_locks_guard:
             lock = self.event_clip_locks.setdefault(cache_key, threading.Lock())
         with lock:
+            for row in event.get("_recording_rows", ()):
+                self._check_recording_clock(row, Path(row["path"]), selected_manager)
             if clip_path.exists() and clip_path.stat().st_size > 0:
                 return clip_path
             if not self.event_clip_build_limiter.acquire(blocking=False):
@@ -1830,7 +1951,7 @@ class RecordingMediaRuntime:
             if candidate.get('start_epoch') is None or candidate.get('end_epoch') is None:
                 continue
             try:
-                candidate = {**candidate, 'path': str(self._recording_storage_path(candidate.get('path'), active_manager=selected_manager))}
+                candidate = {**candidate, 'path': str(self._timed_recording_path(candidate, selected_manager))}
             except HTTPException:
                 if "_recording_rows" in event:
                     # Never publish partial bytes under a frozen input revision.
@@ -1859,9 +1980,13 @@ class RecordingMediaRuntime:
         if self._event_clip_qsv_enabled(source_codec):
             commands.append(('qsv', self._event_clip_qsv_command(source_codec, concat_path, local_start, duration, tmp_path)))
         commands.append(('cpu', self._event_clip_cpu_command(concat_path, local_start, duration, tmp_path)))
+        concat_args = recording_concat_input_args(selected)
         try:
             last_error = 'event clip generation failed'
             for backend, command in commands:
+                if concat_args:
+                    index = command.index('-f')
+                    command[index:index] = concat_args
                 tmp_path.unlink(missing_ok=True)
                 clip_timeout = max(60.0, min(600.0, duration * 2.0))
                 if backend == 'vaapi':
@@ -1878,6 +2003,8 @@ class RecordingMediaRuntime:
                     logging.getLogger(__name__).warning('%s event clip generation timed out for %s, falling back to next backend', backend.upper(), output_path.name)
                     continue
                 if result.returncode == 0 and tmp_path.exists() and (tmp_path.stat().st_size > 0):
+                    for row in selected:
+                        self._check_recording_clock(row, Path(row["path"]), selected_manager)
                     tmp_path.replace(output_path)
                     logging.getLogger(__name__).info('built event clip %s using %s acceleration (source codec %s)', output_path.name, backend, source_codec or 'unknown')
                     return
@@ -1897,9 +2024,16 @@ class RecordingMediaRuntime:
         paths = [str(self._recording_storage_path(row.get('path'), active_manager=selected_manager)) for row in rows]
         if any(('\n' in path or '\r' in path for path in paths)):
             raise HTTPException(status_code=400, detail='recording path is invalid')
+        try:
+            ffprobe = self.deps.ffprobe_path()
+            timings = [recording_concat_timing(row, Path(path), ffprobe)
+                       for path, row in zip(paths, rows, strict=True)]
+        except RuntimeError as exc:
+            raise HTTPException(status_code=500, detail='recording timing is unavailable') from exc
         handle = tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', suffix='.ffconcat', prefix='survng-recordings-', delete=False)
         with handle:
-            for path_value in paths:
+            for path_value, timing in zip(paths, timings, strict=True):
                 escaped = path_value.replace('\\', '\\\\').replace("'", "'\\''")
                 handle.write(f"file '{escaped}'\n")
+                handle.write(timing)
         return Path(handle.name)

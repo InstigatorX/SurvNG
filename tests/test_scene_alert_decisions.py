@@ -1,6 +1,8 @@
 import json
 from datetime import datetime, timezone
 
+import pytest
+
 from survng.app.event_store import EventStore
 
 
@@ -95,3 +97,34 @@ def test_alert_reference_follows_operator_association(tmp_path):
     assert len(joined["scene_objects"])==1
     subject=joined["scene_objects"][0]["id"]
     assert {o["object_id"] for o in joined["alert_decisions"][0]["objects"]}=={subject}
+
+
+def test_recorded_refinement_that_first_admits_a_person_raises_the_alert(tmp_path):
+    store=EventStore(tmp_path)
+    early=observed(incident_eligible=False,alert_eligible=False,alert_reasons=["below_threshold"])
+    row=event(store,[early,{"status":"scene_observations","observations":[early]}])
+    def alerted():
+        incident=store.scene_incident(event_id=row["id"])
+        return any(decision["eligible"] for decision in incident["alert_decisions"])
+    assert not alerted()
+    late=observed(x=14,captured_at_epoch=1020,incident_eligible=True,alert_eligible=True)
+    store.refine_event_evidence(row["id"],snapshot_path="",recording_path="",objects_json=json.dumps(
+        [late,{"status":"scene_observations","observations":[late]}]))
+    assert alerted()
+    [pending]=store.scene_pending_notifications()
+    assert any(decision["eligible"] for decision in pending["payload"]["alert_decisions"])
+
+
+@pytest.mark.parametrize("extra,certainty",[
+    ({"historical_track_confirmed":True},"observed"),
+    ({"track_observations":3},"observed"),
+    ({"track_observations":3,"confidence_provenance":"track_summary"},"possible"),
+    ({},"possible"),
+])
+def test_sighting_stored_by_the_removed_tracker_keeps_its_meaning(tmp_path,extra,certainty):
+    store=EventStore(tmp_path)
+    sighting=observed(incident_eligible=True,**{"frame_source":"tracking",**extra})
+    row=event(store,[sighting,{"status":"scene_observations","observations":[sighting]}])
+    [subject]=store.scene_incident(event_id=row["id"])["scene_objects"]
+    assert subject["certainty"]==certainty
+    assert subject["observations"][0]["image"]["analyzed_frame"] is True

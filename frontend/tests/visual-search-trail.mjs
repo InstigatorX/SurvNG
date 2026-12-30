@@ -21,13 +21,13 @@ const storage = {
 const written = writeVisualSearchTrail(storage, {
   eventIds: [12, 84],
   hits: [
-    { query_mode: "appearance", event: { id: 12, camera_id: "gate", created_at: "2026-01-01T00:00:00Z" } },
-    { query_mode: "visual", event: { id: 84, camera_id: "drive", created_at: "2026-01-01T01:00:00Z" } },
+    { event: { id: 12, camera_id: "gate", created_at: "2026-01-01T00:00:00Z" } },
+    { event: { id: 84, camera_id: "drive", created_at: "2026-01-01T01:00:00Z" } },
   ],
 });
 assert.equal(written.eventIds.length, 2);
 const read = readVisualSearchTrail(storage);
-assert.equal(trailHitForEvent(read, 84)?.query_mode, "visual");
+assert.equal(trailHitForEvent(read, 84)?.event?.camera_id, "drive");
 assert.equal(trailHitForEvent(read, 12)?.event?.snapshot_path, "available");
 
 assert.equal(

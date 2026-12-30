@@ -66,11 +66,11 @@ def parent_preprocess_probe(worker, frames, repeats=5, requests=100):
 
 def run(supervisor, frames, scenario, cameras, requests):
     methods = {
-        "tracking": [supervisor.detect_tracking],
+        "enrichment": [supervisor.detect_enrichment],
         "initial": [supervisor.detect_initial],
         "refinement": [supervisor.detect_refinement],
-        "mixed": [supervisor.detect_tracking, supervisor.detect_enrichment,
-                  supervisor.detect_initial, supervisor.detect_refinement],
+        "mixed": [supervisor.detect_enrichment, supervisor.detect_initial,
+                  supervisor.detect_refinement],
     }[scenario]
     # Fixed-size waves bound both queued references and active callers. A barrier
     # produces simultaneous camera equivalents without an unbounded executor FIFO.
@@ -129,7 +129,7 @@ def main():
     frames = fixtures(args.frames)
     config = DetectorConfig(enabled=True, model_path=args.model, device=args.device,
                             object_worker_count=args.workers, cache_enabled=False,
-                            warmup_enabled=True, tracking={"enabled": False})
+                            warmup_enabled=True)
     supervisor = InferenceSupervisor(config)
     report = {
         "commit": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
@@ -161,7 +161,7 @@ def main():
             supervisor._object_workers[0], [*frames, cv2.resize(frames[0], (3840, 2160))],
         )
         for cameras in args.cameras:
-            for scenario in ("tracking", "initial", "refinement", "mixed"):
+            for scenario in ("enrichment", "initial", "refinement", "mixed"):
                 for repeat in range(args.runs):
                     result = run(supervisor, frames, scenario, cameras, args.requests)
                     result["repeat"] = repeat

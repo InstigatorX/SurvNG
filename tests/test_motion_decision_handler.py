@@ -7,11 +7,13 @@ from unittest.mock import Mock
 
 import numpy as np
 
-from survng.app.face_candidates import FaceCandidate
+from survng.app.config import CameraConfig, DetectionZone
 from survng.app.object_activity import ObjectActivityAttributor
+from survng.app.stationary_policy import SCENE_MEMORY_MIN_KNOWN_SECONDS_BALANCED
 from survng.app.motion_pipeline import MotionDecisionHandler
 from survng.app.motion_pipeline.decision_handler import motion_correlated_objects
 from survng.app.motion_pipeline.object_detection import RecordedDetectionResult
+from survng.app.zones import apply_depth_zone_filters, apply_detection_zones
 
 
 class RecordingEventStore:
@@ -130,7 +132,6 @@ class MotionDecisionHandlerTest(unittest.TestCase):
         events = Mock()
         events.add_event.return_value = {"id": 42, "created": False}
         published: list[tuple[str, dict]] = []
-        face_sink = Mock()
         admitted = Mock()
         frame = np.zeros((100, 100, 3), dtype=np.uint8)
         handler = MotionDecisionHandler(
@@ -144,7 +145,6 @@ class MotionDecisionHandlerTest(unittest.TestCase):
             snapshot_writer=lambda _frame, _at: "alternate.webp",
             object_serializer=json.dumps,
             event_callback=lambda kind, payload: published.append((kind, payload)),
-            face_candidate_sink=face_sink,
             route_admission_callback=admitted,
         )
         qualification = {"features": {"route_detection_watch": {
@@ -169,7 +169,6 @@ class MotionDecisionHandlerTest(unittest.TestCase):
         self.assertEqual(add_kwargs["route_origin_camera_id"], "gate")
         self.assertEqual(add_kwargs["route_origin_event_id"], 10)
         admitted.assert_called_once_with("upper-garage", "gate", 10)
-        face_sink.assert_not_called()
         self.assertEqual(published, [])
 
     def test_same_intent_route_replay_recovers_canonical_event_refinement(self) -> None:
@@ -180,7 +179,6 @@ class MotionDecisionHandlerTest(unittest.TestCase):
             "canonical_detection_intent_id": "route:gate:upper-garage:10",
         }
         published: list[tuple[str, dict]] = []
-        face_sink = Mock()
         frame = np.zeros((100, 100, 3), dtype=np.uint8)
         result = RecordedDetectionResult(
             frame=frame,
@@ -196,7 +194,6 @@ class MotionDecisionHandlerTest(unittest.TestCase):
             snapshot_writer=lambda _frame, _at: "replayed.webp",
             object_serializer=json.dumps,
             event_callback=lambda kind, payload: published.append((kind, payload)),
-            face_candidate_sink=face_sink,
         )
         qualification = {
             "detection_intent_id": "route:gate:upper-garage:10",
@@ -218,7 +215,6 @@ class MotionDecisionHandlerTest(unittest.TestCase):
         self.assertEqual(outcome.refinement_event_id, 42)
         self.assertTrue(outcome.refinement_pending)
         self.assertEqual(outcome.rejection_reason, "route_target_already_admitted")
-        face_sink.assert_not_called()
         self.assertEqual(published, [])
 
     def test_competing_route_duplicate_cannot_refine_winning_event(self) -> None:
@@ -318,6 +314,40 @@ class MotionDecisionHandlerTest(unittest.TestCase):
         self.assertEqual(published, [("incident_update", {
             "event_id": 42, "camera_id": "gate", "updated": True, "reason": "evidence_refined",
         })])
+
+    def test_refinement_whose_frame_was_not_kept_reports_no_snapshot(self) -> None:
+        for kept, expected in ((True, ""), (False, "refined.webp")):
+            with self.subTest(cover_kept=kept):
+                events = Mock()
+                events.refine_event_evidence.return_value = {"id": 42, **({"cover_kept": True} if kept else {})}
+                handler = MotionDecisionHandler(
+                    camera_id="gate", events=events,
+                    detection_provider=lambda _at, _qualification=None: (
+                        np.zeros((100, 100, 3), dtype=np.uint8), [], "recording.mp4"),
+                    snapshot_writer=lambda _frame, _at: "refined.webp",
+                    object_serializer=json.dumps,
+                )
+                outcome = handler.refine(
+                    "motion", "test", datetime(2026, 9, 13, tzinfo=timezone.utc), {}, existing_event_id=42)
+                self.assertEqual(outcome.snapshot_path, expected)
+
+    def test_outcome_of_a_refinement_whose_frame_was_not_kept_lists_no_objects(self) -> None:
+        # The store deleted that frame; its boxes describe no picture that exists.
+        person = {"label": "person", "confidence": 0.31, "box": {"x1": 1, "y1": 1, "x2": 9, "y2": 9}}
+        for kept, listed in ((True, []), (False, ["person"])):
+            with self.subTest(cover_kept=kept):
+                events = Mock()
+                events.refine_event_evidence.return_value = {"id": 42, **({"cover_kept": True} if kept else {})}
+                handler = MotionDecisionHandler(
+                    camera_id="gate", events=events,
+                    detection_provider=lambda _at, _qualification=None: (
+                        np.zeros((100, 100, 3), dtype=np.uint8), [dict(person)], "recording.mp4"),
+                    snapshot_writer=lambda _frame, _at: "refined.webp",
+                    object_serializer=json.dumps,
+                )
+                outcome = handler.refine(
+                    "motion", "test", datetime(2026, 9, 13, tzinfo=timezone.utc), {}, existing_event_id=42)
+                self.assertEqual([item["label"] for item in outcome.detected_objects], listed)
 
     def test_failed_refinement_preserves_existing_provisional_evidence(self) -> None:
         events = Mock()
@@ -492,88 +522,22 @@ class MotionDecisionHandlerTest(unittest.TestCase):
             "refinement_cover_promotion_failed",
         )
 
-    def test_handler_persists_cropped_temporal_face_candidates(self) -> None:
-        events = RecordingEventStore()
-        frame = np.zeros((100, 160, 3), dtype=np.uint8)
-        frame[20:70, 30:80] = 255
-        result = RecordedDetectionResult(
-            frame=frame,
-            objects=[{"label": "person", "confidence": 0.9, "incident_eligible": True}],
-            recording_path="recording.mp4",
-            timings_ms={},
-            face_candidates=(FaceCandidate(
-                track_id="face-1",
-                rank=1,
-                offset_seconds=0.5,
-                frame=frame[10:80, 20:90].copy(),
-                box={"x1": 10, "y1": 10, "x2": 60, "y2": 60},
-                confidence=0.88,
-                quality_score=0.75,
-                sharpness_score=0.7,
-                exposure_score=0.8,
-                edge_clearance_ratio=0.1,
-                detection_source="dedicated_face",
-            ),),
-        )
-        writes = []
-        ingested = []
-        handler = MotionDecisionHandler(
-            camera_id="front-door",
-            events=events,
-            detection_provider=lambda _event_at, _qualification=None: result,
-            snapshot_writer=lambda value, at: (
-                writes.append((value.shape, at)) or f"snapshot-{len(writes)}.webp"
-            ),
-            object_serializer=json.dumps,
-            face_candidate_sink=lambda *args: ingested.append(args) or 1,
-        )
-        event_at = datetime(2026, 8, 8, 12, 0, tzinfo=timezone.utc)
-
-        outcome = handler.handle("onvif/motion", "motion", event_at, {})
-
-        self.assertEqual(outcome.event_id, 42)
-        self.assertEqual(writes[0][0], (100, 160, 3))
-        self.assertEqual(writes[1][0], (70, 70, 3))
-        self.assertEqual(writes[1][1], event_at.replace(microsecond=500000))
-        self.assertEqual(ingested[0][0:3], (42, "front-door", event_at.isoformat()))
-        self.assertEqual(ingested[0][3][0]["track_id"], "face-1")
-        self.assertEqual(
-            ingested[0][3][0]["box"],
-            {"x1": 10.0, "y1": 10.0, "x2": 60.0, "y2": 60.0},
-        )
-
-    def test_handler_retains_candidates_while_marking_provisional_face_evidence(self) -> None:
+    def test_handler_marks_evidence_pending_while_refinement_continues(self) -> None:
         events = RecordingEventStore()
         frame = np.zeros((40, 40, 3), dtype=np.uint8)
-        candidate = FaceCandidate(
-            track_id="face-1",
-            rank=1,
-            offset_seconds=0.0,
-            frame=frame,
-            box={"x1": 5, "y1": 5, "x2": 35, "y2": 35},
-            confidence=0.9,
-            quality_score=0.8,
-            sharpness_score=0.8,
-            exposure_score=0.8,
-            edge_clearance_ratio=0.1,
-            detection_source="dedicated_face",
-        )
         result = RecordedDetectionResult(
             frame=frame,
             objects=[{"label": "person", "confidence": 0.9, "incident_eligible": True}],
             recording_path="recording.mp4",
             timings_ms={},
             refinement_pending=True,
-            face_candidates=(candidate,),
         )
-        sink = Mock()
         handler = MotionDecisionHandler(
             camera_id="front-door",
             events=events,
             detection_provider=lambda _event_at, _qualification=None: result,
             snapshot_writer=lambda _frame, _at: "snapshot.webp",
             object_serializer=json.dumps,
-            face_candidate_sink=sink,
         )
 
         handler.handle(
@@ -583,7 +547,6 @@ class MotionDecisionHandlerTest(unittest.TestCase):
             {},
         )
 
-        sink.assert_called_once()
         stored = json.loads(events.payload["objects_json"])
         self.assertIn("face_evidence_pending", {item.get("status") for item in stored})
 
@@ -649,7 +612,8 @@ class MotionDecisionHandlerTest(unittest.TestCase):
                 [detected],
                 {},
                 event_key=f"prior-{index}",
-                observed_at_epoch=event_at.timestamp() - 120 + index * 60,
+                # Known for the minimum known time by the event.
+                observed_at_epoch=event_at.timestamp() - SCENE_MEMORY_MIN_KNOWN_SECONDS_BALANCED + index * 60,
             )
         handler = MotionDecisionHandler(
             camera_id="front-door",
@@ -1400,6 +1364,572 @@ class MotionDecisionHandlerTest(unittest.TestCase):
             )
 
         self.assertEqual(audit["id"], 7)
+
+
+
+# A closed garage: the parked car sits inside an ignore zone limited to cars.
+_GARAGE = CameraConfig(
+    id="garage",
+    name="Garage",
+    stream_url="rtsp://example.invalid/main",
+    zones=[DetectionZone(
+        name="Parked car",
+        behavior="ignore",
+        object_classes=["car"],
+        points=[
+            {"x": 0.0, "y": 0.5},
+            {"x": 1.0, "y": 0.5},
+            {"x": 1.0, "y": 1.0},
+            {"x": 0.0, "y": 1.0},
+        ],
+    )],
+)
+# Motion at the top-left of the frame (an insect at the lens), away from the car.
+_LENS_MOTION = [[0.1, 0.1, 0.3, 0.3]]
+
+
+def _garage_zoned(detected: dict) -> dict:
+    apply_detection_zones(_GARAGE, [detected], 100, 100, 0.35)
+    return detected
+
+
+def _parked_car() -> dict:
+    return _garage_zoned({
+        "label": "car",
+        "confidence": 0.9,
+        "box": {"x1": 20, "y1": 60, "x2": 80, "y2": 95},
+        "temporal_center_displacement_ratio": 0.001,
+        "temporal_center_path_ratio": 0.002,
+    })
+
+
+class EligibleObjectRequirementTest(unittest.TestCase):
+    """A trigger that needs an eligible object is not opened by excluded ones."""
+
+    # (topic, qualification extras, require_motion_correlation) as set by
+    # MotionDecisionOrchestrator._process_accepted for each lower-trust trigger.
+    REQUIRING_TRIGGERS = (
+        ("adaptive/visual_backup", {}, True),
+        ("adaptive/active_followup", {"active_event_followup": True}, True),
+        ("onvif/motion", {"borderline_candidate": True}, False),
+        ("onvif/motion", {"suppression_verification_candidate": True}, False),
+    )
+
+    def _handler(self, objects, events=None, published=None, frame=...):
+        image = np.zeros((100, 100, 3), dtype=np.uint8) if frame is ... else frame
+        return MotionDecisionHandler(
+            camera_id="garage",
+            events=events if events is not None else RecordingEventStore(),
+            detection_provider=lambda _at, _qualification=None: (
+                image, [dict(item) for item in objects], "recording.mp4",
+            ),
+            snapshot_writer=lambda _frame, _at: "garage.webp",
+            object_serializer=json.dumps,
+            event_callback=(
+                (lambda kind, payload: published.append((kind, payload)))
+                if published is not None else None
+            ),
+        )
+
+    def _qualification(self, extras: dict) -> dict:
+        return {"features": {"motion_regions": _LENS_MOTION}, **extras}
+
+    def _stationary_vehicle(self, **changes):
+        return {
+            "label": "car", "confidence": 0.94,
+            "box": {"x1": 20, "y1": 60, "x2": 80, "y2": 95},
+            "detection_frame_width": 100, "detection_frame_height": 100,
+            "incident_eligible": False, "activity_role": "scene_context",
+            "activity_admission_reason": "stationary_scene_context",
+            **changes,
+        }
+
+    def test_distant_stationary_vehicle_cannot_open_adaptive_event(self):
+        for source in ("visual_backup", "active_followup"):
+            with self.subTest(source=source):
+                events = RecordingEventStore()
+                car = self._stationary_vehicle()
+                sample = dict(car, incident_eligible=True)
+                del sample["activity_admission_reason"]
+                handler = self._handler([car, {"status": "scene_observations", "observations": [sample]}], events)
+                qualification = self._qualification({"trigger_source": source})
+                outcome = handler.handle(
+                    f"adaptive/{source}", "motion", datetime.now(timezone.utc), qualification,
+                    require_eligible_object=True, require_motion_correlation=True,
+                )
+                self.assertIsNone(outcome.event_id)
+                self.assertIsNone(events.payload)
+                self.assertTrue(qualification["scene_evidence_present"])
+                self.assertFalse(qualification["object_requirement_evidence_present"])
+                self.assertEqual(outcome.snapshot_path, "garage.webp")
+
+    def test_dominant_motion_cannot_rule_out_nearby_secondary_motion(self):
+        # Only the dominant track's regions survive qualification. A second
+        # track could be beside the parked car, even with reliable alignment.
+        for counts, expected in (({"track_count": 1}, None), ({"track_count": 2}, 42), ({}, 42)):
+            with self.subTest(counts=counts):
+                handler = self._handler([self._stationary_vehicle()])
+                outcome = handler.handle(
+                    "adaptive/visual_backup", "motion", datetime.now(timezone.utc),
+                    {"trigger_source": "visual_backup", "features": {
+                        "motion_regions": _LENS_MOTION, "ema_v2": True, "motion_region_track_id": 1, **counts,
+                    }},
+                    require_eligible_object=True, require_motion_correlation=True,
+                )
+                self.assertEqual(outcome.event_id, expected)
+
+    def test_parked_vehicle_preserves_nearby_or_uncertain_evidence(self):
+        car = self._stationary_vehicle()
+        cases = {
+            "near": (car, [[0.3, 0.5, 0.4, 0.58]], {}, []),
+            "aligned_overlap": (car, _LENS_MOTION, {"offset_y": 0.5}, []),
+            "live_overlap": (dict(car, frame_source="live_fast_path", frame_geometry_trusted=True),
+                             [[0.3, 0.65, 0.4, 0.7]], {"offset_y": -0.4}, []),
+            "uncertain_alignment": (car, _LENS_MOTION, {"reliable": False}, []),
+            "missing_motion": (car, [], {}, []),
+            "invalid_region": (car, [*_LENS_MOTION, [0, 0, float("nan"), 1]], {}, []),
+            "untrusted": (dict(car, frame_geometry_trusted=False), _LENS_MOTION, {}, []),
+            "missing_box": (dict(car, box=None), _LENS_MOTION, {}, []),
+            "shadow": (dict(car, activity_admission_reason="shadow_scene_context"), _LENS_MOTION, {}, []),
+            "person": (dict(car, label="person"), _LENS_MOTION, {}, []),
+            "departing": (dict(car, temporal_center_displacement_ratio=0.1), _LENS_MOTION, {}, []),
+            "other_sample": (car, _LENS_MOTION, {}, [dict(car, activity_role="indeterminate")]),
+            "near_sample": (car, _LENS_MOTION, {}, [dict(car, box=dict(x1=20, y1=20, x2=40, y2=40))]),
+            "weak_person": (car, _LENS_MOTION, {}, [dict(car, label="person", confidence=0.3)]),
+        }
+        for case, (item, regions, alignment, observations) in cases.items():
+            with self.subTest(case=case):
+                handler = self._handler([item, {"status": "scene_observations", "observations": observations}])
+                handler.spatial_alignment.update(alignment)
+                outcome = handler.handle(
+                    "adaptive/visual_backup", "motion", datetime.now(timezone.utc),
+                    {"trigger_source": "visual_backup", "features": {"motion_regions": regions}},
+                    require_eligible_object=True, require_motion_correlation=True,
+                )
+                self.assertEqual(outcome.event_id, 42)
+
+    def test_camera_notice_with_a_parked_vehicle_still_opens_an_event(self):
+        handler = self._handler([self._stationary_vehicle()])
+        outcome = handler.handle(
+            "onvif/motion", "motion", datetime.now(timezone.utc),
+            self._qualification({"trigger_source": "camera", "borderline_candidate": True}),
+            require_eligible_object=True, require_motion_correlation=False,
+        )
+        self.assertEqual(outcome.event_id, 42)
+
+    def test_stationary_live_copy_does_not_bypass_gate_or_cancel_refinement(self):
+        car = self._stationary_vehicle(frame_source="live_fast_path", frame_captured_at_epoch=100.0,
+                                       frame_geometry_trusted=True)
+        sample = dict(car, incident_eligible=True)
+        del sample["activity_role"], sample["activity_admission_reason"]
+        handler = self._handler([self._stationary_vehicle()])
+        handler.initial_detection_provider = lambda *_: RecordedDetectionResult(
+            np.zeros((100, 100, 3), dtype=np.uint8),
+            [car, {"status": "scene_observations", "observations": [sample]}], "", {},
+            refinement_pending=True, frame_source="live_fast_path", frame_captured_at_epoch=100.0,
+        )
+        args = ("adaptive/visual_backup", "motion", datetime.now(timezone.utc),
+                self._qualification({"trigger_source": "visual_backup"}))
+        flags = dict(require_eligible_object=True, require_motion_correlation=True)
+        live = handler.handle(*args, **flags)
+        self.assertIsNone(live.event_id)
+        self.assertTrue(live.refinement_pending)
+        self.assertIsNone(handler.refine(*args, existing_event_id=None, **flags).event_id)
+        handler.events.refine_event_evidence = Mock(return_value={"id": 18})
+        self.assertEqual(handler.refine(*args, existing_event_id=18, **flags).event_id, 18)
+        handler.events.refine_event_evidence.assert_called_once()
+        sample["frame_captured_at_epoch"] = 101.0
+        self.assertEqual(handler.handle(*args, **flags).event_id, 42)
+
+    def test_fixture_is_categorically_ignored_by_zone_evaluation(self) -> None:
+        car = _parked_car()
+        self.assertEqual(car["zone_admission_reason"], "ignored_zone")
+        self.assertIs(car["incident_eligible"], False)
+        self.assertIs(car["spatial_zone_eligible"], False)
+
+    def test_requiring_trigger_with_only_ignored_car_creates_no_event(self) -> None:
+        for topic, extras, correlation in self.REQUIRING_TRIGGERS:
+            with self.subTest(topic=topic, extras=extras):
+                events = RecordingEventStore()
+                published: list = []
+                handler = self._handler([_parked_car()], events, published)
+                qualification = self._qualification(extras)
+
+                outcome = handler.handle(
+                    topic, "motion", datetime(2026, 11, 20, 3, 0, tzinfo=timezone.utc),
+                    qualification,
+                    require_eligible_object=True,
+                    require_motion_correlation=correlation,
+                )
+
+                self.assertIsNone(outcome.event_id)
+                self.assertIsNone(events.payload)
+                self.assertEqual(published, [])
+                self.assertIs(outcome.object_detected, False)
+                self.assertEqual(outcome.rejection_reason, "no_eligible_object")
+                self.assertEqual(outcome.detected_objects, ())
+                self.assertEqual(outcome.snapshot_path, "garage.webp")
+                # The labelled car is still scene evidence; it just cannot
+                # satisfy the requirement.
+                self.assertIs(qualification["scene_evidence_present"], True)
+                self.assertIs(qualification["object_requirement_evidence_present"], False)
+                self.assertIs(qualification["alert_eligible"], False)
+
+    def test_recorded_retry_with_weak_observation_in_class_ignore_zone(self) -> None:
+        camera = CameraConfig(
+            id="garage", name="Garage", stream_url="rtsp://example.invalid/main",
+            zones=[DetectionZone(
+                name="NoPets", behavior="ignore", object_classes=["cat", "dog"],
+                points=[{"x": 0.0, "y": 0.5}, {"x": 1.0, "y": 0.5},
+                        {"x": 1.0, "y": 1.0}, {"x": 0.0, "y": 1.0}],
+            )],
+        )
+
+        def cat(confidence: float, bottom: int) -> dict:
+            detected = {
+                "label": "cat", "confidence": confidence,
+                "box": {"x1": 40, "y1": bottom - 20, "x2": 60, "y2": bottom},
+            }
+            apply_detection_zones(camera, [detected], 100, 100, 0.7)
+            return detected
+
+        for case, weak, expected in (
+            ("inside", cat(0.59, 80), None),
+            ("outside", cat(0.59, 40), 42),
+            ("untrusted", {**cat(0.59, 80), "frame_geometry_trusted": False}, 42),
+        ):
+            with self.subTest(case=case):
+                strong = cat(0.94, 80)
+                objects = [strong, {
+                    "status": "scene_observations",
+                    "observations": [weak, dict(strong)],
+                }]
+                events = RecordingEventStore()
+                qualification = self._qualification({})
+                outcome = self._handler(objects, events).refine(
+                    "adaptive/visual_backup", "backup",
+                    datetime(2026, 11, 20, 3, 0, tzinfo=timezone.utc),
+                    qualification, existing_event_id=None,
+                    require_eligible_object=True, require_motion_correlation=True,
+                )
+                self.assertEqual(outcome.event_id, expected)
+                self.assertIs(qualification["object_requirement_evidence_present"], expected is not None)
+                if expected is None:
+                    self.assertEqual(outcome.rejection_reason, "no_eligible_object")
+                    self.assertIsNone(events.payload)
+
+    def test_requiring_trigger_with_only_depth_ignored_person_creates_no_event(self) -> None:
+        camera = CameraConfig(
+            id="yard", name="Yard", stream_url="rtsp://example.invalid/main",
+            zones=[DetectionZone(
+                name="Far street", behavior="ignore", min_depth_m=20.0,
+                points=[{"x": 0.0, "y": 0.5}, {"x": 1.0, "y": 0.5},
+                        {"x": 1.0, "y": 1.0}, {"x": 0.0, "y": 1.0}],
+            )],
+        )
+
+        def zoned(detected: dict) -> dict:
+            apply_detection_zones(camera, [detected], 100, 100, 0.35)
+            apply_depth_zone_filters(camera, [detected])
+            return detected
+
+        excluded = zoned({
+            "label": "person", "confidence": 0.9,
+            "box": {"x1": 40, "y1": 60, "x2": 50, "y2": 90},
+            "depth_stats": {"median_m": 35.0},
+        })
+        self.assertEqual(excluded["zone_admission_reason"], "depth_ignore_zone")
+        eligible = zoned({
+            "label": "person", "confidence": 0.9,
+            "box": {"x1": 12, "y1": 12, "x2": 28, "y2": 30},
+            "depth_stats": {"median_m": 5.0},
+        })
+        self.assertIs(eligible["incident_eligible"], True)
+        for objects, expected_event in (([excluded], None), ([excluded, eligible], 42)):
+            with self.subTest(expected_event=expected_event):
+                events = RecordingEventStore()
+                outcome = self._handler(objects, events).handle(
+                    "adaptive/visual_backup", "backup",
+                    datetime(2026, 11, 20, 3, 0, tzinfo=timezone.utc),
+                    self._qualification({}),
+                    require_eligible_object=True,
+                    require_motion_correlation=True,
+                )
+                self.assertEqual(outcome.event_id, expected_event)
+                if expected_event is None:
+                    self.assertEqual(outcome.rejection_reason, "no_eligible_object")
+                    self.assertIsNone(events.payload)
+
+    def test_requiring_trigger_with_eligible_person_creates_event(self) -> None:
+        person = _garage_zoned({
+            "label": "person",
+            "confidence": 0.9,
+            "box": {"x1": 12, "y1": 12, "x2": 28, "y2": 30},
+        })
+        self.assertIs(person["incident_eligible"], True)
+        for topic, extras, correlation in self.REQUIRING_TRIGGERS:
+            with self.subTest(topic=topic, extras=extras):
+                events = RecordingEventStore()
+                qualification = self._qualification(extras)
+                outcome = self._handler([_parked_car(), person], events).handle(
+                    topic, "motion", datetime(2026, 11, 20, 3, 0, tzinfo=timezone.utc),
+                    qualification,
+                    require_eligible_object=True,
+                    require_motion_correlation=correlation,
+                )
+
+                self.assertEqual(outcome.event_id, 42)
+                self.assertIs(outcome.object_detected, True)
+                self.assertEqual(outcome.rejection_reason, "")
+                self.assertIs(qualification["alert_eligible"], True)
+                self.assertIs(qualification["object_requirement_evidence_present"], True)
+                stored = json.loads(events.payload["objects_json"])
+                self.assertEqual(
+                    sorted(item["label"] for item in stored if item.get("label")),
+                    ["car", "person"],
+                )
+
+    def _provisional_objects(self) -> dict[str, dict]:
+        base_box = {"x1": 12, "y1": 12, "x2": 28, "y2": 30}
+        return {
+            "below_confidence": _garage_zoned({
+                "label": "person", "confidence": 0.2, "box": dict(base_box),
+            }),
+            "outside_incident_zone": {
+                "label": "person", "confidence": 0.9, "box": dict(base_box),
+                "incident_eligible": False, "zone_eligible": False,
+                "spatial_zone_eligible": False, "confidence_eligible": True,
+                "zone_admission_reason": "outside_incident_zone",
+            },
+            "temporal_unconfirmed": {
+                "label": "person", "confidence": 0.9, "box": dict(base_box),
+                "incident_eligible": False, "temporal_eligible": False,
+                "zone_eligible": True, "spatial_zone_eligible": True,
+                "confidence_eligible": True, "zone_admission_reason": "full_frame",
+                "incident_ineligible_reasons": ["temporal_unconfirmed"],
+            },
+            "pending_causal_confirmation": {
+                "label": "person", "confidence": 0.3, "box": dict(base_box),
+                "incident_eligible": False, "temporal_eligible": False,
+                "zone_eligible": True, "spatial_zone_eligible": True,
+                "confidence_eligible": False, "zone_admission_reason": "below_confidence",
+                "semantic_tier": "rescue_candidate",
+                "temporal_rescue_candidate": True,
+                "incident_ineligible_reasons": ["pending_causal_confirmation"],
+            },
+            "auxiliary_detection": {
+                "label": "face", "confidence": 0.8, "box": dict(base_box),
+                "incident_eligible": False, "auxiliary_detection": True,
+                "zone_admission_reason": "full_frame",
+                "incident_ineligible_reasons": ["auxiliary_detection"],
+            },
+            "stationary_scene_context": {
+                "label": "car", "confidence": 0.9,
+                "box": {"x1": 10, "y1": 10, "x2": 40, "y2": 40},
+                "incident_eligible": False, "detector_incident_eligible": True,
+                "zone_eligible": True, "spatial_zone_eligible": True,
+                "confidence_eligible": True, "zone_admission_reason": "full_frame",
+                "activity_role": "scene_context",
+                "incident_ineligible_reasons": ["stationary_scene_context"],
+            },
+            "depth_distance_veto": {
+                "label": "person", "confidence": 0.9, "box": dict(base_box),
+                "incident_eligible": False, "depth_filtered": True,
+                "zone_eligible": True, "spatial_zone_eligible": True,
+                "confidence_eligible": True, "zone_admission_reason": "full_frame",
+            },
+            # Zones were drawn on the main image; a substream box cannot prove
+            # the subject is inside the ignore zone until the main refinement.
+            "untrusted_fast_geometry_in_ignore_zone": {
+                **_parked_car(),
+                "frame_source": "live_fast_path",
+                "frame_geometry_trusted": False,
+                "fast_geometry_untrusted": True,
+                "provisional_zone_eligible": False,
+            },
+            "unknown_ineligible_state": {
+                "label": "person", "confidence": 0.9, "box": dict(base_box),
+                "incident_eligible": False,
+            },
+            # Eligible but not explained by the motion: the incident is kept.
+            "object_not_motion_correlated": _garage_zoned({
+                "label": "person", "confidence": 0.9,
+                "box": {"x1": 60, "y1": 5, "x2": 80, "y2": 40},
+                "temporal_center_displacement_ratio": 0.001,
+                "temporal_center_path_ratio": 0.002,
+            }),
+        }
+
+    def test_provisionally_ineligible_object_still_opens_requirement(self) -> None:
+        for state, provisional in self._provisional_objects().items():
+            for topic, extras, correlation in self.REQUIRING_TRIGGERS:
+                with self.subTest(state=state, topic=topic, extras=extras):
+                    events = RecordingEventStore()
+                    qualification = self._qualification(extras)
+                    outcome = self._handler([_parked_car(), provisional], events).handle(
+                        topic, "motion", datetime(2026, 11, 20, 3, 0, tzinfo=timezone.utc),
+                        qualification,
+                        require_eligible_object=True,
+                        require_motion_correlation=correlation,
+                    )
+
+                    self.assertEqual(outcome.event_id, 42)
+                    self.assertIsNotNone(events.payload)
+                    self.assertEqual(outcome.rejection_reason, "")
+                    self.assertIs(outcome.object_detected, True)
+                    self.assertIs(qualification["object_requirement_evidence_present"], True)
+
+    def test_observation_only_evidence_follows_the_same_classification(self) -> None:
+        weak_person = _garage_zoned({
+            "label": "person", "confidence": 0.2,
+            "box": {"x1": 12, "y1": 12, "x2": 28, "y2": 30},
+        })
+        cases = (
+            ("ignored_car_only", [_parked_car()], None),
+            ("weak_person", [weak_person], 42),
+            ("ignored_car_and_weak_person", [_parked_car(), weak_person], 42),
+        )
+        for name, observed, expected_event in cases:
+            for frame in (np.zeros((100, 100, 3), dtype=np.uint8), None):
+                with self.subTest(case=name, frame=frame is not None):
+                    events = RecordingEventStore()
+                    # Presented objects were dropped; only the scene ledger remains.
+                    objects = [{"status": "scene_observations", "observations": [
+                        {**item, "observation_key": f"k{index}"}
+                        for index, item in enumerate(observed)
+                    ]}]
+                    outcome = self._handler(objects, events, frame=frame).handle(
+                        "adaptive/visual_backup", "backup",
+                        datetime(2026, 11, 20, 3, 0, tzinfo=timezone.utc),
+                        self._qualification({}),
+                        require_eligible_object=True,
+                        require_motion_correlation=True,
+                    )
+                    self.assertEqual(outcome.event_id, expected_event)
+                    if expected_event is None:
+                        self.assertEqual(outcome.rejection_reason, "no_eligible_object")
+                        self.assertIsNone(events.payload)
+
+    def test_camera_alarm_with_only_ignored_car_is_unchanged(self) -> None:
+        # Triggers that do not require an object keep their 4dc8fe3 behaviour.
+        for topic, extras in (
+            ("onvif/motion", {}),
+            ("RuleEngine/VehicleDetect", {"camera_semantics": {"reports": [{"category": "vehicle"}]}}),
+            ("speech/detected", {}),
+            ("doorbell/press", {}),
+        ):
+            with self.subTest(topic=topic):
+                events = RecordingEventStore()
+                published: list = []
+                qualification = self._qualification(extras)
+                outcome = self._handler([_parked_car()], events, published).handle(
+                    topic, "motion", datetime(2026, 11, 20, 3, 0, tzinfo=timezone.utc),
+                    qualification,
+                )
+
+                self.assertEqual(outcome.event_id, 42)
+                self.assertIs(outcome.object_detected, True)
+                self.assertEqual(outcome.rejection_reason, "")
+                self.assertEqual([item["label"] for item in outcome.detected_objects], ["car"])
+                self.assertIs(qualification["scene_evidence_present"], True)
+                self.assertIs(qualification["alert_eligible"], False)
+                stored = json.loads(events.payload["objects_json"])
+                self.assertEqual(stored[0]["zone_admission_reason"], "ignored_zone")
+                self.assertEqual(
+                    [kind for kind, _payload in published], ["incident", "object"],
+                )
+
+    def test_refinement_of_existing_event_keeps_ignored_only_evidence(self) -> None:
+        # The event already exists, so the requirement no longer decides
+        # admission. Its refinement keeps replacing evidence exactly as before.
+        events = Mock()
+        events.get.return_value = {"id": 42, "evidence_revision": 3}
+        events.refine_event_evidence.return_value = {"id": 42}
+        outcome = self._handler([_parked_car()], events).refine(
+            "adaptive/visual_backup", "backup",
+            datetime(2026, 11, 20, 3, 0, tzinfo=timezone.utc),
+            self._qualification({}),
+            existing_event_id=42,
+            require_eligible_object=True,
+            require_motion_correlation=True,
+        )
+
+        self.assertEqual(outcome.event_id, 42)
+        self.assertIs(outcome.object_detected, True)
+        self.assertEqual(outcome.rejection_reason, "")
+        events.refine_event_evidence.assert_called_once()
+        self.assertEqual(events.refine_event_evidence.call_args.kwargs["expected_revision"], 3)
+        stored = json.loads(events.refine_event_evidence.call_args.kwargs["objects_json"])
+        self.assertEqual(stored[0]["zone_admission_reason"], "ignored_zone")
+        events.record_evidence_attempt.assert_not_called()
+
+    def test_refinement_that_would_create_an_event_applies_the_requirement(self) -> None:
+        # A rejected live check queues a recorded refinement without an event.
+        events = RecordingEventStore()
+        outcome = self._handler([_parked_car()], events).refine(
+            "adaptive/visual_backup", "backup",
+            datetime(2026, 11, 20, 3, 0, tzinfo=timezone.utc),
+            self._qualification({}),
+            existing_event_id=None,
+            require_eligible_object=True,
+            require_motion_correlation=True,
+        )
+
+        self.assertIsNone(outcome.event_id)
+        self.assertIsNone(events.payload)
+        self.assertEqual(outcome.rejection_reason, "no_eligible_object")
+
+    def test_cover_only_rejection_reasons_are_unchanged(self) -> None:
+        uncorrelated_person = _garage_zoned({
+            "label": "person", "confidence": 0.9,
+            "box": {"x1": 60, "y1": 5, "x2": 80, "y2": 40},
+            "temporal_center_displacement_ratio": 0.001,
+            "temporal_center_path_ratio": 0.002,
+        })
+        for objects, expected in (
+            ([_parked_car()], "no_eligible_object"),
+            ([_parked_car(), uncorrelated_person], "object_not_motion_correlated"),
+        ):
+            with self.subTest(expected=expected):
+                events = Mock()
+                events.get.return_value = {"id": 42, "evidence_revision": 1}
+                outcome = self._handler(objects, events).refine(
+                    "adaptive/visual_backup", "backup",
+                    datetime(2026, 11, 20, 3, 0, tzinfo=timezone.utc),
+                    {**self._qualification({}), "cover_only": True},
+                    existing_event_id=42,
+                    require_eligible_object=True,
+                    require_motion_correlation=True,
+                )
+                self.assertEqual(outcome.event_id, 42)
+                self.assertIs(outcome.object_detected, False)
+                self.assertEqual(outcome.rejection_reason, expected)
+                events.refine_event_evidence.assert_not_called()
+                attempt = events.record_evidence_attempt.call_args.args[1]
+                self.assertEqual(attempt["security_rejection"], expected)
+
+    def test_uncorrelated_eligible_object_still_creates_event_on_backup_check(self) -> None:
+        # Motion that explains no object does not erase an eligible one.
+        uncorrelated_person = _garage_zoned({
+            "label": "person", "confidence": 0.9,
+            "box": {"x1": 60, "y1": 5, "x2": 80, "y2": 40},
+            "temporal_center_displacement_ratio": 0.001,
+            "temporal_center_path_ratio": 0.002,
+        })
+        events = RecordingEventStore()
+        outcome = self._handler([_parked_car(), uncorrelated_person], events).handle(
+            "adaptive/visual_backup", "backup",
+            datetime(2026, 11, 20, 3, 0, tzinfo=timezone.utc),
+            self._qualification({}),
+            require_eligible_object=True,
+            require_motion_correlation=True,
+        )
+        self.assertEqual(outcome.event_id, 42)
+        self.assertEqual(outcome.motion_correlation["eligible_object_count"], 1)
+        self.assertEqual(outcome.motion_correlation["correlated_object_count"], 0)
+        stored = json.loads(events.payload["objects_json"])
+        person = next(item for item in stored if item.get("label") == "person")
+        self.assertEqual(person["incident_ineligible_reasons"], ["object_not_motion_correlated"])
 
 
 if __name__ == "__main__":

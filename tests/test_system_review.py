@@ -12,16 +12,19 @@ from survng.app.system_review import (
 )
 
 
-def test_tracking_sample_rate_waits_while_slots_are_full():
+def test_heavier_analysis_is_not_suggested_while_detection_is_behind():
     recommendation = {
-        "setting": "detector.tracking.sample_fps",
-        "current": 2.0,
-        "proposed": 2.5,
+        "setting": "motion.frame_width",
+        "scope": "camera",
+        "camera_id": "gate",
+        "current": 480,
+        "proposed": 640,
         "support_count": 4,
     }
-    ranked = rank_site_recommendations([recommendation], {"tracking_saturated": True})
+    assert rank_site_recommendations([recommendation], {})["recommendations"] == [recommendation]
+    ranked = rank_site_recommendations([recommendation], {"detector_behind": True})
     assert ranked["recommendations"] == []
-    assert any("slots" in note["text"] for note in ranked["notes"])
+    assert any("already behind" in note["text"] for note in ranked["notes"])
 
 
 def test_confidence_is_not_loosened_to_explain_zone_policy():
@@ -56,10 +59,7 @@ def test_conflicting_values_keep_the_stronger_suggestion():
     assert suggestion_class({"setting": "motion.sensitivity", "proposed": "low", "current": "balanced"}) == "motion_sensitivity"
     assert suggestion_class({"setting": "motion.frame_width", "proposed": 480, "current": 640, "scope": "camera"}) == "motion_analysis"
     assert suggestion_class({"setting": "motion.frame_width", "proposed": 480, "current": 640, "scope": "global"}) == "motion_analysis"
-    assert suggestion_class({"setting": "detector.tracking.sample_fps", "proposed": 2.5, "current": 2, "scope": "camera"}) is None
     assert suggestion_class({"setting": "motion.sample_fps", "proposed": 6, "current": 5, "scope": "global"}) is None
-    assert suggestion_class({"setting": "detector.tracking.sample_fps", "proposed": 2.5, "current": 2, "scope": "global"}) == "tracking"
-    assert suggestion_class({"setting": "detector.tracking.lost_timeout_seconds", "proposed": 4, "current": 2, "scope": "global"}) is None
     assert suggestion_class({"setting": "detector.require_incident_zone", "proposed": False, "current": True}) is None
 
 
@@ -122,8 +122,8 @@ def test_stored_signals_survive_a_database_without_scene_tables():
 
 
 def test_one_queued_frame_is_not_treated_as_backlog():
-    assert with_runtime_signals({}, tracking_limit=2, detector_queue=1)["detector_behind"] is False
-    assert with_runtime_signals({}, tracking_limit=2, detector_queue=2)["detector_behind"] is True
+    assert with_runtime_signals({}, detector_queue=1)["detector_behind"] is False
+    assert with_runtime_signals({}, detector_queue=2)["detector_behind"] is True
 
 
 def test_stored_signals_count_rejected_decisions_by_created_at():
@@ -361,16 +361,10 @@ def test_weekly_apply_stores_the_automatic_flag_with_the_change_set() -> None:
     assert state["config"].cameras[0].motion_qualification.visual_backup_min_score == 0.76
 
 
-def test_tracking_is_suggested_but_never_applied_automatically() -> None:
+def test_retired_automatic_class_is_dropped_from_saved_settings() -> None:
     from survng.app.config import AppConfig
-    from survng.app.system_review import AUTOMATIC_CLASSES
 
-    recommendation = {"setting": "detector.tracking.sample_fps", "proposed": 2.5, "current": 2, "scope": "global"}
-    assert "tracking" not in AUTOMATIC_CLASSES
-    assert not automatic_eligible(recommendation, {"tracking"})
     assert AppConfig(system_review={"automatic_classes": ["tracking", "visual_backup"]}).system_review.automatic_classes == ["visual_backup"]
-    ranked = rank_site_recommendations([recommendation | {"id": "t"}], {})
-    assert [item["id"] for item in ranked["recommendations"]] == ["t"]
 
 
 def test_setting_guide_covers_every_suggestable_setting():

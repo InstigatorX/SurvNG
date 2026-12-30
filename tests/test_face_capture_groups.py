@@ -137,7 +137,16 @@ def test_routes_name_merge_and_serve_only_store_crops(setup, tmp_path):
         endpoint["/api/face-groups/{group_id}:GET"](second)
     assert error.value.status_code == 404
     face_id = merged["faces_list"][0]["id"]
-    assert Path(endpoint["/api/face-captures/{face_id}/image:GET"](face_id).path).is_file()
+    image = endpoint["/api/face-captures/{face_id}/image:GET"]
+    direct = Path(image(face_id).path)
+    assert direct.is_file()
+    other = next(path for path in store.crop_dir.rglob("*.jpg") if path != direct)
+    saved = direct.rename(tmp_path / "saved")
+    direct.symlink_to(other)
+    with pytest.raises(HTTPException) as error:
+        image(face_id)
+    assert error.value.status_code == 404
+    saved.replace(direct)
     with store._connect() as connection:  # a row pointing outside the crop folder is never served
         connection.execute("update face_captures set crop_path = ? where id = ?", (str(tmp_path / "survng.sqlite3"), face_id))
     with pytest.raises(HTTPException) as error:
@@ -145,6 +154,44 @@ def test_routes_name_merge_and_serve_only_store_crops(setup, tmp_path):
     assert error.value.status_code == 404
     people = endpoint["/api/face-people:GET"]()
     assert people["people"][0]["name"] == "A"
+
+
+def test_image_route_serves_a_row_stored_under_another_spelling_of_the_data_folder(tmp_path):
+    disk = tmp_path / "disk"
+    disk.mkdir()
+    configured = tmp_path / "data"
+    configured.symlink_to(disk, target_is_directory=True)
+    store = FaceCaptureStore(configured)
+    groups = FaceGroups(store)
+    _capture(store, groups, 1, _face(ALICE))
+    service = SimpleNamespace(store=store, groups=groups, enabled=lambda: True)
+    manager = SimpleNamespace(face_capture=service, config=SimpleNamespace(cameras=[]))
+    router = create_face_capture_router(FaceCaptureRouteDependencies(get_manager=lambda: manager))
+    image = next(route.endpoint for route in router.routes if route.path == "/api/face-captures/{face_id}/image")
+    [face] = store.faces(1)
+    direct = Path(face["crop_path"])
+    assert direct.is_relative_to(disk) and Path(image(face["id"]).path) == direct
+
+    def stored(path):
+        with store._connect() as connection:
+            connection.execute("update face_captures set crop_path = ? where id = ?", (str(path), face["id"]))
+
+    # An earlier release stored the configured spelling, here through a symlink.
+    stored(configured / direct.relative_to(disk))
+    assert Path(image(face["id"]).path) == direct
+    # A hand-edited row in another form of the same path is still served.
+    stored(f"{direct.parent}//{direct.name}")
+    assert Path(image(face["id"]).path) == direct
+    # Only the data folder's own spelling is mapped. Links below it are still refused.
+    alias = store.crop_dir / "alias"
+    alias.symlink_to(direct.parent.parent, target_is_directory=True)
+    for refused in (alias / direct.parent.name / direct.name,
+                    tmp_path / "elsewhere" / direct.relative_to(store.crop_dir),
+                    configured / direct.relative_to(disk).parent / ".." / direct.parent.name / direct.name):
+        stored(refused)
+        with pytest.raises(HTTPException) as error:
+            image(face["id"])
+        assert error.value.status_code == 404
 
 
 def test_people_routes_need_the_admin_scope():
@@ -298,17 +345,15 @@ def test_the_read_role_gets_names_only_for_the_person_filter(setup):
 
     manager = AppManager.__new__(AppManager)
     manager.face_capture = SimpleNamespace(store=store, groups=groups, enabled=lambda: True, has_store=lambda: True)
-    manager.faces = SimpleNamespace(people=lambda: [{"id": 9, "name": "Previous", "notes": "x"}])
-    manager.config = SimpleNamespace(cameras=[], detector=SimpleNamespace(
-        face_capture_enabled=True, face_recognition_enabled=False))
+    manager.config = SimpleNamespace(cameras=[], detector=SimpleNamespace(face_capture_enabled=True))
     router = create_face_capture_router(FaceCaptureRouteDependencies(get_manager=lambda: manager))
     endpoint = next(r.endpoint for r in router.routes if r.path == "/api/face-names")
     [person] = endpoint()["people"]
     assert set(person) == {"id", "name"} and person["name"] == "Person A"
     assert required_api_scope("GET", "/api/face-names") == "read"
-    # Only the previous recognizer on: its people, as they name the incidents.
-    manager.config.detector = SimpleNamespace(face_capture_enabled=False, face_recognition_enabled=True)
-    assert endpoint()["people"] == [{"id": 9, "name": "Previous"}]
+    # Capture paused: the people already named still name the incidents.
+    manager.config.detector = SimpleNamespace(face_capture_enabled=False)
+    assert endpoint()["people"] == [{"id": person["id"], "name": "Person A"}]
 
 
 def test_an_unnamed_lookalike_group_keeps_a_track_from_the_only_named_person(setup):
@@ -341,3 +386,39 @@ def test_merging_groups_confirms_no_one_and_removing_a_face_does(setup):
     groups.name_group(first, "Person A")
     groups.merge_groups(second, first)
     assert all(row["auto_identified"] for row in groups.identity_observations([1, 2]))
+
+
+def test_incident_representatives_rank_only_captures_in_its_events_across_batches(setup):
+    store, groups = setup
+    _capture(store, groups, 1, _face(ALICE, norm=14))
+    _capture(store, groups, 501, _face(ALICE, norm=22))
+    _capture(store, groups, 502, _face(BOB, norm=19))
+    _capture(store, groups, 503, _face(ALICE, norm=30))  # belongs to another incident
+    with store._connect() as connection:
+        faces = dict(connection.execute("select event_id, id from face_captures").fetchall())
+    for group in groups.groups("unnamed")["groups"]:
+        groups.name_group(group["id"], "Sam")
+    found = groups.for_incident({"event_ids": list(range(1, 503))}, lambda _: None)
+    ranked = sorted(found["groups"], key=lambda group: group["incident_face_quality"], reverse=True)
+    assert [g["person_name"] for g in ranked] == ["Sam", "Sam"]
+    assert [(g["incident_face_quality"], g["incident_faces"]) for g in ranked] == [
+        (22, [faces[501], faces[1]]), (19, [faces[502]]),
+    ]
+
+
+def test_incident_person_samples_cover_distinct_times_across_groups_and_batches(setup):
+    store, groups = setup
+    _capture(store, groups, 1, _face(ALICE, norm=20), _face(ALICE, offset=0.6, norm=25), epoch=1000)
+    _capture(store, groups, 2, _face(BOB, norm=15), epoch=1020)
+    _capture(store, groups, 501, _face(ALICE, norm=22), epoch=1040)
+    _capture(store, groups, 502, _face(ALICE, norm=31), epoch=1060)  # another incident
+    for group in groups.groups("unnamed")["groups"]:
+        groups.name_group(group["id"], "Sam")
+    person_id = str(groups.people()[0]["id"])
+    found = groups.for_incident({"event_ids": list(range(1, 502))}, lambda _: None)
+    with store._connect() as connection:
+        expected = [dict(row) for row in connection.execute(
+            "select id, captured_epoch from face_captures where norm in (25,15,22) order by captured_epoch")]
+    assert found["person_samples"] == {person_id: expected}
+    burst = groups.for_incident({"event_ids": [1]}, lambda _: None)
+    assert burst["person_samples"] == {person_id: expected[:1]}

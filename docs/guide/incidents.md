@@ -1,169 +1,126 @@
 # Incidents
 
-**Incidents** answers: what happened, who or what was present, and which camera views belong together?
+**Incidents** is where you look back at what happened. Each incident is one stretch of activity, such as a person walking up to the door or a car pulling in, with every camera that saw it.
 
-An incident contains a complete inventory of observed objects across its camera episodes. Objects remain included when they are stationary, in an Ignore zone, uncertain, or absent from the cover image. Notification rules control alerts separately. Turning notifications off for an incident zone does not stop that zone from creating an incident.
+## The gallery
 
-A detector observation does not, by itself, establish an incident. Periodic
-discovery first retains observations, then checks surrounding recorded frames for
-physical activity. Zones then decide whether that activity can open or prolong
-an incident. Activity that is only inside an enabled Ignore zone does not.
-Activity in an eligible zone on the same camera does, and the incident still
-contains the rest of that camera episode, including ignored objects. A camera
-or motion notice needs a detection in an eligible zone when Ignore zones or
-required incident zones are configured; the notice alone is not enough. The
-incident explains which evidence established it, separately from why an alert
-was sent.
+**Incidents** opens on a gallery of today's incidents that nobody has reviewed yet and in which an object was detected. To include incidents with motion only, press **Motion** as well (on a phone, choose **Objects and motion** under **Activity** in **Filters**). Each card shows the camera, time, priority, icons for what was seen and a review mark. A [classifier](classifier.md) name such as UPS can refer to any vehicle in the incident, even if the cover shows a different one. A sparkle marks an unconfirmed name.
 
-![Incidents workspace with evidence viewer](images/incidents-workspace.png)
+![The incident gallery with its filter pane](images/incidents-gallery.png)
 
-## Browse incidents
+- Scroll down to load more. At the end of the day, **Earlier** steps to the day before.
+- **Per row** sets how many pictures share a row.
+- Select the camera name or time in the upper-left corner of a gallery image to open the full incident directly.
+- Select a picture to preview it: **Play** the recording, open **Tools** for detection boxes, or choose **Open incident** for the full page.
+- Arrow keys move between pictures, and Enter opens the one in focus.
 
-Use filters to narrow the list:
+On a phone the gallery shows one picture per row, and selecting a picture opens the incident page. **Filters** at the top holds all the filters described below.
 
-- Camera
-- Object label (person, car, and so on)
-- Zone
-- Source or time range
+## Filters
 
-Open an incident to see:
+The pane on the left narrows the gallery:
 
-- The representative snapshot
-- All observed objects, their visible intervals, and supporting evidence
-- Camera episodes and analysis coverage
-- Corrections for labels, object associations, and incident boundaries
-- Related activity nearby in time
-- Actions to jump into Timeline at the same moment
+- **Objects** and **Motion**: incidents with detected objects, incidents with motion only, or both when you press both.
+- **Unreviewed** and **Reviewed**: press both to see everything.
+- **Describe what to find**: type a description, such as "person with a red umbrella", and press Enter. **Reset** ends the search. See [Search](search.md).
+- **Date**: **Day** shows one day. **Range** shows several days (up to 31), each under its own heading; **Open this day** goes back to one day.
+- **Cameras**, **Objects**, **Class**, **Zones** and **People**: tick any number. Nothing ticked means all. Zones and People only list what appears in the incidents you are looking at.
+- **Confidence threshold**: hide incidents where the detector was unsure. It does not hide motion-only incidents.
+- **Person attributes**, when Smart Search offers them: clothing colours and similar.
 
-Deferred extra analysis can process retained incident recordings even after camera
-detection is switched off. Tracking must remain enabled and the camera worker
-must be running. Missing or expired footage remains unavailable; saved evidence
-and completed analysis remain visible.
+**Clear filters** at the bottom puts everything back.
+
+## Incident priority
+
+Use **Priority** to select one or more levels. Incidents starts with all levels
+selected. In Live View, **Advanced filters** starts with **Med** (Medium) and **High** selected.
+Turning off the last selected level selects the other two. Select a priority
+badge to see why an incident received that level.
+
+Administrators can select a sighting and choose **Set priority for similar activity**.
+For example, select a car on the road, choose Low and select the
+Road zone on each rear camera. Make a second rule for cars in the Driveway
+zones at the gate and garage and choose High. Use **Preview matches** to check
+recent examples before saving. Edit or remove saved rules using **Rules** beside
+the gallery’s **Priority** filter. Rules apply to new activity.
+
+When several sightings contribute to an incident, the highest priority wins.
+Activity without a matching rule counts as Medium. A passing car and a newly
+arrived car can therefore share a High incident. A parked car that was only
+in the background and a detection rejected at final confirmation contribute
+no priority.
+
+The cover shows the highest-priority activity with a usable snapshot. For
+example, a High driveway sighting replaces a Low road photo even if the road
+photo is better framed. Framing and image quality help choose between photos
+at the same priority. If no ranked photo is available, including for older
+incidents without per-sighting priorities, SurvNG uses the best available image.
+
+**Admin → Health → Activity** counts the incidents you see under **Objects** in
+Incidents. Motion alone is not counted, and neither are cars parked in the
+background. The main chart splits each bar by priority, with High at the bottom.
+Hover over a bar for its numbers. To work with priority there:
+
+- Select **High**, **Medium** or **Low** above the chart to count only that
+  priority on the whole page. Select it again to count all of them.
+- Select a bar to open incidents that started that day and match the selected
+  metric and filters. Select one colour to open only that priority. On a touch
+  screen, tap twice. Remove the **Activity** filter in Incidents to include
+  incidents that started earlier or matched an object only in the background.
+- **Unreviewed** is flagged when a High incident is waiting for review.
+- The line under each camera, object and zone shows its share of each priority.
+- **High only** beside **Hour of day** shows when High incidents happen.
+- **Priority rules to consider** lists objects seen at least five times in a
+  camera zone that are nearly always Medium and have no rule. Suggestions
+  follow the selected metric and appear when all priorities or Medium are
+  selected. **Set priority** opens a new rule for that object and zone.
+
+## Marking incidents as reviewed
+
+Tick the mark on a picture once you have looked at it. It leaves the list at the next refresh unless **Reviewed** is on. **Mark all shown** marks, or clears, the incidents currently loaded in the gallery after you confirm; incidents kept for later are left alone. Review marks are shared by everyone and only administrators can set them.
 
 ## The incident page
 
-Opening an incident on a phone, or from a notification link, shows the incident
-page. Its title is built from what was observed, for example *Car arrives, person
-walks to Front Door*. Administrators can optionally have the AI provider word
-titles instead; see [AI incident titles](assistant.md#ai-incident-titles-optional).
+![An incident with detection boxes for a car and a person and the Sightings list open](images/incident-page.png)
 
-- **Player.** The incident opens on its best frame with every object's box.
-  **Play incident** plays each camera episode in order.
-- **Storyline.** One lane per camera episode on a shared time axis, with a bar for
-  each object's visible interval: people blue, vehicles amber, uncertain objects
-  dashed violet. A stationary stretch continues the same bar in a muted color. A
-  gap in a bar means the object was not observed then, not that it left. Click a
-  bar to jump to that camera and moment.
-- **Sightings.** Cards show each track's first camera and time, including
-  stationary, ignored-zone and uncertain tracks. Select a card to focus the
-  frame and storyline. The selected sighting's details and actions sit beside
-  the player on desktop and directly below it on phones. Select **Clear selection**
-  to return to the full incident.
-- **Why this is an incident.** With nothing selected, the panel explains which
-  evidence established the incident, whether the alert policy's criteria were
-  met (a policy decision), and any known gaps in the recording analysis. Open
-  **Activity, alert policy and corrections** for per-camera coverage and the
-  observation picker.
-- **Corrections.** Selecting an uncertain object offers corrections for that
-  object only: confirm its label, change it, or mark it as the same object as
-  another one. Other objects offer the same through **Correct this object**. The
-  full correction set, activity list and alert policy details remain under
-  **Activity, alert policy and corrections**.
+The page title says what happened, for example "Car arrives, person walks to Front Door".
+
+1. **Play incident** plays every camera in order. Scroll over the picture to zoom, drag to move, and double-click to reset.
+2. **Zones** draws the camera's zones on the picture, and **Snapshot** downloads the full-size picture. Beside them, choose **Clean**, **AI**, or **Depth** for replay. **Depth** also lets you choose boxes, a heatmap, or both. Use the **Technical details** info button in the lower-right corner of the picture for timing, image dimensions, and replay analysis statistics.
+3. **Sightings** lists each person, vehicle or animal seen. Select one to follow it; select a box on the picture to find similar sightings.
+4. **Observed objects** shows the detections for the displayed image and their detector confidence. A missing score appears as **Unavailable**. With an AI provider enabled, the section below the list offers an **AI incident review** covering the sequence of events and cross-camera context. The review starts expanded. Opening another section collapses it. Select **AI incident review** to reopen it. Review times follow the **Timezone** setting under **This browser**. Generating the review also saves an AI title for the incident.
+5. **View in Timeline** opens the recording around this moment. **Previous** and **Next** move between incidents.
+
+Under **Observed objects**, **People** shows each named person with up to three face thumbnails from different moments, ordered by time. Hover, focus, or tap a thumbnail for a larger view and its capture time. Select a name to find more incidents featuring that person or to open the People page. When the incident contains speech, open **Speech** just above **Sightings** to read the transcript. It starts collapsed and shares the same one-section-at-a-time behavior. Open the [AI assistant](assistant.md) at the bottom right to choose a question about this incident or ask your own.
+
+Beside the picture (below it on phones), **Sightings**, **Cross camera**, **Matches**, and **Evidence images** start collapsed. Opening one closes the others. **Cross camera** shows possible matches on other cameras in time order. **Matches** ranks events by timing and expected camera routes. Select a related incident or an evidence image to show it in the main picture. Choose **Original Incident** to restore the incident picture.
+
+### Fixing mistakes
+
+Administrators can choose **Correct this object** on a sighting to open the editor beneath its thumbnail and confirm or change its label, or to say it is the same object as another one. A sighting labelled uncertain opens these choices straight away. Corrections never delete the original evidence. Objects with a [classifier](classifier.md), such as delivery vehicles, can be tagged here too.
 
 ### Review mode
 
-**Review mode** (administrators) adds one bar to the same page: how many of the
-day's incidents are left, and three verdicts.
+On an incident page, administrators can press **Review mode** (**Review** on a phone) to go through the day's incidents one by one.
 
-| Verdict | Key | Meaning |
+| Button | Key | Meaning |
 | --- | --- | --- |
-| Reviewed | E | You looked at it. |
-| Keep for later | F | Come back to it; it is still counted as decided today. |
-| Nothing here | X | Not worth attention. Feedback only: the incident and its evidence are unchanged. To fix what the evidence says, use corrections. |
+| **Reviewed** | E | You looked at it. |
+| **Keep for later** | F | Come back to it. |
+| **Nothing here** | X | Not worth attention. The incident itself is not changed. |
 
-A verdict moves to the next incident without one. **J** and **K** move to the next
-and previous incident without deciding. Shortcuts work only in review mode and
-never while you are typing in a field. If new evidence arrives after a verdict,
-the incident is marked as changed since review.
+Each choice moves to the next incident. **J** and **K** move without choosing.
 
-## Focus vs mosaic
+## Keeping footage
 
-Incidents can show one primary piece of evidence at a time (**Focus**) or a denser mosaic of thumbnails. Pick whichever helps you review faster; SurvNG remembers the preference for the session.
+An incident can still list sightings after some or all of the recording has expired. To keep the full sequence, use **View in Timeline** while the video is available, [export a clip](exports.md) and download or protect it. See [Recordings & storage](storage.md).
 
-## Progressive pictures
+## What does not become an incident
 
-Snapshots often load a lighter preview first, then a sharper original when you zoom. That keeps browsing responsive on slower links.
+By default a car that SurvNG has learned is parked does not start another incident just by staying in view. In a [zone](zones.md), ignoring objects and ignoring motion are separate choices. To exclude both, set **Objects** and **Motion** to **Ignore**. For activity SurvNG could not confirm, choose **Review observations** on the unconfirmed incident.
 
-## Thumbnail object focus
+## More detail
 
-Under **Admin → Storage**, you can crop compact incident thumbnails to detected objects:
-
-- **Off** keeps the full frame (default)
-- **Auto** crops thumbnails to the object union
-- **Manual button** shows a focus control on cards that support it
-
-**Object focus zoom** (0.25–5.5) tightens or loosens that crop. `1` fits objects with padding; values below `1` show more context (useful for distant tiny detections); values above `1` zoom tighter. Detection-box overlays are a separate checkbox and do not need to be on for focus/zoom.
-
-Focused compact thumbnails are cropped from the **full-resolution snapshot on the server**, then resized near the tile size — so the client downloads a small crop instead of a large full-frame JPEG. Padding favors showing the full subject (head/feet often sit outside detection boxes). The crop expands with background to match the tile aspect (16:9 in lists, 16:10 in card previews) so tiles stay uniform without letterboxing. Expanded viewers can still use CSS focus when a manual button is shown. Zoom is capped so SurvNG does not over-crop distant detections into empty blur.
-
-## Clean, AI, tracks, and depth
-
-Depending on what SurvNG stored for the incident, you may switch between:
-
-- A clean picture
-- Annotated detection overlays
-- Track playback when object tracking produced a path
-- **Depth** replay when monocular depth is configured
-
-Depth replay runs object detection and depth estimation over the camera recording, in the incident viewer. Playback uses the same recording window as Timeline and starts at the incident, so SurvNG does not build a separate clip.
-Choose **Both**, **Boxes**, or **Heatmap** to show distance-labeled boxes, the
-depth heatmap, or both. Stored object badges may also show an estimated distance
-when representative-frame depth enrichment was available. These values are
-monocular estimates; use them as scene context rather than precise measurements.
-
-## Example review flow
-
-1. Open **Incidents**.
-2. Filter to `Front Door` and object `person`.
-3. Open the latest incident.
-4. Confirm the picture matches what you expect.
-5. Play the incident. The recording opens in the center of the viewer, already at the incident, and you can scrub across it. Choose **View in Timeline** when you want the surrounding day.
-
-## What is not an incident
-
-**Observations**, linked from incident review, keeps candidates awaiting confirmation,
-activity that could not be established, and incomplete analysis. Movement that
-stays in an Ignore zone is retained there without becoming an incident, and it
-does not keep an otherwise finished incident open. Missing video or
-busy inference capacity means the result is unresolved. Low-confidence detections
-remain available here and in any incident whose scene contains them.
-
-Some historical records have no retained evidence that establishes activity.
-Their old links still open the preserved record with that limitation explained;
-they are no longer listed as established incidents.
-
-**Motion Audit** (in Admin) stores diagnostic samples that did **not** become incidents. Use it when tuning sensitivity — not as your daily event list.
-
-## Related
-
-- [Motion & detection](motion-detection.md)
-- [Timeline & exports](timeline.md)
-- [AI assistant](assistant.md)
-- [People](people.md)
-
-## Scene history and corrections
-
-The observed-object inventory stays the same while you select different frames.
-Possible detections are labelled uncertain; detector confidence is available in
-evidence details. “No supporting image” or incomplete coverage does not mean an
-object was absent. Historical incidents contain the observations that were still
-retained at migration time.
-
-An administrator can correct an object label, associate observations of the same
-object, separate a mistaken association, or merge/split camera episodes. Changes
-preserve original observations and old incident links. If evidence changes while
-you are editing, refresh before retrying the correction.
-
-Periodic discovery looks for activity even without a camera notice. It samples
-within the configured inference capacity; unchanged scene objects do not create
-an endless sequence of incidents.
+- [Incident rules](../incident-rules.md): how incidents start, parked cars, review marks and thumbnail settings.
+- [Incident evidence data path](../incident-evidence-data-path.md): how evidence is stored and served.
+- [Timeline](timeline.md), [People](people.md), [Classifier](classifier.md).

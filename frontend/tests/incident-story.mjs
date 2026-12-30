@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import {
-  cardIdentities, cardOrder, cropBackgroundStyle, establishmentReasonText, followSegments, formatSpan, frameBoxes, incidentStoryTitle,
-  layoutStoryLane, nearestObservation, objectKind, objectPath, objectSummary, reviewKeyAction, reviewPosition, storyObjects, storyline,
+  cardIdentities, cropBackgroundStyle, estimatedBox, establishmentReasonText, followSegments, formatSpan, frameBoxes, incidentStoryTitle,
+  layoutStoryLane, nearestObservation, objectKind, boxFindsSimilar, canFindSimilar, incidentAssistantContext, snapshotDownloadEvent, objectPath, objectSummary, reviewKeyAction, reviewPosition, storyObjects, storyline,
 } from "../src/incidentStory.mjs";
 import { BASE, CAMERAS, queueFor, storyIncident } from "./fixtures/incident-story.mjs";
 
@@ -17,7 +17,12 @@ assert.equal(objectKind({ label: "truck", certainty: "observed" }), "vehicle");
 assert.equal(objectKind({ label: "dog", certainty: "possible" }), "uncertain");
 assert.equal(objectKind({ label: "cat" }), "other");
 assert.equal(storyObjects({ scene_objects: [{ id: "f", label: "face", observations: [] }] }).length, 0);
-assert.deepEqual(cardOrder(objects).map((object) => object.label), ["person", "car", "dog"]);
+assert.deepEqual(objects.map((object) => object.label), ["car", "person", "dog"]);
+
+const reversedIntervals = incident.scene_objects.map((object) => ({
+  ...object, visible_intervals: [...object.visible_intervals].reverse(),
+}));
+assert.deepEqual(storyObjects({ scene_objects: reversedIntervals }).map((object) => object.label), ["car", "person", "dog"]);
 
 // Title, summaries and spans.
 assert.equal(incidentStoryTitle(incident, { cameraName, objects }), "Car arrives, person walks to Front Door");
@@ -25,8 +30,20 @@ assert.equal(incidentStoryTitle(incident, { cameraName, objects, people: ["Alex"
 assert.equal(incidentStoryTitle({ camera_id: "front-door", events: [] }, { cameraName }), "Motion at Front Door");
 assert.equal(incidentStoryTitle({ camera_id: "front-door", events: [] }, { cameraName, fallback: "Alex detected at Front Door." }), "Alex detected at Front Door.");
 assert.equal(incidentStoryTitle({ ...incident, scene_objects: [incident.scene_objects[2]] }, { cameraName }), "Possible dog in Lawn");
+// A motion incident shows the objects it saw, which did not qualify, as a motion incident's.
+assert.equal(incidentStoryTitle({ ...incident, kind: "motion" }, { cameraName, objects }), "Motion · car arrives, person walks to Front Door");
+assert.equal(incidentStoryTitle({ ...incident, kind: "motion", scene_objects: [incident.scene_objects[2]] }, { cameraName }), "Motion · possible dog in Lawn");
+assert.equal(incidentStoryTitle({ camera_id: "front-door", kind: "motion", events: [] }, { cameraName }), "Motion at Front Door");
+assert.equal(incidentStoryTitle({ ...incident, kind: "object" }, { cameraName, objects }), "Car arrives, person walks to Front Door");
+assert.equal(incidentStoryTitle({ ...incident, kind: "doorbell" }, { cameraName, objects }), "Car arrives, person walks to Front Door");
 const drivewayPerson = { ...byLabel.person, intervals: byLabel.person.intervals.slice(0, 1) };
 assert.equal(incidentStoryTitle(incident, { cameraName, objects: [drivewayPerson, { ...drivewayPerson, id: "second-track" }] }), "Person activity in Front Driveway");
+const fedex = { label: "FedEx", noun: "vehicle", status: "automatic" };
+const fedexTrack = { ...byLabel.car, classifications: [fedex] };
+const titleWith = (...objects) => incidentStoryTitle(incident, { cameraName, objects });
+assert.equal(titleWith(fedexTrack), "FedEx vehicle arrives");
+assert.equal(titleWith(byLabel.car, fedexTrack), "FedEx vehicle activity in Front Driveway");
+assert.equal(titleWith(fedexTrack, { ...byLabel.car, classifications: [{ ...fedex, label: "UPS" }] }), "Car activity in Front Driveway");
 assert.equal(formatSpan(102), "1 min 42 s");
 assert.equal(formatSpan(12), "12 s");
 const timeZone = "America/New_York";
@@ -103,4 +120,37 @@ assert.equal(key("e", { tagName: "INPUT" }), null);
 assert.equal(key("e", { tagName: "DIV", isContentEditable: true }), null);
 assert.equal(key("e", { tagName: "BODY" }, { ctrlKey: true }), null);
 assert.equal(key("q"), null);
+
+// A followed object keeps a box on recording frames between analysed frames.
+const doorEstimate = estimatedBox(byLabel.person, "front-door", BASE + 82);
+assert.equal(doorEstimate.estimated, true);
+assert.deepEqual(doorEstimate.box, { x1: 526, y1: 147, x2: 751, y2: 661 }, "halfway between the 62 s and 102 s boxes");
+assert.equal(estimatedBox(byLabel.person, "front-door", BASE + 47.5).box.x1 > 470, true);
+assert.equal(estimatedBox(byLabel.person, "side-yard", BASE + 82), null, "never borrowed from another camera");
+assert.equal(estimatedBox({ ...byLabel.person, intervals: [] }, "front-door", BASE + 82), null, "a 40 s gap outside one sighting is not bridged");
+assert.equal(estimatedBox(byLabel.dog, "side-yard", BASE + 100), null, "a lone observation far away is not reused");
+assert.equal(estimatedBox(byLabel.person, "front-door", Number.NaN), null);
+
+// Find similar needs the object's own detection; a box click also skips uncertain sightings.
+assert.equal(canFindSimilar(byLabel.person), true);
+assert.equal(boxFindsSimilar(byLabel.person), true);
+assert.equal(canFindSimilar(byLabel.dog), true);
+assert.equal(boxFindsSimilar(byLabel.dog), false, "an uncertain sighting's box opens its correction, which has no Find similar");
+assert.equal(canFindSimilar({ ...byLabel.car, source_event_id: null }), false);
+assert.equal(canFindSimilar({ ...byLabel.car, object_index: undefined }), false);
+assert.equal(canFindSimilar(null), false);
+
+// The snapshot download is the representative event's saved snapshot, only when there is one.
+assert.equal(snapshotDownloadEvent(incident), null, "no saved snapshot, nothing to download");
+assert.deepEqual(snapshotDownloadEvent({ ...incident, snapshot_path: "available" }), { id: 930 });
+assert.deepEqual(snapshotDownloadEvent({ ...incident, events: [{ id: 930, snapshot_path: "available" }] }), { id: 930 });
+assert.equal(snapshotDownloadEvent({ ...incident, snapshot_path: "available", representative_event_id: null }), null);
+assert.equal(snapshotDownloadEvent(null), null);
+
+// The assistant is told which incident the page shows.
+assert.deepEqual(incidentAssistantContext(incident), { page: "incidents", camera_id: "front-driveway", incident_event_id: 930, filters: { incident_id: "incident-story-1" } });
+assert.equal(incidentAssistantContext({ ...incident, representative_event_id: null }).incident_event_id, 930, "falls back to the first event");
+assert.equal(incidentAssistantContext({ camera_id: "x" }).incident_event_id, null);
+assert.deepEqual(incidentAssistantContext({ camera_id: "x" }).filters, {});
+
 console.log("incident story helpers passed");

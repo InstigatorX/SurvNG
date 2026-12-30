@@ -319,3 +319,182 @@ def test_enqueue_reports_trigger_and_drop_stats_through_injected_counter() -> No
     assert owned.increment_stat.call_args_list[0].args == ("triggers", 1)
     assert owned.increment_stat.call_args_list[1].args == ("dropped_triggers", 1)
     assert owned.events.enqueue.call_args.kwargs["evict_oldest"] is False
+
+
+def test_buffered_motion_uses_original_receipt_without_a_camera_timestamp() -> None:
+    service, owned = _service()
+    received = 1_699_999_955.25
+    original = datetime.fromtimestamp(received, timezone.utc)
+
+    service.handle("onvif/person", "person", received_epoch=received)
+
+    owned.set_last_motion_at.assert_called_once_with(original.isoformat())
+    owned.observe_event.assert_called_once_with("onvif/person", "person", original, received)
+    trigger = owned.events.enqueue.call_args.args[0]
+    assert trigger.received_at == received
+    assert trigger.event_at == trigger.event_timing.received_at == original
+    assert trigger.event_timing.camera_event_at is None
+    assert trigger.event_timing.selection_reason == "camera_time_missing"
+
+
+def test_buffered_doorbell_preserves_receipt_spacing_and_limits() -> None:
+    service, owned = _service()
+
+    def press(age: float) -> bool:
+        return service.handle_doorbell(
+            None, source_topic="onvif/press", received_epoch=1_700_000_000.0 - age,
+            cooldown_seconds=30, max_per_5m=2,
+        )
+
+    assert press(100)
+    assert not press(90)
+    assert press(60)
+    assert not press(15)
+    assert [call.args[0].event_at.timestamp() for call in owned.events.enqueue.call_args_list] == [
+        1_699_999_900.0, 1_699_999_940.0,
+    ]
+    owned.increment_stat.assert_any_call("doorbell_cooldown_dropped", 1)
+    owned.increment_stat.assert_any_call("doorbell_rate_limited", 1)
+
+
+@pytest.mark.parametrize("cooldown,limit,reason", [
+    (30, 5, "doorbell_cooldown_dropped"),
+    (0, 1, "doorbell_rate_limited"),
+    (600, 5, "doorbell_cooldown_dropped"),
+])
+def test_push_handoff_preserves_accepted_press_budget_through_rollback(cooldown, limit, reason):
+    old, _ = _service()
+    new, replacement = _service()
+    recovered, rollback = _service()
+    now = 1_700_000_000.0
+
+    def press(ingress, age):
+        return ingress.handle_doorbell(
+            None, source_topic="onvif/press", received_epoch=now - age,
+            cooldown_seconds=cooldown, max_per_5m=limit,
+        )
+
+    assert press(old, 1000)
+    new.restore_push_history(old.push_history())
+    assert not press(new, 650 if cooldown > 300 else 990)
+    replacement.increment_stat.assert_any_call(reason, 1)
+    assert press(new, 350)
+    recovered.restore_push_history(new.push_history())
+    assert not press(recovered, 340)
+    rollback.increment_stat.assert_any_call(reason, 1)
+    assert press(recovered, 0) is (cooldown <= 300)
+
+
+def test_push_handoff_preserves_camera_clock_and_rejects_discontinuity():
+    old, _ = _service()
+    new, _ = _service()
+    base = 1_700_000_000.0
+    for i in range(3):
+        old.event_clock.resolve(datetime.fromtimestamp(base + i, timezone.utc), base + i + 120)
+    history = old.push_history()
+    new.restore_push_history(history)
+    camera_time = datetime.fromtimestamp(base + 5, timezone.utc)
+    timing = new.event_clock.resolve(camera_time, base + 126.5)
+    assert timing.selection_reason == "camera_clock_corrected"
+    assert timing.sampling_at.timestamp() == base + 125
+    assert timing.estimated_delivery_delay_seconds == 1.5
+    assert new.event_clock.resolve(camera_time, base + 500).selection_reason == "camera_clock_discontinuity"
+    assert old.push_history() == history
+
+
+def test_push_history_is_not_applied_to_another_camera_and_can_be_reset():
+    old, _ = _service()
+    other, _ = _service()
+    other.camera_id = "front"
+    old.event_clock.resolve(datetime.now(timezone.utc), 1_700_000_000.0)
+    assert old.handle_doorbell(None, source_topic="onvif/press")
+    history = old.push_history()
+    with pytest.raises(ValueError):
+        other.restore_push_history(history)
+    assert other.timing_status()["samples"] == 0
+    assert other.handle_doorbell(None, source_topic="onvif/press")
+    old.reset_push_history()
+    assert old.timing_status()["samples"] == 0
+    assert old.handle_doorbell(None, source_topic="onvif/press")
+
+
+def test_push_doorbell_budget_uses_monotonic_receipt_even_if_server_time_steps():
+    old, _ = _service()
+    new, _ = _service()
+    assert old.handle_doorbell(None, source_topic="press", received_epoch=1000, received_monotonic=100)
+    new.restore_push_history(old.push_history())
+    new.epoch_now = lambda: 1102
+    assert new.handle_doorbell(None, source_topic="press", received_epoch=1040, received_monotonic=140)
+    assert not new.handle_doorbell(None, source_topic="press", received_epoch=1103, received_monotonic=143)
+
+
+def test_gate_repeated_high_after_low_uses_current_receipt_across_handoff():
+    old, _ = _service()
+    high = datetime.fromisoformat("2026-12-28T00:29:30+00:00")
+    low = high + timedelta(seconds=5)
+    motion = ("tns1:RuleEngine/CellMotionDetector/Motion", "tns1:VideoSource/MotionAlarm")
+
+    def deliver(service, stamp, at, *, active):
+        received = datetime.fromisoformat("2026-12-29T" + at + "+00:00")
+        for topic in motion:
+            service.handle(topic, event_at=stamp, active=active, received_epoch=received.timestamp())
+        return received
+
+    # Inspector 1173-1178. Each pair belongs to one callback.
+    deliver(old, high, "21:31:27.857696", active=True)
+    deliver(old, low, "21:31:32.885377", active=False)
+    new, owned = _service()
+    new.restore_push_history(old.push_history())
+    received = deliver(new, high, "21:31:45.081172", active=True)
+    trigger = owned.events.enqueue.call_args.args[0]
+    assert trigger.event_at == received == trigger.event_timing.received_at
+    assert trigger.event_timing.camera_event_at == high
+    assert trigger.event_timing.selection_reason == "camera_time_reversed"
+    assert trigger.event_timing.estimated_delivery_delay_seconds is None
+    assert old.timing_status()["samples"] == 2
+    assert owned.publish_event.call_args.args[1]["timestamp"] == received.isoformat()
+
+    # 1181 and 1186 use another clock, followed by 1187-1188 and 1270-1273.
+    people = datetime.fromisoformat("2026-12-28T20:46:43+00:00")
+    conflict = new.event_clock.resolve(people, received.timestamp())
+    assert conflict.sampling_at == received
+    assert conflict.selection_reason == "camera_time_conflict"
+    new.event_clock.resolve(people + timedelta(seconds=10),
+                            datetime.fromisoformat("2026-12-29T21:31:53.136549+00:00").timestamp())
+    deliver(new, low, "21:31:55.174091", active=False)
+    later = deliver(new, high, "21:33:35.312847", active=True)
+    assert owned.publish_event.call_args.args[1]["timestamp"] == later.isoformat()
+    deliver(new, low, "21:33:38.670501", active=False)
+    assert new.timing_status()["samples"] <= 2
+
+
+def test_clock_requires_independent_advances_and_recovers_after_reversal():
+    clock = MotionEventClock()
+    base = 1_800_000_000.0
+
+    def resolve(tick, arrival):
+        return clock.resolve(datetime.fromtimestamp(base + tick, timezone.utc), base + arrival)
+
+    for _ in range(5):
+        resolve(0, 60)
+    assert clock.status()["samples"] == 1
+    resolve(1, 60)
+    resolve(2, 60)
+    assert clock.status()["samples"] <= 1
+    for tick in range(3, 7):
+        resolve(tick, tick + 60)
+    repeated = resolve(6, 75)
+    assert repeated.sampling_at == repeated.received_at
+    assert repeated.selection_reason == "camera_time_repeated"
+    reversed_time = resolve(4, 76)
+    assert reversed_time.sampling_at == reversed_time.received_at
+    assert reversed_time.selection_reason == "camera_time_reversed"
+    for tick in (5, 6, 7):
+        resolve(tick, tick + 72)
+    delayed = resolve(8, 83)
+    assert delayed.estimated_delivery_delay_seconds == 3.0
+    assert delayed.sampling_at.timestamp() == base + 80
+    assert resolve(8, 83) == delayed
+    conflict = resolve(82, 83)
+    assert conflict.sampling_at == conflict.received_at
+    assert conflict.selection_reason == "camera_clock_discontinuity"

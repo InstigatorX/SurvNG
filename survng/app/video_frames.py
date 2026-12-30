@@ -1,4 +1,4 @@
-"""Typed decoded-frame identity shared by recording and tracking consumers."""
+"""Typed decoded-frame identity shared by recorded-video consumers."""
 
 from __future__ import annotations
 

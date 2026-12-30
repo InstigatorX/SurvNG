@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { ADMIN_RESPONSIBILITY_GROUPS, adminDestination, ADMIN_NAV_GROUPS, adminWorkspaceId, adminWorkspaceSearch, baselineCamerasAfterSave, cameraConfigDirtyState, cameraSpeechDirty, comparableCameraSettings, comparableSystemConfig, configValuesEqual, dirtyCameraCount, nextTabId, normalizeTelemetrySection, perCameraDirtyState, preferredStoredValue, readAdminSubsection, readAdminWorkspace, resolveAdminWorkspace, telemetryLocationOptions } from "../src/adminWorkspace.mjs";
+import { ADMIN_RESPONSIBILITY_GROUPS, adminDestination, ADMIN_NAV_GROUPS, adminWorkspaceId, adminWorkspaceSearch, baselineCamerasAfterSave, cameraConfigDirtyState, cameraSpeechDirty, comparableCameraSettings, comparableSystemConfig, configValuesEqual, dirtyCameraCount, nextTabId, normalizeTelemetrySection, perCameraDirtyState, preferredStoredValue, readAdminSubsection, readAdminWorkspace, resolveAdminWorkspace, saveFailureMessage, telemetryDestinationGroup, telemetryLocationOptions } from "../src/adminWorkspace.mjs";
 
 assert.deepEqual(ADMIN_RESPONSIBILITY_GROUPS.map((group) => group.label), ["Configure", "Observe", "Act"]);
 assert.deepEqual(ADMIN_RESPONSIBILITY_GROUPS[0].items.slice(0, 5).map((item) => item.label), ["Cameras", "Detection", "Storage", "Integrations", "Access"]);
@@ -9,18 +9,23 @@ assert.equal(adminDestination("general", { generalSection: "storage" }).id, "sto
 assert.deepEqual(ADMIN_NAV_GROUPS.map((group) => group.label), ["", "Setup", "Observe", "Maintain"]);
 assert.deepEqual(ADMIN_NAV_GROUPS.flatMap((group) => group.items.map((item) => item.id)), [
   "home", "cameras", "detection", "storage", "integrations", "homekit", "access", "server",
-  "health", "audit", "logs", "tuneup", "diagnostics", "maintenance",
+  "activity", "health", "audit", "logs", "tuneup", "diagnostics", "maintenance",
 ]);
 assert.equal(adminDestination("home").label, "Overview");
 assert.equal(adminDestination("home").id, "home");
 assert.equal(adminDestination("telemetry", { telemetrySection: "diagnostics" }).id, "diagnostics");
 assert.equal(adminDestination("telemetry", { telemetrySection: "health" }).id, "health");
 assert.equal(adminDestination("telemetry", { telemetrySection: "occupancy" }).id, "health");
+assert.equal(adminDestination("telemetry", { telemetrySection: "activity" }).id, "activity");
+assert.equal(normalizeTelemetrySection("activity"), "activity");
+assert.deepEqual(["activity", "health", "occupancy", "diagnostics", ""].map(telemetryDestinationGroup), ["activity", "health", "health", "diagnostics", "health"]);
+assert.deepEqual(telemetryLocationOptions("activity", "porch"), { subsection: "activity", camera: "porch" });
 assert.equal(normalizeTelemetrySection("overview"), "health");
 assert.equal(normalizeTelemetrySection("cameras"), "health");
 assert.equal(normalizeTelemetrySection("occupancy"), "occupancy");
 assert.equal(normalizeTelemetrySection("diagnostics"), "diagnostics");
-assert.deepEqual(telemetryLocationOptions("health", "porch"), { camera: "porch" });
+assert.deepEqual(telemetryLocationOptions("health", "porch"), { subsection: "health", camera: "porch" });
+assert.equal(adminWorkspaceSearch("telemetry", "", telemetryLocationOptions("health", "porch")), "?section=telemetry&subsection=health&camera=porch");
 assert.deepEqual(telemetryLocationOptions("occupancy", "porch"), { subsection: "occupancy", camera: "porch" });
 assert.deepEqual(telemetryLocationOptions("diagnostics"), { subsection: "diagnostics" });
 assert.equal(adminDestination("logs").id, "logs");
@@ -69,16 +74,14 @@ assert.equal(nextTabId(["one", "two", "three"], "two", "End"), "three");
 assert.equal(nextTabId(["one"], "one", "Tab"), null);
 
 const configPageSource = readFileSync(new URL("../src/admin/ConfigPage.jsx", import.meta.url), "utf8");
+assert.match(configPageSource, /clock_warning === "local_estimate".*local clock estimate/);
+assert.match(configPageSource, /clock_warning === "incomplete_reports".*final cut unverified/);
 assert.match(configPageSource, /detectionSection === "faces" \? <FaceCaptureSettings /);
 const faceCaptureSource = readFileSync(new URL("../src/admin/FaceCaptureSettings.jsx", import.meta.url), "utf8");
 assert.match(faceCaptureSource, /Face capture enabled/);
 assert.match(faceCaptureSource, /Process previous incidents/);
-const facesBlock = configPageSource.match(/detectionSection === "faces" \? <details[\s\S]*?: null\}/);
-assert.ok(facesBlock, "previous face detection settings block is present");
-assert.match(facesBlock[0], /Face detection enabled/);
-assert.match(facesBlock[0], /Face Detector Model/);
-assert.match(facesBlock[0], /Face Detection Confidence/);
-assert.doesNotMatch(facesBlock[0], /Embedding Model|Landmark Model|Suggestion Threshold|References Per Person|Automatically identify|visit_auto_link|Model input profile|Recognition enabled/);
+// The previous face pipeline and its settings card are gone.
+assert.doesNotMatch(configPageSource, /face_recognition_enabled|face_detection_model_path|Legacy face detection/);
 assert.doesNotMatch(configPageSource, /<h3>Face recognition<\/h3>/);
 assert.match(configPageSource, /\["faces", "Faces"/);
 
@@ -87,6 +90,9 @@ assert.equal(cameraSpeechDirty([{ id: "gate", speech: { enabled: true } }], [{ i
 assert.equal(cameraSpeechDirty([{ id: "gate", speech: { enabled: false }, name: "Renamed" }], [{ id: "gate", speech: { enabled: false }, name: "Gate" }]), false);
 assert.equal(cameraSpeechDirty([], []), false);
 assert.match(configPageSource, /\["speech", "Speech", Mic\]/);
+// The best-cover switch sits with the object detector settings, off by default.
+assert.match(configPageSource, /Incident cover[\s\S]*checked=\{config\.detector\?\.best_cover_pass_enabled \?\? false\}[\s\S]*updateConfig\(\["detector", "best_cover_max_frames"\], Number\(event\.target\.value\)\)/);
+assert.match(configPageSource, /\["routes", "Camera Routes"/);
 
 console.log("admin workspace tests passed");
 
@@ -154,3 +160,36 @@ assert.doesNotMatch(
 assert.match(saveAllBlock[0], /const orderIds = cameras\.map\(\(camera\) => savedById\.get\(camera\.id\)\?\.id \?\? camera\.id\)/);
 assert.match(saveAllBlock[0], /if \(!configValuesEqual\(orderIds, savedOrder\)\) await saveCameraOrder\(orderIds\)/);
 assert.doesNotMatch(saveAllBlock[0], /if \(cameraOrderDirty\)/);
+
+// A save SurvNG refused for a moment (busy finishing other requests) shows the
+// server's plain message, and the camera edits stay unsaved so Save retries.
+{
+  const busy = "The change was not saved: SurvNG was still finishing other requests (such as live view images) and could not apply it in time. Nothing was saved or changed. Wait a few seconds and try again.";
+  const refused = new Response(JSON.stringify({ detail: busy, retryable: true }), {
+    status: 503,
+    headers: { "Content-Type": "application/json", "Retry-After": "5" },
+  });
+  assert.equal(await saveFailureMessage(refused, "Unable to save camera settings."), busy);
+  // Other bodies keep what the page showed before; an empty one says the status.
+  assert.equal(await saveFailureMessage(new Response("Internal Server Error", { status: 500 }), "Unable to save."), "Internal Server Error");
+  // A validation failure names the field instead of showing the raw body.
+  const invalid = JSON.stringify({ detail: [{ loc: ["body", "cameras", 0, "name"], msg: "Field required" }] });
+  assert.equal(await saveFailureMessage(new Response(invalid, { status: 422 }), "Unable to save."), "cameras › 0 › name: Field required");
+  assert.equal(await saveFailureMessage(new Response("", { status: 503 }), "Unable to save camera settings."), "Unable to save camera settings. (HTTP 503)");
+
+  const saveCamerasBlock = configPageSource.match(/async function saveCameras\(cameras\) \{[\s\S]*?\n  \}\n/);
+  assert.ok(saveCamerasBlock, "saveCameras is present");
+  const body = saveCamerasBlock[0];
+  const refusedAt = body.indexOf("if (!response.ok) throw new Error(await saveFailureMessage(response, ");
+  assert.ok(refusedAt > 0, "a refused camera save shows the server message");
+  // Nothing about the edits or the saved baseline changes before the refusal.
+  assert.ok(refusedAt < body.indexOf("setConfig("));
+  assert.ok(refusedAt < body.indexOf("baselineConfigRef.current.cameras ="));
+  const failure = body.slice(body.indexOf("} catch (error) {"));
+  assert.doesNotMatch(failure, /setConfig|baselineConfigRef|setSelectedId/);
+  assert.match(failure, /setSaveNotice\(\{ state: "error", text: error\.message/);
+  // With the baseline untouched the edited camera still counts as unsaved.
+  const baseline = [{ id: "gate", name: "Gate", stream_url: "rtsp://camera/main", zones: [] }];
+  const edited = [{ ...baseline[0], stream_url: "rtsp://camera/replacement" }];
+  assert.equal(dirtyCameraCount(perCameraDirtyState(edited, baseline)), 1);
+}

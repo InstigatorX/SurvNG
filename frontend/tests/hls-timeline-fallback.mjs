@@ -611,11 +611,21 @@ const urls = readFileSync(new URL("../src/shared/mediaUrls.js", import.meta.url)
 const segmentUrlFunction = urls.slice(urls.indexOf("export function recordingSegmentUrl("), urls.indexOf("export function recordingGridDayUrl(")) .replaceAll("export ", "");
 const urlContext = vm.createContext({ URLSearchParams, appUrl: (value) => `/survng${value}` });
 vm.runInContext(segmentUrlFunction, urlContext);
+const clipName = "20261227-204512.485000+0000-approximate-" + "a".repeat(32) + "-000000000.mp4";
+const clipUrl = new URL(urlContext.recordingSegmentUrl("gate", 107.0004, "live", false, clipName), "http://nvr.test");
+assert.equal(clipUrl.searchParams.get("approximate"), clipName);
+assert.equal(clipUrl.searchParams.get("source"), "live");
 for (const transcode of [false, true]) {
   const url = new URL(urlContext.recordingSegmentUrl("gate", 107.25, "main", transcode), "http://nvr.test");
+  assert.equal(url.searchParams.has("approximate"), false);
   assert.equal(url.pathname, "/survng/api/cameras/gate/recordings/segment.mp4");
   assert.equal(url.searchParams.get("mobile"), String(transcode));
-  assert.equal(url.searchParams.get("epoch"), "107.250");
+  assert.equal(Number(url.searchParams.get("epoch")), 107.25);
+  // Millisecond rounding can move a measured cut into the previous file.
+  for (const epoch of [107.0004, 1735689600.8004003]) {
+    const precise = new URL(urlContext.recordingSegmentUrl("gate", epoch, "main", transcode), "http://nvr.test");
+    assert.equal(Number(precise.searchParams.get("epoch")), epoch);
+  }
 }
 
 // Timers from an outgoing HLS source cannot seek a replacement video or finish

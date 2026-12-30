@@ -4,7 +4,7 @@
 Record only: there are no pass/fail thresholds. Each benchmark script is run
 as a subprocess with ``--json`` and fixed parameters, ``--repetitions`` times;
 the runner aggregates median/min/max per metric across those runs. Inputs are
-synthetic and generated at run time (see docs/performance/nightly-benchmarks.md).
+synthetic and generated at run time (see docs/engineering/performance/nightly-benchmarks.md).
 """
 
 from __future__ import annotations

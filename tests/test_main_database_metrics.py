@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 import sqlite3
 import threading
 import time
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -62,6 +64,7 @@ def test_write_transaction_records_duration_and_lock_hold(database) -> None:
 def test_contended_writer_records_wait(database) -> None:
     connect, lock = database
     started = threading.Event()
+    before = database_metrics("main").snapshot()["write_lock_wait_ms"]["count"]
 
     def writer() -> None:
         started.set()
@@ -78,6 +81,8 @@ def test_contended_writer_records_wait(database) -> None:
     wait = lock.histograms()["wait"]
     assert lock.histograms()["contended"] >= 1
     assert wait["count"] >= 1 and wait["max_ms"] >= 50.0
+    measured = database_metrics("main").snapshot()["write_lock_wait_ms"]
+    assert measured["count"] == before + 1 and measured["max_ms"] >= 50.0
 
 
 def test_exception_rolls_back_releases_lock_and_reraises_original(database) -> None:
@@ -184,3 +189,408 @@ def _assert_free_from_other_thread(lock) -> None:
     thread.start()
     thread.join(2.0)
     assert result == [True]
+
+
+@pytest.mark.parametrize("kind", ["cursor", "comment", "cte", "batch", "script", "exclusive", "savepoint"])
+def test_all_writer_paths_serialize_even_after_commit_and_rollback(database, kind):
+    connect, lock = database
+
+    def write(conn):
+        if kind == "cursor":
+            conn.cursor().execute("insert into t values (1)")
+        elif kind == "comment":
+            conn.execute("/* audit */ -- write\ninsert into t values (1)")
+        elif kind == "cte":
+            conn.execute("with input(v) as (values (1)) insert into t select v from input")
+        elif kind == "batch":
+            conn.cursor().executemany("insert into t values (?)", [(1,), (2,)])
+        elif kind == "script":
+            conn.cursor().executescript("select 1; insert into t values (1);")
+        elif kind == "savepoint":
+            conn.execute("savepoint outermost")
+        else:
+            conn.execute("begin exclusive")
+
+    with connect() as conn:
+        for release in (conn.commit, conn.rollback, conn.commit):
+            before = lock.histograms()["hold"]["count"]
+            write(conn)
+            release()
+            assert lock.histograms()["hold"]["count"] == before + 1
+            _assert_free_from_other_thread(lock)
+
+
+def test_wal_snapshot_readers_can_run_while_cte_writer_waits(database):
+    connect, lock = database
+    with connect() as conn:
+        conn.execute("pragma journal_mode=wal")
+    entered, done = threading.Event(), threading.Event()
+
+    def write():
+        with connect() as conn:
+            entered.set()
+            conn.cursor().execute("with v(n) as (values(7)) insert into t select n from v")
+        done.set()
+
+    with lock:
+        worker = threading.Thread(target=write)
+        worker.start()
+        assert entered.wait(2)
+        assert not done.wait(0.05)
+        with connect() as reader:
+            reader.execute("begin")
+            assert reader.cursor().execute("with v as (select * from t) select * from v").fetchall() == []
+            assert not reader._writer_lock_held
+    worker.join(2)
+    assert done.is_set()
+    with connect() as reader:
+        assert reader.execute("select value from t").fetchall() == [(7,)]
+
+
+def test_stores_apply_settings_on_every_open_and_close(tmp_path):
+    from survng.app.ema_route_cache import EmaRouteCandidateCache
+    from survng.app.face_capture.store import FaceCaptureStore
+    from survng.app.speech.store import SpeechStore
+    from survng.app.storage_maintenance import StorageReconciler
+    from survng.app.volume_identity import VolumeIdentityStore
+
+    events = EventStore(tmp_path)
+    recording = RecordingIndexMixin()
+    recording.index_path = tmp_path / "recordings.sqlite3"
+    cache = EmaRouteCandidateCache(tmp_path / "ema.sqlite3")
+    with closing(sqlite3.connect(":memory:")) as raw:
+        default_fk = raw.execute("pragma foreign_keys").fetchone()[0]
+    reconciler = StorageReconciler(tmp_path, events.db_path, recorder=None)
+    with reconciler._connect() as db:
+        assert db.execute("pragma foreign_keys").fetchone()[0] == default_fk
+    for domain, factory, timeout, sync in [
+        ("main", events._connect, 10000, 2),
+        ("jobs", events._connect_jobs, 10000, 2),
+        ("recording_index", recording._index_connection, 10000, 2),
+        ("exports", MediaExportStore(tmp_path)._connect, 10000, 2),
+        ("face", FaceCaptureStore(tmp_path)._connect, 10000, 2),
+        ("speech", SpeechStore(tmp_path)._connect, 2000, 1),
+        ("telemetry", TelemetryStore(tmp_path)._connect, 2000, 1),
+        ("volume_identity", VolumeIdentityStore(tmp_path / "volume-identity.sqlite3")._connect, 5000, 2),
+        ("ema", lambda: cache._connect(timeout=2.0), 2000, 2),
+    ]:
+        for _ in range(2):
+            with factory() as conn:
+                assert conn.metrics_domain == domain
+                assert conn.execute("pragma busy_timeout").fetchone()[0] == timeout
+                assert conn.execute("pragma synchronous").fetchone()[0] == sync
+                expected_fk = 1 if domain in {"main", "telemetry"} else default_fk
+                assert conn.execute("pragma foreign_keys").fetchone()[0] == expected_fk
+            with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+                conn.execute("select 1")
+
+
+def test_cte_failure_rolls_back_and_failed_commit_keeps_writer_until_rollback(database):
+    connect, lock = database
+    with pytest.raises(ValueError, match="abort"):
+        with connect() as conn:
+            conn.execute("with source(n) as (values(42)) insert into t select n from source")
+            raise ValueError("abort")
+    with connect() as conn:
+        assert conn.execute("select * from t").fetchall() == []
+        conn.execute("pragma foreign_keys=on")
+        conn.executescript("""
+            create table parent(id integer primary key);
+            create table child(parent_id integer references parent(id) deferrable initially deferred);
+        """)
+        conn.execute("insert into child values (1)")
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.commit()
+        assert conn.in_transaction and conn._writer_lock_held
+        conn.rollback()
+        _assert_free_from_other_thread(lock)
+
+
+def test_transaction_phase_histograms_include_cursor_work_and_explicit_commit(database):
+    connect, _ = database
+    before = database_metrics("main").snapshot()
+    with connect() as conn:
+        conn.cursor().execute("insert into t values (1)")
+        conn.commit()
+    after = database_metrics("main").snapshot()
+    for key in ("transaction_ms", "statements_ms", "write_lock_hold_ms", "commit_ms"):
+        assert after[key]["count"] == before[key]["count"] + 1
+        assert after[key]["max_ms"] > 0
+    # A writer acquisition without contention has no measured wait.
+    assert after["write_lock_wait_ms"]["count"] == before["write_lock_wait_ms"]["count"]
+
+
+@pytest.mark.parametrize("setup", ["ddl", "script", "pragma"])
+def test_standalone_setup_does_not_leave_subsequent_cte_in_autocommit(database, setup):
+    connect, lock = database
+    with connect() as conn:
+        if setup == "ddl":
+            conn.execute("create table extra (id integer)")
+        elif setup == "script":
+            conn.executescript("create table extra (id integer);")
+        else:
+            conn.execute("pragma user_version=1")
+        _assert_free_from_other_thread(lock)
+        conn.execute("with source(n) as (values(1)) insert into t select n from source")
+        conn.rollback()
+        assert conn.execute("select * from t").fetchall() == []
+
+
+def test_cte_executemany_rolls_back_all_rows(database):
+    connect, lock = database
+    with connect() as conn:
+        conn.cursor().executemany(
+            "with source(n) as (values(?)) insert into t select n from source", [(1,), (2,)]
+        )
+        conn.rollback()
+        _assert_free_from_other_thread(lock)
+        assert conn.execute("select * from t").fetchall() == []
+
+
+@pytest.mark.parametrize("readonly", [False, True])
+def test_main_rejects_untracked_incremental_blob_handles(database, readonly):
+    connect, lock = database
+    with connect() as db:
+        db.execute("insert into t values (zeroblob(2))")
+        db.commit()
+        with pytest.raises(sqlite3.NotSupportedError, match="incremental BLOB"):
+            db.blobopen("t", "value", 1, readonly=readonly)
+        assert not db.in_transaction
+        _assert_free_from_other_thread(lock)
+        db.execute("update t set value = ?", (b"xy",))
+    with connect() as db:
+        assert db.execute("select value from t").fetchone() == (b"xy",)
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_cancelled_partial_reader_releases_wal_with_traceback_retained(database, tmp_path, explicit):
+    connect, _ = database
+    with closing(sqlite3.connect(tmp_path / "survng.sqlite3")) as observer:
+        assert observer.execute("pragma journal_mode=wal").fetchone() == ("wal",)
+        with observer:
+            observer.execute("insert into t values (1), (2), (3)")
+        observer.execute("pragma wal_checkpoint(passive)").fetchone()
+
+        def read_then_cancel():
+            with connect() as db:
+                if explicit:
+                    db.execute("begin")
+                cursor = db.execute("select value from t order by rowid")
+                reverse = db.execute("select value from t order by rowid desc")
+                assert next(cursor) == (1,)
+                assert reverse.fetchmany(1) == [(3,)]
+                with connect() as writer:
+                    writer.execute("insert into t values (4)")
+                _, frames, done = observer.execute("pragma wal_checkpoint(passive)").fetchone()
+                assert done < frames
+                raise asyncio.CancelledError
+
+        with pytest.raises(asyncio.CancelledError) as retained:
+            read_then_cancel()
+        # The traceback still owns the unconsumed cursor in the cancelled
+        # frame. WAL progress must not depend on collecting that frame.
+        assert retained.value.__traceback__ is not None
+        status, frames, done = observer.execute("pragma wal_checkpoint(passive)").fetchone()
+        assert status == 0 and done == frames > 0
+
+
+@pytest.mark.parametrize("reader", ["transaction", "cursor"])
+def test_reader_promotion_never_waits_for_a_writer_that_needs_its_snapshot(database, reader):
+    connect, lock = database
+    entered, finish = threading.Event(), threading.Event()
+    waited = []
+
+    def writer():
+        with lock:
+            entered.set()
+            # A competing writer may be blocked in SQLite until this reader
+            # closes. Detect waiting on the outer lock without hanging the suite.
+            waited.append(not finish.wait(2))
+
+    with connect() as db:
+        db.execute("insert into t values (1), (2)")
+        db.commit()
+        if reader == "transaction":
+            db.execute("begin deferred transaction")
+            db.execute("select * from t").fetchall()
+        else:
+            cursor = db.execute("select * from t")
+            assert cursor.fetchone() == (1,)
+            assert not db.in_transaction
+        thread = threading.Thread(target=writer)
+        thread.start()
+        try:
+            assert entered.wait(2)
+            with pytest.raises(sqlite3.OperationalError, match="busy"):
+                db.execute("insert into t values (3)")
+        finally:
+            if reader == "cursor":
+                cursor.close()
+            db.rollback()
+            finish.set()
+            thread.join(2)
+        assert waited == [False]
+        assert db.execute("select * from t").fetchall() == [(1,), (2,)]
+        db.execute("insert into t values (4)")
+
+
+def test_savepoint_release_and_explicit_transaction_control(database):
+    connect, lock = database
+    with connect() as db:
+        for _ in range(2):
+            db.execute("savepoint outermost")
+            db.execute("insert into t values (1)")
+            db.execute("savepoint inner")
+            db.execute("insert into t values (2)")
+            db.execute("rollback to inner")
+            db.execute("release inner")
+            assert db.in_transaction and db._writer_lock_held
+            db.execute("release outermost")
+            _assert_free_from_other_thread(lock)
+        assert db.execute("select * from t").fetchall() == [(1,), (1,)]
+        for end in ("commit", "rollback", "end"):
+            db.execute("begin immediate")
+            db.execute("delete from t")
+            db.execute(end)
+            _assert_free_from_other_thread(lock)
+
+
+def test_interruption_while_writing_rolls_back_and_releases_ownership(database):
+    connect, lock = database
+    with pytest.raises(sqlite3.OperationalError, match="interrupted"):
+        with connect() as db:
+            db.execute("begin immediate")
+            db.execute("insert into t values(99)")
+            db.set_progress_handler(lambda: 1, 100)
+            try:
+                db.execute("""
+                    with recursive items(n) as (
+                        select 1 union all select n+1 from items where n < 1000
+                    ) insert into t select n from items
+                """)
+            finally:
+                db.set_progress_handler(None, 0)
+    _assert_free_from_other_thread(lock)
+    with connect() as db:
+        assert db.execute("select * from t").fetchall() == []
+
+
+def test_real_busy_timeout_keeps_sqlite_errors_distinct_from_lock_waits(tmp_path):
+    path = tmp_path / "busy.sqlite3"
+    lock = TimedLock(threading.RLock())
+    before = database_metrics("main").snapshot()
+    with closing(sqlite3.connect(path)) as external:
+        external.execute("begin immediate")
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            with connect_main_database(path, timeout=0.01, write_lock=lock) as db:
+                db.execute("begin immediate")
+        _assert_free_from_other_thread(lock)
+    after = database_metrics("main").snapshot()
+    assert after["busy_errors"] == before["busy_errors"] + 1
+    assert after["transactions_failed"] == before["transactions_failed"] + 1
+    assert after["write_lock_wait_ms"]["count"] == before["write_lock_wait_ms"]["count"]
+
+
+def test_sql_batch_consumed_once_and_failing_iterator_rolled_back(database):
+    connect, lock = database
+    seen = []
+
+    def rows():
+        for n in (1, 2):
+            seen.append(n)
+            yield (n,)
+        raise ValueError("cancel batch")
+
+    with pytest.raises(ValueError, match="cancel batch"):
+        with connect() as db:
+            db.executemany("/* batch */ insert into t values (?)", rows())
+    _assert_free_from_other_thread(lock)
+    assert seen == [1, 2]
+    with connect() as db:
+        assert db.execute("select * from t").fetchall() == []
+
+
+def test_historical_and_legacy_reads_use_escaped_read_only_paths_and_close(tmp_path, monkeypatch):
+    from survng.app import volume_identity
+
+    root = tmp_path / "volume"
+    root.mkdir()
+    folder = tmp_path / "db #1?mode=rw%00"
+    folder.mkdir()
+    legacy = folder / "legacy.sqlite3"
+    history = folder / "exports.sqlite3"
+    with closing(sqlite3.connect(legacy)) as db, db:
+        db.execute("create table volume_identity(root text primary key, token text not null, external integer not null)")
+        db.execute("insert into volume_identity values (?, 'old', 1)", (str(root),))
+    with closing(sqlite3.connect(history)) as db, db:
+        db.execute("create table media_exports(output_path text, status text)")
+        db.execute("insert into media_exports values ('', 'running')")
+
+    # Observe the actual SQLite opens, including the pre-bootstrap history
+    # check that is intentionally independent of the legacy token import.
+    opened = []
+    original = sqlite3.connect
+
+    def tracked(database, *args, **kw):
+        db = original(database, *args, **kw)
+        if kw.get("uri") and database.endswith("?mode=ro"):
+            assert db.metrics_domain == "volume_identity"
+            opened.append((db, database, db.execute("pragma busy_timeout").fetchone()[0]))
+            with pytest.raises(sqlite3.OperationalError, match="readonly"):
+                db.execute("pragma user_version=42")
+        return db
+
+    monkeypatch.setattr(sqlite3, "connect", tracked)
+    fields = (("media_exports", "output_path"),)
+    missing = folder / "missing.sqlite3"
+    store = volume_identity.VolumeIdentityStore(folder / "current.sqlite3")
+    store.import_legacy(missing, [root])
+    assert not volume_identity._has_media_history(missing, root, tmp_path, fields)
+    assert not missing.exists()
+    assert volume_identity._has_media_history(history, root, tmp_path, fields, unlocated_exports=True)
+    store.import_legacy(legacy, [root])
+    assert store.get(root).token == "old"
+    assert [(uri, timeout) for _, uri, timeout in opened] == [
+        (history.as_uri() + "?mode=ro", 2000),
+        (legacy.as_uri() + "?mode=ro", 5000),
+    ]
+    for db, _, _ in opened:
+        with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+            db.execute("select 1")
+    store.path.rename(folder / "removed.sqlite3")
+    with pytest.raises(volume_identity.VolumeStoreUnavailable):
+        store.get(root)
+    assert not store.path.exists()  # Reopens are mode=rw, never mode=rwc.
+
+
+def test_ema_worker_owns_one_connection_across_batches_and_closes(tmp_path, monkeypatch):
+    from survng.app.ema_route_cache import EmaRouteCandidateCache
+
+    cache = EmaRouteCandidateCache(tmp_path / "ema.sqlite3", batch_size=1)
+    factory = cache._connect
+    opened = []
+    closed = []
+
+    def observe(*, timeout):
+        db = factory(timeout=timeout)
+        opened.append(db.execute("pragma busy_timeout").fetchone()[0])
+        close = db.close
+
+        def record_close():
+            close()
+            closed.append(True)
+
+        db.close = record_close
+        return db
+
+    monkeypatch.setattr(cache, "_connect", observe)
+    cache.start()
+    try:
+        for index in range(3):
+            cache.submit("test", time.time() + index, {"accepted": True})
+    finally:
+        cache.close()
+    assert cache.status()["persisted"] == 3
+    assert cache.status()["batches"] == 3
+    assert opened == [25]
+    assert closed == [True]

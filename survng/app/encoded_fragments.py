@@ -13,6 +13,7 @@ from typing import Callable, Iterator, Protocol
 from .recording_media import (
     RECORDING_FMP4_VERSION,
     playback_segment_duration,
+    recording_video_lead,
     resolve_stream_fingerprints,
 )
 
@@ -127,6 +128,7 @@ class IndexedMp4FragmentSource:
         ],
         path_resolver: Callable[[object], Path],
         remuxer: Callable[[Path, float, float], tuple[Path, Path]],
+        remuxer_with_lead: Callable[[Path, float, float, float], tuple[Path, Path]] | None = None,
         tolerant_row_loader: Callable[
             [str, float, float, str], list[dict]
         ] | None = None,
@@ -141,6 +143,7 @@ class IndexedMp4FragmentSource:
         self._unavailable_errors = tuple(unavailable_errors)
         self._path_resolver = path_resolver
         self._remuxer = remuxer
+        self._remuxer_with_lead = remuxer_with_lead
         self._lock = threading.Lock()
         self._closed = False
 
@@ -221,10 +224,12 @@ class IndexedMp4FragmentSource:
                 )
                 continue
             name = str(row.get("name") or path.name)
+            lead = recording_video_lead(row)
             identity = hashlib.sha256(
                 (
                     f"v{RECORDING_FMP4_VERSION}:{path.resolve()}:"
                     f"{stat.st_mtime_ns}:{stat.st_size}:{duration:.3f}"
+                    + (f":lead={lead:.6f}" if lead else "")
                 ).encode("utf-8")
             ).hexdigest()[:24]
             discontinuity = (
@@ -288,11 +293,12 @@ class IndexedMp4FragmentSource:
             raise FragmentUnavailable("recording fragment is unavailable")
         self._ensure_open()
         self._check_cancel(cancel)
-        init_path, media_path = self._remuxer(
-            fragment.source_path,
-            fragment.media_duration_seconds,
-            fragment.media_start_seconds,
-        )
+        args = (fragment.source_path, fragment.media_duration_seconds, fragment.media_start_seconds)
+        lead = recording_video_lead({"path": fragment.source_path, "start_epoch": fragment.wall_start_epoch})
+        if lead and self._remuxer_with_lead is not None:
+            init_path, media_path = self._remuxer_with_lead(*args, lead)
+        else:
+            init_path, media_path = self._remuxer(*args)
         self._check_cancel(cancel)
         return replace(
             fragment,

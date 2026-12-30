@@ -197,12 +197,48 @@ class _IlluminationRuntime:
             )
 
 
+# A track is rejected as stationary foreground after only a couple of frames,
+# so one such evaluation is too weak to suppress later motion at that spot. A
+# remembered region suppresses only once direct evidence (stationary_foreground
+# or persistent_scene_motion) has recurred in at least three separate
+# evaluations spanning at least 15 s: longer than a person or vehicle pausing
+# briefly, and well inside the expiry. Rejections caused by the region itself
+# never refresh it, so it expires 120 s after the last direct evidence instead
+# of sustaining itself.
+_STATIONARY_REGION_MIN_HITS = 3
+_STATIONARY_REGION_MIN_EVIDENCE_SECONDS = 15.0
+_STATIONARY_REGION_EXPIRY_SECONDS = 120.0
+_STATIONARY_REGION_EVIDENCE_REASONS = frozenset({
+    "stationary_foreground",
+    "persistent_scene_motion",
+})
+# A box matches a region only by real overlap. IoU >= 0.3 still admits the
+# same blob re-detected with its box shifted by up to about 30% of its size on
+# both axes, but never a box that merely lies nearby, and never one more than
+# about 3.3 times larger or smaller than the region.
+_STATIONARY_REGION_MIN_IOU = 0.3
+_STATIONARY_REGION_LIMIT = 64
+# Only a comparably sized box moves the remembered geometry. A matching box
+# much larger or smaller still counts as evidence but cannot inflate or
+# shrink the region, so repeated large matches cannot make it catch unrelated
+# motion nearby.
+_STATIONARY_REGION_BLEND_MIN_AREA_RATIO = 0.67
+
+
 @dataclass(slots=True)
 class _StationaryRegion:
     box: tuple[float, float, float, float]
     first_seen: float
     last_seen: float
     hits: int = 1
+
+    @property
+    def confirmed(self) -> bool:
+        return (
+            self.hits >= _STATIONARY_REGION_MIN_HITS
+            and self.last_seen - self.first_seen
+            >= _STATIONARY_REGION_MIN_EVIDENCE_SECONDS
+        )
 
 
 class AdaptiveEmaBackgroundStage:
@@ -245,25 +281,26 @@ class AdaptiveEmaBackgroundStage:
         persistent_change_ratios: list[float] = []
         global_changes: list[float] = []
         with state.lock:
-            first = frames[0].astype(np.float32, copy=False)
+            first = frames[0]
             timestamps = context.frame_timestamps
             if (
                 state.background is None
                 or state.background.shape != first.shape
             ):
-                background = first.copy()
-            else:
-                background = state.background.copy()
-            if state.background is None or state.background.shape != first.shape:
+                background = first.astype(np.float32, copy=True)
                 state.noise_ema = 4.0
-                state.brightness_ema = float(np.mean(first))
+                state.brightness_ema = float(np.mean(background))
+            else:
+                # accumulateWeighted mutates its target. Publish only on success.
+                background = state.background.copy()
             if (
                 state.persistent_change_seconds is None
                 or state.persistent_change_seconds.shape != first.shape
             ):
                 persistent_change_seconds = np.zeros(first.shape, dtype=np.float32)
             else:
-                persistent_change_seconds = state.persistent_change_seconds.copy()
+                # The transition below uses np.where, never an in-place update.
+                persistent_change_seconds = state.persistent_change_seconds
             noise_ema = state.noise_ema
             brightness_ema = state.brightness_ema
             sample_fps = max(1.0, float(context.configuration.get("sample_fps", 5.0)))
@@ -395,7 +432,8 @@ class AdaptiveEmaBackgroundStage:
                 state.noise_ema = noise_ema
                 state.brightness_ema = brightness_ema
                 state.last_processed_at = timestamps[-1] if timestamps else context.captured_at
-            context.background_image = np.clip(background, 0, 255).astype(np.uint8)
+            if context.configuration.get("materialize_background_image", True):
+                context.background_image = np.clip(background, 0, 255).astype(np.uint8)
             scene_noise = noise_ema
             brightness = brightness_ema
 
@@ -491,7 +529,6 @@ class AdaptiveStatisticalThresholdStage:
         state = context.runtime.state_for(self.stage_id, _ThresholdRuntime)
         masks: list[np.ndarray] = []
         thresholds: list[float] = []
-        noises: list[float] = []
         difference_timestamps = context.frame_timestamps[1:]
         with state.lock:
             for index, difference in enumerate(context.difference_history):
@@ -532,7 +569,6 @@ class AdaptiveStatisticalThresholdStage:
                 threshold = min(self.maximum, max(self.minimum, state.threshold_ema))
                 masks.append(cv2.threshold(difference, threshold, 255, cv2.THRESH_BINARY)[1])
                 thresholds.append(threshold)
-                noises.append(noise)
             noise_ema = state.noise_ema
 
         context.threshold_mask_history = tuple(masks)
@@ -1064,9 +1100,14 @@ class AdaptiveMotionScoringStage:
             score_state.stationary_regions = [
                 region
                 for region in score_state.stationary_regions
-                if context.captured_at - region.last_seen <= 120.0
+                if context.captured_at - region.last_seen
+                <= _STATIONARY_REGION_EXPIRY_SECONDS
             ]
-            stationary_regions = [replace(region) for region in score_state.stationary_regions]
+            stationary_regions = [
+                replace(region)
+                for region in score_state.stationary_regions
+                if region.confirmed
+            ]
             is_new_score = (
                 score_state.last_processed_at is None
                 or context.captured_at > score_state.last_processed_at
@@ -1164,7 +1205,7 @@ class AdaptiveMotionScoringStage:
             if is_new_score:
                 with score_state.lock:
                     for _candidate_score, candidate_track, _features, _accepted, candidate_reason in evaluations:
-                        if candidate_reason in {"stationary_foreground", "stationary_region", "persistent_scene_motion"}:
+                        if candidate_reason in _STATIONARY_REGION_EVIDENCE_REASONS:
                             self._remember_stationary_region(
                                 score_state.stationary_regions,
                                 candidate_track.box,
@@ -1231,6 +1272,10 @@ class AdaptiveMotionScoringStage:
             accepted = False
             score = min(score, threshold * 0.5)
             reason = "global_illumination_change"
+        with score_state.lock:
+            confirmed_region_count = sum(
+                1 for region in score_state.stationary_regions if region.confirmed
+            )
         scoring_features: dict[str, Any] = {
             **{key: round(value, 4) for key, value in features.items()},
             "stationary_object_tolerance": stationary_tolerance or "custom",
@@ -1239,7 +1284,7 @@ class AdaptiveMotionScoringStage:
             "stationary_containment_threshold": stationary_containment_ratio,
             "stationary_progress_threshold": stationary_progress_ratio,
             "stationary_max_displacement_threshold": stationary_max_displacement_ratio,
-            "stationary_region_count": len(score_state.stationary_regions),
+            "stationary_region_count": confirmed_region_count,
             "background_learning_rate": round(
                 max(context.debug.values.get("background_learning_rates", [0.0]), default=0.0),
                 5,
@@ -1362,33 +1407,34 @@ class AdaptiveMotionScoringStage:
         }
 
     @staticmethod
+    def _stationary_region_overlap(
+        box: tuple[float, float, float, float],
+        region_box: tuple[float, float, float, float],
+    ) -> tuple[float, float]:
+        """Return the IoU and the smaller-to-larger area ratio of two boxes."""
+        x1, y1, x2, y2 = box
+        rx1, ry1, rx2, ry2 = region_box
+        intersection = max(0.0, min(x2, rx2) - max(x1, rx1)) * max(
+            0.0,
+            min(y2, ry2) - max(y1, ry1),
+        )
+        area = max(0.0, x2 - x1) * max(0.0, y2 - y1)
+        region_area = max(0.0, rx2 - rx1) * max(0.0, ry2 - ry1)
+        union = max(1e-9, area + region_area - intersection)
+        area_ratio = min(area, region_area) / max(1e-9, area, region_area)
+        return intersection / union, area_ratio
+
+    @classmethod
     def _matches_stationary_region(
+        cls,
         box: tuple[float, float, float, float],
         regions: list[_StationaryRegion],
     ) -> bool:
-        x1, y1, x2, y2 = box
-        center = ((x1 + x2) / 2.0, (y1 + y2) / 2.0)
-        diagonal = max(0.02, math.hypot(x2 - x1, y2 - y1))
-        for region in regions:
-            rx1, ry1, rx2, ry2 = region.box
-            intersection = max(0.0, min(x2, rx2) - max(x1, rx1)) * max(
-                0.0,
-                min(y2, ry2) - max(y1, ry1),
-            )
-            union = max(
-                1e-9,
-                (x2 - x1) * (y2 - y1)
-                + (rx2 - rx1) * (ry2 - ry1)
-                - intersection,
-            )
-            region_center = ((rx1 + rx2) / 2.0, (ry1 + ry2) / 2.0)
-            region_diagonal = max(0.02, math.hypot(rx2 - rx1, ry2 - ry1))
-            if intersection / union >= 0.2 or math.dist(center, region_center) <= max(
-                diagonal,
-                region_diagonal,
-            ) * 0.5:
-                return True
-        return False
+        return any(
+            cls._stationary_region_overlap(box, region.box)[0]
+            >= _STATIONARY_REGION_MIN_IOU
+            for region in regions
+        )
 
     @classmethod
     def _remember_stationary_region(
@@ -1397,22 +1443,44 @@ class AdaptiveMotionScoringStage:
         box: tuple[float, float, float, float],
         observed_at: float,
     ) -> None:
+        best: tuple[float, float, _StationaryRegion] | None = None
         for region in regions:
-            if cls._matches_stationary_region(box, [region]):
+            iou, area_ratio = cls._stationary_region_overlap(box, region.box)
+            if iou >= _STATIONARY_REGION_MIN_IOU and (best is None or iou > best[0]):
+                best = (iou, area_ratio, region)
+        if best is not None:
+            _iou, area_ratio, region = best
+            if area_ratio >= _STATIONARY_REGION_BLEND_MIN_AREA_RATIO:
                 region.box = tuple(
                     old * 0.75 + new * 0.25
                     for old, new in zip(region.box, box)
                 )
+            # Count each evaluation once, so several tracks or a replayed
+            # window cannot confirm a region within a single cycle.
+            if observed_at > region.last_seen:
                 region.last_seen = observed_at
                 region.hits += 1
-                return
-        regions.append(_StationaryRegion(
+            return
+        added = _StationaryRegion(
             box=box,
             first_seen=observed_at,
             last_seen=observed_at,
-        ))
-        if len(regions) > 64:
-            del regions[:len(regions) - 64]
+        )
+        regions.append(added)
+        excess = len(regions) - _STATIONARY_REGION_LIMIT
+        if excess > 0:
+            # Evict the oldest unconfirmed regions first, so a burst of
+            # one-off rejections cannot push out a confirmed region. The
+            # region just added is never the one evicted, so new evidence
+            # still enters a scene whose regions are all confirmed.
+            evicted = {
+                id(region)
+                for region in sorted(
+                    (region for region in regions if region is not added),
+                    key=lambda region: (region.confirmed, region.last_seen),
+                )[:excess]
+            }
+            regions[:] = [region for region in regions if id(region) not in evicted]
 
 
 class IlluminationChangeFilterStage:

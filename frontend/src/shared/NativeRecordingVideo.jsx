@@ -3,7 +3,7 @@ import React, { forwardRef, useLayoutEffect, useRef, useState } from "react";
 // Keep display ownership separate from playback controls while a new source
 // loads. The outgoing decoded frame survives until the requested frame is ready.
 export const NativeRecordingVideo = forwardRef(function NativeRecordingVideo(
-  { src, nextSrc = "", muted = true, playbackRate = 1, autoPlay = false, ...callbacks }, forwardedRef,
+  { src, nextSrc = "", videoEndTime = null, muted = true, playbackRate = 1, autoPlay = false, ...callbacks }, forwardedRef,
 ) {
   const videos = useRef([null, null]);
   const sources = useRef(["", ""]);
@@ -84,6 +84,38 @@ export const NativeRecordingVideo = forwardRef(function NativeRecordingVideo(
     video.playbackRate = playbackRate;
   }, [muted, playbackRate]);
 
+  // A first cut's AAC track can extend past its last video sample. Use the
+  // active element's clock for handoff, rechecking after pauses, stalls and
+  // seeks. The preloaded element must never advance the current segment.
+  useLayoutEffect(() => {
+    if (!Number.isFinite(videoEndTime) || videoEndTime <= 0) return;
+    const index = active.current;
+    const video = videos.current[index];
+    let timer;
+    function checkEnd() {
+      window.clearTimeout(timer);
+      if (requested.current !== src || !ownsEvents(index) || endedDelivered.current
+          || !metadataDelivered.current || video.paused || video.seeking || video.ended) return;
+      const remaining = videoEndTime - video.currentTime;
+      if (remaining > 0) {
+        if (video.playbackRate > 0) {
+          timer = window.setTimeout(checkEnd, Math.max(15, remaining * 1000 / video.playbackRate));
+        }
+        return;
+      }
+      endedDelivered.current = true;
+      video.pause();
+      props.current.onEnded?.({ currentTarget: video, videoEnded: true });
+    }
+    const events = ["playing", "pause", "seeked", "ratechange", "timeupdate"];
+    for (const event of events) video.addEventListener(event, checkEnd);
+    checkEnd();
+    return () => {
+      window.clearTimeout(timer);
+      for (const event of events) video.removeEventListener(event, checkEnd);
+    };
+  }, [src, videoEndTime]);
+
   useLayoutEffect(() => {
     // Never recycle the outgoing frame while the incoming source is loading.
     if (displayed.current !== active.current || requested.current !== src) return;
@@ -120,7 +152,7 @@ export const NativeRecordingVideo = forwardRef(function NativeRecordingVideo(
       if (ownsEvents(index) && !videos.current[index].ended) endedDelivered.current = false;
       forward("onPlay", index);
     }}
-    onPause={() => forward("onPause", index)}
+    onPause={() => { if (!endedDelivered.current) forward("onPause", index); }}
     onError={() => { if (videos.current[index].error) forward("onError", index); }}
     onEnded={() => {
       if (!ownsEvents(index) || endedDelivered.current || !videos.current[index].ended) return;

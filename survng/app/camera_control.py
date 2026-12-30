@@ -7,7 +7,8 @@ import logging
 import os
 import tempfile
 import threading
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Protocol
 
@@ -60,6 +61,10 @@ class CameraControlService:
         self._camera_enabled = {camera_id: True for camera_id in self._cameras}
         self._accepting_commands = True
         self._load_persisted_state()
+        # The command lock serializes mutations, including joins. Workers
+        # being joined and status readers need a separate, short read path.
+        self._view_lock = threading.Lock()
+        self._visible = self._snapshot_locked()
 
     def _load_persisted_state(self) -> None:
         state_path = self._state_path
@@ -104,22 +109,34 @@ class CameraControlService:
             for camera_id in camera_ids
         }
 
-    def quiesce(self) -> None:
-        """Reject new commands after any in-flight control transaction drains."""
+    def quiesce(self) -> dict[str, dict[str, bool]]:
+        """Finish in-flight commands, close admission and return their final state."""
         with self._lock:
             self._accepting_commands = False
+            return self._snapshot_locked()
+
+    @contextmanager
+    def serialize_reconfiguration(self) -> Iterator[None]:
+        """Keep camera and inference replacement atomic with control commands."""
+        with self._lock:
+            yield
+
+    def _publish_preferences_locked(self) -> None:
+        view = self._snapshot_locked()
+        with self._view_lock:
+            self._visible = view
 
     def recording_enabled(self, camera_id: str) -> bool:
-        with self._lock:
-            return self._recording_enabled.get(camera_id, True)
+        with self._view_lock:
+            return self._visible["recording_enabled"].get(camera_id, True)
 
     def detection_enabled(self, camera_id: str) -> bool:
-        with self._lock:
-            return self._detection_enabled.get(camera_id, True)
+        with self._view_lock:
+            return self._visible["detection_enabled"].get(camera_id, True)
 
     def camera_enabled(self, camera_id: str) -> bool:
-        with self._lock:
-            return self._camera_enabled.get(camera_id, False)
+        with self._view_lock:
+            return self._visible["camera_enabled"].get(camera_id, False)
 
     def snapshot(self) -> dict[str, dict[str, bool]]:
         with self._lock:
@@ -161,6 +178,7 @@ class CameraControlService:
             except BaseException:
                 self._restore_locked(previous)
                 raise
+            self._publish_preferences_locked()
 
     def persist(self) -> None:
         with self._lock:
@@ -201,6 +219,7 @@ class CameraControlService:
                         camera_id,
                     )
                 raise
+            self._publish_preferences_locked()
             self._mqtt.publish_camera_feature_state(camera_id, "recording", bool(enabled))
             self._runtime_monitor.publish_camera_status(camera_id)
             return True
@@ -225,6 +244,7 @@ class CameraControlService:
                     previous,
                 )
                 raise
+            self._publish_preferences_locked()
             self._mqtt.publish_camera_feature_state(camera_id, "detection", bool(enabled))
             self._runtime_monitor.publish_camera_status(camera_id)
             return True
@@ -254,6 +274,7 @@ class CameraControlService:
                     previous and self._recording_enabled.get(camera_id, True),
                 )
                 raise
+            self._publish_preferences_locked()
             if self._recording_enabled.get(camera_id, True):
                 self._recording.start_camera(self._cameras[camera_id])
             self._mqtt.publish_camera_state(camera_id, True)
@@ -340,6 +361,10 @@ class CameraControlService:
             else:
                 values.pop(camera_id, None)
             raise
+        # Fail closed while stopping. An ON preference only becomes
+        # visible after the runtime has accepted the transition.
+        if not enabled:
+            self._publish_preferences_locked()
 
     def _preference_map(self, category: str) -> dict[str, bool]:
         if category == "recording_enabled":
@@ -358,6 +383,7 @@ class CameraControlService:
     ) -> None:
         """Restore memory and disk after a runtime transition rejects a change."""
         self._preference_map(category)[camera_id] = bool(enabled)
+        self._publish_preferences_locked()
         try:
             self._persist_locked()
         except Exception:

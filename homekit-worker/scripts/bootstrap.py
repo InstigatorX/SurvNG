@@ -24,8 +24,8 @@ def run(*args: str, cwd: Path = ROOT) -> None:
 
 def prepare_hap() -> None:
     major = subprocess.check_output(["node", "-p", "process.versions.node.split('.')[0]"], text=True).strip()
-    if major != "24":
-        raise SystemExit("Node.js 24 is required; use npm exec --package=node@24 -- python3 scripts/bootstrap.py")
+    if major not in ("24", "26"):
+        raise SystemExit("Node.js 24 or 26 is required; use npm exec --package=node@26 -- python3 scripts/bootstrap.py")
     cache = ROOT / ".cache"
     cache.mkdir(exist_ok=True)
     with urllib.request.urlopen(f"https://codeload.github.com/seydx/HAP-NodeJS/tar.gz/{COMMIT}", timeout=60) as response:

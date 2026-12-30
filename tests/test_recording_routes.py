@@ -382,6 +382,32 @@ class RecordingRouteLifecycleTests(TestCase):
                     if kind == "event":
                         self.assertEqual(query["trim_end"], ["true"])
 
+    def test_recording_window_includes_raw_video_lead_without_paths(self) -> None:
+        manager = _Manager("current")
+        origin = 1735689600.0004
+        stem = "20250101-000000.000400+0000-" + "a" * 32
+        first = f"/private/{stem}-000000000.mp4"
+        later = f"/private/{stem}-000000001.mp4"
+        rows = [
+            {"path": first, "start_epoch": origin + .8, "end_epoch": origin + 3.8,
+             "duration_seconds": 3.0, "playback_duration_seconds": 3.0},
+            {"path": later, "start_epoch": origin + 4, "end_epoch": origin + 7,
+             "duration_seconds": 3.0, "playback_duration_seconds": 3.0},
+        ]
+        dependencies = replace(_dependencies(lambda: manager), recording_day_rows=lambda *_: rows)
+        window = create_recording_router(dependencies).handlers["recording_window"]
+        public = window("gate", origin, origin + 10)["recordings"]
+        self.assertEqual(public[0].get("video_lead_seconds"), .8)
+        self.assertEqual(public[0]["start_epoch"], rows[0]["start_epoch"])
+        self.assertNotIn("video_lead_seconds", public[1])
+        self.assertNotIn("/private/", str(public))
+        self.assertEqual(rows[0]["path"], first)
+        self.assertNotIn("video_lead_seconds", rows[0])
+        # A first cut may have an audio tail without a lead.
+        rows[0].update(start_epoch=origin, end_epoch=origin + 3)
+        public = window("gate", origin, origin + 10)["recordings"]
+        self.assertEqual(public[0].get("video_lead_seconds"), 0.0)
+
     def test_native_segment_uses_indexed_epoch_lookup(self) -> None:
         manager = _Manager("current")
         requested: list[tuple[object, ...]] = []
@@ -656,3 +682,100 @@ class RecordingRouteLifecycleTests(TestCase):
 
         self.assertEqual(first["recordings"], [{"marker": "old"}])
         self.assertEqual(second["recordings"], [{"marker": "new"}])
+
+
+# --- Clip transcodes never hold the manager generation ----------------------
+# An event clip or a phone-format segment transcodes with ffmpeg for up to
+# 600 s. A configuration save waits only 15 s for leased requests.
+
+def _clip_manager():
+    manager = _Manager("current")
+    manager.events.get = lambda event_id: (
+        {"id": event_id, "camera_id": "gate", "created_at": "2026-11-29T22:00:00+00:00"}
+        if event_id == 7 else None
+    )
+    manager.recorder.recording_rows_between = lambda *_args, **_kwargs: [
+        {"path": "segment.mp4", "start_epoch": 150, "end_epoch": 180, "duration_seconds": 30}]
+    released: list[str] = []
+    manager.recorder.release_recording_playback = released.append
+    return manager, released
+
+
+def _run_transcode(route, args, kwargs, *, fail=False):
+    from survng.app.recording_routes import PendingEventClip
+
+    manager, released = _clip_manager()
+    entered, release = threading.Event(), threading.Event()
+    prepared: list[dict] = []
+
+    def build() -> Path:
+        entered.set()
+        assert release.wait(5.0)
+        if fail:
+            raise HTTPException(status_code=504, detail="event clip generation timed out")
+        return Path("built.mp4")
+
+    def prepare(_manager, event, **clip_kwargs):
+        prepared.append({"event": event, **clip_kwargs})
+        return PendingEventClip(path=Path("clip.mp4"), build=build)
+
+    access = ManagerAccessCoordinator()
+    handlers = create_recording_router(replace(
+        _dependencies(lambda: manager),
+        ensure_event_clip=prepare,
+        recording_segment_path=lambda *_args: SimpleNamespace(path=Path("segment.mp4"), lease_token="token-1"),
+        manager_lock=threading.RLock(),
+        manager_access=access,
+    )).handlers
+    result: dict = {}
+
+    def call() -> None:
+        try:
+            result["response"] = handlers[route](*args, **kwargs)
+        except BaseException as error:  # noqa: BLE001 - reported to the test
+            result["error"] = error
+
+    thread = threading.Thread(target=call, daemon=True)
+    thread.start()
+    try:
+        assert entered.wait(2.0)
+        # A configuration reload waiting for this generation is not held up.
+        leases, idle = access.active_leases(manager), access.wait_idle(manager, 0.0)
+        released_while_building = list(released)
+    finally:
+        release.set()
+        thread.join(5.0)
+    assert not thread.is_alive()
+    return leases, idle, result, prepared, released, released_while_building
+
+
+def test_event_clip_transcodes_outside_the_manager_lease() -> None:
+    leases, idle, result, prepared, _released, _ = _run_transcode("event_clip", (7,), {})
+    assert (leases, idle) == (0, True)
+    assert result["response"].path == Path("built.mp4")
+    assert prepared[0]["event"]["id"] == 7
+
+
+def test_mobile_segment_transcodes_outside_the_manager_lease() -> None:
+    leases, idle, result, prepared, released, during = _run_transcode(
+        "recording_segment", ("gate", 155.0, "main"), {"mobile": True})
+    assert (leases, idle) == (0, True)
+    response = result["response"]
+    assert response.path == Path("built.mp4")
+    assert prepared[0]["event"]["_recording_rows"][0]["path"] == "segment.mp4"
+    # The source segment stays protected from retention until the response is sent.
+    assert during == [] and released == []
+    asyncio.run(response.background())
+    assert released == ["token-1"]
+
+
+def test_failed_mobile_transcode_releases_the_source_segment() -> None:
+    _leases, _idle, result, _prepared, released, _ = _run_transcode(
+        "recording_segment", ("gate", 155.0, "main"), {"mobile": True}, fail=True)
+    assert result["error"].status_code == 504
+    assert released == ["token-1"]
+
+
+def test_failed_event_clip_reports_its_error() -> None:
+    _leases, _idle, result, *_ = _run_transcode("event_clip", (7,), {}, fail=True)
+    assert result["error"].status_code == 504

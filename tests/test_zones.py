@@ -3,7 +3,7 @@ from __future__ import annotations
 import unittest
 
 from survng.app.config import CameraConfig, DetectionZone
-from survng.app.zones import apply_detection_zones, detection_threshold
+from survng.app.zones import apply_detection_zones, detection_threshold, zone_geometry_required
 
 
 class DetectionZoneTest(unittest.TestCase):
@@ -76,17 +76,36 @@ class DetectionZoneTest(unittest.TestCase):
         self.assertEqual(objects[0]["zones"], [])
         self.assertFalse(objects[0]["incident_eligible"])
 
-    def test_full_frame_mode_allows_class_not_named_by_a_zone(self) -> None:
+    def test_full_frame_mode_lets_an_incident_zone_decide_its_own_classes(self) -> None:
+        # A car-only incident zone decides what counts inside it, even in
+        # full-frame mode; outside it, any class counts.
         self.camera.require_incident_zone = False
         objects = [{
             "label": "person",
             "confidence": 0.95,
             "box": {"x1": 438, "y1": 897, "x2": 1914, "y2": 2160},
+        }, {
+            "label": "person",
+            "confidence": 0.95,
+            "box": {"x1": 3600, "y1": 100, "x2": 3700, "y2": 400},
         }]
 
         apply_detection_zones(self.camera, objects, 3840, 2160, 0.35)
 
-        self.assertTrue(objects[0]["incident_eligible"])
+        self.assertFalse(objects[0]["incident_eligible"])
+        self.assertFalse(objects[0]["spatial_zone_eligible"])
+        self.assertEqual(objects[0]["zone_admission_reason"], "outside_incident_zone")
+        self.assertTrue(objects[1]["incident_eligible"])
+        self.assertEqual(objects[1]["zone_admission_reason"], "full_frame")
+
+    def test_full_frame_mode_needs_geometry_only_for_classes_a_zone_decides(self) -> None:
+        # Where an unlisted box lands decides whether it counts, so a box
+        # without alignment cannot be admitted blind.
+        self.camera.require_incident_zone = False
+        self.assertTrue(zone_geometry_required(self.camera, "person"))
+        self.assertFalse(zone_geometry_required(self.camera, "car"))
+        self.camera.require_incident_zone = True
+        self.assertTrue(zone_geometry_required(self.camera, "car"))
 
     def test_global_full_frame_mode_is_used_when_camera_inherits(self) -> None:
         objects = [{

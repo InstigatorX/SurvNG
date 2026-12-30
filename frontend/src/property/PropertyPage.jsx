@@ -16,6 +16,7 @@ import {
   undoZonePointInsertion,
   zoneActivityKey,
 } from "./propertyView.mjs";
+import { apiErrorDetail } from "../shared/apiErrors.mjs";
 
 function numberOrBlank(value) {
   return value === null || value === undefined || value === "" ? "" : String(value);
@@ -158,7 +159,7 @@ export function PropertyPage({ canEdit = false }) {
     });
     const payload = await response.json().catch(() => ({}));
     if (!response.ok) {
-      throw new Error(payload.detail || "Could not save the property layout");
+      throw new Error(apiErrorDetail(payload, "Could not save the property layout"));
     }
     dirtyRef.current = false;
     if (typeof refresh === "function") await refresh();
@@ -253,7 +254,7 @@ export function PropertyPage({ canEdit = false }) {
         body: JSON.stringify(body),
       });
       const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(payload.detail || "Could not download an aerial image");
+      if (!response.ok) throw new Error(apiErrorDetail(payload, "Could not download an aerial image"));
       setCandidates(payload.candidates || []);
       setWarning(payload.placement_warning
         ? "The photo moved or changed size. Camera and zone placements were kept and may need to be moved."
@@ -410,7 +411,7 @@ export function PropertyPage({ canEdit = false }) {
       });
       const payload = await response.json().catch(() => ({}));
       if (!response.ok) {
-        throw new Error(typeof payload.detail === "string" ? payload.detail : "Could not conform this zone");
+        throw new Error(apiErrorDetail(payload, "Could not conform this zone"));
       }
       const next = { key, points: payload.points || [] };
       proposalRef.current = next;
@@ -475,7 +476,7 @@ export function PropertyPage({ canEdit = false }) {
     });
     const payload = await response.json().catch(() => ({}));
     if (!response.ok) {
-      setError(payload.detail || "Could not save latitude and longitude");
+      setError(apiErrorDetail(payload, "Could not save latitude and longitude"));
       return;
     }
     setError("");

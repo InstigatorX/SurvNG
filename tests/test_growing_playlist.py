@@ -622,7 +622,7 @@ class GrowingPlaylistReviewTests(TestCase):
             discard_missing_recording_rows=lambda rows, **kwargs: (
                 calls.append(kwargs) or [{**rows[0], "_storage_unavailable": "x"}]
             ),
-            lease_recordings_for_playback=lambda _rows: None,
+            lease_recordings_for_playback=lambda rows: rows,
             resolve_recording_playback_metadata=lambda _rows: None,
             queue_stream_fingerprints=lambda _rows: None,
         )

@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { AudioLines, CircleAlert, Mic, RefreshCcw } from "lucide-react";
 import { fetch } from "../shared/api.js";
+import { SettingsCard } from "./SettingsCard.jsx";
 import {
   CAMERA_SPEECH_DEFAULTS,
   WHISPER_MODELS,
@@ -82,12 +83,11 @@ export function SpeechSettings({ config, updateConfig }) {
   const autoLabel = `Automatic (${resolvedWhisperModel({ ...speech, transcription_model: "auto" })})`;
 
   return <>
-    <section className="detection-settings-card primary">
-      <header className="detection-settings-card-head">
-        <div className="detection-settings-card-icon"><Mic size={18} /></div>
-        <div><h3>Speech detection</h3><p>Listen for people talking and optionally transcribe English speech on this server. Audio is never stored separately; playback uses the recording.</p></div>
-        <label className="compact-toggle"><input type="checkbox" checked={speech.enabled} onChange={(event) => setSpeech("enabled", event.target.checked)} /><span>Speech enabled</span></label>
-      </header>
+    <SettingsCard
+      icon={Mic}
+      title="Speech detection"
+      aside={<label className="check-field"><input type="checkbox" checked={speech.enabled} onChange={(event) => setSpeech("enabled", event.target.checked)} aria-label="Speech enabled" /> Enabled</label>}
+    >
       <div className="speech-consent-notice" role="note"><CircleAlert size={16} /><span>Recording or transcribing conversations is regulated in many places (all-party consent, GDPR, workplace rules) and is often treated more strictly than video. Make sure it is lawful where your cameras are.</span></div>
       <ModelSummary speech={speech} models={status?.models} />
       <div className="detection-field-grid">
@@ -112,36 +112,37 @@ export function SpeechSettings({ config, updateConfig }) {
         </div>
       </details>
       <ServiceSummary status={status} error={error} reload={reload} />
-      <p className="settings-help speech-service-summary">Saving speech changes restarts camera workers.</p>
-    </section>
+      <p className="settings-note">Audio is not stored separately; playback uses the recording. Saving speech changes restarts camera workers.</p>
+    </SettingsCard>
 
-    <section className="detection-settings-card wide-card">
-      <header className="detection-settings-card-head">
-        <div className="detection-settings-card-icon"><AudioLines size={18} /></div>
-        <div><h3>Cameras</h3><p>{listeningCount ? `${listeningCount} of ${cameras.length} cameras listening.` : "Choose which cameras listen for speech."}{speech.enabled ? "" : " Speech is turned off above, so no camera listens yet."} A camera listens only while it is on and its Detection switch is on.</p></div>
-      </header>
+    <SettingsCard
+      icon={AudioLines}
+      title="Cameras"
+      aside={<span className="settings-card-meta">{listeningCount} of {cameras.length} listening</span>}
+    >
+      <p className="settings-note">{speech.enabled ? "" : "Speech is off above, so no camera listens yet. "}A camera listens only while it is on and its Detection switch is on.</p>
       {cameras.length ? <div className="speech-camera-list">
         {cameras.map((camera, index) => {
           const settings = cameraSpeechSettings(camera);
           const live = status?.cameras?.[camera.id];
           const failure = speechFailureLabel(live?.failure);
           const stateLabel = settings.enabled ? speechListenerLabel(live?.state) : "Not listening";
-          return <div className="speech-camera-row" key={camera.id || index}>
+          return <div className="speech-camera-row settings-item" key={camera.id || index}>
             <div className="speech-camera-name"><strong>{camera.name || camera.id}</strong><small className={`speech-camera-state ${live?.state || ""}`}>{stateLabel}{failure && live?.state === "restarting" ? ` · ${failure}` : ""}</small></div>
             <label className="compact-toggle"><input type="checkbox" checked={settings.enabled} onChange={(event) => setCameraSpeech(index, "enabled", event.target.checked)} /><span>Listen</span></label>
             <label className="compact-toggle"><input type="checkbox" checked={settings.transcribe} disabled={!settings.enabled} onChange={(event) => setCameraSpeech(index, "transcribe", event.target.checked)} /><span>Transcribe</span></label>
-            <label>Audio from<select value={settings.source} disabled={!settings.enabled} onChange={(event) => setCameraSpeech(index, "source", event.target.value)}>
+            {settings.enabled ? <label>Audio from<select value={settings.source} onChange={(event) => setCameraSpeech(index, "source", event.target.value)}>
               <option value="main">Main stream</option>
               <option value="live">Sub stream</option>
-            </select></label>
-            <label className="speech-camera-incidents">Incidents<select value={settings.incidents} disabled={!settings.enabled} onChange={(event) => setCameraSpeech(index, "incidents", event.target.value)}>
+            </select></label> : null}
+            {settings.enabled ? <label className="speech-camera-incidents">Incidents<select value={settings.incidents} onChange={(event) => setCameraSpeech(index, "incidents", event.target.value)}>
               <option value="attach">Show speech on incidents</option>
               <option value="trigger">Speech also creates incidents</option>
             </select>{settings.enabled && settings.incidents === "trigger" ? <select aria-label={`Notifications for speech incidents on ${camera.name || camera.id}`} value={settings.notify} onChange={(event) => setCameraSpeech(index, "notify", event.target.value)}>
               <option value="motion">Notify like motion-only incidents</option>
               <option value="always">Always notify for speech incidents</option>
               <option value="never">Never notify for speech-only incidents</option>
-            </select> : null}{settings.enabled && settings.incidents === "trigger" ? <small>{live?.incident_checks != null ? `${live.incident_checks} checks requested · ${live.incident_checks_suppressed || 0} held back by limits` : "Confirmed speech asks for an incident check."}</small> : null}</label>
+            </select> : null}{settings.enabled && settings.incidents === "trigger" ? <small>{live?.incident_checks != null ? `${live.incident_checks} checks requested · ${live.incident_checks_suppressed || 0} held back by limits` : "Confirmed speech asks for an incident check."}</small> : null}</label> : null}
             {settings.enabled ? <details className="detection-compact-details speech-camera-tuning">
               <summary>Tuning</summary>
               <div className="detection-field-grid">
@@ -166,7 +167,7 @@ export function SpeechSettings({ config, updateConfig }) {
             </details> : null}
           </div>;
         })}
-      </div> : <p className="settings-help">Add a camera first.</p>}
-    </section>
+      </div> : <p className="settings-note">Add a camera first.</p>}
+    </SettingsCard>
   </>;
 }

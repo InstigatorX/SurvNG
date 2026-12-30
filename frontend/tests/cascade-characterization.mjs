@@ -29,10 +29,10 @@ const INHERITED_TYPOGRAPHY = Object.freeze({
 });
 const THEME_FINGERPRINTS = Object.freeze({
   light: Object.freeze({
-    tokens: { bg: "#edf1f3", ink: "#152025", line: "#cfd8dc", accent: "#0f766e" },
-    body: { color: "rgb(21, 32, 37)", backgroundColor: "rgb(237, 241, 243)" },
-    shellBackground: "rgb(231, 236, 239)",
-    topbarBackground: "rgba(248, 250, 251, 0.88)",
+    tokens: { bg: "#f5f7f9", ink: "#14202a", line: "#d3dae1", accent: "#1f5fbf" },
+    body: { color: "rgb(20, 32, 42)", backgroundColor: "rgb(245, 247, 249)" },
+    shellBackground: "rgb(238, 241, 244)",
+    topbarBackground: "rgb(255, 255, 255)",
   }),
   dark: Object.freeze({
     tokens: { bg: "#0b0d10", ink: "#f3f4f6", line: "#262b32", accent: "#4f8fd8" },

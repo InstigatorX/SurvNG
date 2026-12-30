@@ -8,18 +8,14 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from survng.app.config import AppConfig, CameraConfig, DepthConfig, DetectorConfig, ObjectTrackingConfig
+from survng.app.config import AppConfig, CameraConfig, DepthConfig, DetectorConfig
 from survng.app.config_application import (
     DEPTH_ENGINE_FIELDS,
     DEPTH_HOT_POLICY_FIELDS,
     DETECTOR_FACE_ENGINE_FIELDS,
     DETECTOR_HOT_POLICY_FIELDS,
     DETECTOR_OBJECT_ENGINE_FIELDS,
-    DETECTOR_OBJECT_TRACKING_RESET_FIELDS,
     DETECTOR_SHARED_ENGINE_FIELDS,
-    TRACKING_REID_ENGINE_FIELDS,
-    TRACKING_SESSION_FIELDS,
-    TRACKING_VISIT_POLICY_FIELDS,
 )
 from survng.app import main
 from survng.app.manager import ManagerShutdownIncompleteError
@@ -70,7 +66,6 @@ class ConfigReloadTest(unittest.TestCase):
             patch("survng.app.main.AppManager", side_effect=[candidate_a, candidate_b]) as factory,
             patch.object(main, "_active_storage_tasks", return_value=[]),
             patch.object(main, "_active_ai_operations", return_value={}),
-            patch.object(main, "_start_face_observation_sync"),
             patch.object(main._recording_media_runtime, "prewarmer_running", return_value=False),
             patch.object(main._recording_media_runtime, "_stop_recording_prewarmer"),
             patch.object(main._recording_media_runtime, "rebind_media_exports"),
@@ -168,13 +163,7 @@ class ConfigReloadTest(unittest.TestCase):
             DETECTOR_OBJECT_ENGINE_FIELDS,
             DETECTOR_FACE_ENGINE_FIELDS,
             DETECTOR_SHARED_ENGINE_FIELDS,
-            frozenset({"tracking"}),
             frozenset({"depth"}),
-        )
-        tracking_groups = (
-            TRACKING_SESSION_FIELDS,
-            TRACKING_REID_ENGINE_FIELDS,
-            TRACKING_VISIT_POLICY_FIELDS,
         )
         depth_groups = (
             DEPTH_ENGINE_FIELDS,
@@ -190,14 +179,6 @@ class ConfigReloadTest(unittest.TestCase):
             len(set().union(*detector_groups)),
         )
         self.assertEqual(
-            set().union(*tracking_groups),
-            set(ObjectTrackingConfig.model_fields),
-        )
-        self.assertEqual(
-            sum(len(group) for group in tracking_groups),
-            len(set().union(*tracking_groups)),
-        )
-        self.assertEqual(
             set().union(*depth_groups),
             set(DepthConfig.model_fields),
         )
@@ -205,37 +186,32 @@ class ConfigReloadTest(unittest.TestCase):
             sum(len(group) for group in depth_groups),
             len(set().union(*depth_groups)),
         )
-        self.assertLessEqual(
-            DETECTOR_OBJECT_TRACKING_RESET_FIELDS,
-            DETECTOR_OBJECT_ENGINE_FIELDS,
-        )
 
-    def test_embedding_profile_restarts_only_face_engine(self) -> None:
+    def test_face_capture_engine_field_restarts_only_face_engine(self) -> None:
         active = Mock()
         current = AppConfig()
         active.config = current
         main.config = current
         main.manager = active
         incoming = current.model_copy(deep=True)
-        incoming.detector.face_embedding_profile = "adaface"
+        incoming.detector.face_capture_detection_threshold = 0.7
         with patch("survng.app.main.reload_manager") as reload, patch("survng.app.main.save_config"):
             effective, result = main.apply_config_update(incoming)
         reload.assert_not_called()
-        active.reconfigure_inference.assert_called_once_with(effective.detector, {"face"}, refresh_tracking=False)
+        active.reconfigure_inference.assert_called_once_with(effective.detector, {"face"})
         self.assertEqual(result["subsystems_restarted"], ["face_inference"])
 
-    def test_visit_policy_does_not_restart_active_tracking_sessions(self) -> None:
+    def test_related_sequence_window_applies_without_restarting_anything(self) -> None:
         active = Mock()
         current = AppConfig()
         active.config = current
         main.config = current
         main.manager = active
         incoming = current.model_copy(deep=True)
-        incoming.detector.tracking.visit_match_threshold = .95
+        incoming.detector.related_sequence_window_seconds = 45
         with patch("survng.app.main.reload_manager") as reload, patch("survng.app.main.save_config"):
             effective, result = main.apply_config_update(incoming)
         reload.assert_not_called()
-        active.reconfigure_object_tracking.assert_not_called()
         active.reconfigure_inference.assert_not_called()
         active.reconfigure_detector_policy.assert_called_once_with(effective)
         self.assertEqual(result["apply_mode"], "hot")
@@ -414,10 +390,8 @@ class ConfigReloadTest(unittest.TestCase):
             "detection_enabled": {"gate": True},
             "camera_enabled": {"gate": True},
         }
-        active.stop_all_with_runtime_preferences.return_value = {
-            "recording_enabled": {},
-            "detection_enabled": {},
-        }
+        # The old generation retains all its cameras until it quiesces.
+        active.stop_all_with_runtime_preferences.return_value = active.runtime_preferences.return_value
         candidate = Mock()
         candidate.start_all.side_effect = RuntimeError("startup failed")
         recovery = Mock()
@@ -517,10 +491,8 @@ class ConfigReloadTest(unittest.TestCase):
             "detection_enabled": {"removed": False},
             "camera_enabled": {"removed": False},
         }
-        active.stop_all_with_runtime_preferences.return_value = {
-            "recording_enabled": {},
-            "detection_enabled": {},
-        }
+        # The old generation still owns the camera omitted by the candidate.
+        active.stop_all_with_runtime_preferences.return_value = active.runtime_preferences.return_value
         candidate = Mock()
         recovery = Mock()
         main.config = AppConfig(base_path="/old")
@@ -649,6 +621,235 @@ class ConfigReloadTest(unittest.TestCase):
         finally:
             main.RESTART_REQUIRED.clear()
 
+    def test_camera_save_busy_with_requests_is_a_clean_retryable_refusal(self) -> None:
+        """A save refused because API requests held the manager changes nothing.
+
+        Production: live-view snapshot requests held the active generation past
+        the drain period; PUT /api/config/cameras answered 500.
+        """
+        from fastapi.testclient import TestClient
+
+        from survng.app.config import save_config as real_save_config
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+            current = AppConfig(
+                storage_dir=str(Path(directory) / "storage"),
+                cameras=[CameraConfig(id="gate", name="Gate", stream_url="rtsp://camera/main")],
+            )
+            real_save_config(current, path, assign_ids=False)
+            on_disk = path.read_text(encoding="utf-8")
+            active = Mock()
+            active.config = current
+            active.runtime_preferences.return_value = {"camera_enabled": {}}
+            replacement = Mock()
+            main.config = current
+            main.manager = active
+            changes_before = main.CONFIG_CHANGE_LOG.recent(100)
+            update = {"cameras": [{
+                "id": "gate",
+                "name": "Gate",
+                "stream_url": "rtsp://camera/replacement",
+            }]}
+
+            def save_to_test_file(value, *_args, assign_ids=True, **_kwargs):
+                real_save_config(value, path, assign_ids=assign_ids)
+
+            with (
+                patch("survng.app.main.AppManager", return_value=replacement) as factory,
+                patch.object(main, "save_config", side_effect=save_to_test_file),
+                patch.object(main, "MANAGER_ACCESS_DRAIN_SECONDS", 0.05),
+                patch.object(main, "prepare_bootstrap_token"),
+                patch.object(main, "_active_storage_tasks", return_value=[]),
+                patch.object(main, "_active_ai_operations", return_value={}),
+                patch.object(main._recording_media_runtime, "prewarmer_running", return_value=True),
+                patch.object(main._recording_media_runtime, "_stop_recording_prewarmer") as stop_prewarmer,
+                patch.object(main._recording_media_runtime, "_start_recording_prewarmer") as start_prewarmer,
+                patch.object(main._recording_media_runtime, "rebind_media_exports"),
+                patch.object(main._recording_media_runtime, "clear_runtime_caches"),
+            ):
+                client = TestClient(main.app, raise_server_exceptions=False)
+                # A request (a live-view snapshot) still uses the active manager.
+                with main.MANAGER_ACCESS.lease(main.MANAGER_RELOAD_LOCK, main.get_manager):
+                    refused = client.put("/api/config/cameras", json=update)
+
+                self.assertEqual(refused.status_code, 503, refused.text)
+                self.assertEqual(refused.headers.get("Retry-After"), "5")
+                detail = refused.json()["detail"]
+                self.assertIn("Nothing was saved or changed", detail)
+                self.assertIn("try again", detail)
+                self.assertTrue(refused.json()["retryable"])
+                self.assertNotIn("Traceback", refused.text)
+                self.assertNotIn("RuntimeError", refused.text)
+                # Nothing changed: file, history, active generation, prewarmer.
+                self.assertEqual(path.read_text(encoding="utf-8"), on_disk)
+                self.assertEqual(main.CONFIG_CHANGE_LOG.recent(100), changes_before)
+                self.assertIs(main.manager, active)
+                self.assertIs(main.config, current)
+                active.stop_all_with_runtime_preferences.assert_not_called()
+                active.apply_runtime_preferences.assert_not_called()
+                replacement.start_all.assert_not_called()
+                replacement.stop_all.assert_called_once_with()
+                stop_prewarmer.assert_called_once_with()
+                start_prewarmer.assert_called_once_with()
+                self.assertFalse(main.APPLICATION_STOPPING.is_set())
+
+                # The same save succeeds once the request has finished.
+                accepted = client.put("/api/config/cameras", json=update)
+
+            self.assertEqual(accepted.status_code, 200, accepted.text)
+            self.assertEqual(accepted.json()["apply_mode"], "manager_reload")
+            self.assertEqual(factory.call_count, 2)
+            self.assertIs(main.manager, replacement)
+            active.stop_all_with_runtime_preferences.assert_called_once_with()
+            self.assertIn("rtsp://camera/replacement", path.read_text(encoding="utf-8"))
+            self.assertEqual(main.config.cameras[0].stream_url, "rtsp://camera/replacement")
+
+    def test_camera_save_succeeds_while_a_live_snapshot_waits_on_go2rtc(self) -> None:
+        """Production: snapshot polling held the manager across go2rtc fetches."""
+        from fastapi.testclient import TestClient
+
+        current = AppConfig(cameras=[CameraConfig(id="gate", name="Gate", stream_url="rtsp://camera/main")])
+        fetching, release = threading.Event(), threading.Event()
+
+        def slow_go2rtc(_camera, _source="live"):
+            fetching.set()
+            assert release.wait(5.0)
+            return b"\xff\xd8frame"
+
+        active = Mock()
+        active.config = current
+        active.runtime_preferences.return_value = {"camera_enabled": {}}
+        active.workers = {"gate": SimpleNamespace(status=lambda: {"running": True}, snapshot=Mock())}
+        active.camera = lambda camera_id: current.cameras[0] if camera_id == "gate" else None
+        active.go2rtc.snapshot.side_effect = slow_go2rtc
+        replacement = Mock()
+        main.config = current
+        main.manager = active
+        update = {"cameras": [{"id": "gate", "name": "Gate", "stream_url": "rtsp://camera/replacement"}]}
+        snapshot: dict = {}
+        with (
+            patch("survng.app.main.AppManager", return_value=replacement),
+            patch.object(main, "save_config"),
+            patch.object(main, "MANAGER_ACCESS_DRAIN_SECONDS", 0.5),
+            patch.object(main, "prepare_bootstrap_token"),
+            patch.object(main, "_active_storage_tasks", return_value=[]),
+            patch.object(main, "_active_ai_operations", return_value={}),
+            patch.object(main._recording_media_runtime, "prewarmer_running", return_value=False),
+            patch.object(main._recording_media_runtime, "_stop_recording_prewarmer"),
+            patch.object(main._recording_media_runtime, "rebind_media_exports"),
+            patch.object(main._recording_media_runtime, "clear_runtime_caches"),
+        ):
+            client = TestClient(main.app, raise_server_exceptions=False)
+            poller = threading.Thread(
+                target=lambda: snapshot.update(response=client.get("/api/cameras/gate/snapshot.jpg")),
+                daemon=True,
+            )
+            poller.start()
+            try:
+                self.assertTrue(fetching.wait(2.0))
+                saved = client.put("/api/config/cameras", json=update)
+            finally:
+                release.set()
+                poller.join(5.0)
+
+        self.assertEqual(saved.status_code, 200, saved.text)
+        self.assertEqual(saved.json()["apply_mode"], "manager_reload")
+        self.assertIs(main.manager, replacement)
+        self.assertFalse(poller.is_alive())
+        self.assertEqual(snapshot["response"].status_code, 200)
+        self.assertEqual(snapshot["response"].content, b"\xff\xd8frame")
+
+    def test_camera_save_succeeds_while_an_event_clip_transcodes(self) -> None:
+        """An ffmpeg clip build (up to 600 s) no longer holds the manager."""
+        from fastapi.testclient import TestClient
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            segment = root / "segment.mp4"
+            segment.write_bytes(b"recorded")
+            clip = root / "clip.mp4"
+            current = AppConfig(cameras=[CameraConfig(id="gate", name="Gate", stream_url="rtsp://camera/main")])
+            building, release = threading.Event(), threading.Event()
+
+            def slow_transcode(_event, *, output_path, **_kwargs):
+                building.set()
+                assert release.wait(5.0)
+                output_path.write_bytes(b"transcoded")
+
+            active = Mock()
+            active.config = current
+            active.runtime_preferences.return_value = {"camera_enabled": {}}
+            active.media_sessions = None
+            active.events.get.return_value = {
+                "id": 7, "camera_id": "gate", "created_at": "1970-01-01T00:02:30+00:00", "objects_json": "[]"}
+            active.recorder.recording_rows_between.return_value = [{
+                "path": str(segment), "start_epoch": 140.0, "end_epoch": 170.0, "duration_seconds": 30.0}]
+            replacement = Mock()
+            main.config = current
+            main.manager = active
+            runtime = main._recording_media_runtime
+            update = {"cameras": [{"id": "gate", "name": "Gate", "stream_url": "rtsp://camera/replacement"}]}
+            fetched: dict = {}
+            with (
+                patch("survng.app.main.AppManager", return_value=replacement),
+                patch.object(main, "save_config"),
+                patch.object(main, "MANAGER_ACCESS_DRAIN_SECONDS", 0.5),
+                patch.object(main, "prepare_bootstrap_token"),
+                patch.object(main, "_active_storage_tasks", return_value=[]),
+                patch.object(main, "_active_ai_operations", return_value={}),
+                patch.object(runtime, "prewarmer_running", return_value=False),
+                patch.object(runtime, "_stop_recording_prewarmer"),
+                patch.object(runtime, "rebind_media_exports"),
+                patch.object(runtime, "clear_runtime_caches"),
+                patch.object(runtime, "_event_clip_path", return_value=clip),
+                patch.object(runtime, "_build_event_clip", side_effect=slow_transcode),
+            ):
+                client = TestClient(main.app, raise_server_exceptions=False)
+                viewer = threading.Thread(
+                    target=lambda: fetched.update(response=client.get("/api/events/7/clip.mp4")),
+                    daemon=True,
+                )
+                viewer.start()
+                try:
+                    self.assertTrue(building.wait(2.0))
+                    saved = client.put("/api/config/cameras", json=update)
+                finally:
+                    release.set()
+                    viewer.join(5.0)
+
+            self.assertEqual(saved.status_code, 200, saved.text)
+            self.assertIs(main.manager, replacement)
+            self.assertFalse(viewer.is_alive())
+            self.assertEqual(fetched["response"].status_code, 200, fetched["response"].text)
+            self.assertEqual(fetched["response"].content, b"transcoded")
+
+    def test_camera_save_that_needs_a_restart_still_reports_restart_pending(self) -> None:
+        from fastapi.testclient import TestClient
+
+        from survng.app.manager_reload import ManagerReloadRestartPending
+
+        current = AppConfig(cameras=[CameraConfig(id="gate", name="Gate", stream_url="rtsp://camera/main")])
+        active = Mock()
+        active.config = current
+        main.config = current
+        main.manager = active
+        update = {"cameras": [{"id": "gate", "name": "Gate", "stream_url": "rtsp://camera/replacement"}]}
+        client = TestClient(main.app, raise_server_exceptions=False)
+        saved = ManagerReloadRestartPending("stuck; restarting", persisted=True)
+        with patch("survng.app.main.reload_manager", side_effect=saved):
+            response = client.put("/api/config/cameras", json=update)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["apply_mode"], "restart_pending")
+        self.assertTrue(response.json()["persisted"])
+
+        # Not saved and the process is restarting: a server fault, never a retry.
+        unsaved = ManagerReloadRestartPending("stuck; restarting", persisted=False)
+        with patch("survng.app.main.reload_manager", side_effect=unsaved):
+            response = client.put("/api/config/cameras", json=update)
+        self.assertEqual(response.status_code, 500)
+        self.assertNotIn("Retry-After", response.headers)
+
     def test_no_change_is_applied_while_surviving_a_restart_to_apply_a_saved_one(self) -> None:
         from fastapi import HTTPException
 
@@ -728,8 +929,8 @@ class ConfigReloadTest(unittest.TestCase):
         incoming.detector.confidence_threshold = 0.61
         incoming.detector.event_confirmation_frames = 3
         incoming.detector.event_class_confidence_thresholds = {"car": 0.7}
-        incoming.detector.face_match_threshold = 0.55
-        incoming.detector.face_max_observations = 1500
+        incoming.detector.face_capture_min_norm = 14.0
+        incoming.detector.face_group_threshold = 0.5
 
         with (
             patch("survng.app.main.reload_manager") as reload,
@@ -769,6 +970,94 @@ class ConfigReloadTest(unittest.TestCase):
         active.reconfigure_detector_policy.assert_called_once_with(effective)
         self.assertEqual(result["apply_mode"], "hot")
         self.assertFalse(result["camera_workers_restarted"])
+
+    def test_stationary_person_suppression_hot_applies_globally_and_per_camera(self) -> None:
+        for change in ("detector", "camera"):
+            with self.subTest(change=change):
+                active = Mock()
+                current = AppConfig(cameras=[
+                    CameraConfig(id="gate", name="Gate", stream_url="rtsp://camera/main"),
+                ])
+                active.config = current
+                main.config = current
+                main.manager = active
+                incoming = current.model_copy(deep=True)
+                if change == "detector":
+                    incoming.detector.stationary_person_suppression = "suppress"
+                else:
+                    incoming.cameras[0].stationary_person_suppression = "suppress"
+
+                with (
+                    patch("survng.app.main.reload_manager") as reload,
+                    patch("survng.app.main.save_config"),
+                ):
+                    effective, result = main.apply_config_update(incoming)
+
+                reload.assert_not_called()
+                active.reconfigure_detector_policy.assert_called_once_with(effective)
+                self.assertEqual(result["apply_mode"], "hot")
+                self.assertFalse(result["camera_workers_restarted"])
+
+    def test_parked_double_check_hot_applies_globally_and_per_camera(self) -> None:
+        for change in ("detector", "camera"):
+            with self.subTest(change=change):
+                active = Mock()
+                current = AppConfig(cameras=[
+                    CameraConfig(id="gate", name="Gate", stream_url="rtsp://camera/main"),
+                ])
+                active.config = current
+                main.config = current
+                main.manager = active
+                incoming = current.model_copy(deep=True)
+                if change == "detector":
+                    incoming.detector.parked_double_check_seconds = 10
+                else:
+                    incoming.cameras[0].parked_double_check_seconds = 0
+
+                with (
+                    patch("survng.app.main.reload_manager") as reload,
+                    patch("survng.app.main.save_config"),
+                ):
+                    effective, result = main.apply_config_update(incoming)
+
+                reload.assert_not_called()
+                active.reconfigure_detector_policy.assert_called_once_with(effective)
+                self.assertEqual(result["apply_mode"], "hot")
+                self.assertFalse(result["camera_workers_restarted"])
+
+    def test_a_camera_worker_hot_applies_person_suppression_to_its_attributor(self) -> None:
+        from types import SimpleNamespace
+
+        from survng.app.camera import CameraWorker
+        from survng.app.config import DetectorConfig
+        from survng.app.object_activity import ObjectActivityAttributor
+        from survng.app.motion_pipeline.decision_handler import MotionDecisionHandler
+
+        attributor = ObjectActivityAttributor("enforce", person_suppression="exempt")
+        handler = SimpleNamespace(activity_attributor=attributor)
+        handler.reconfigure_activity_attribution = (
+            lambda mode: MotionDecisionHandler.reconfigure_activity_attribution(handler, mode)
+        )
+        handler.reconfigure_stationary_person_suppression = (
+            lambda value: MotionDecisionHandler.reconfigure_stationary_person_suppression(handler, value)
+        )
+        camera = CameraConfig(id="gate", name="Gate", stream_url="rtsp://camera/main")
+        worker = SimpleNamespace(camera=camera.model_copy(deep=True), motion_decision_handler=handler)
+        worker.reconfigure_object_activity_attribution = (
+            lambda mode: CameraWorker.reconfigure_object_activity_attribution(worker, mode)
+        )
+        updated = camera.model_copy(deep=True)
+        updated.stationary_person_suppression = "suppress"
+
+        CameraWorker.reconfigure_stationary_subject_policy(worker, updated, DetectorConfig())
+
+        self.assertEqual(worker.camera.stationary_person_suppression, "suppress")
+        self.assertEqual(attributor.person_suppression, "suppress")
+        updated.stationary_person_suppression = "inherit"
+        CameraWorker.reconfigure_stationary_subject_policy(
+            worker, updated, DetectorConfig(stationary_person_suppression="exempt"),
+        )
+        self.assertEqual(attributor.person_suppression, "exempt")
 
     def test_camera_motion_scalar_tuning_hot_applies_without_worker_restart(self) -> None:
         active = Mock()
@@ -895,7 +1184,6 @@ class ConfigReloadTest(unittest.TestCase):
         active.reconfigure_inference.assert_called_once_with(
             effective.detector,
             {"object"},
-            refresh_tracking=False,
         )
         active.reconfigure_detector_policy.assert_not_called()
         self.assertEqual(result["subsystems_restarted"], ["object_inference"])
@@ -920,129 +1208,9 @@ class ConfigReloadTest(unittest.TestCase):
         active.reconfigure_inference.assert_called_once_with(
             effective.detector,
             {"object"},
-            refresh_tracking=False,
         )
         self.assertEqual(result["subsystems_restarted"], ["object_inference"])
         self.assertFalse(result["camera_workers_restarted"])
-
-    def test_tracking_sample_rate_change_reloads_capture_processes(self) -> None:
-        active = Mock()
-        current = AppConfig()
-        active.config = current
-        main.config = current
-        main.manager = active
-        incoming = current.model_copy(deep=True)
-        incoming.detector.tracking.sample_fps = 3.0
-
-        with (
-            patch(
-                "survng.app.main.reload_manager",
-                return_value=incoming,
-            ) as reload,
-            patch("survng.app.main.save_config"),
-        ):
-            effective, result = main.apply_config_update(incoming)
-
-        reload.assert_called_once_with(incoming, assign_ids=False, persist=True, keep_unapplied=False)
-        active.reconfigure_object_tracking.assert_not_called()
-        self.assertIs(effective, incoming)
-        self.assertEqual(result["apply_mode"], "manager_reload")
-        self.assertTrue(result["camera_workers_restarted"])
-
-    def test_other_tracking_session_changes_rebuild_only_tracking_sessions(self) -> None:
-        active = Mock()
-        current = AppConfig()
-        active.config = current
-        main.config = current
-        main.manager = active
-        incoming = current.model_copy(deep=True)
-        incoming.detector.tracking.max_active_cameras = 4
-
-        with (
-            patch("survng.app.main.reload_manager") as reload,
-            patch("survng.app.main.save_config"),
-        ):
-            effective, result = main.apply_config_update(incoming)
-
-        reload.assert_not_called()
-        active.reconfigure_object_tracking.assert_called_once_with(effective.detector)
-        active.reconfigure_detector_policy.assert_not_called()
-        self.assertEqual(result["apply_mode"], "targeted")
-        self.assertEqual(result["subsystems_restarted"], ["tracking_sessions"])
-        self.assertFalse(result["camera_workers_restarted"])
-
-    def test_tracking_engine_change_restarts_reid_and_tracking_sessions(self) -> None:
-        active = Mock()
-        current = AppConfig()
-        active.config = current
-        main.config = current
-        main.manager = active
-        incoming = current.model_copy(deep=True)
-        incoming.detector.tracking.reid_device = "GPU"
-        with (
-            patch("survng.app.main.reload_manager") as reload,
-            patch("survng.app.main.save_config"),
-        ):
-            effective, result = main.apply_config_update(incoming)
-
-        reload.assert_not_called()
-        active.reconfigure_inference.assert_called_once_with(
-            effective.detector,
-            {"reid"},
-            refresh_tracking=True,
-        )
-        active.reconfigure_object_tracking.assert_not_called()
-        self.assertEqual(
-            result["subsystems_restarted"],
-            ["tracking_sessions", "reid_inference"],
-        )
-        self.assertFalse(result["camera_workers_restarted"])
-
-    def test_disabling_each_reid_switch_refreshes_all_tracking_owners(self) -> None:
-        for field in ("reid_enabled", "vehicle_reid_enabled"):
-            with self.subTest(field=field):
-                active = Mock()
-                current = AppConfig()
-                current.detector.tracking.reid_model_path = "person.xml"
-                current.detector.tracking.vehicle_reid_model_path = "vehicle.xml"
-                setattr(current.detector.tracking, field, True)
-                active.config = current
-                main.config = current
-                main.manager = active
-                incoming = current.model_copy(deep=True)
-                setattr(incoming.detector.tracking, field, False)
-                with patch("survng.app.main.save_config"):
-                    effective, _ = main.apply_config_update(incoming)
-                active.reconfigure_inference.assert_called_once_with(
-                    effective.detector, {"reid"}, refresh_tracking=True,
-                )
-
-    def test_enabling_reid_or_changing_vehicle_labels_refreshes_worker_and_tracking(self) -> None:
-        changes = (
-            {"reid_enabled": True},
-            {"vehicle_reid_enabled": True},
-            {"reid_enabled": True, "vehicle_reid_enabled": True},
-            {"vehicle_reid_labels": ["car", "truck", "bus", "motorcycle", "bicycle"]},
-        )
-        for change in changes:
-            with self.subTest(change=change):
-                active = Mock()
-                current = AppConfig()
-                current.detector.tracking.reid_model_path = "person.xml"
-                current.detector.tracking.vehicle_reid_model_path = "vehicle.xml"
-                if "vehicle_reid_labels" in change:
-                    current.detector.tracking.vehicle_reid_enabled = True
-                active.config = current
-                main.config = current
-                main.manager = active
-                incoming = current.model_copy(deep=True)
-                for field, value in change.items():
-                    setattr(incoming.detector.tracking, field, value)
-                with patch("survng.app.main.save_config"):
-                    effective, _ = main.apply_config_update(incoming)
-                active.reconfigure_inference.assert_called_once_with(
-                    effective.detector, {"reid"}, refresh_tracking=True,
-                )
 
     def test_shared_inference_cache_change_restarts_all_inference_roles(self) -> None:
         active = Mock()
@@ -1062,8 +1230,7 @@ class ConfigReloadTest(unittest.TestCase):
         reload.assert_not_called()
         active.reconfigure_inference.assert_called_once_with(
             effective.detector,
-            {"object", "face", "reid", "depth"},
-            refresh_tracking=False,
+            {"object", "face", "depth"},
         )
         self.assertEqual(result["apply_mode"], "targeted")
         self.assertEqual(
@@ -1071,7 +1238,6 @@ class ConfigReloadTest(unittest.TestCase):
             [
                 "object_inference",
                 "face_inference",
-                "reid_inference",
                 "depth_inference",
             ],
         )
@@ -1096,13 +1262,12 @@ class ConfigReloadTest(unittest.TestCase):
         active.reconfigure_inference.assert_called_once_with(
             effective.detector,
             {"depth"},
-            refresh_tracking=False,
         )
         active.reconfigure_detector_policy.assert_called_once_with(effective)
         self.assertEqual(result["subsystems_restarted"], ["depth_inference"])
         self.assertIn("detector_policy", result["hot_updated"])
 
-    def test_model_change_restarts_object_inference_and_tracking_sessions(self) -> None:
+    def test_model_change_restarts_only_object_inference(self) -> None:
         active = Mock()
         current = AppConfig()
         active.config = current
@@ -1121,38 +1286,12 @@ class ConfigReloadTest(unittest.TestCase):
         active.reconfigure_inference.assert_called_once_with(
             effective.detector,
             {"object"},
-            refresh_tracking=True,
         )
         self.assertEqual(
             result["subsystems_restarted"],
-            ["tracking_sessions", "object_inference"],
+            ["object_inference"],
         )
         self.assertFalse(result["camera_workers_restarted"])
-
-    def test_failed_tracking_session_apply_rolls_back_runtime(self) -> None:
-        active = Mock()
-        current = AppConfig()
-        active.config = current
-        main.config = current
-        main.manager = active
-        incoming = current.model_copy(deep=True)
-        incoming.detector.tracking.lost_timeout_seconds = 4.0
-        active.reconfigure_object_tracking.side_effect = [
-            RuntimeError("tracking failed"),
-            None,
-        ]
-
-        with patch("survng.app.main.save_config") as save:
-            with self.assertRaisesRegex(RuntimeError, "tracking failed"):
-                main.apply_config_update(incoming)
-
-        self.assertEqual(active.reconfigure_object_tracking.call_args_list, [
-            unittest.mock.call(incoming.detector),
-            unittest.mock.call(current.detector),
-        ])
-        self.assertEqual(save.call_count, 2)
-        self.assertIs(main.config, current)
-        self.assertIs(active.config, current)
 
     def test_failed_detector_policy_hot_apply_rolls_back_runtime_and_persistence(self) -> None:
         active = Mock()

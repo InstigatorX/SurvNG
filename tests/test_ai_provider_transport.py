@@ -52,6 +52,25 @@ class AiProviderTransportTest(unittest.TestCase):
         self.assertIn("spending cap reached", str(raised.exception))
         self.assertNotIn("secret", str(raised.exception))
 
+    def test_only_explicit_image_capability_failures_have_a_distinct_category(self) -> None:
+        for code, message, category in (
+            (400, "Image input is not supported for this model", "image_input_unsupported"),
+            (422, "The model does not support images", "image_input_unsupported"),
+            (400, "Image too large for the model", "http_error"),
+            (400, "Unsupported image format", "http_error"),
+            (403, "The model does not support images", "http_error"),
+        ):
+            with self.subTest(code=code, message=message):
+                def opener(*_args, **_kwargs):
+                    raise self._http_error(code, {"error": {"message": message + ". api_key=secret"}})
+
+                with self.assertRaises(AiProviderTransportError) as raised:
+                    request_provider_json("https://provider.invalid", {}, {}, timeout_seconds=5,
+                                          max_response_bytes=1024, opener=opener,
+                                          sleeper=lambda _: self.fail("unexpected transport retry"))
+                self.assertEqual(raised.exception.category, category)
+                self.assertNotIn("secret", str(raised.exception))
+
     def test_transient_rate_limit_honors_retry_delay_then_succeeds(self) -> None:
         responses = [
             self._http_error(429, {

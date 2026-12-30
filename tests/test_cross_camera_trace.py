@@ -60,7 +60,6 @@ class CrossCameraTraceTests(unittest.TestCase):
             events=SimpleNamespace(
                 list_scene_incidents=lambda **_kwargs: [match],
             ),
-            appearance_index=None,
         )
 
         def resolve_event(_manager, event_id: int):
@@ -96,7 +95,6 @@ class CrossCameraTraceTests(unittest.TestCase):
         match = _incident(43, "front-door", "2026-08-01T12:03:00+00:00")
         manager = SimpleNamespace(
             events=SimpleNamespace(list_scene_incidents=lambda **_kwargs: [match]),
-            appearance_index=None,
         )
 
         with patch.object(manager.events, "list_scene_incidents", return_value=[match]):
@@ -112,42 +110,10 @@ class CrossCameraTraceTests(unittest.TestCase):
 
         self.assertEqual(payload["matches"][0]["match_strength"], "context_candidate")
 
-    def test_vehicle_appearance_similarity_is_included(self) -> None:
-        anchor = _incident(42, "gate", "2026-08-01T12:00:00+00:00", label="car")
-        match = _incident(43, "upper-garage", "2026-08-01T12:04:00+00:00", label="truck")
-        manager = SimpleNamespace(
-            events=SimpleNamespace(list_scene_incidents=lambda **_kwargs: [match]),
-            appearance_index=SimpleNamespace(
-                matches=lambda *_args, **_kwargs: [{
-                    "event_id": 43,
-                    "camera_id": "upper-garage",
-                    "created_at": "2026-08-01T12:04:00+00:00",
-                    "model_kind": "vehicle",
-                    "similarity": 0.91,
-                    "threshold": 0.8,
-                    "visually_similar": True,
-                }]
-            ),
-        )
-
-        with patch.object(manager.events, "list_scene_incidents", return_value=[match]):
-            payload = build_cross_camera_trace(
-                manager,
-                resolve_event=lambda _manager, event_id: anchor if event_id == 42 else match,
-                hydrate=lambda _manager, summaries: summaries,
-                with_faces=lambda _manager, summaries: summaries,
-                event_id=42,
-                start_at="2026-08-01T11:45:00+00:00",
-                end_at="2026-08-01T12:15:00+00:00",
-            )
-
-        self.assertEqual(payload["matches"][0]["match_strength"], "appearance_similarity")
-        self.assertAlmostEqual(payload["matches"][0]["appearance_similarity"], 0.91)
-
     def test_missing_anchor_raises_lookup_error(self) -> None:
         with self.assertRaises(LookupError):
             build_cross_camera_trace(
-                SimpleNamespace(events=SimpleNamespace(), appearance_index=None),
+                SimpleNamespace(events=SimpleNamespace()),
                 resolve_event=lambda *_args: None,
                 hydrate=lambda *_args: [],
                 with_faces=lambda _manager, summaries: summaries,

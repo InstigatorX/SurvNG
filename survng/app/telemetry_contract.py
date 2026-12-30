@@ -59,9 +59,6 @@ CAMERA_METRICS: tuple[MetricDefinition, ...] = (
     MetricDefinition("object_checks_admitted", MetricKind.COUNTER, "count"),
     MetricDefinition("object_checks_completed", MetricKind.COUNTER, "count"),
     MetricDefinition("object_check_failures", MetricKind.COUNTER, "count"),
-    MetricDefinition("tracking_requested", MetricKind.COUNTER, "count"),
-    MetricDefinition("tracking_delayed", MetricKind.COUNTER, "count"),
-    MetricDefinition("tracking_skipped", MetricKind.COUNTER, "count"),
 )
 
 

@@ -1,8 +1,7 @@
 """Measurement-backed guidance for object_worker_count (Campaign 10).
 
-Guidance only — does not change process architecture. When tracking is
-enabled, DetectorConfig raises object_worker_count to at least 2 so live
-incident inference keeps a protected lane.
+Guidance only — does not change process architecture. With two or more object
+workers, live incident inference keeps a protected lane.
 
 Also owns the inference-subprocess BLAS/OMP/OpenVINO thread budget so
 multiple workers do not oversubscribe host cores.
@@ -16,8 +15,8 @@ from typing import Any, Mapping
 
 MIN_OBJECT_WORKERS = 1
 MAX_OBJECT_WORKERS = 4
-# Face + reid + depth workers accompany the object pool on a typical host.
-SPECIALIST_INFERENCE_WORKERS = 3
+# Face + depth workers accompany the object pool on a typical host.
+SPECIALIST_INFERENCE_WORKERS = 2
 MAX_INFERENCE_THREADS_PER_PROCESS = 4
 # IGC 2.40.13 reproduced native heap corruption during parallel cold GPU
 # compilation. Keep compilation single-threaded on newer IGC builds until that
@@ -56,7 +55,7 @@ def recommended_inference_threads(
     """Recommend intra-op threads for one inference subprocess.
 
     Splits most of the host CPU budget across the object worker pool plus the
-    specialist face/reid/depth processes, leaving headroom for capture/FFmpeg
+    specialist face/depth processes, leaving headroom for capture/FFmpeg
     in the parent. Caps per process so LATENCY + NUM_STREAMS=1 workers do not
     spawn large BLAS/OpenVINO pools.
     """

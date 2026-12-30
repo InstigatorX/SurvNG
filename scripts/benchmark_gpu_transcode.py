@@ -44,8 +44,11 @@ class _Captured(Exception):
 
 
 class _Recorder:
-    def lease_recordings_for_playback(self, rows: list[dict], *, ttl_seconds: float) -> None:
-        del rows, ttl_seconds
+    def lease_recordings_for_playback(
+        self, rows: list[dict], *, ttl_seconds: float, require_all: bool,
+    ) -> list[dict]:
+        # The benchmark uses closed files outside the live recorder's index.
+        return rows
 
 
 def _ffprobe(ffmpeg: str) -> str:
@@ -225,13 +228,16 @@ def main() -> int:
         clip_seconds = max(1.0, min(args.seconds, total))
         results: list[dict[str, object]] = []
 
-        def captured(backend: str, kind: str, options: dict, end_epoch: float, *, keyframes: bool = True):
-            manager = MediaExportManager(
+        def make_manager(backend: str) -> MediaExportManager:
+            return MediaExportManager(
                 root / f"storage-{backend}", root / f"database-{backend}",
                 recorder=lambda: _Recorder(), ffmpeg_path=lambda: args.ffmpeg,
                 hardware_backend=lambda: backend,
                 hardware_device=lambda _backend: device,
             )
+
+        def captured(backend: str, kind: str, options: dict, end_epoch: float, *, keyframes: bool = True):
+            manager = make_manager(backend)
 
             def capture(*call_args, **call_kwargs):
                 builder = original_recording if kind == "recording" else original_timelapse
@@ -274,7 +280,7 @@ def main() -> int:
             commands, source_seconds=clip_seconds, **measure,
         )
 
-        concat = MediaExportManager._write_concat(rows, work / "clip.ffconcat")
+        concat = make_manager("cpu")._write_concat(rows, work / "clip.ffconcat")
         clip = work / "clip.mp4"
         codec = str(first["codec"])
         clip_commands: list[tuple[str, list[str]]] = []

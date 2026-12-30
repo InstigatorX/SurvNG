@@ -430,6 +430,20 @@
   visibility: hidden;
 }
 
+/* The picture zoomed and moved, by hand or by Follow (useFollowCamera): the
+   player, the frames drawn over it and its detection boxes move as one. */
+.recording-hero-media[data-view-zoomed="true"]>video,
+.recording-hero-media[data-view-zoomed="true"]>.recording-frame-step img,
+.recording-hero-media[data-view-zoomed="true"]>.recording-scrub-frame canvas,
+.recording-hero-media[data-view-zoomed="true"]>.event-detection-canvas {
+  transform: translate(var(--timeline-view-x, 0px), var(--timeline-view-y, 0px)) scale(var(--timeline-view-scale, 1));
+  transform-origin: 50% 50%;
+}
+
+.recording-hero-media[data-view-zoomed="true"] {
+  cursor: grab;
+}
+
 .recording-hero-startup-cover {
   position: absolute;
   z-index: 2;
@@ -515,8 +529,7 @@
   padding: 4px;
 }
 
-.recording-frame-search-panel small,
-.recording-frame-search-panel footer span {
+.recording-frame-search-panel small {
   color: rgba(255, 255, 255, .68);
   font-size: var(--text-xs);
 }
@@ -708,6 +721,36 @@
   color: var(--accent);
   font-size: var(--text-xs);
   padding: 2px 5px;
+}
+
+.recording-frame-search-further {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  text-transform: none;
+  letter-spacing: 0;
+}
+
+.recording-frame-search-further button {
+  white-space: nowrap;
+}
+
+.recording-frame-search-further small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.recording-frame-search-further small.error {
+  color: var(--danger);
+}
+
+.recording-frame-search-empty {
+  align-self: center;
+  margin: 0;
+  color: var(--muted);
+  font-size: var(--text-sm);
 }
 
 .recording-frame-search-results-grid {

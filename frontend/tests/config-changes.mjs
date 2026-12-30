@@ -91,6 +91,7 @@ assert.equal(humanizeKey("post_roll_seconds"), "Post roll seconds");
 assert.equal(humanizeKey("onvif"), "ONVIF");
 assert.equal(changeLabel(["homekit", "enabled"]), "HomeKit › Enabled");
 assert.equal(formatChangeValue(true), "On");
+assert.equal(formatChangeValue("normal", ["homekit", "motion_min_priority"]), "Medium");
 assert.equal(formatChangeValue(undefined), "not set");
 assert.equal(formatChangeValue(""), "empty");
 assert.equal(formatChangeValue(["person", "car"]), "person, car");

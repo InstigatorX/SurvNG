@@ -91,10 +91,19 @@ export function cameraWithDerivedConnection(camera) {
   };
 }
 
+// A camera's ID is its identity: recordings, incidents, zones and transition
+// routes refer to it. Renaming a camera keeps its ID; only a camera without
+// one, or one that duplicates an earlier camera's, gets a generated ID.
 export function camerasWithGeneratedIds(cameras) {
+  const list = cameras || [];
   const used = new Set();
-  return (cameras || []).map((camera) => {
-    const base = slugify(camera.name || camera.id || "camera") || "camera";
+  return list.map((camera) => {
+    const existing = String(camera.id || "").trim();
+    if (existing && !used.has(existing)) {
+      used.add(existing);
+      return { ...cameraWithDerivedConnection(camera), id: existing };
+    }
+    const base = slugify(camera.name || existing || "camera") || "camera";
     let id = base;
     let index = 2;
     while (used.has(id)) {

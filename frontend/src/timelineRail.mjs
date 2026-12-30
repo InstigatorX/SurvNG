@@ -151,7 +151,7 @@ export function storyEventAt(items, epoch, graceSeconds = 3, preferredId = null)
 }
 
 /**
- * Pairs of incidents on different cameras that share a tracked identity and
+ * Pairs of incidents on different cameras that share an identity and
  * start within `withinSeconds`: the swimlanes draw these as one person.
  */
 export function crossCameraLinks(events, withinSeconds = 120) {

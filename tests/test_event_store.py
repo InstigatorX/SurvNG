@@ -16,7 +16,6 @@ import numpy as np
 
 from survng.app.config import MediaStorageConfig, MediaStorageLocationConfig
 from survng.app.events import EventStore
-from survng.app.incident_presenter import _event_row
 from survng.app.main_database import forget_startup_recovery
 from survng.app.media_storage import MediaStorageRegistry
 
@@ -235,7 +234,6 @@ class EventStoreTest(unittest.TestCase):
                     "and name in ('detection_jobs', 'motion_trigger_jobs')"
                 ).fetchone()[0]
             self.assertEqual(legacy, 0)
-
 
     def test_nonfinite_durable_job_payload_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -805,6 +803,59 @@ class EventStoreTest(unittest.TestCase):
                     },
                 )
 
+    def test_route_detection_job_coalesces_a_later_batch_with_another_topic(self) -> None:
+        # Gate 2026-12-21: an active follow-up coalesced with the route trigger
+        # and enqueued under the route intent; a second qualification of the
+        # same watch, alone in its batch, arrived as a visual backup.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = EventStore(Path(tmpdir))
+            route_id = "route:gate:lower-garage:213868"
+            first = {
+                "topic": "adaptive/active_followup",
+                "event_at": "2026-12-22T00:19:02.301675+00:00",
+                "qualification": {"detection_intent_id": route_id},
+                "existing_event_id": None,
+                "require_eligible_object": True,
+                "require_motion_correlation": True,
+            }
+            def enqueue(*, payload):
+                return store.enqueue_detection_job(
+                    job_id="job-1",
+                    camera_id="gate",
+                    dedupe_key=f"intent:{route_id}",
+                    payload=payload,
+                )
+
+            self.assertEqual(enqueue(payload=first), "queued")
+            later = {
+                **first,
+                "topic": "adaptive/visual_backup",
+                "event_at": "2026-12-22T00:19:03.094795+00:00",
+            }
+            self.assertEqual(enqueue(payload=later), "coalesced")
+            with self.assertRaisesRegex(RuntimeError, "different occurrence"):
+                enqueue(payload={**later, "require_eligible_object": False})
+            with self.assertRaisesRegex(RuntimeError, "different occurrence"):
+                enqueue(payload={**later, "existing_event_id": 213874})
+            # Only adaptive (EMA) topics are presentation; a camera notice is not.
+            with self.assertRaisesRegex(RuntimeError, "different occurrence"):
+                enqueue(payload={
+                    **later, "topic": "tns1:RuleEngine/MyRuleDetector/VehicleDetect",
+                })
+            # Outside route provenance a topic change remains a collision.
+            intent = "gate:episode:g1:e1:request:1"
+            other = {**first, "qualification": {"detection_intent_id": intent}}
+            self.assertEqual(store.enqueue_detection_job(
+                job_id="job-2", camera_id="gate",
+                dedupe_key=f"intent:{intent}", payload=other,
+            ), "queued")
+            with self.assertRaisesRegex(RuntimeError, "different occurrence"):
+                store.enqueue_detection_job(
+                    job_id="job-2", camera_id="gate",
+                    dedupe_key=f"intent:{intent}",
+                    payload={**other, "topic": "adaptive/visual_backup"},
+                )
+
     def test_event_refinement_is_prioritized_and_outlives_stale_route_probe(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             store = EventStore(Path(tmpdir))
@@ -1280,7 +1331,6 @@ class EventStoreTest(unittest.TestCase):
             reads = [
                 store.protected_recording_paths,
                 store.telemetry_activity,
-                lambda: store.tracking_capacity_activity(hours=168, bucket_minutes=15),
                 lambda: store._snapshot_retention_candidates("2023-01-01T00:00:00+00:00", 100),
             ]
             for read in reads:
@@ -1305,7 +1355,7 @@ class EventStoreTest(unittest.TestCase):
                     self.assertFalse(failures)
 
     def test_snapshot_cleanup_rechecks_candidates_before_claiming(self) -> None:
-        for change in ("event", "asset", "face", "cover", "removed"):
+        for change in ("event", "asset", "cover", "removed"):
             with self.subTest(change=change), tempfile.TemporaryDirectory() as tmpdir:
                 root = Path(tmpdir)
                 store = EventStore(root)
@@ -1329,9 +1379,6 @@ class EventStoreTest(unittest.TestCase):
                         elif change == "asset":
                             conn.execute("insert into scene_snapshot_assets values (?,?,?,?)",
                                          (path, "gate", "2024-01-01T00:00:00+00:00", 3))
-                        elif change == "face":
-                            conn.execute("create table face_observations (snapshot_path text, reference_pinned integer)")
-                            conn.execute("insert into face_observations values (?,1)", (path,))
                         elif change == "cover":
                             conn.execute(
                                 "insert into event_cover_requirements "
@@ -1488,7 +1535,7 @@ class EventStoreTest(unittest.TestCase):
             self.assertEqual(fresh_plan["expired_files"], 0)
             self.assertEqual(fresh_candidates, [])
 
-    def test_snapshot_retention_protects_pinned_face_reference(self) -> None:
+    def test_reopening_store_drops_the_removed_face_pipeline_tables(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
             snapshot = root / "snapshots" / "gate" / "reference.webp"
@@ -1501,31 +1548,84 @@ class EventStoreTest(unittest.TestCase):
                 snapshot_path=str(snapshot),
                 created_at="2020-01-01T00:00:00+00:00",
             )
+            # The old pipeline's schema as installs that ran it still have it:
+            # foreign keys between the tables, and triggers that bump a
+            # revision counter in survng_metadata.
             with store._connect() as connection:
-                connection.execute(
+                connection.executescript(
                     """
+                    create table face_people (id integer primary key, name text not null);
                     create table face_observations (
-                        id integer primary key, snapshot_path text not null,
-                        reference_pinned integer not null default 0
-                    )
+                        id integer primary key, event_id integer not null,
+                        person_id integer references face_people(id) on delete set null,
+                        snapshot_path text not null, reference_pinned integer not null default 0
+                    );
+                    create index idx_face_observations_pinned_snapshot
+                        on face_observations(snapshot_path) where reference_pinned = 1;
+                    create table face_unknown_members (
+                        observation_id integer primary key
+                            references face_observations(id) on delete cascade,
+                        cluster_id integer not null
+                    );
+                    create table face_rejections (
+                        observation_id integer not null references face_observations(id) on delete cascade,
+                        person_id integer not null references face_people(id) on delete cascade,
+                        primary key(observation_id, person_id)
+                    );
+                    create table event_face_requirements (
+                        event_id integer primary key references events(id) on delete cascade,
+                        state text not null
+                    );
+                    create table person_visit_decisions (
+                        left_id text not null, right_id text not null,
+                        left_event integer not null references events(id) on delete cascade,
+                        primary key(left_id, right_id)
+                    );
+                    insert into survng_metadata (key, value) values
+                        ('face_people_directory_revision_v1', '1'),
+                        ('face_unknown_clusters_revision_v1', '1'),
+                        ('face_requirements_migrated', '1'),
+                        ('face_storage_root', '/media');
+                    create trigger face_people_directory_insert_revision
+                    after insert on face_people begin
+                        update survng_metadata set value = cast(value as integer) + 1
+                        where key = 'face_people_directory_revision_v1';
+                    end;
                     """
                 )
+                connection.execute("insert into face_people (id, name) values (1, 'Alex')")
                 connection.execute(
-                    "insert into face_observations(snapshot_path, reference_pinned) values (?, 1)",
-                    (event["snapshot_path"],),
+                    "insert into face_observations values (1, ?, 1, ?, 1)",
+                    (event["id"], event["snapshot_path"]),
+                )
+                connection.execute("insert into face_unknown_members values (1, 1)")
+                connection.execute("insert into face_rejections values (1, 1)")
+                connection.execute(
+                    "insert into event_face_requirements values (?, 'complete')", (event["id"],)
+                )
+                connection.execute(
+                    "insert into person_visit_decisions values ('a', 'b', ?)", (event["id"],)
                 )
 
-            plan = store.snapshot_retention_plan(
-                datetime(2023, 1, 1, tzinfo=timezone.utc).timestamp()
-            )
-            result = store.apply_snapshot_retention(
-                datetime(2023, 1, 1, tzinfo=timezone.utc).timestamp(),
-                100,
-            )
+            store = EventStore(root)
 
-            self.assertEqual(plan["expired_files"], 0)
-            self.assertEqual(result["selected_files"], 0)
-            self.assertTrue(snapshot.exists())
+            with store._connect() as connection:
+                remaining = {
+                    str(row[0])
+                    for row in connection.execute("select name from sqlite_master")
+                    if str(row[0]).startswith(("face_", "idx_face_", "person_visit_", "event_face_"))
+                }
+                metadata = connection.execute(
+                    "select count(*) from survng_metadata where key like 'face_%'"
+                ).fetchone()[0]
+                events = connection.execute("select count(*) from events").fetchone()[0]
+            self.assertEqual(remaining, set())
+            self.assertEqual(metadata, 0)
+            self.assertEqual(events, 1)
+            # The image the old pipeline had pinned now ages out like any other.
+            cutoff = datetime(2023, 1, 1, tzinfo=timezone.utc).timestamp()
+            self.assertEqual(store.snapshot_retention_plan(cutoff)["expired_files"], 1)
+            self.assertEqual(store.apply_snapshot_retention(cutoff, 100)["selected_files"], 1)
 
     def test_reopening_store_recovers_snapshot_claim_after_unlink_crash(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -1752,6 +1852,16 @@ class EventStoreTest(unittest.TestCase):
                 protected = store.protected_recording_paths()
 
             self.assertEqual(protected, {str(root / "secondary" / "recordings" / "gate" / "segment.mp4")})
+
+    def test_protected_recording_paths_expand_home_with_current_directory_root(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            home = Path(tmpdir) / "home"
+            store = EventStore(Path("."), database_dir=Path(tmpdir))
+            event = store.add_event("gate", "motion")
+            with store._connect() as conn:
+                conn.execute("update events set recording_path=? where id=?", ("./~/segment.mp4", event["id"]))
+            with patch.dict("os.environ", {"HOME": str(home)}):
+                self.assertEqual(store.protected_recording_paths(), {str(home / "segment.mp4")})
 
     def test_protected_recording_paths_include_resolved_storage_root(self) -> None:
         """Retention compares these keys to the resolved recording index.
@@ -2066,7 +2176,7 @@ class EventStoreTest(unittest.TestCase):
 
             self.assertEqual(len(summary["hourly"]), 24)
             self.assertEqual(summary["last_hour"]["events"], 1)
-            self.assertEqual(summary["last_hour"]["object_incidents"], 1)
+            self.assertEqual(summary["last_hour"]["object_events"], 1)
             self.assertEqual(summary["last_24h"]["events"], 2)
             self.assertEqual(summary["last_24h"]["objects"], 3)
             self.assertEqual(summary["last_24h"]["labels"], {"person": 2, "dog": 1})
@@ -2074,6 +2184,26 @@ class EventStoreTest(unittest.TestCase):
             self.assertEqual(summary["by_camera"]["foyer"]["last_hour"]["events"], 0)
             self.assertEqual(sum(item["events"] for item in summary["by_camera"]["foyer"]["hourly"]), 1)
             self.assertEqual(sum(item["objects"] for item in summary["by_camera"]["foyer"]["hourly"]), 2)
+
+    def test_telemetry_activity_uses_one_snapshot_for_events_and_incidents(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = EventStore(Path(tmpdir))
+            now = datetime.fromisoformat("2026-07-28T12:30:00+00:00")
+            starts = store.object_incident_starts
+
+            def commit_between_reads(*args, **kwargs):
+                store.add_event(
+                    "gate", "motion", created_at=(now - timedelta(minutes=1)).isoformat(),
+                    objects_json=json.dumps([{"label": "person", "confidence": 0.9,
+                                              "box": {"x1": 1, "y1": 1, "x2": 20, "y2": 25}}]),
+                )
+                return starts(*args, **kwargs)
+
+            with patch.object(store, "object_incident_starts", side_effect=commit_between_reads):
+                old = store.telemetry_activity(now=now)["last_hour"]
+            new = store.telemetry_activity(now=now)["last_hour"]
+            self.assertEqual((old["object_events"], old["object_incidents"]), (0, 0))
+            self.assertEqual((new["object_events"], new["object_incidents"]), (1, 1))
 
     def test_telemetry_activity_bounds_requested_history(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -2083,45 +2213,534 @@ class EventStoreTest(unittest.TestCase):
             self.assertEqual(store.telemetry_activity(hours=0, now=now)["hours"], 1)
             self.assertEqual(store.telemetry_activity(hours=999, now=now)["hours"], 168)
 
-    def test_tracking_capacity_history_includes_waits_and_legacy_skips(self) -> None:
+
+    @staticmethod
+    def _insert_raw_events(store: EventStore, rows: list[tuple[str, str, str]]) -> None:
+        # Raw inserts keep malformed or non-canonical objects_json as written.
+        conn = sqlite3.connect(store.db_path)
+        try:
+            conn.executemany(
+                "insert into events(camera_id, kind, objects_json, created_at) "
+                "values (?, 'object', ?, ?)",
+                rows,
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def test_telemetry_activity_keeps_counting_rules_for_every_row_shape(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             store = EventStore(Path(tmpdir))
-            now = datetime.fromisoformat("2026-08-02T12:30:00+00:00")
-            store.add_event(
-                "gate",
-                "motion",
-                created_at="2026-08-02T12:01:00+00:00",
-                objects_json=json.dumps([{
-                    "status": "object_tracking",
-                    "object_tracking": {
-                        "state": "complete",
-                        "capacity_wait_seconds": 2.5,
-                    },
-                }]),
+            now = datetime.fromisoformat("2026-07-28T12:30:00+00:00")
+            self._insert_raw_events(store, [
+                ("gate", json.dumps([
+                    {"label": "person"},
+                    {"label": "car", "incident_eligible": False},
+                    {"label": "dog", "status": "object_tracking"},
+                    {"label": ""},
+                    {"label": 0},
+                    {"label": None},
+                    {"incident_eligible": True},
+                    {"label": 7},
+                    {"label": True},
+                    {"label": ["a"]},
+                    {"label": "cat", "incident_eligible": 0},
+                    {"label": "cat", "status": ""},
+                    {"label": "cat", "status": {}},
+                    {"label": "fox", "status": []},
+                    "not an object",
+                    None,
+                ]), "2026-07-28T12:10:00+00:00"),
+                ("gate", "{not json", "2026-07-28T11:05:00+00:00"),
+                # Python accepts NaN, which SQLite's strict JSON check rejects.
+                ("yard", '[{"label": "car", "score": NaN}, {"label": "car", "status": "x"}]',
+                 "2026-07-28T11:20:00+00:00"),
+                # More items than SQLite reads in place.
+                ("yard", json.dumps([{"label": "bird"}] * 40), "2026-07-28T10:00:00Z"),
+                ("yard", json.dumps({"label": "car"}), "2026-07-28T09:00:00+00:00"),
+                ("yard", "", "2026-07-28T09:10:00+00:00"),
+                ("gate", json.dumps([{"label": "person"}]), "not a time"),
+                ("gate", json.dumps([{"label": "person"}]), "2026-07-28T12:20:00"),
+                ("gate", json.dumps([{"label": "person"}]), "2026-07-27T12:59:00+00:00"),
+            ])
+
+            summary = store.telemetry_activity(hours=24, now=now)
+
+            recent_labels = {
+                "person": 2, "7": 1, "True": 1, "['a']": 1, "cat": 3, "fox": 1,
+            }
+            self.assertEqual(summary["last_hour"], {
+                "events": 2, "object_events": 2, "object_incidents": 0, "objects": 9,
+                "labels": recent_labels,
+            })
+            self.assertEqual(summary["last_24h"], {
+                "events": 7, "object_events": 4, "object_incidents": 0, "objects": 50,
+                "labels": {**recent_labels, "car": 1, "bird": 40},
+            })
+            hourly = {item["started_at"]: item for item in summary["hourly"]}
+            self.assertEqual(
+                [hourly[f"2026-07-28T{hour}:00:00+00:00"]["events"] for hour in ("09", "10", "11", "12")],
+                [2, 1, 2, 2],
             )
-            store.add_event(
-                "gate",
-                "motion",
-                created_at="2026-08-02T12:02:00+00:00",
-                objects_json=json.dumps([{
-                    "status": "object_tracking",
-                    "object_tracking": {"state": "skipped_capacity"},
-                }]),
+            self.assertEqual(
+                [hourly[f"2026-07-28T{hour}:00:00+00:00"]["objects"] for hour in ("09", "10", "11", "12")],
+                [0, 40, 1, 9],
+            )
+            gate = summary["by_camera"]["gate"]
+            yard = summary["by_camera"]["yard"]
+            self.assertEqual(
+                (gate["last_24h"]["events"], gate["last_24h"]["objects"]), (3, 9)
+            )
+            self.assertEqual(gate["last_hour"]["labels"], recent_labels)
+            self.assertEqual(
+                (yard["last_24h"]["events"], yard["last_24h"]["object_events"]), (4, 2)
+            )
+            self.assertEqual(yard["last_24h"]["labels"], {"car": 1, "bird": 40})
+            self.assertEqual(yard["hourly"][21]["labels"], {"bird": 40})
+            self.assertEqual(yard["last_hour"]["events"], 0)
+
+    def test_telemetry_activity_survives_rows_python_cannot_load(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = EventStore(Path(tmpdir))
+            now = datetime.fromisoformat("2026-07-28T12:30:00+00:00")
+            self._insert_raw_events(store, [
+                ("gate", '[{"label": ' + "1" * 5000 + "}]", "2026-07-28T12:10:00+00:00"),
+                ("gate", json.dumps([{"label": "car"}]), "2026-07-28T12:11:00+00:00"),
+            ])
+            conn = sqlite3.connect(store.db_path)
+            try:
+                conn.execute(
+                    "insert into events(camera_id, kind, objects_json, created_at) "
+                    "values ('gate', 'object', ?, '2026-07-28T12:12:00+00:00')",
+                    (json.dumps([{"label": "dog"}]).encode(),),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            summary = store.telemetry_activity(hours=24, now=now)
+
+            # Both oddities count as events without objects, as before.
+            self.assertEqual(summary["last_hour"], {
+                "events": 3, "object_events": 1, "object_incidents": 0, "objects": 1, "labels": {"car": 1},
+            })
+
+    def test_motion_history_avoids_payload_reads_and_survives_restart(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            store = EventStore(root)
+            stamp = "2099-07-27T12:00:00+00:00"
+            large = "x" * 262144
+            raw = json.dumps([{"status": "motion_qualification", "motion_qualification": {"mode": "m"}},
+                              {"label": "car", "notes": large}])
+            store.add_event("entry", "motion", created_at=stamp, objects_json=raw)
+            store.add_motion_audit(
+                camera_id="entry", snapshot_path="", created_at=stamp, mode="m", sensitivity="balanced",
+                score=0.4, threshold=0.5, reason="test", object_detected=None, trigger_count=1,
+                features={"telemetry": large, "depth_attribution": {"evaluated_count": 3}},
             )
 
-            history = store.tracking_capacity_activity(
-                hours=1,
-                bucket_minutes=15,
-                camera_id="gate",
-                now=now,
-            )
-            active = [point for point in history if point["attempts"]]
+            def measure(owner):
+                real = owner._connect
+                returned = []
+                def connect():
+                    db = real()
+                    db.execute("pragma query_only=on")
+                    def row(cur, values):
+                        returned.extend(len(x) for x in values if isinstance(x, str))
+                        return sqlite3.Row(cur, values)
+                    db.row_factory = row
+                    return db
+                with patch.object(owner, "_connect", connect):
+                    result = owner.motion_effectiveness()["by_camera"]
+                return result, max(returned, default=0)
 
-            self.assertEqual(len(active), 1)
-            self.assertEqual(active[0]["attempts"], 2)
-            self.assertEqual(active[0]["waited"], 1)
-            self.assertEqual(active[0]["skipped"], 1)
-            self.assertEqual(active[0]["wait_seconds_average"], 2.5)
+            original, before = measure(store)
+            self.assertGreater(before, len(large))
+            self.assertEqual(original["entry"]["m"]["object_events"], 1)
+            self.assertEqual(original["entry"]["m"]["depth_shadow"]["objects_evaluated"], 3)
+            store.prepare_motion_history()
+            for owner in (store, EventStore(root)):
+                result, after = measure(owner)
+                self.assertEqual(result, original)
+                self.assertLess(after, 4096)
+                self.assertEqual(owner.motion_effectiveness(camera_id="entry")["by_camera"], original)
+                self.assertEqual(owner.motion_effectiveness(camera_id="absent")["by_camera"], {})
+
+    def test_motion_history_reflects_in_place_writes_and_unlinks_without_waiting(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = EventStore(Path(tmpdir))
+            stamp = "2099-07-27T12:00:00+00:00"
+            decision = {"status": "motion_qualification", "motion_qualification": {"mode": "camera"}}
+            base = json.dumps([decision])
+            event = store.add_event("gate", "motion", created_at=stamp, objects_json=base)
+            params = dict(
+                camera_id="gate", snapshot_path="", created_at=stamp, mode="camera", sensitivity="balanced",
+                score=0.4, threshold=0.5, reason="test", object_detected=None, trigger_count=1, decision_id="decision",
+            )
+            store.add_motion_audit(**params, event_id=event["id"], features={"depth_attribution": {}})
+            self.assertEqual(store.prepare_motion_history(), 2)
+
+            def current():
+                return store.motion_effectiveness()["by_camera"]["gate"]["camera"]
+
+            self.assertEqual(current()["no_object_events"], 1)
+            self.assertEqual(current()["visual_filtered"], 0)
+            self.assertEqual(current()["depth_shadow"]["decisions"], 1)
+            with store._connect() as db:
+                db.execute("update events set objects_json=? where id=?",
+                           (json.dumps([decision, {"label": "car"}]), event["id"]))
+            self.assertEqual(current()["object_events"], 1)
+            store.add_motion_audit(**params, event_id=event["id"], features={"suppression_verification": True})
+            self.assertEqual(current()["depth_shadow"]["decisions"], 0)
+            self.assertEqual(store.prepare_motion_history(), 2)
+            self.assertEqual(current()["object_events"], 1)
+            with store._connect() as db:
+                db.execute("delete from events where id=?", (event["id"],))
+            self.assertEqual(current()["allowed_events"], 0)
+            self.assertEqual(current()["visual_filtered"], 1)
+            self.assertEqual(current()["suppression_verification_checks"], 1)
+            self.assertEqual(store.prepare_motion_history(), 1)
+            self.assertEqual(current()["visual_filtered"], 1)
+            with store._connect() as db:
+                db.execute("delete from motion_audits")
+            self.assertEqual(store.motion_effectiveness()["by_camera"], {})
+
+    def test_motion_history_does_not_publish_a_stale_projection(self) -> None:
+        from survng.app.event_store import motion_intelligence
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = EventStore(Path(tmpdir))
+            raw = json.dumps([{"status": "motion_qualification", "motion_qualification": {"mode": "old"}}])
+            event = store.add_event("gate", "motion", objects_json=raw)
+            original, audit = motion_intelligence._HISTORY_SOURCES
+
+            def project(row):
+                result = original[1](row)
+                # On a different connection, after decoding but before publishing.
+                with store._connect() as db:
+                    db.execute("update events set objects_json=? where id=?", (raw.replace("old", "new"), event["id"]))
+                return result
+
+            with patch.object(motion_intelligence, "_HISTORY_SOURCES", ((original[0], project), audit)):
+                self.assertEqual(store.prepare_motion_history(), 0)
+            self.assertEqual(list(store.motion_effectiveness()["by_camera"]["gate"]), ["new"])
+            self.assertEqual(store.prepare_motion_history(), 1)
+            self.assertEqual(list(store.motion_effectiveness()["by_camera"]["gate"]), ["new"])
+
+    def test_motion_history_rejects_name_collisions_without_dropping_user_data(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = EventStore(Path(tmpdir))
+            with store._connect() as db:
+                db.execute("drop table motion_report_rows")
+                db.execute("create table Motion_Report_Rows(note text)")
+                db.execute("insert into Motion_Report_Rows values ('keep')")
+            with self.assertRaises(sqlite3.DatabaseError):
+                EventStore(Path(tmpdir))
+            with store._connect() as db:
+                self.assertEqual(db.execute("select note from Motion_Report_Rows").fetchone()[0], "keep")
+            self.assertEqual(store.motion_effectiveness()["by_camera"], {})
+
+    def test_motion_history_bad_depth_row_does_not_block_other_cameras(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            store = EventStore(root)
+            for camera, count in (("one", "unknown"), ("two", 3)):
+                store.add_motion_audit(
+                    camera_id=camera, snapshot_path="", created_at="2099-07-27T12:00:00+00:00", mode="cam",
+                    sensitivity="balanced", score=0.4, threshold=0.48, reason="filter", object_detected=False,
+                    trigger_count=1, features={"depth_attribution": {"evaluated_count": count}},
+                )
+            with self.assertRaises(ValueError):
+                store.motion_effectiveness(camera_id="one")
+            store.prepare_motion_history()
+            store = EventStore(root)
+            self.assertEqual(store.prepare_motion_history(), 0)
+            other = store.motion_effectiveness(camera_id="two")["by_camera"]
+            self.assertEqual(other["two"]["cam"]["depth_shadow"]["objects_evaluated"], 3)
+            with self.assertRaises(ValueError):
+                store.motion_effectiveness(camera_id="one")
+            with store._connect() as db:
+                db.execute("update motion_audits set features_json='{}' where camera_id='one'")
+            self.assertEqual(store.prepare_motion_history(), 1)
+            report = store.motion_effectiveness()["by_camera"]
+            self.assertEqual(report["one"]["cam"]["visual_filtered"], 1)
+            self.assertEqual(report["two"], other["two"])
+
+    def test_motion_history_preparation_does_not_invalidate_a_warm_schema(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            store = EventStore(root)
+            with store._connect() as db:
+                cookie = db.execute("pragma schema_version").fetchone()[0]
+            store.prepare_motion_history()
+            with store._connect() as db:
+                self.assertEqual(db.execute("pragma schema_version").fetchone()[0], cookie)
+                db.execute("drop table motion_report_rows")
+            # Startup repairs missing derived structures before any event DML.
+            reopened = EventStore(root)
+            reopened.add_event("entry", "motion")
+            self.assertEqual(reopened.prepare_motion_history(), 1)
+
+    def test_motion_history_rechecks_a_recreated_trigger_and_never_drops_history(self) -> None:
+        from survng.app.event_store import motion_history
+
+        with tempfile.TemporaryDirectory() as tmpdir, patch.object(motion_history, "_BATCH", 2):
+            store = EventStore(Path(tmpdir))
+            raw = json.dumps([{"status": "motion_qualification", "motion_qualification": {"mode": "old"}}])
+            with store._connect() as db:
+                db.executemany("insert into events(camera_id,kind,objects_json,created_at) values (?,'motion',?,?)",
+                               [("gate", raw, "2099-01-01")] * 5)
+            for _ in range(3):
+                store.prepare_motion_history()
+            with store._connect() as db:
+                ddl = db.execute("select sql from sqlite_schema where name='motion_report_events_update'").fetchone()[0]
+                db.execute("drop trigger motion_report_events_update")
+                db.execute("update events set objects_json=?", (raw.replace("old", "updated"),))
+                db.execute(ddl)
+            for _ in range(3):
+                report = store.motion_effectiveness()["by_camera"]["gate"]
+                self.assertEqual(list(report), ["updated"])
+                self.assertEqual(report["updated"]["allowed_events"], 5)
+                store.prepare_motion_history()
+                with store._connect() as db:
+                    self.assertEqual(db.execute("select count(*) from motion_report_rows").fetchone()[0], 5)
+            with store._connect() as db:
+                self.assertEqual(db.execute("select count(distinct generation) from motion_report_rows").fetchone()[0], 1)
+
+    def test_motion_history_yields_to_writers_and_retries_pending_work(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+
+        with tempfile.TemporaryDirectory() as tmpdir, ThreadPoolExecutor(max_workers=1) as worker:
+            store = EventStore(Path(tmpdir))
+            store.add_event("gate", "motion")
+            with store._database_write_lock:
+                self.assertEqual(worker.submit(store.prepare_motion_history).result(timeout=3), 0)
+
+            # A separate SQLite client does not share the application's RLock.
+            # Report that lock conflict without holding up camera writes for
+            # the normal database timeout. The next pass can retry the ticket.
+            blocker = sqlite3.connect(store.db_path)
+            try:
+                blocker.execute("begin immediate")
+                with self.assertRaises(sqlite3.OperationalError) as error:
+                    worker.submit(store.prepare_motion_history).result(timeout=3)
+                self.assertEqual(error.exception.sqlite_errorcode, sqlite3.SQLITE_BUSY)
+            finally:
+                blocker.close()
+            self.assertEqual(store.prepare_motion_history(), 1)
+            with patch.object(store, "_connect", wraps=store._connect) as connect:
+                self.assertEqual(store.prepare_motion_history(), 0)
+                self.assertEqual(connect.call_count, 1)
+
+    def test_motion_history_shutdown_during_decode_leaves_work_pending(self) -> None:
+        from survng.app.event_store import motion_intelligence
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = EventStore(Path(tmpdir))
+            store.add_event("gate", "motion")
+            stop = threading.Event()
+            original, audit = motion_intelligence._HISTORY_SOURCES
+
+            def cancel(row):
+                stop.set()
+                return original[1](row)
+
+            with patch.object(motion_intelligence, "_HISTORY_SOURCES", ((original[0], cancel), audit)):
+                self.assertEqual(store.prepare_motion_history(stop.is_set), 0)
+            self.assertTrue(stop.is_set())
+            self.assertEqual(store.prepare_motion_history(), 1)
+
+    def test_motion_effectiveness_matches_only_the_selected_camera(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = EventStore(Path(tmpdir))
+            camera = "entry + '&%_/side"
+            now = "2099-07-27T12:00:00+00:00"
+            qualification = {
+                "status": "motion_qualification",
+                "motion_qualification": {"mode": "adaptive"},
+            }
+            for name in (camera, "entry + '&%_/side-2"):
+                store.add_event(name, "motion", created_at=now, objects_json=json.dumps([qualification]))
+                store.add_motion_audit(
+                    camera_id=name, snapshot_path="", created_at=now, mode="camera",
+                    sensitivity="balanced", score=0.4, threshold=0.48, reason="micro_jitter",
+                    object_detected=None, trigger_count=1, features={},
+                )
+
+            all_cameras = store.motion_effectiveness()["by_camera"]
+            self.assertEqual(set(all_cameras), {camera, "entry + '&%_/side-2"})
+            self.assertEqual(all_cameras[camera]["adaptive"]["allowed_events"], 1)
+            self.assertEqual(all_cameras[camera]["camera"]["visual_filtered"], 1)
+            scoped = store.motion_effectiveness(camera_id=camera)
+            self.assertEqual(set(scoped), {"days", "since", "by_camera"})
+            self.assertEqual(scoped["by_camera"], {camera: all_cameras[camera]})
+            self.assertEqual(store.motion_effectiveness(camera_id="entry %")["by_camera"], {})
+            self.assertEqual(store.motion_effectiveness(camera_id="")["by_camera"], all_cameras)
+
+    def test_motion_effectiveness_handles_legacy_objects_and_uses_first_qualification(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = EventStore(Path(tmpdir))
+
+            def record(value):
+                return {"status": "motion_qualification", "motion_qualification": value}
+
+            valid = record({"mode": "camera"})
+            later = record({"mode": "adaptive"})
+            rows = [
+                '{"motion_qualification":',
+                json.dumps(valid),
+                json.dumps([record({}), valid]),
+                json.dumps([None, record("invalid"), valid, later,
+                            {"label": "car", "incident_eligible": False}]),
+                json.dumps([{"label": "person"}, valid, later]),
+            ]
+            with store._connect() as conn:
+                conn.executemany(
+                    "insert into events(camera_id, kind, created_at, objects_json) "
+                    "values ('gate', 'motion', '2099-07-27T12:00:00+00:00', ?)",
+                    [(raw,) for raw in rows],
+                )
+
+            summary = store.motion_effectiveness()["by_camera"]["gate"]
+            self.assertEqual(set(summary), {"camera"})
+            self.assertEqual(summary["camera"]["allowed_events"], 2)
+            self.assertEqual(summary["camera"]["object_events"], 1)
+            self.assertEqual(summary["camera"]["no_object_events"], 1)
+            self.assertEqual(store._qualification_from_objects(rows[-1]), {"mode": "camera"})
+            self.assertIsNone(store._qualification_from_objects(rows[0]))
+
+    def test_motion_effectiveness_preserves_qualification_keys_and_truthiness(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = EventStore(Path(tmpdir))
+            rows = [
+                # Duplicate keys use the final value. Numeric zero is not JSON false.
+                '[{"status":"motion_qualification","motion_qualification":'
+                '{"mode":"old","mode":"cam","trigger_source":"VISUAL_BACKUP","borderline_candidate":"false"}},'
+                '{"label":"car","incident_eligible":false,"incident_eligible":0}]',
+                # A status row may itself carry a label. Nested labels are irrelevant.
+                r'[{"status":"motion_qualification","motion_qualific\u0061tion":'
+                r'{"mode":"cam","trigger_source":"speech"}},{"status":"tracking","label":1}]',
+                '[{"status":"motion_qualification","motion_qualification":{"mode":"cam",'
+                '"trigger_source":"visual_backup","nested":{"label":"car"}}},{"label":"car","incident_eligible":false}]',
+                # A nonempty qualification with no recognized keys still wins.
+                '[{"status":"motion_qualification","motion_qualification":{"other":0}},'
+                '{"status":"motion_qualification","motion_qualification":{"mode":"later"}}]',
+                '[{"status":"motion_qualification","motion_qualification":{"mode":"bad"}}]trailing',
+            ]
+            with store._connect() as db:
+                db.executemany(
+                    "insert into events(camera_id,kind,created_at,objects_json) values ('gate','motion','2099',?)",
+                    [(raw,) for raw in rows],
+                )
+            modes = store.motion_effectiveness()["by_camera"]["gate"]
+            self.assertEqual(set(modes), {"cam", "unknown"})
+            self.assertEqual(modes["unknown"]["allowed_events"], 1)
+            summary = modes["cam"]
+            self.assertEqual(summary["allowed_events"], 3)
+            self.assertEqual(summary["object_events"], 2)
+            self.assertEqual(summary["ema_object_events"], 1)
+            self.assertEqual(summary["speech_object_events"], 1)
+            self.assertEqual(summary["visual_backup_attempts"], 1)
+            self.assertEqual(summary["visual_backup_objects"], 0)
+            self.assertEqual(summary["borderline_rescued"], 1)
+
+    def test_motion_effectiveness_preserves_mixed_legacy_and_projected_rows(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = EventStore(Path(tmpdir))
+            rows = [
+                # A scalar entry makes this a legacy list. Only the first dict
+                # qualification wins, with the last value of each repeated key.
+                '[null,12,{"status":"motion_qualification","motion_qualification":"ignore"},'
+                '{"status":"motion_qualification","motion_qualification":{"mode":"old","mode":"cam",'
+                '"suppression_verification_candidate":"false"}},'
+                '{"status":"motion_qualification","motion_qualification":{"mode":"later"}},'
+                '{"label":{"key":0},"incident_eligible":0}]',
+                # Nonstandard numbers and escaped names retain the Python decoder's semantics.
+                '[{"status":"motion_qualification","motion_qualification":{"mode":"cam"}},{"label":NaN}]',
+                r'[{"status":"motion_qualification","motion_qualification":{"m\u006fde":"cam"}},'
+                r'{"label":"\u0000","incident_eligible":null}]',
+                '[{"status":"motion_qualification","motion_qualification":{"mode":"cam"}},{"label":[]}]',
+                '[{"status":"motion_qualification","motion_qualification":{"mode":"invalid"}}]\x00',
+            ]
+            with store._connect() as db:
+                db.executemany(
+                    "insert into events(camera_id,kind,created_at,objects_json) values ('gate','motion','2099',?)",
+                    [(raw,) for raw in rows],
+                )
+                db.executemany(
+                    "insert into motion_audits(camera_id,created_at,mode,sensitivity,score,threshold,reason,"
+                    "features_json) values ('gate','2099','cam','balanced',0,0,'',?)",
+                    [
+                        ('{"depth_attribution":{"evaluated_count":18},"depth_attribution":{"evaluated_count":"3"},'
+                         '"suppression_verification":true,"suppression_verification":false}',),
+                        ('{"depth_attribution":{"stable_geometry_count":9007199254740993,'
+                         '"alignment_reliable_count":2.75}}',),
+                        ('{"suppression_verification":true}\x00',),
+                        ('{"suppression_verification":-Infinity}',),
+                    ],
+                )
+
+            report = store.motion_effectiveness()["by_camera"]
+            self.assertEqual(store.motion_effectiveness(camera_id="gate")["by_camera"], report)
+            self.assertEqual(set(report["gate"]), {"cam"})
+            summary = report["gate"]["cam"]
+            self.assertEqual(summary["allowed_events"], 4)
+            self.assertEqual(summary["object_events"], 3)
+            self.assertEqual(summary["visual_filtered"], 4)
+            self.assertEqual(summary["suppression_verification_checks"], 2)
+            self.assertEqual(summary["depth_shadow"]["decisions"], 2)
+            self.assertEqual(summary["depth_shadow"]["objects_evaluated"], 3)
+            self.assertEqual(summary["depth_shadow"]["stable_geometry"], 9007199254740993)
+            self.assertEqual(summary["depth_shadow"]["alignment_reliable"], 2)
+
+    def test_motion_effectiveness_preserves_top_level_audit_fields(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = EventStore(Path(tmpdir))
+            with store._connect() as db:
+                linked = db.execute("insert into events(camera_id,kind,created_at) values ('gate','motion','2099')").lastrowid
+                db.executemany(
+                    "insert into motion_audits(camera_id,created_at,mode,sensitivity,score,threshold,reason,"
+                    "event_id,object_detected,features_json) values ('gate','2099','cam','balanced',0,0,'',?,?,?)",
+                    [
+                        (None, None, '{"nested":{"suppression_verification":true,"depth_attribution":{}}}'),
+                        (None, 0, r'{"suppression_verification":false,"suppression_verific\u0061tion":"false"}'),
+                        (None, None, '{"suppression_verification":true,"depth_attribution":{}'),
+                        (None, None, '{"depth_attribution":"{}","suppression_verification":false}'),
+                        # A linked audit contributes depth, never a second decision or suppression check.
+                        (linked, 1, r'{"suppression_verification":true,"depth_attribut\u0069on":{'
+                         '"evaluated_count":0,"valid_depth_count":null,"near_depth_count":-2,'
+                         '"would_admit_count":"7","alignment_reliable_count":2.75,"stable_geometry_count":9007199254740993,'
+                         '"objects":[{"evaluated":true,"valid_depth":"false","spatial_match":1},null]}}'),
+                    ],
+                )
+            report = store.motion_effectiveness()["by_camera"]
+            self.assertEqual(store.motion_effectiveness(camera_id="gate")["by_camera"], report)
+            summary = report["gate"]["cam"]
+            self.assertEqual(summary["visual_filtered"], 4)
+            self.assertEqual(summary["unreviewed_visual_filters"], 3)
+            self.assertEqual(summary["suppression_verification_checks"], 1)
+            self.assertEqual(summary["depth_shadow"], {
+                "decisions": 1, "objects_evaluated": 0, "valid_depth": 1, "near_depth": 0, "would_admit": 7,
+                "alignment_reliable": 2, "spatial_match": 1, "stable_geometry": 9007199254740993,
+                "correlation_accepted": 1, "correlation_rejected": 0,
+            })
+
+    def test_motion_effectiveness_counts_legacy_non_mapping_filters(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = EventStore(Path(tmpdir))
+            rows = ['[]', 'null', '12', 'true', '"suppression_verification"', '[{"depth_attribution":{}}]']
+            with store._connect() as db:
+                db.executemany(
+                    "insert into motion_audits(camera_id,created_at,mode,sensitivity,score,threshold,reason,"
+                    "features_json) values ('gate','2099','cam','balanced',0,0,'',?)",
+                    [(raw,) for raw in rows],
+                )
+            summary = store.motion_effectiveness()["by_camera"]["gate"]["cam"]
+            self.assertEqual(summary["visual_filtered"], len(rows))
+            self.assertEqual(summary["unreviewed_visual_filters"], len(rows))
+            self.assertEqual(summary["suppression_verification_checks"], 0)
+            self.assertEqual(summary["depth_shadow"]["decisions"], 0)
 
     def test_motion_effectiveness_counts_visual_filters_and_rescues(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -2301,7 +2920,6 @@ class EventStoreTest(unittest.TestCase):
 
             self.assertEqual(store.db_path, Path(database) / "survng.sqlite3")
             self.assertEqual(persisted_snapshot, "snapshots/gate/event.jpg")
-
 
     def test_recent_and_camera_range_queries_reject_unbounded_negative_limits(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -2502,6 +3120,40 @@ class EventStoreTest(unittest.TestCase):
             self.assertTrue(first_page[0]["snapshot_path"])
             self.assertTrue(first_page[0]["recording_path"])
 
+    def test_semantic_head_read_skips_older_history(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = EventStore(Path(tmpdir))
+            head = "2026-07-15T12:00:00+00:00"
+            newer = "2026-07-15T12:00:01+00:00"
+            with store._connect() as conn:
+                conn.executemany(
+                    "insert into events(camera_id,kind,created_at) values('gate','motion',?)",
+                    [("2026-07-01T12:00:00+00:00",)] * 10_000 + [(head,)] * 4 + [(newer,)] * 2,
+                )
+
+            steps = 0
+            connect = store._connect
+
+            def count() -> int:
+                nonlocal steps
+                steps += 100
+                return 0
+
+            def measured():
+                reader = connect()
+                reader.set_progress_handler(count, 100)
+                return reader
+
+            with patch.object(store, "_connect", measured):
+                self.assertEqual(store.recent_compact_since(10, newer, 10_006), [])
+                first = store.recent_compact_since(2, head, 10_001)
+                second = store.recent_compact_since(10, head, 10_001, newer, first[-1]["id"])
+                tied = store.recent_compact_since(10, head, 10_001, head, 10_004)
+            self.assertEqual([r["id"] for r in first + second], [10_006, 10_005, 10_004, 10_003, 10_002])
+            self.assertEqual([r["id"] for r in tied], [10_003, 10_002])
+            # The empty poll and the bounded pages should all seek to the saved head.
+            self.assertLess(steps, 20_000)
+
     def test_between_compact_returns_complete_range_without_large_payloads(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             store = EventStore(Path(tmpdir))
@@ -2624,7 +3276,7 @@ class EventStoreTest(unittest.TestCase):
             self.assertEqual(objects[0]["label"], "car")
             self.assertEqual(objects[0]["detection_source"], "manual_openvino")
 
-    def test_replace_detected_objects_preserves_concurrent_tracking_metadata(self) -> None:
+    def test_replace_detected_objects_preserves_motion_metadata_and_drops_old_tracking(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             store = EventStore(Path(tmpdir))
             event = store.add_event(
@@ -2648,7 +3300,7 @@ class EventStoreTest(unittest.TestCase):
         self.assertEqual(objects[0]["label"], "person")
         self.assertEqual(
             [item["status"] for item in objects[1:]],
-            ["motion_qualification", "object_tracking"],
+            ["motion_qualification"],
         )
 
     def test_motion_audits_filter_and_backfill_rejected_events(self) -> None:
@@ -2928,6 +3580,28 @@ class EventStoreTest(unittest.TestCase):
             self.assertEqual(summary["visual_backup_attempts"], 0)
             self.assertEqual(summary["visual_backup_incomplete"], 0)
 
+    def test_motion_already_covered_by_an_incident_is_no_detector_attempt(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = EventStore(Path(tmpdir))
+            for reason in ("no_eligible_object", "route_target_already_admitted"):
+                for category in ("visual_backup", "active_followup", "qualification"):
+                    store.add_motion_audit(
+                        camera_id="gate", snapshot_path="",
+                        created_at=datetime.now(timezone.utc).isoformat(),
+                        mode="camera_rescue", sensitivity="balanced", score=0.8, threshold=0.48,
+                        reason=reason, object_detected=False if reason == "no_eligible_object" else None,
+                        trigger_count=1, features={"entry": f"{reason}:{category}"}, category=category,
+                    )
+
+            summary = store.motion_effectiveness(days=1)["by_camera"]["gate"]["camera_rescue"]
+
+            self.assertEqual(summary["visual_backup_attempts"], 1)
+            self.assertEqual(summary["active_followup_attempts"], 1)
+            self.assertEqual(summary["visual_filtered"], 1)
+            self.assertEqual(summary["visual_backup_incomplete"], 0)
+            self.assertEqual(summary["active_followup_incomplete"], 0)
+            self.assertEqual(summary["unreviewed_visual_filters"], 0)
+
     def test_visual_backup_below_threshold_is_not_counted_as_detector_attempt(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             store = EventStore(Path(tmpdir))
@@ -2986,107 +3660,6 @@ class EventStoreTest(unittest.TestCase):
             self.assertEqual(rows[0]["id"], retry["id"])
             self.assertEqual(rows[0]["decision_id"], "decision-gate-1800")
             self.assertEqual(rows[0]["snapshot_path"], "snapshot-now-available.jpg")
-
-    def _motion_demoted_event(self, store: EventStore) -> dict:
-        return store.add_event(
-            camera_id="foyer",
-            kind="motion",
-            created_at=datetime.now(timezone.utc).isoformat(),
-            snapshot_path="snapshots/foyer/frame.webp",
-            objects_json=json.dumps([
-                {
-                    "label": "person",
-                    "confidence": 0.86,
-                    "box": {"x1": 780.0, "y1": 782.0, "x2": 930.0, "y2": 1014.0},
-                    "detection_frame_width": 2560,
-                    "detection_frame_height": 1920,
-                    "incident_eligible": False,
-                    "incident_ineligible_reasons": ["object_not_motion_correlated"],
-                    "confidence_eligible": True,
-                    "spatial_zone_eligible": True,
-                    "temporal_eligible": True,
-                    "temporal_consensus": True,
-                    "activity_role": "indeterminate",
-                },
-            ]),
-        )
-
-    @staticmethod
-    def _tracking_payload(centers: list[tuple[float, float]]) -> dict:
-        return {
-            "state": "complete",
-            "frame_width": 2560,
-            "frame_height": 1920,
-            "tracks": [{
-                "track_id": 2,
-                "label": "person",
-                "state": "confirmed",
-                "observations": len(centers),
-                "box_history": [[10.0, 784.0, 780.0, 928.0, 1016.0]],
-                "trajectory": [
-                    [10.0 + index * 0.4, x, y]
-                    for index, (x, y) in enumerate(centers)
-                ],
-            }],
-        }
-
-    def test_tracking_movement_restores_a_demoted_object_and_advances_revision(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            store = EventStore(Path(tmpdir))
-            event = self._motion_demoted_event(store)
-            before = store.get(event["id"])
-            self.assertTrue(_event_row(dict(before))["has_objects"])
-
-            updated = store.update_object_tracking(
-                event["id"],
-                self._tracking_payload(
-                    [(855.0 + index * 5.12, 898.0) for index in range(38)]
-                ),
-            )
-
-            self.assertIsNotNone(updated)
-            promoted = _event_row(dict(updated))
-            self.assertTrue(promoted["has_objects"])
-            self.assertEqual(promoted["labels"], ["person"])
-            objects = json.loads(str(updated["objects_json"]))
-            restored = objects[0]
-            self.assertIs(restored["incident_eligible"], True)
-            self.assertEqual(restored["incident_ineligible_reasons"], [])
-            self.assertEqual(restored["motion_correlation"], "tracking_path")
-            self.assertEqual(restored["track_id"], 2)
-            self.assertEqual(
-                restored["tracking_motion_promotion"]["observations"], 38
-            )
-            # Eligibility is presentation evidence, so clients must observe a
-            # new revision rather than silently gaining an incident label.
-            self.assertGreater(
-                int(updated["evidence_revision"]),
-                int(before["evidence_revision"]),
-            )
-
-    def test_stationary_tracking_leaves_a_demoted_object_untouched(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            store = EventStore(Path(tmpdir))
-            event = self._motion_demoted_event(store)
-            before = store.get(event["id"])
-
-            updated = store.update_object_tracking(
-                event["id"],
-                self._tracking_payload([
-                    (855.0 + (10.24 if index % 2 else -10.24), 898.0)
-                    for index in range(38)
-                ]),
-            )
-
-            objects = json.loads(str(updated["objects_json"]))
-            self.assertIs(objects[0]["incident_eligible"], False)
-            self.assertNotIn("tracking_motion_promotion", objects[0])
-            self.assertEqual(
-                int(updated["evidence_revision"]),
-                int(before["evidence_revision"]),
-            )
-            # Stationary evidence remains in the scene without changing alert policy.
-            self.assertTrue(_event_row(dict(updated))["has_objects"])
 
 
 if __name__ == "__main__":

@@ -121,6 +121,12 @@ try {
   assert.ok(homekit.x > frame.x && Math.abs(homekit.y - frame.y) < 1, "HomeKit sits to the right of framing");
   assert.ok(Math.abs(homekit.width - frame.width) < 1, "presentation columns have equal width");
   assert.ok(Math.abs(streams.y - onvif.y) < 1 && Math.abs(streams.height - onvif.height) < 1 && Math.abs(streams.width - onvif.width) < 1, "Streams and ONVIF align evenly");
+  const transport = page.getByLabel("Event transport");
+  assert.equal(await transport.inputValue(), "pullpoint");
+  await transport.selectOption("push");
+  assert.equal(JSON.parse(await page.getByTestId("config").textContent()).cameras[0].onvif.transport, "push");
+  await transport.selectOption("pullpoint");
+  assert.equal(JSON.parse(await page.getByTestId("config").textContent()).cameras[0].onvif.transport, "pullpoint");
   const source = await page.getByRole("group", { name: "Stream to frame" }).boundingBox();
   const controls = await page.getByRole("heading", { name: "Framing controls" }).boundingBox();
   assert.ok(source.y + source.height <= controls.y + 1, "Main/Sub controls sit above framing controls");
@@ -187,9 +193,9 @@ try {
   assert.equal(await page.getByRole("button", { name: "Add encoder" }).isDisabled(), true);
   workerBuildJob = { state: "building", error: null };
   await page.getByRole("status").filter({ hasText: "Rebuilding it now" }).waitFor();
-  workerBuildJob = { state: "failed", error: "Node.js 24 was not found" };
+  workerBuildJob = { state: "failed", error: "Node.js 24 or 26 was not found" };
   await page.getByRole("alert").filter({ hasText: "The rebuild failed" }).waitFor();
-  await page.getByText("Node.js 24 was not found").waitFor();
+  await page.getByText("Node.js 24 or 26 was not found").waitFor();
   rejectRebuild = true;
   await page.getByRole("button", { name: "Retry build" }).click();
   await page.getByRole("alert").filter({ hasText: "Rebuild could not start" }).waitFor();
@@ -211,6 +217,11 @@ try {
 
   await page.getByRole("checkbox", { name: "Trigger HomeKit motion from object detection" }).check();
   assert.equal(JSON.parse(await page.getByTestId("config").textContent()).cameras[0].homekit.object_motion, true);
+  const minimum = page.getByRole("combobox", { name: "Minimum motion priority" });
+  assert.equal(await minimum.inputValue(), "normal");
+  assert.deepEqual(await minimum.locator("option").allTextContents(), ["Low or higher", "Medium or higher", "High only"]);
+  await minimum.selectOption("high");
+  assert.equal(JSON.parse(await page.getByTestId("config").textContent()).cameras[0].homekit.motion_min_priority, "high");
   await page.getByRole("button", { name: "Pair with Apple Home" }).click();
   await page.getByRole("img", { name: "HomeKit pairing QR for Porch" }).waitFor();
   await page.getByText("123-45-679", { exact: true }).waitFor();
@@ -223,6 +234,7 @@ try {
     page.getByRole("button", { name: "Pair with Apple Home" }).click(),
   ]);
   await page.getByRole("checkbox", { name: "Trigger HomeKit motion from object detection" }).uncheck();
+  assert.equal(await minimum.count(), 0);
   await page.waitForTimeout(600);
   assert.equal(await page.getByText("123-45-679", { exact: true }).count(), 0, "a delayed response must not restore hidden pairing material");
   delayPairing = false;

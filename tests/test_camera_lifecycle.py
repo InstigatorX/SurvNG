@@ -24,30 +24,21 @@ def _service() -> tuple[CameraLifecycleService, SimpleNamespace]:
     onvif = Mock()
     onvif.running = False
     onvif.wait_stopped.return_value = True
-    tracking = Mock()
-    tracking.stop.return_value = True
-    tracking.wait_stopped.return_value = True
-    tracking.running.return_value = False
     motion_runtime = Mock()
     motion_runtime.active_workers.return_value = []
     motion_runtime.wait_stopped.return_value = True
-    tracking_frames = Mock()
     service = CameraLifecycleService(
         camera_id="gate",
         state=state,
         capture=capture,
         onvif=onvif,
-        tracking=tracking,
         motion_runtime=motion_runtime,
-        tracking_frames=tracking_frames,
     )
     return service, SimpleNamespace(
         state=state,
         capture=capture,
         onvif=onvif,
-        tracking=tracking,
         motion_runtime=motion_runtime,
-        tracking_frames=tracking_frames,
     )
 
 
@@ -86,12 +77,11 @@ def test_start_orders_state_cleanup_before_producers() -> None:
     assert owned.state.phase is CameraLifecyclePhase.STOPPED
     assert owned.state.stop_event.is_set()
     order: list[str] = []
-    owned.tracking.sync_accepting.side_effect = lambda: order.append("tracking")
     owned.motion_runtime.start.side_effect = lambda _stop: order.append("motion")
     owned.capture.start.side_effect = lambda: order.append("capture") or True
     service.start()
 
-    assert order == ["tracking", "motion", "capture"]
+    assert order == ["motion", "capture"]
     assert owned.state.enabled is True
     assert owned.state.accepting_motion_events is True
     assert owned.state.phase is CameraLifecyclePhase.RUNNING
@@ -152,9 +142,7 @@ def test_stop_attempts_later_cleanup_after_early_failure() -> None:
         service.stop()
 
     owned.onvif.request_stop.assert_called_once_with()
-    owned.tracking.request_stop.assert_called_once_with()
     owned.motion_runtime.request_stop.assert_called_once_with()
-    owned.tracking_frames.clear.assert_called_once_with()
     owned.motion_runtime.wait_stopped.assert_called_once_with(
         analysis_timeout=pytest.approx(22.0, abs=0.1),
         decision_timeout=pytest.approx(22.0, abs=0.1),
@@ -174,18 +162,6 @@ def test_stop_failure_does_not_chain_unredacted_credentials() -> None:
     assert "supersecret" not in formatted
 
 
-def test_detection_disable_keeps_admission_closed_when_tracking_sync_fails() -> None:
-    service, owned = _service()
-    owned.tracking.sync_accepting.side_effect = [RuntimeError("sync failed"), None]
-
-    with pytest.raises(RuntimeError, match="sync failed"):
-        service.set_detection_enabled(False)
-
-    assert owned.state.detection_enabled is False
-    assert owned.tracking.sync_accepting.call_count == 1
-    assert service.runtime_status()["detection_cleanup_required"]
-
-
 def test_detection_switch_controls_onvif_while_camera_is_running() -> None:
     service, owned = _service()
     service.start()
@@ -202,7 +178,6 @@ def test_detection_switch_controls_onvif_while_camera_is_running() -> None:
     assert motion_stop.is_set()
     assert not owned.state.stop_event.is_set()
     owned.motion_runtime.wait_stopped.assert_called_once()
-    owned.tracking_frames.clear.assert_called_once_with(reason="detection_disabled")
 
     service.set_detection_enabled(True)
 
@@ -225,11 +200,32 @@ def test_detection_change_rolls_back_when_onvif_start_fails() -> None:
         service.set_detection_enabled(True)
 
     assert owned.state.detection_enabled is False
-    assert owned.tracking.sync_accepting.call_count == 4
     owned.onvif.stop.assert_called_once_with()
     owned.motion_runtime.request_stop.assert_called_once_with()
     owned.motion_runtime.wait_stopped.assert_called_once()
     assert not owned.state.stop_event.is_set()
+    initial, restored = owned.motion_runtime.start_drain.call_args_list
+    assert initial.args == restored.args
+    assert not service.runtime_status()["detection_cleanup_required"]
+    service.set_detection_enabled(False)
+    assert owned.motion_runtime.start_drain.call_count == 2
+
+
+def test_failed_drain_restoration_after_enable_can_retry_off() -> None:
+    service, owned = _service()
+    service.start()
+    service.set_detection_enabled(False)
+    owned.motion_runtime.start_drain.side_effect = [RuntimeError("handoff failed"), None]
+    owned.onvif.start.side_effect = RuntimeError("subscription failed")
+
+    with pytest.raises(RuntimeError, match="subscription failed"):
+        service.set_detection_enabled(True)
+    assert not owned.state.detection_enabled
+    assert service.runtime_status()["detection_cleanup_required"]
+    service.set_detection_enabled(False)
+    initial, failed, restored = owned.motion_runtime.start_drain.call_args_list
+    assert initial.args == failed.args == restored.args
+    assert not service.runtime_status()["detection_cleanup_required"]
 
 
 def test_detection_disable_timeout_keeps_admission_closed_and_can_retry() -> None:
@@ -256,16 +252,35 @@ def test_detection_disable_timeout_keeps_admission_closed_and_can_retry() -> Non
     assert owned.motion_runtime.start.call_count == 1
 
 
-def test_detection_disable_does_not_succeed_with_tracking_still_running() -> None:
+def test_delayed_cleanup_cannot_cross_camera_stop_or_reenable() -> None:
+    for reenable in (True, False):
+        service, owned = _service()
+        service.start()
+        owned.motion_runtime.wait_stopped.return_value = False
+        with pytest.raises(RuntimeError, match="motion runtime did not stop"):
+            service.set_detection_enabled(False)
+        owned.motion_runtime.wait_stopped.return_value = True
+        if reenable:
+            service.set_detection_enabled(True)
+        else:
+            service.stop()
+        joins = owned.motion_runtime.wait_stopped.call_count
+        service.reap_detection_stop()
+        assert owned.motion_runtime.wait_stopped.call_count == joins
+        owned.motion_runtime.start_drain.assert_not_called()
+
+
+def test_drain_failure_keeps_cleanup_retryable_at_original_cutoff() -> None:
     service, owned = _service()
     service.start()
-    owned.tracking.running.return_value = True
-
-    with pytest.raises(RuntimeError, match="object tracking did not stop"):
+    owned.motion_runtime.start_drain.side_effect = [RuntimeError("not ready"), None]
+    with pytest.raises(RuntimeError, match="not ready"):
         service.set_detection_enabled(False)
-
-    assert owned.state.detection_enabled is False
-    owned.motion_runtime.request_stop.assert_called_once_with()
+    assert service.runtime_status()["detection_cleanup_required"]
+    service.set_detection_enabled(False)
+    assert not service.runtime_status()["detection_cleanup_required"]
+    first, second = owned.motion_runtime.start_drain.call_args_list
+    assert first.args == second.args
 
 
 def test_failed_detection_cleanup_must_finish_before_reenable(caplog) -> None:
@@ -281,6 +296,7 @@ def test_failed_detection_cleanup_must_finish_before_reenable(caplog) -> None:
     assert "detection remains disabled; workers=motion refinement" in caplog.text
     with pytest.raises(RuntimeError, match="motion runtime did not stop"):
         service.set_detection_enabled(True)
+    assert owned.motion_runtime.wait_stopped.call_count == 2
     assert owned.state.detection_enabled is False
     assert owned.motion_runtime.start.call_count == 1
 
@@ -470,7 +486,7 @@ def test_close_rejects_running_camera_even_without_visible_worker_threads() -> N
     owned.capture.close.assert_not_called()
 
 
-@pytest.mark.parametrize("residual_kind", ["onvif", "tracking", "capture"])
+@pytest.mark.parametrize("residual_kind", ["onvif", "capture"])
 def test_close_never_marks_camera_closed_with_residual_worker(
     residual_kind: str,
 ) -> None:
@@ -478,9 +494,6 @@ def test_close_never_marks_camera_closed_with_residual_worker(
     owned.state.phase = CameraLifecyclePhase.FAILED
     if residual_kind == "onvif":
         owned.onvif.running = True
-    elif residual_kind == "tracking":
-        owned.tracking.running.return_value = True
-        owned.tracking.wait_stopped.return_value = False
     else:
         capture_thread = Mock()
         capture_thread.is_alive.return_value = True
@@ -493,3 +506,13 @@ def test_close_never_marks_camera_closed_with_residual_worker(
     assert owned.state.phase is CameraLifecyclePhase.FAILED
     owned.motion_runtime.close.assert_not_called()
     owned.capture.close.assert_not_called()
+
+
+@pytest.mark.parametrize("transport", ["pullpoint", "push"])
+def test_only_push_resets_transferred_history_on_disable_and_stop(transport):
+    service, owned = _service()
+    owned.onvif.camera.onvif.transport = transport
+    service.start()
+    service.set_detection_enabled(False)
+    service.stop()
+    assert owned.motion_runtime.ingress.reset_push_history.call_count == (2 if transport == "push" else 0)

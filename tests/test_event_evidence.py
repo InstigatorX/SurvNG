@@ -285,15 +285,6 @@ def test_requirement_state_is_exposed_without_private_payload(tmp_path):
     assert store.pending_evidence_updates()[-1]["kind"] == "cover_requirement_updated"
 
 
-def test_tracking_progress_does_not_churn_visual_revision(tmp_path):
-    store = EventStore(tmp_path)
-    event = add(store)
-    for observation_count in range(20):
-        store.update_object_tracking(event["id"], {"state": "active", "observations": observation_count})
-    assert store.get(event["id"])["evidence_revision"] == 1
-    assert [row["kind"] for row in store.pending_evidence_updates()] == ["evidence_updated", "cover_required"]
-
-
 def test_accepted_refinement_cannot_downgrade_an_already_improved_cover(tmp_path):
     store = EventStore(tmp_path)
     event = add(store)
@@ -396,8 +387,11 @@ def test_global_expiry_handles_stopped_cameras_and_preserves_live_leases(tmp_pat
     monkeypatch.setattr("survng.app.event_store.evidence.time.time", lambda: now[0])
     store = EventStore(tmp_path)
     idle = add(store)
+    # The live lease still has time left when the idle camera expires.
+    # Neither worker can publish after its own deadline.
+    now[0] += 30
     leased = add(store)
-    now[0] += 280
+    now[0] += 250
     with store._connect() as conn:
         conn.execute("update event_cover_requirements set available_at_epoch=2000 where event_id=?", (idle["id"],))
     assert store.claim_cover_requirement("gate", lease_owner="live")["event_id"] == leased["id"]
@@ -405,7 +399,7 @@ def test_global_expiry_handles_stopped_cameras_and_preserves_live_leases(tmp_pat
     assert store.expire_cover_requirements() == 1
     assert store.cover_requirement(idle["id"])["state"] == "exhausted"
     assert store.cover_requirement(leased["id"])["state"] == "pending"
-    now[0] += 40
+    now[0] += 29
     assert store.expire_cover_requirements() == 1
     assert store.cover_requirement(leased["id"])["state"] == "exhausted"
     assert store.expire_cover_requirements() == 0

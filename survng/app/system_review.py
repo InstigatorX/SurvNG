@@ -25,7 +25,6 @@ AUTOMATIC_SETTING_SPECS: dict[str, dict[str, Any]] = {
     "motion.visual_backup_max_triggers_5m": {"class_id": "visual_backup", "scopes": _CAMERA_OR_GLOBAL},
     "motion.borderline_rescue_enabled": {"class_id": "borderline_rescue", "scopes": _CAMERA_OR_GLOBAL},
     "motion.borderline_margin": {"class_id": "borderline_rescue", "scopes": _CAMERA_OR_GLOBAL},
-    "detector.tracking.sample_fps": {"class_id": "tracking", "scopes": frozenset({"global"})},
 }
 _CLASS_COPY: dict[str, tuple[str, str]] = {
     "motion_sensitivity": (
@@ -49,13 +48,9 @@ _CLASS_COPY: dict[str, tuple[str, str]] = {
         "Put a camera back on the site-wide value when that does not change what the camera does today.",
     ),
 }
-# Applying these reloads the camera manager, which refuses while any AI work,
-# including the weekly review itself, is registered. They stay suggestions.
-SUGGESTION_ONLY_CLASSES = frozenset({"tracking"})
 _CLASS_SETTINGS: dict[str, set[str]] = {class_id: set() for class_id in _CLASS_COPY}
 for _setting, _spec in AUTOMATIC_SETTING_SPECS.items():
-    if _spec["class_id"] in _CLASS_SETTINGS:
-        _CLASS_SETTINGS[_spec["class_id"]].add(_setting)
+    _CLASS_SETTINGS[_spec["class_id"]].add(_setting)
 AUTOMATIC_CLASSES: dict[str, dict[str, Any]] = {
     class_id: {
         "label": label,
@@ -66,6 +61,8 @@ AUTOMATIC_CLASSES: dict[str, dict[str, Any]] = {
 }
 AUTOMATIC_CLASS_IDS = frozenset(AUTOMATIC_CLASSES)
 AUTOMATIC_CLASS_ALIASES = {"visual_backup_cooldown": "visual_backup"}
+# Saved by older versions; there is nothing left for it to change.
+RETIRED_AUTOMATIC_CLASSES = frozenset({"tracking"})
 # A single in-flight frame is ordinary. Backlog starts at the next queued item.
 QUEUE_BACKLOG_DEPTH = 2
 _POLICY_REASONS = ("ignored_zone", "depth_ignore_zone", "ineligible_zone", "below_confidence")
@@ -79,7 +76,6 @@ NEVER_AUTOMATIC_SETTINGS = frozenset({
 })
 
 _LOAD_INCREASE_SETTINGS = frozenset({
-    "detector.tracking.sample_fps",
     "motion.sample_fps",
     "motion.frame_width",
     "detector.event_confirmation_frames",
@@ -107,11 +103,11 @@ def suggestion_class(recommendation: dict[str, Any]) -> str | None:
 
 
 def normalize_automatic_classes(classes: list[str]) -> list[str]:
-    """Map retired class ids onto the current breakdown and drop suggestion-only ones."""
+    """Map retired class ids onto the current breakdown and drop those with nothing left to change."""
     return list(dict.fromkeys(
         AUTOMATIC_CLASS_ALIASES.get(item, item)
         for item in classes
-        if item not in SUGGESTION_ONLY_CLASSES
+        if item not in RETIRED_AUTOMATIC_CLASSES
     ))
 
 
@@ -183,12 +179,6 @@ def daily_notes(signals: dict[str, Any]) -> list[dict[str, str]]:
                 "That threshold decides what can open an incident and is not an automatic change."
             ),
         })
-    reclaims = int(signals.get("reclaims") or 0)
-    if reclaims:
-        notes.append({
-            "kind": "tracking",
-            "text": f"{reclaims} scene tracking jobs were claimed more than once. Playback keeps the earlier samples.",
-        })
     return notes
 
 
@@ -199,8 +189,6 @@ def rank_site_recommendations(
     """Drop suggestions that raise load on a busy site or contradict zone policy."""
     notes = list(daily_notes(signals))
     kept: list[dict[str, Any]] = []
-    tracking_saturated = bool(signals.get("tracking_saturated"))
-    jobs_expiring = bool(signals.get("jobs_expiring"))
     detector_behind = bool(signals.get("detector_behind"))
     reason_counts = signals.get("establishment_reasons") or {}
     policy_block = any(int(reason_counts.get(name) or 0) for name in _POLICY_REASONS)
@@ -221,16 +209,10 @@ def rank_site_recommendations(
                 "text": f"{setting} stays manual. This review does not apply it.",
             })
             continue
-        if setting == "detector.tracking.sample_fps" and tracking_saturated and _increases_load(item):
+        if _increases_load(item) and detector_behind:
             notes.append({
                 "kind": "dropped",
-                "text": "Tracking sample rate was not raised because tracking slots are already full.",
-            })
-            continue
-        if _increases_load(item) and (jobs_expiring or detector_behind):
-            notes.append({
-                "kind": "dropped",
-                "text": f"{setting} was not increased because analysis is already behind or jobs are being reclaimed.",
+                "text": f"{setting} was not increased because analysis is already behind.",
             })
             continue
         kept.append(item)
@@ -261,7 +243,7 @@ def rank_site_recommendations(
 
 
 def collect_stored_signals(connection: sqlite3.Connection, since_epoch: float) -> dict[str, Any]:
-    """Read incident and tracking evidence already stored. Missing tables yield zeros."""
+    """Read incident evidence already stored. Missing tables yield zeros."""
 
     def rows(sql: str, args: tuple[Any, ...] = ()) -> list[sqlite3.Row]:
         try:
@@ -283,33 +265,19 @@ def collect_stored_signals(connection: sqlite3.Connection, since_epoch: float) -
             (since_epoch,),
         )
     ]
-    reclaims = rows(
-        "select count(*) from scene_analysis_jobs where attempts > 1 and end_epoch >= ?",
-        (since_epoch,),
-    )
-    running = rows("select count(*) from scene_analysis_jobs where state = 'running'")
     return {
         "establishment_reasons": reasons,
         "incidents_by_camera": incidents,
-        "reclaims": int(reclaims[0][0]) if reclaims else 0,
-        "tracking_running": int(running[0][0]) if running else 0,
     }
 
 
 def with_runtime_signals(
     stored: dict[str, Any],
     *,
-    tracking_limit: int,
     detector_queue: int = 0,
 ) -> dict[str, Any]:
-    running = int(stored.get("tracking_running") or 0)
-    limit = max(1, int(tracking_limit or 1))
-    reclaims = int(stored.get("reclaims") or 0)
     return {
         **stored,
-        "tracking_limit": limit,
-        "tracking_saturated": running >= limit,
-        "jobs_expiring": reclaims > 0,
         "detector_behind": int(detector_queue or 0) >= QUEUE_BACKLOG_DEPTH,
     }
 
@@ -331,8 +299,6 @@ def daily_briefing(signals: dict[str, Any]) -> dict[str, Any]:
         "signals": {
             "incidents_by_camera": signals.get("incidents_by_camera") or [],
             "establishment_reasons": signals.get("establishment_reasons") or {},
-            "reclaims": int(signals.get("reclaims") or 0),
-            "tracking_saturated": bool(signals.get("tracking_saturated")),
             "detector_behind": bool(signals.get("detector_behind")),
         },
     }
@@ -517,15 +483,6 @@ SETTING_GUIDE: dict[str, dict[str, str]] = {
         "location": "camera_motion",
         "stricter_when": "lower",
     },
-    "detector.tracking.sample_fps": {
-        "label": "Tracking sample rate",
-        "what": "How many times a second SurvNG looks at an object it is already following.",
-        "higher": "More samples follow the object more closely and use more of the computer.",
-        "lower": "Fewer samples use less of the computer and can lose the object sooner.",
-        "unit": "fps",
-        "location": "detection",
-        "stricter_when": "lower",
-    },
 }
 _TITLES: dict[str, dict[str, str]] = {
     "motion.sensitivity": {
@@ -567,10 +524,6 @@ _TITLES: dict[str, dict[str, str]] = {
     "motion.borderline_margin": {
         "stricter": "Narrow the close-call window on {where}",
         "looser": "Widen the close-call window on {where}",
-    },
-    "detector.tracking.sample_fps": {
-        "stricter": "Sample active tracks less often",
-        "looser": "Sample active tracks more often",
     },
 }
 _CHOICE_ORDER = {"low": 0, "balanced": 1, "high": 2}

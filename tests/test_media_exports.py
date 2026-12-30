@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import shutil
 import subprocess
 import tempfile
@@ -32,8 +33,10 @@ class FakeRecorder:
         self.request = (camera_id, start_epoch, end_epoch, source, discover_missing)
         return list(self.rows)
 
-    def lease_recordings_for_playback(self, rows: list[dict], *, ttl_seconds: float) -> None:
+    def lease_recordings_for_playback(self, rows: list[dict], *, ttl_seconds: float, require_all: bool) -> list[dict]:
+        assert require_all
         self.leases.append((list(rows), ttl_seconds))
+        return rows
 
 
 class MediaExportTest(unittest.TestCase):
@@ -44,6 +47,28 @@ class MediaExportTest(unittest.TestCase):
         )
         capacity.start()
         self.addCleanup(capacity.stop)
+
+    def test_export_refuses_partially_reserved_source_group(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            sources = [root / name for name in ("a.mp4", "b.mp4")]
+            for source in sources:
+                source.write_bytes(b"source")
+            recorder = FakeRecorder([{"path": str(source)} for source in sources])
+            manager = MediaExportManager(
+                root / "storage", root / "db", recorder=lambda: recorder,
+                ffmpeg_path=lambda: "ffmpeg", hardware_backend=lambda: "cpu",
+            )
+            job = {"id": "one", "kind": "recording", "camera_id": "gate", "source": "main",
+                   "start_epoch": 100.0, "end_epoch": 110.0}
+            with (
+                patch.object(recorder, "lease_recordings_for_playback", return_value=recorder.rows[:1]),
+                patch.object(manager, "_build_recording") as build,
+                patch.object(manager.store, "update"),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "Retry the export"):
+                    manager._execute(job, threading.Event())
+                build.assert_not_called()
 
     def test_exports_follow_role_specific_media_location(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -85,6 +110,9 @@ class MediaExportTest(unittest.TestCase):
                     id=path.name, path=str(path), roles=["exports"], reserve_percent=15,
                 ) for path in media_roots],
             ))
+            registry.configure_volume_identity(
+                database_dir=root / "database", recording_index_dir=root / "recording-index",
+            )
             segment = root / "segment.mp4"
             segment.write_bytes(b"source")
             recorder = FakeRecorder([{
@@ -182,6 +210,9 @@ class MediaExportTest(unittest.TestCase):
                         id="second", path=str(second), roles=["exports"]
                     ),
                 ]),
+            )
+            registry.configure_volume_identity(
+                database_dir=root / "database", recording_index_dir=root / "recording-index",
             )
             manager = MediaExportManager(
                 root / "storage", root / "database",
@@ -288,6 +319,26 @@ class MediaExportTest(unittest.TestCase):
 
         self.assertEqual([len(group) for group in groups], [1, 1])
         self.assertEqual(gaps, [])
+
+    def test_untimed_clips_are_never_concatenated_or_silently_omitted(self) -> None:
+        from survng.app.recording_names import write_clock_fault
+
+        with tempfile.TemporaryDirectory() as root:
+            generation = "b" * 32
+            path = Path(root, "2026-12-25", "08", f"20261225-085501.000000+0000-{generation}-000000001.mp4")
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b"media")
+            rows = [
+                {"path": "before.mp4", "start_epoch": 100, "end_epoch": 110},
+                {"path": str(path), "start_epoch": 110, "end_epoch": 110.4},
+                {"path": "after.mp4", "start_epoch": 110.4, "end_epoch": 120},
+            ]
+            write_clock_fault(Path(root), generation, 1)
+            for low, high in ((102, 119), (110, 119), (100, 110.4), (110, 110.4)):
+                groups, gaps = MediaExportManager._continuous_groups(rows, low, high)
+                self.assertEqual([len(g) for g in groups], [1] * (int(low < 110) + int(high > 110.4)))
+                self.assertTrue(all(row["path"] != str(path) for group in groups for row in group))
+                self.assertEqual([(g["start_epoch"], g["end_epoch"]) for g in gaps], [(110, 110.4)])
 
     def test_vaapi_command_has_one_combined_filter_and_cpu_fallback(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -651,6 +702,32 @@ class MediaExportTest(unittest.TestCase):
 
             self.assertEqual(ran, ["vaapi-gpu", "vaapi"])
 
+    def test_fast_timelapses_keep_audio_preroll_timing_and_recheck_the_source_clock(self) -> None:
+        for spacing, expected in ((2.0, "vaapi keyframes"), (None, "vaapi-gpu")):
+            with self.subTest(attempt=expected), tempfile.TemporaryDirectory() as temporary:
+                manager, ran, work = self._fake_encoding_manager(Path(temporary), {})
+                start = 1735689601.0  # Video starts one second after the file clock.
+                rows = [{"path": f"20250101-000000.000000+0000-{'c' * 32}-000000000.mp4",
+                         "start_epoch": start, "end_epoch": start + 600,
+                         "duration_seconds": 600, "stream_fingerprint": "4k"}]
+                recorder = FakeRecorder(rows)
+                recorder.recording_time_uncertain = lambda _path: bool(ran)
+                job = manager.store.create({
+                    "kind": "timelapse", "camera_id": "gate", "source": "main",
+                    "start_epoch": start, "end_epoch": start + 600, "options": {"height": 1080},
+                })
+                with (
+                    patch.object(manager, "_recorder", return_value=recorder),
+                    patch.object(manager, "_keyframe_interval", return_value=spacing),
+                    patch.object(manager, "_write_concat", return_value=work / "input.ffconcat"),
+                    patch.object(manager, "_run_process", wraps=manager._run_process) as run,
+                    self.assertRaisesRegex(RuntimeError, "timing changed"),
+                ):
+                    manager._build_timelapse(job, rows, work, threading.Event())
+                self.assertEqual(ran, [expected])
+                command = run.call_args.args[0]
+                self.assertLess(command.index("-copyts"), command.index("-i"))
+
     def test_rejected_keyframe_timelapse_skips_the_other_keyframe_attempt(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             manager, ran, work = self._fake_encoding_manager(
@@ -833,6 +910,55 @@ class MediaExportTest(unittest.TestCase):
             MediaExportManager._target_dimensions({"width": 896, "height": 672}, 0),
             (896, 672),
         )
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg required")
+    def test_export_takes_video_time_across_first_cut_with_audio_preroll(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            rows = []
+            origin = 1735689600.0
+            for index, color in enumerate(("red", "blue")):
+                # The first file has audio from zero, two seconds of video
+                # starting one second in, and an extra half-second of audio.
+                path = root / f"20250101-00000{3 * index}.000000+0000-{'c' * 32}-{index:09d}.mp4"
+                subprocess.run([
+                    "ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                    f"color=c={color}:s=160x90:r=20:d=2",
+                    "-f", "lavfi", "-i", f"sine=frequency=440:duration={2 if index else 3.5}",
+                    "-vf", f"setpts=PTS+{0 if index else 1}/TB", "-fps_mode", "passthrough",
+                    "-c:v", "libx264", "-threads", "1", "-bf", "0", "-c:a", "aac",
+                    "-avoid_negative_ts", "disabled", str(path),
+                ], check=True, timeout=15)
+                start = origin + 1 + 2 * index
+                rows.append(dict(path=str(path), start_epoch=start, end_epoch=start + 2,
+                                 duration_seconds=2.0, playback_duration_seconds=2.0))
+            manager = MediaExportManager(
+                root / "storage", root / "database", recorder=lambda: FakeRecorder(rows),
+                ffmpeg_path=lambda: "ffmpeg", hardware_backend=lambda: "cpu",
+            )
+            job = manager.store.create({
+                "kind": "recording", "camera_id": "gate", "source": "live",
+                "start_epoch": origin + 1.5, "end_epoch": origin + 4.5, "options": {},
+            })
+            output, gaps = manager._build_recording(job, rows, root, threading.Event())
+            self.assertEqual(gaps, [])
+            streams = json.loads(subprocess.check_output([
+                "ffprobe", "-v", "error", "-show_entries", "stream=codec_type,duration",
+                "-of", "json", str(output),
+            ], timeout=15))["streams"]
+            self.assertEqual({s["codec_type"] for s in streams}, {"video", "audio"})
+            for stream in streams:
+                self.assertAlmostEqual(float(stream["duration"]), 3.0, delta=0.1)
+            # The clip begins halfway through the first second of video.
+            # The transition must be at 1.5 seconds, regardless of audio.
+            for at, channel in (("1.3", 0), ("1.7", 2)):
+                rgb = subprocess.check_output([
+                    "ffmpeg", "-v", "error", "-ss", at, "-i", str(output),
+                    "-frames:v", "1", "-vf", "scale=1:1", "-pix_fmt", "rgb24",
+                    "-threads", "1", "-f", "rawvideo", "-",
+                ], timeout=15)
+                self.assertEqual(len(rgb), 3)
+                self.assertGreater(rgb[channel], 200)
 
     def test_recording_with_multiple_spans_is_joined_as_one_mp4(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -1123,9 +1249,12 @@ class MediaExportTest(unittest.TestCase):
             manager._build_recording = lambda *_args: (rendered, [])  # type: ignore[method-assign]
             manager._write_manifest = Mock(side_effect=OSError("disk full"))  # type: ignore[method-assign]
 
-            with self.assertRaises(OSError):
-                manager._execute(job, threading.Event())
+            manager._queue.put_nowait(job["id"])
+            manager._queue.put_nowait(None)
+            manager._run()
 
+            failed = manager.store.get(str(job["id"]))
+            self.assertEqual((failed["status"], failed["error"]), ("failed", "disk full"))
             self.assertFalse(any(manager.recording_dir.iterdir()))
             self.assertFalse(any(manager.manifest_dir.iterdir()))
 
@@ -1174,6 +1303,28 @@ class MediaExportTest(unittest.TestCase):
 
             self.assertTrue(final.exists())
             self.assertGreaterEqual(fsync.call_count, 2)
+
+    def test_clock_withdrawn_during_copy_prevents_export_rename(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            recorder = FakeRecorder([])
+            manager = MediaExportManager(
+                root / "storage", root / "database", recorder=lambda: recorder,
+                ffmpeg_path=lambda: "ffmpeg", hardware_backend=lambda: "cpu",
+            )
+            source = root / "rendered.mp4"
+            source.write_bytes(b"rendered")
+            job = {"id": "job-clock", "camera_id": "gate", "kind": "recording", "start_epoch": 100.0}
+            withdrawn = threading.Event()
+            recorder.recording_time_uncertain = lambda _path: withdrawn.is_set()
+            with (
+                patch.object(manager.store, "update", side_effect=lambda *a, **kw: withdrawn.set()),
+                patch("survng.app.media_exports.os.replace") as rename,
+                self.assertRaisesRegex(RuntimeError, "timing changed"),
+            ):
+                manager._publish(job, source, threading.Event(), rows=[{"path": "original.mp4"}])
+            self.assertTrue(withdrawn.is_set())
+            rename.assert_not_called()
 
     def test_cleanup_claim_prevents_late_protection_from_reporting_success(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

@@ -91,3 +91,37 @@ class TlsMaterialTest(unittest.TestCase):
             self.assertEqual(response.status_code, 200, response.text)
             self.assertTrue(response.json()["certificate_present"])
             self.assertTrue(tls_files_present(config))
+
+
+class TlsApplyRouteTest(unittest.TestCase):
+    def _client(self, request_server_restart):
+        import threading
+
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        from survng.app.tls_routes import TlsRouteDependencies, create_tls_router
+
+        app = FastAPI()
+        app.include_router(create_tls_router(TlsRouteDependencies(
+            get_config=AppConfig,
+            apply_config=lambda next_config, assign_ids=False: (next_config, {}),
+            request_server_restart=request_server_restart,
+            lock=threading.RLock(),
+        )))
+        return TestClient(app)
+
+    def test_apply_reports_the_scheduled_restart(self) -> None:
+        client = self._client(lambda: {"ok": True, "status": "restart_scheduled", "instance_id": "old"})
+        response = client.post("/api/tls/apply")
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["instance_id"], "old")
+        self.assertTrue(response.json()["restarting"])
+
+    def test_apply_explains_when_survng_cannot_restart_itself(self) -> None:
+        def unavailable():
+            raise RuntimeError("SurvNG cannot restart itself; set SURVNG_SUPERVISED=1")
+
+        response = self._client(unavailable).post("/api/tls/apply")
+        self.assertEqual(response.status_code, 409)
+        self.assertIn("SURVNG_SUPERVISED", response.json()["detail"])
