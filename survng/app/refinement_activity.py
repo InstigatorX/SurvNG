@@ -35,7 +35,7 @@ _DECISION_REASONS = frozenset({
 _SAMPLE_COUNTS = (
     "refinement_plan_samples", "recording_samples_requested", "recording_samples_decoded",
     "recording_fallback_samples", "recording_batch_processes", "recording_index_hole_lookups",
-    "recording_open_segment_lookups", "refinement_early_exit_skipped",
+    "recording_cut_rechecks", "recording_open_segment_lookups", "refinement_early_exit_skipped",
 )
 _SAMPLE_DURATIONS = (
     "recording_wait_ms", "frame_decode_ms", "detector_request_ms",

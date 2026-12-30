@@ -1497,6 +1497,7 @@ def test_retry_evidence_survives_ledger_expiry(tmp_path, reason):
         "refinement_plan_samples": 9.0, "recording_samples_requested": 5.0,
         "recording_samples_decoded": 4.0, "recording_fallback_samples": 1.0,
         "recording_batch_processes": 2.0, "recording_index_hole_lookups": 3.0,
+        "recording_cut_rechecks": 1.0,
         "refinement_early_exit_skipped": 2.0,
         "recording_open_segment_lookups": 0.0, "detector_request_ms": 61.1,
         "recording_wait_ms": 10.25, "frame_decode_ms": 5.5,
