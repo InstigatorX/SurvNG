@@ -3019,7 +3019,9 @@ class RecordingIndexMixin:
             spans = _packet_spans(payload, first_video["lead"], duration, ordered=ordered)
             if spans is not None:
                 first_video["decode"], first_video["presentation"] = spans
-                if ordered and not result.stderr:
+                # Ordinary index measurements need no EOF guarantee. A last
+                # picture requires an explicitly clean video probe.
+                if ordered and getattr(result, "stderr", None) == "":
                     scale = int(payload["streams"][0]["time_base"].split("/")[1])
                     first_video["last_pts"] = (payload["packets"][-1]["pts"] - payload["packets"][0]["pts"]) / scale
         return duration, ""
