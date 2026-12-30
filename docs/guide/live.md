@@ -8,7 +8,7 @@
 
 - A grid of camera tiles. Each tile shows the camera name, a status dot (connected, reconnecting or offline), the time, and whether it is recording and detecting.
 - A tile shows a regularly refreshed picture and switches to live video when the camera sees motion. On a computer, pointing at a tile also plays it live.
-- **Recent Activity** on the right lists the latest incidents. **Object** and **Motion** choose which kind; **Advanced filters** narrows by **Camera**, **Object** and **Zone**.
+- **Recent Activity** on the right lists the latest incidents. **Object** and **Motion** choose which kind. Open **Advanced filters** to narrow the list by camera, object, zone or [priority](incidents.md#incident-priority). By default, **Med** and **High** are selected. Select **Low** as well to see all priorities.
 - If you leave Live untouched for 15 minutes, live video pauses to save bandwidth. Recording continues. Choose **Resume live view** to start it again.
 
 ## Arrange the grid

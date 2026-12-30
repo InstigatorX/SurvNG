@@ -10,16 +10,11 @@ import { CONFIG, cameraStatus, livePicture } from "../shell.mjs";
 const changeAt = (secondsAgo) => new Date(Date.parse("2026-11-25T15:30:00Z") - secondsAgo * 1000).toISOString().replace(".000Z", "+00:00");
 
 // The Front Driveway's zones, in the GET /api/config shape (CameraZone).
-// Driveway follows the paved area (scene 40,330 → 700,330 → 1280,720 → 0,720,
-// whose left edge crosses x = 0 at y ≈ 395); Tree outlines the canopy of the
-// tree, which this screen draws further left (see TREE_SHIFT) so the editor's
-// zoom buttons at the picture's right edge do not cover it
-// (x ≈ 865–1105, y ≈ 55–330).
 const DRIVEWAY_CAMERA = "front-driveway";
-const DRIVEWAY_POINTS = [[0.03, 0.46], [0.55, 0.46], [1, 1], [0, 1], [0, 0.55]].map(([x, y]) => ({ x, y }));
+const DRIVEWAY_POINTS = [[0.28, 0.26], [0.51, 0.26], [0.91, 0.55], [0.95, 1], [0, 1], [0, 0.64]].map(([x, y]) => ({ x, y }));
 const TREE_ZONE = {
   name: "Tree", color: "#f59e0b", enabled: true,
-  points: [[0.676, 0.2], [0.731, 0.08], [0.811, 0.065], [0.866, 0.17], [0.876, 0.36], [0.831, 0.47], [0.691, 0.47], [0.661, 0.35]]
+  points: [[0.62, 0.02], [0.83, 0.02], [0.79, 0.14], [0.71, 0.22], [0.62, 0.18]]
     .map(([x, y]) => ({ x, y })),
   object_classes: [], confidence_threshold: null, min_depth_m: null, max_depth_m: null,
   behavior: "none", exclude_from_ema: true, notifications_enabled: true, trigger: "bottom_center",
@@ -33,17 +28,6 @@ function config() {
     structuredClone(TREE_ZONE),
   ];
   return value;
-}
-
-// The Front Driveway picture with its tree moved left by TREE_SHIFT scene
-// pixels (the shared backdrop draws it at x = 1120, under the zoom buttons).
-// The tree is the backdrop's first <rect>(trunk) + three <circle>s (canopy).
-const TREE_SHIFT = -140;
-function drivewayPicture() {
-  const svg = livePicture(DRIVEWAY_CAMERA);
-  const tree = /<rect x="1109"[^>]*\/>\s*<circle[^>]*\/><circle[^>]*\/><circle[^>]*\/>/;
-  if (!tree.test(svg)) throw new Error("front-driveway tree not found in backdrop");
-  return svg.replace(tree, (markup) => `<g transform="translate(${TREE_SHIFT} 0)">${markup}</g>`);
 }
 
 // GET /api/cameras/{id}/stream-info (camera_api_routes.stream_info).
@@ -104,7 +88,7 @@ export default async function ({ browser, origin, outdir, h }) {
     const { path } = ctx;
     if (path === "/api/config") return ctx.json(config()), true;
     if (/^\/api\/cameras\/front-driveway\/(snapshot\.jpg|stream\.mjpg|zone-snapshot\.jpg)$/.test(path)) {
-      return ctx.svg(drivewayPicture()), true;
+      return ctx.svg(livePicture(DRIVEWAY_CAMERA)), true;
     }
     const match = path.match(/^\/api\/cameras\/([^/]+)\/stream-info$/);
     if (match) return ctx.json(streamInfo(decodeURIComponent(match[1]))), true;

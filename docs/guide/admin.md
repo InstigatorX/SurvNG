@@ -26,7 +26,8 @@ Settings are not applied until you save. The bar at the bottom of Admin shows un
 
 ## Observe
 
-- **Health** has two tabs. **Telemetry** lists findings and each camera's reliability over the last 2 hours or 7 days, with **Detailed telemetry** below. **Detection at a glance** summarises the last seven days of detection and links to the setting to change.
+- **Activity** shows object incidents by camera, object, zone, hour and [priority](incidents.md#incident-priority). Select a day on the chart to open the matching incidents.
+- **Health** shares its tabs with **Activity**. **Telemetry** lists findings and each camera's reliability over the last 2 hours or 7 days, with **Detailed telemetry** below. **Detection at a glance** summarises the last seven days of detection and links to the setting to change.
 - **Motion Audit** lists motion SurvNG checked without creating an incident. Filter by **Category** (**Visual backup**, **Active-event follow-up**, **Filtered motion**) and **Outcome** (**Object found**, **No object**, **Detection skipped**), and open a sample to see the picture.
 - **Logs** shows recent server messages. Use it when something fails and the reason is not shown elsewhere.
 

@@ -1,6 +1,6 @@
 # Motion & detection
 
-SurvNG does two jobs one after the other. First it notices that something moved. Then an object detector looks at the picture to decide what it was: a person, a car, an animal. Only what the detector finds, in the places you care about, becomes an incident.
+Motion alerts tell SurvNG when to look for people, vehicles and animals. If no qualifying object explains the movement, validated motion can still create a motion-only incident where **Motion** is set to **Report**. Select **Motion** in [Incidents](incidents.md) to see these visits. [Doorbell presses](cameras.md#doorbells) and [speech](../speech-detection.md) can also start incidents.
 
 ## Choose what starts detection
 
@@ -26,7 +26,7 @@ Camera alerts that already say "person", "vehicle", "animal" or "face" skip the 
 
 **Incident confidence** is how sure the detector must be. **Object confirmation** is how many video frames must agree, which removes one-frame mistakes. **Per-object confirmation and confidence** lets you be stricter for one kind of object, for example a lawn robot, without changing the others.
 
-**Incident eligibility** decides where detections count. With **Zones** (the default), once a camera has an Incident zone only objects inside it count; a camera with no zones still uses the whole picture. With **Zones + Full Frame**, objects anywhere count. See [Zones](zones.md).
+**Incident eligibility** decides where detections count. With **Zones** (the default), once a camera has a zone with **Objects** set to **Report**, only objects inside a matching zone count; a camera with no zones still uses the whole picture. With **Zones + Full Frame**, objects anywhere count. See [Zones](zones.md).
 
 ## Things that don't move
 
@@ -62,6 +62,6 @@ Change one thing at a time, then watch for a day before changing another. See [A
 ## Tips
 
 - Draw zones before raising confidence. Most false incidents come from parts of the picture you do not care about.
-- **Send incident notifications** on a camera's **Motion/Object** tab stops that camera's incidents from reaching Home Assistant and MQTT. Recording and detection continue.
+- Turn off **Send incident notifications** on a camera's **Motion/Object** tab to stop sending its incident notifications to Home Assistant and MQTT. Recording and detection continue.
 
 **More detail:** [Motion triggers and validation](../adaptive-motion.md) · [Detection settings](../detection-settings.md) · [Cameras and ONVIF reference](../cameras-and-onvif.md#camera-reports)

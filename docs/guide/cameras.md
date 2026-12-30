@@ -38,17 +38,23 @@ Many cameras (Reolink, Tapo and others) ship with RTSP and ONVIF switched off. T
 - **Fragmented recording segments** makes each recording file readable while it is being written and after an unclean stop, such as a power cut. It applies to new files. Saving this setting reconnects all cameras.
 - **Camera recording retention** sets how many days of main and sub stream history this camera keeps. Leave it empty to use the site setting from [Recordings & storage](storage.md).
 
+## ONVIF event delivery
+
+Under **Settings → ONVIF → Event transport**, leave **PullPoint** selected for SurvNG to request events from the camera. **Push** lets the camera send events directly to SurvNG. It requires the camera to reach the server on a shared LAN port.
+
+Saving a change of transport reloads all camera workers. With **Push**, check the ONVIF Inspector after triggering motion. **Subscribed** means the camera accepted the subscription. **Verified** means SurvNG received a valid notification. Retries use the same transport. To switch back, select **PullPoint** and save. See [ONVIF events](../cameras-and-onvif.md#onvif-events).
+
 ## Doorbells
 
 If the camera is a doorbell, tick **This camera is a doorbell** under **ONVIF**. A button press then opens an incident, even when nobody is detected. **Doorbell notifications** chooses whether a press always notifies, follows the motion-only rules, or notifies only when a person or other object is found. Many cameras send doorbell events without having a button, so tick this only on real doorbells.
 
 ## Live view framing and lens
 
-**Live view framing** changes only how the camera looks on **Live**. Recordings and detection are unchanged.
+Use **Live view framing** to adjust the camera tile and lens. These display settings leave recordings and detection unchanged.
 
 - **Tile fill** crops the picture to fill its tile, or fits the whole picture inside it.
 - **Focus** and **Display zoom** choose which part of a cropped picture stays in view.
-- **Picture shape** under **Lens** is for unusual lenses. Choose **Round fisheye** for a camera that sends a round 180° picture, or **Wide panorama strip** for a stitched wide strip. Live view and Timeline then show a flattened picture you can drag to look around.
+- **Picture shape** under **Lens** is for unusual lenses. Choose **Round fisheye** for a camera that sends a round 180° picture, or **Wide panorama strip** for a stitched wide strip. The enlarged Live view, Timeline and incident viewer can then show a flattened picture you can drag to look around.
 
 ## Start and stop a camera
 

@@ -15,35 +15,38 @@ SurvNG records your cameras around the clock and keeps pictures of each incident
 
 ## Where the settings are
 
-Open **Admin → Storage & Retention**. It has three tabs:
+Open **Admin → Storage & Retention** and choose a tab.
 
-- **Locations**: the disks or folders SurvNG writes media to.
-- **Media**: picture format and quality, clip length and playback options.
-- **Retention & Cleanup**: how long media is kept and when old media is removed.
+- **Locations** lists the disks or folders SurvNG writes media to.
+- **Media** controls picture format and quality, clip length and playback options.
+- **Retention & Cleanup** controls how long media is kept and when old media is removed.
+- **Databases** shows database sizes, growth, write times and cleanup results. This report is read-only.
 
 ## Choose how long to keep video
 
 1. Open **Admin → Storage & Retention → Retention & Cleanup**.
-2. Set **Main stream history** and **Substream history** in days. The defaults are 7 and 21 days.
-3. Set **Incident snapshot history**. The default is 1,095 days (three years).
+2. Set **Main stream (days)** and **Substream (days)**. The defaults are 7 and 21 days.
+3. Set **Incident snapshots (days)**. The default is 1,095 days (three years).
 4. Set **SurvNG storage limit**, the most space continuous recordings may use.
 5. Leave **Start cleanup below** and **Clean back to** at their defaults (15% and 20% free) unless you have a reason to change them.
 6. Click **Save changes** at the bottom of the page.
 
 Automatic cleanup is off until you turn it on. The page shows a projection: how fast recordings grow, how much space is left, and what cleanup would remove. Click **Recalculate** to refresh it; nothing is deleted.
 
-When the projection looks right, check **Automatically remove expired recordings and snapshots** and save. To remove expired media once, click **Clean Up Now** and confirm.
+When the projection looks right, check **Automatically remove expired recordings and snapshots** and save. To remove expired media once, click **Clean up now** and confirm.
 
 To keep one camera's video for a different time, open **Admin → Cameras**, choose the camera, open **Settings → Camera recording retention**, and enter its own number of days. Leave a field blank to use the global value.
+
+An incident can still appear in the gallery after its video expires. To keep the whole visit, [export a clip](exports.md) before cleanup, then download it or select **Protect** in Exports.
 
 ## What cleanup never removes
 
 - The newest five minutes of every recording.
-- The one recording each incident links as its own.
+- The single recording segment linked directly to an incident, if it has one. Other segments from the same visit can expire.
 - Incident clips, the People page's face pictures and SurvNG's databases.
 - Exports. They expire on their own schedule unless you protect them; see [Exports](exports.md).
 
-Incident snapshots are removed only when they are older than **Incident snapshot history**, never to make room.
+Incident snapshots are removed only when they are older than **Incident snapshots (days)**, never to make room.
 
 ## More than one disk
 
@@ -53,7 +56,11 @@ SurvNG does not copy media between disks. Spreading media over several disks add
 
 ## Picture format
 
-Under **Media → Evidence image storage**, **WebP (recommended)** is the default. You can switch to **JPEG** and change **Quality**. The change applies to new pictures only.
+Under **Media → Evidence images**, **WebP (recommended)** is the default. You can switch to **JPEG** and change **Quality**. The change applies to new pictures only.
+
+## Database cleanup
+
+Under **Retention & Cleanup → Database cleanup**, leave **Remove unused database rows** off to count eligible rows without removing them. Turn it on and save to remove old working data that no incident needs. Check the results on **Databases**. This setting is separate from automatic media cleanup.
 
 ## Repair after a disk problem
 
@@ -63,6 +70,5 @@ Under **Media → Evidence image storage**, **WebP (recommended)** is the defaul
 
 - Watch the projection for a few days before turning on automatic cleanup.
 - Busy scenes, more cameras and higher resolution all use space faster.
-- **Database cleanup**, on the same tab, removes old working data that no incident uses. Incident records always stay.
 
 More detail: [Storage retention](../storage-retention.md) and [Multi-disk media storage](../storage.md).

@@ -71,6 +71,10 @@ If detection models were installed with SurvNG, detection is already on. To chec
 
 A zone limits incidents to the part of the picture you care about, such as a path or a driveway. On the camera's **Zones** tab, select **Add Zone**, click around the area on the picture, then select **Save changes**. See [Zones](zones.md).
 
+## 9. Check your storage plan
+
+Open **Admin → Storage & Retention → Retention & Cleanup**. Review the recording limits and select **Recalculate** to see how much space the cameras use. Automatic cleanup is off by default. See [Recordings & storage](storage.md) before enabling it.
+
 ## Next
 
 - [Incidents](incidents.md): review what happened.

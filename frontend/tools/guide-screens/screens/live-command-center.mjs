@@ -1,4 +1,4 @@
-// Live (/) on a desktop: all six cameras, Side Yard with motion right now, and
+// Live (/) on a desktop: all six cameras, and
 // this morning's incidents in Recent Activity. Everything else comes from shell.mjs.
 import { INCIDENTS, feedPayload } from "../shell.mjs";
 import { storyIncident } from "../../../tests/fixtures/incident-story.mjs";
@@ -13,7 +13,7 @@ const FEED_ITEMS = INCIDENTS.map((card) => card.id === "incident-story-1" ? { ..
 
 export default async function ({ browser, origin, outdir, h }) {
   const { page, context, errors, unhandled } = await h.openPage(browser, origin, {
-    viewport: { width: 1440, height: 900 },
+    viewport: { width: 1420, height: 1044 },
     handler: (ctx) => {
       if (ctx.path === "/api/incidents/feed") return ctx.json(feedPayload(ctx.url, FEED_ITEMS)), true;
       return false;

@@ -12,21 +12,19 @@ const MORE = [
   incidentCard({ id: "incident-street-1003", camera: "street", at: at(10, 3), seconds: 52, event: 860, zones: ["Sidewalk"],
     subjects: [{ kind: "van", x: 520, y: 610, s: 0.95, color: "#e9ecef" }, { kind: "person", x: 880, y: 448, s: 0.72, color: "#1f3a5a" }, { kind: "car", x: 980, y: 560, s: 0.75, color: "#8c2f2f" }] }),
   incidentCard({ id: "incident-front-door-1005", camera: "front-door", at: at(10, 5), seconds: 22, event: 858, zones: ["Porch"],
-    subjects: [{ kind: "person", x: 660, y: 610, s: 1.2, color: "#1f3a5a" }, { kind: "package", x: 610, y: 560, s: 1 }] }),
+    subjects: [{ kind: "person", x: 660, y: 610, s: 1.2, color: "#1f3a5a" }] }),
   incidentCard({ id: "incident-side-yard-0952", camera: "side-yard", at: at(9, 52), seconds: 30, event: 854, zones: ["Lawn"],
     subjects: [{ kind: "dog", x: 760, y: 600, s: 1.1 }] }),
-  incidentCard({ id: "incident-garage-0938", camera: "garage", at: at(9, 38), seconds: 27, event: 849, zones: ["Garage apron"],
+  incidentCard({ id: "incident-garage-0738", camera: "garage", at: at(7, 38), seconds: 27, event: 849, zones: ["Garage apron"],
     subjects: [{ kind: "person", x: 520, y: 650, s: 1.15, color: "#6b2f5a" }] }),
   incidentCard({ id: "incident-front-door-0933", camera: "front-door", at: at(9, 33), seconds: 19, event: 846, zones: ["Porch"],
-    subjects: [{ kind: "person", x: 740, y: 620, s: 1.2, color: "#4d148c" }, { kind: "package", x: 560, y: 570, s: 1 }] }),
+    subjects: [{ kind: "person", x: 740, y: 620, s: 1.2, scene: "parcel" }, { kind: "package", x: 560, y: 570, s: 1 }] }),
   incidentCard({ id: "incident-street-0931", camera: "street", at: at(9, 31), seconds: 40, event: 843, zones: ["Sidewalk"],
     subjects: [{ kind: "van", x: 620, y: 610, s: 0.95, color: "#f1f1f1" }, { kind: "car", x: 980, y: 560, s: 0.75, color: "#8c2f2f" }] }),
   incidentCard({ id: "incident-front-driveway-0904", camera: "front-driveway", at: at(9, 4), seconds: 35, event: 838, zones: ["Driveway"],
     subjects: [{ kind: "person", x: 820, y: 640, s: 1.15, color: "#7a3b3b" }, { kind: "dog", x: 950, y: 645, s: 0.9 }] }),
   incidentCard({ id: "incident-street-0806", camera: "street", at: at(8, 6), seconds: 44, event: 830, zones: ["Sidewalk"],
     subjects: [{ kind: "van", x: 470, y: 610, s: 0.95, color: "#7d93a8" }, { kind: "person", x: 820, y: 448, s: 0.72, color: "#1f3a5a" }, { kind: "car", x: 980, y: 560, s: 0.75, color: "#8c2f2f" }] }),
-  incidentCard({ id: "incident-garage-0831", camera: "garage", at: at(8, 31), seconds: 33, event: 836, zones: ["Garage apron"],
-    subjects: [{ kind: "person", x: 640, y: 650, s: 1.15, color: "#2f4f7f" }] }),
   incidentCard({ id: "incident-front-door-0809", camera: "front-door", at: at(8, 9), seconds: 16, event: 832, zones: ["Porch"],
     subjects: [{ kind: "person", x: 520, y: 610, s: 1.2, color: "#1f3a5a" }, { kind: "package", x: 680, y: 585, s: 1 }] }),
   incidentCard({ id: "incident-side-yard-0750", camera: "side-yard", at: at(7, 50), seconds: 24, event: 827, zones: ["Lawn"],
@@ -47,7 +45,7 @@ const MORE = [
 
 // Checked off already: the early part of the morning and a few since.
 const REVIEWED = new Set(["incident-back-patio-0618", "incident-front-door-0658", "incident-street-0640", "incident-front-driveway-0705", "incident-front-door-0712",
-  "incident-back-patio-0731", "incident-front-driveway-0758", "incident-street-0958", "incident-back-patio-0947", "incident-garage-0938"]);
+  "incident-back-patio-0731", "incident-front-driveway-0758", "incident-street-0958", "incident-back-patio-0947", "incident-garage-0738"]);
 
 // Which delivery a van (or its driver) was, as the Delivery vehicle classifier tagged it.
 const CLASSES = {
@@ -81,21 +79,9 @@ const CARDS = [...INCIDENTS, ...MORE]
   .map((card) => ({ ...card, review_verdict: REVIEWED.has(card.id) ? "reviewed" : null }))
   .sort((left, right) => right.start_epoch - left.start_epoch);
 
-// Cover pictures for the gallery. The camera's burned-in time is left off: at tile
-// size it is unreadable and sits under the object badges, and the tile already
-// shows the time. Delivery vans get their company's stripe colours.
-const STRIPES = { "delivery_vehicle:amazon": ["#232f3e", "#ff9900"], "delivery_vehicle:fedex": ["#4d148c", "#ff6200"], "delivery_vehicle:usps": ["#1f4e9c", "#c8102e"] };
 function picture(card) {
-  let svg = incidentPicture(card).replace(/<text[^>]*DejaVu Sans Mono[^>]*>[^<]*<\/text>/, "");
-  const stripe = STRIPES[CLASSES[card.id]];
-  if (stripe) {
-    svg = svg.replace(/<rect x="([\d.]+)" y="([\d.]+)" width="([\d.]+)" height="([\d.]+)" fill="#f2b705"\/>/, (_, x, y, width, height) => {
-      const split = Number(width) * 0.65;
-      return `<rect x="${x}" y="${y}" width="${split}" height="${height}" fill="${stripe[0]}"/>`
-        + `<rect x="${Number(x) + split}" y="${y}" width="${Number(width) - split}" height="${height}" fill="${stripe[1]}"/>`;
-    });
-  }
-  return svg;
+  const scene = CLASSES[card.id]?.split(":")[1];
+  return incidentPicture(card, { scene });
 }
 
 const byObservation = new Map(CARDS.map((card) => [card.snapshot_observation_id, card]));
@@ -141,6 +127,13 @@ function searchPayload(url) {
   const compact = params.get("compact") === "true";
   const items = matched.slice(offset, offset + limit).map((card) => {
     const item = publicCard(card);
+    if (card.id === "incident-street-0958") item.priority = "low";
+    if (CLASSES[card.id]) {
+      const value = CLASSES[card.id].split(":")[1];
+      const label = CLASSIFIERS[0].classes.find((entry) => entry.key === value).label;
+      const status = value === "usps" ? "confirmed" : "automatic";
+      item.incident_classifications = [{ classifier: "Delivery vehicle", value: CLASSES[card.id], label, status }];
+    }
     if (compact) delete item.events;
     return item;
   });
@@ -175,7 +168,7 @@ export default async function ({ browser, origin, outdir, h }) {
     if (match && byEvent.has(Number(match[1]))) return ctx.svg(picture(byEvent.get(Number(match[1])))), true;
     return false;
   };
-  const { page, context, errors, unhandled } = await h.openPage(browser, origin, { viewport: { width: 1440, height: 1348 }, handler });
+  const { page, context, errors, unhandled } = await h.openPage(browser, origin, { viewport: { width: 1440, height: 816 }, handler });
   await page.goto(`${origin}/survng/incidents`);
   const tiles = page.locator("#incident-results .live-activity-item");
   await tiles.first().waitFor();
@@ -184,13 +177,8 @@ export default async function ({ browser, origin, outdir, h }) {
   // Show reviewed incidents too: press the second review toggle.
   await page.getByRole("group", { name: "Review filter" }).getByRole("button", { name: "Reviewed", exact: true }).click();
   await page.waitForFunction(() => document.querySelectorAll("#incident-results .live-activity-item.is-reviewed").length > 0);
-  // Fold the camera list (the tiles name the cameras) and open Zones and People,
-  // so the pane shows the object, class, zone and people choices.
-  const pane = page.getByRole("complementary", { name: "Incident filters" });
-  await pane.locator("summary", { hasText: "Cameras" }).click();
-  await pane.locator("summary", { hasText: "Zones" }).click();
-  await pane.locator("summary", { hasText: "People" }).click();
-  await page.mouse.move(5, 1343);
+  // Leave the top of the filter pane visible beside the newest incidents.
+  await page.mouse.move(5, 806);
   await page.waitForFunction(() => [...document.querySelectorAll("#incident-results .live-activity-item img")]
     .filter((image) => image.getBoundingClientRect().top < innerHeight).every((image) => image.complete && image.naturalWidth > 0));
   const file = `${outdir}/incidents-gallery.png`;

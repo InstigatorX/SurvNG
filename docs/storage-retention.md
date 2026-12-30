@@ -11,9 +11,9 @@ Admin → Storage & Retention → Retention & Cleanup. Retention changes apply o
 | **Monitor storage retention** | `retention.enabled` | `true` | Run the planner and report status |
 | **Automatically remove expired recordings and snapshots** | `retention.automatic_cleanup` | `false` | Apply the plan in the background |
 | **SurvNG storage limit** | `retention.storage_limit_tb` | `13.0` TiB | Quota for indexed continuous recordings across all locations |
-| **Main stream history** | `retention.main_days` | `7` | Days of main-stream recordings |
-| **Substream history** | `retention.live_days` | `21` | Days of substream recordings |
-| **Incident snapshot history** | `retention.snapshot_days` | `1095` | Days of clean incident images |
+| **Main stream (days)** | `retention.main_days` | `7` | Days of main-stream recordings |
+| **Substream (days)** | `retention.live_days` | `21` | Days of substream recordings |
+| **Incident snapshots (days)** | `retention.snapshot_days` | `1095` | Days of clean incident images |
 | **Start cleanup below** | `retention.minimum_free_percent` | `15` | Free-space percentage that starts capacity cleanup |
 | **Clean back to** | `retention.target_free_percent` | `20` | Free-space percentage capacity cleanup aims for; must exceed the minimum |
 | **Emergency threshold** | `retention.emergency_free_percent` | `5` | Free-space percentage reported as critical; must be below the minimum |
@@ -77,7 +77,7 @@ When investigating a slow cleanup, distinguish the full projection (`plan`) from
 
 Cleanup deletes a batch (at most `cleanup_batch_files` files, or 10 seconds of work), removes deleted or already-missing paths from the index, removes empty date directories, and waits 10 seconds before the next batch while a backlog remains. A restart is not blocked: shutdown stops between files and commits index updates for files already handled. Storage or database errors stop the cycle and are reported in Admin instead of retrying without bound.
 
-**Clean Up Now** asks for confirmation, then runs the same bounded, oldest-first plan once. Admin and `GET /api/retention/status` report the state as `starting`, `queued`, `planning`, `cleaning`, `waiting`, `idle`, `error` (with the message in `error`) or `stopped`.
+**Clean up now** asks for confirmation, then runs the same bounded, oldest-first plan once. Admin and `GET /api/retention/status` report the state as `starting`, `queued`, `planning`, `cleaning`, `waiting`, `idle`, `error` (with the message in `error`) or `stopped`.
 
 ## Database cleanup
 
@@ -99,7 +99,7 @@ The run deletes in small transactions so live incidents are not held up behind i
 
 ## Database health
 
-Open **Admin → Storage → Databases** to see each database file, its
+Open **Admin → Storage & Retention → Databases** to see each database file, its
 write-ahead log (WAL) and free space on its filesystem. Several stores can
 share the same free space. A WAL may contain reusable pages. Its length
 alone cannot tell you how much checkpoint work remains.

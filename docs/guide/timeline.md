@@ -34,6 +34,8 @@ On a narrow screen the buttons wrap onto a second row. For fisheye and panorama 
 - The narrow day strip at the edge covers the whole day. Drag it to jump; slide left while dragging for fine steps.
 - On a keyboard, the arrow keys, Page Up/Down and Home/End move the line.
 
+If SurvNG cannot place a recording precisely on the rail, expand **Clips with approximate times**. Each link shows the estimated start time, stream and duration. Select a clip to play it in a new tab.
+
 ## Step frame by frame
 
 Use this to find the one frame where a face or licence plate is clearest.

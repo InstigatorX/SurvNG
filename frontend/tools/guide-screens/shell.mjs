@@ -5,16 +5,16 @@
 //
 // The story of the morning (Wed 25 Nov 2026, "now" is 10:30 AM New York):
 //   07:31 Back Patio: person (morning coffee)    07:58 Front Driveway: car leaves
-//   08:15 Street: person walking a dog            08:52 Garage: person and car leave
+//   08:15 Street: person walking a dog            08:52 Garage: person beside a car
 //   09:20 Side Yard: person                       09:47 Back Patio: dog
 //   09:58 Street: car passing                     10:11 Street: delivery van and driver
 //   10:12 Front Door: person drops a package      10:24 Front Driveway: car arrives, a
 //         person walks to Front Door, a possible dog in Side Yard (incident-story-1,
 //         the same incident as frontend/tests/fixtures/incident-story.mjs)
-//   10:29 Side Yard: person on the path, still moving now (the camera with motion)
+//   10:29 Side Yard: person on the path, just before the snapshot
 // Motion-only incidents (no objects): 06:52 Back Patio, 08:40 Side Yard.
 // Live pictures now: package on the porch, the car back in the driveway, the
-// person in the side yard, the dog on the patio, a red car parked on the street.
+// person in the side yard, the dog on the patio, a red car on the street.
 //
 // Exports other screens can reuse:
 //   CONFIG                     GET /api/config: the full redacted configuration
@@ -33,8 +33,8 @@
 //   incidentCard(spec)         Build one card from { id, camera, at, seconds, subjects,
 //                              labels, zones, event, trigger }.
 //   incidentById(id), incidentForEvent(eventId)
-//   incidentPicture(card, opts) SVG of an incident's cover picture (boxes line up with
-//                              card.objects); opts.crop = { x1, y1, x2, y2 } crops it.
+//   incidentPicture(card, opts) SVG of an incident's cover picture.
+//                              opts.crop = { x1, y1, x2, y2 } crops it.
 //   feedPayload(url, items)    GET /api/incidents/feed for a request URL (filters, pages).
 //   subjectBox(subject)        Bounding box, in 1280×720 scene pixels, of a sceneSvg subject.
 //   shellHandler(ctx)          The handler the harness calls after a screen's own.
@@ -160,17 +160,17 @@ const LABEL_FOR = { person: "person", car: "car", van: "truck", dog: "dog" };
 /** What each camera sees right now (10:30 AM). */
 export const LIVE_SUBJECTS = {
   ...RESTING_SUBJECTS,
-  "side-yard": [{ kind: "person", x: 640, y: 640, s: 1.05, color: "#4d6b3c" }],
+  "side-yard": [{ kind: "person", x: 640, y: 640, s: 1.05, scene: "garden" }],
 };
 
 /** The live still of a camera (snapshot.jpg, preview frames). */
-export function livePicture(cameraId, { subjects = LIVE_SUBJECTS[cameraId] || [], stamp = NOW, ...rest } = {}) {
-  return sceneSvg(cameraId, { subjects, stamp, ...rest });
+export function livePicture(cameraId, { subjects = LIVE_SUBJECTS[cameraId] || [], ...rest } = {}) {
+  return sceneSvg(cameraId, { subjects, ...rest });
 }
 
 /** An incident's cover picture; opts.crop = { x1, y1, x2, y2 } returns that part of it. */
-export function incidentPicture(card, { crop = null } = {}) {
-  const svg = sceneSvg(card.camera_id, { subjects: card._subjects || [], stamp: Date.parse(card.snapshot_captured_at || card.start_at) });
+export function incidentPicture(card, { crop = null, scene } = {}) {
+  const svg = sceneSvg(card.camera_id, { subjects: card._subjects || [], scene });
   if (!crop) return svg;
   const width = Math.max(1, crop.x2 - crop.x1);
   const height = Math.max(1, crop.y2 - crop.y1);
@@ -181,8 +181,8 @@ export function incidentPicture(card, { crop = null } = {}) {
 // Runtime status
 // ---------------------------------------------------------------------------
 
-// Last motion per camera, in seconds before NOW (Side Yard is moving now).
-const LAST_MOTION = { "front-door": -1060, "front-driveway": -310, "side-yard": -6, garage: -5490, "back-patio": -2560, street: -1100 };
+// Last motion per camera, in seconds before NOW.
+const LAST_MOTION = { "front-door": -1060, "front-driveway": -310, "side-yard": -45, garage: -5490, "back-patio": -2560, street: -1100 };
 
 /** One /api/cameras entry: a healthy, connected, recording camera. */
 export function cameraStatus(id, extra = {}) {
@@ -225,10 +225,10 @@ export function statusFor(overrides = {}) {
   const free = 2_410_000_000_000;
   return {
     instance_id: "guide-7f3a2c",
-    package_version: "2.1.0",
+    package_version: "3.1.0",
     lifecycle: "running",
     uptime_seconds: 6 * 86400 + 3 * 3600 + 14 * 60,
-    version: { deployment_mode: "docker", sha: "634b50d9c1e2", short_sha: "634b50d", branch: "v2.1" },
+    version: { deployment_mode: "docker", sha: "30251c394981", short_sha: "30251c3", branch: "v3.1" },
     resources: { cpu_load_percent: 23.4, application_memory_bytes: 2_310_000_000 },
     storage: { total_bytes: total, used_bytes: total - free, free_bytes: free, used_percent: Math.round(((total - free) / total) * 1000) / 10, sampled_at: isoAt(-140), available: true },
     cameras: { total: 6, enabled: 6, online: 6, recording_expected: 6, recording: 6 },
@@ -275,6 +275,7 @@ export function incidentCard({ id, camera, at, seconds = 20, subjects = [], labe
     snapshot_captured_at: isoAt(at + cover), image_version: `${event}-1`,
     labels: allLabels, zones: [...new Set(zones)].sort(), has_objects: allLabels.length > 0, kind: allLabels.length ? "object" : "motion",
     trigger_source: trigger, review_verdict: null,
+    priority: camera === "front-door" || id === "incident-story-1" ? "high" : "normal",
     event_count: events.length, event_ids: events, objects,
     events: events.map((eventId, index) => ({
       id: eventId, camera_id: index ? cameras[index - 1] : camera, kind: allLabels.length ? "object" : "motion",
@@ -292,8 +293,8 @@ const storyAt = Math.round((STORY_START - NOW) / 1000);
 
 /** This morning's incidents, newest first. */
 export const INCIDENTS = [
-  incidentCard({ id: "incident-side-yard-1029", camera: "side-yard", at: -14, seconds: 12, coverOffset: 6, event: 990, zones: ["Lawn", "Side path"],
-    subjects: [{ kind: "person", x: 600, y: 600, s: 1.0, color: "#4d6b3c" }] }),
+  incidentCard({ id: "incident-side-yard-1029", camera: "side-yard", at: -54, seconds: 12, coverOffset: 6, event: 990, zones: ["Lawn", "Side path"],
+    subjects: [{ kind: "person", x: 600, y: 600, s: 1.0, scene: "garden" }] }),
   incidentCard({ id: "incident-story-1", camera: "front-driveway", at: storyAt, seconds: 102, coverOffset: 30.5, event: 930, cameras: ["front-door", "side-yard"],
     labels: ["car", "dog", "person"], zones: ["Driveway", "Entry", "Lawn"],
     subjects: [RESTING_SUBJECTS["front-driveway"][0], { kind: "person", x: 700, y: 610, s: 1.1, color: "#7a3b3b" }] }),

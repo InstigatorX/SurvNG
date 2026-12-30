@@ -1,6 +1,5 @@
 // Live (/) and Timeline (/timeline) on a phone, side by side in one picture.
-// Left: the Live page with the camera tiles (Side Yard with motion right
-// now). Right: Timeline for the Street camera today, paused on the car that
+// Left: Live with six cameras. Right: Timeline for the Street camera today, paused on the car that
 // passed at 09:58, with the rail of the morning's deliveries above and below
 // the playhead. (Street, not Front Driveway: on a 390 px phone the camera
 // picker shares its row with the date and view buttons and has room for a
@@ -10,7 +9,7 @@
 // viewers get no assistant button, so nothing floats over the rail's
 // zoom/filter strip at the bottom of the timeline.
 //
-// Each phone is a 390×844 touch viewport at 3× pixels; the two PNGs are then
+// Each phone is a 390×844 touch viewport at 2× pixels; the two PNGs are then
 // placed side by side on a plain dark page and saved at 1× (about 2400 px wide).
 //
 // The recording is real H.264 video served as the backend serves it: the
@@ -24,7 +23,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CONFIG, INCIDENTS, incidentCard, incidentPicture, publicCard } from "../shell.mjs";
 
-const PHONE = { viewport: { width: 390, height: 844 }, deviceScaleFactor: 3, isMobile: true, hasTouch: true };
+const PHONE = { viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true };
 const CAMERA = "street";
 const SEGMENT_SECONDS = 10;
 const PLAYBACK_WINDOW_SECONDS = 15 * 60;
@@ -66,8 +65,7 @@ function morningIncidents() {
   return [...own, ...shared].sort((a, b) => a.start_epoch - b.start_epoch);
 }
 
-// The playhead: 4 s into the 09:58 incident, a silver car passing the parked
-// red one (the incident's cover picture). At the default one-hour zoom the
+// The playhead is 4 seconds into the 09:58 incident. At one-hour zoom the
 // hour in view then runs from about 9:35 to 10:23, so the rail is filled with
 // the morning's deliveries rather than the empty time after 10:30 ("now"),
 // and the 09:58 card is its own card at the playhead (incidents less than
@@ -158,7 +156,7 @@ function shiftFragment(media, ticks) {
 
 /** Encode the recorded frame as one 10-second H.264 fMP4 HLS segment. */
 async function encodeSegment(browser, h, dir, subjects) {
-  const svg = h.sceneSvg(CAMERA, { subjects }).replace(/<text[^>]*>[^<]*<\/text>/g, "");
+  const svg = h.sceneSvg(CAMERA, { subjects });
   const context = await browser.newContext({ viewport: { width: 1280, height: 720 }, deviceScaleFactor: 1 });
   const page = await context.newPage();
   await page.setContent(`<html><body style="margin:0">${svg}</body></html>`);
@@ -322,7 +320,7 @@ async function shootTimeline({ browser, origin, h, file, incidents, media }) {
 /** Place the two phone pictures side by side on a plain dark page, saved at 1×. */
 async function compose({ browser, files, file }) {
   const [left, right] = files.map((path) => `data:image/png;base64,${readFileSync(path).toString("base64")}`);
-  const [padding, gap, width, height] = [40, 40, 1170, 2532];
+  const [padding, gap, width, height] = [26, 26, 780, 1688];
   const context = await browser.newContext({ viewport: { width: padding * 2 + gap + width * 2, height: padding * 2 + height }, deviceScaleFactor: 1 });
   const page = await context.newPage();
   await page.setContent(`<!doctype html><html><body style="margin:0;background:#0b0f14">

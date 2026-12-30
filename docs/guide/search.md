@@ -59,6 +59,6 @@ Results look alike; they are not proof of the same person or vehicle.
 
 An administrator turns on Smart Search under **Admin → Detection → Smart Search**, ticks **Smart Search enabled**, and chooses a **Provider**. SurvNG then indexes existing incidents in the background. Person attributes are optional. They need a one-time calibration on your own cameras, done from the command line; see [Smart Search](../semantic-search.md#person-attributes). Speech search needs speech detection, under **Admin → Detection → Speech**.
 
-Pictures stay on your server. The one exception: if an administrator sets **Provider** to **Ollama** and points the **Ollama URL** at another computer, pictures are sent to that computer. They are never sent to the AI assistant's provider.
+Smart Search processes pictures locally unless an administrator selects **Ollama** and points the **Ollama URL** at another computer. In that case, the other computer receives the pictures. [AI incident reviews](assistant.md#privacy) use a separate provider setting.
 
 More detail: [Smart Search](../semantic-search.md), [Forensic visual search](../forensic-visual-search.md) and [Speech detection](../speech-detection.md).

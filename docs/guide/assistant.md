@@ -16,13 +16,13 @@ It cannot run commands on your server, delete anything, or change a setting with
 ## Set it up
 
 1. Open **Admin → Integrations → AI Provider**.
-2. Check **AI features enabled** and **SurvNG Assistant enabled**.
-3. Choose a **Provider** and paste your **API Key**. For **OpenAI compatible**, also enter the service's **Base URL**.
+2. Check **Enabled** and, under **Uses**, select **SurvNG Assistant**.
+3. Choose a **Provider** and paste your **API key**. For **OpenAI compatible**, also enter the service's **Base URL**.
 4. Enter the **Everyday AI model**, used for quick questions and searches.
 5. Optionally enter a **Detailed analysis model** for picture reviews and harder questions.
 6. Click **Save changes**.
 
-The same provider also powers Motion Audit reviews and the system review.
+The same provider also powers Motion Audit reviews and the system review. Turning off **SurvNG Assistant** disables chat. The provider can still receive evidence for incident titles and reviews. To stop using the provider for all AI features, clear **Enabled** and save.
 
 ## Use it
 

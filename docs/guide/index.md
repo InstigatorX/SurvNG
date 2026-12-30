@@ -1,8 +1,8 @@
 # Welcome to SurvNG
 
-SurvNG records your network cameras, tells you when something real happens, and helps you find it again later. It runs on your own computer; your video stays there. You use it from a browser on a computer or phone.
+SurvNG records video from your network cameras on your own server. Open it in a browser on a computer or phone to watch live video, review incidents and save clips.
 
-![SurvNG Live view](images/live-command-center.png)
+![Live with six cameras and recent incidents. The guide uses simulated activity and AI-generated images.](images/live-command-center.png)
 
 ## Start here
 
@@ -15,10 +15,10 @@ SurvNG records your network cameras, tells you when something real happens, and 
 - [Incidents](incidents.md): review what happened
 - [Timeline](timeline.md): scrub through recorded video
 - [Exports](exports.md): save and download clips
-- [Search](search.md): find something by describing it
-- [Property](property.md): see your cameras on a map of the property
+- [Search](search.md): find incidents by description or search speech transcripts
+- [Property](property.md): open the camera map at `/survng/property`
 - [People](people.md): name the faces SurvNG has seen
-- [Classifier](classifier.md): teach SurvNG kinds of vehicle, such as delivery vans
+- [Classifier](classifier.md): teach SurvNG to distinguish objects, such as different delivery vehicles
 
 ## Setting up
 

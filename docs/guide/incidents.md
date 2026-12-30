@@ -4,7 +4,7 @@
 
 ## The gallery
 
-**Incidents** opens on a gallery of today's incidents that nobody has reviewed yet and in which an object was detected. To include incidents with motion only, press **Motion** as well (on a phone, choose **Objects and motion** under **Activity** in **Filters**). Each picture shows the camera, the time, icons for what was seen, and a review mark.
+**Incidents** opens on a gallery of today's incidents that nobody has reviewed yet and in which an object was detected. To include incidents with motion only, press **Motion** as well (on a phone, choose **Objects and motion** under **Activity** in **Filters**). Each card shows the camera, time, priority, icons for what was seen and a review mark. A [classifier](classifier.md) name such as UPS can refer to any vehicle in the incident, even if the cover shows a different one. A sparkle marks an unconfirmed name.
 
 ![The incident gallery with its filter pane](images/incidents-gallery.png)
 
@@ -81,7 +81,7 @@ Tick the mark on a picture once you have looked at it. It leaves the list at the
 
 ## The incident page
 
-![An incident page: the best frame with its boxes, why it is an incident, the sightings](images/incident-page.png)
+![An incident with detection boxes for a car and a person and the Sightings list open](images/incident-page.png)
 
 The page title says what happened, for example "Car arrives, person walks to Front Door".
 
@@ -111,9 +111,13 @@ On an incident page, administrators can press **Review mode** (**Review** on a p
 
 Each choice moves to the next incident. **J** and **K** move without choosing.
 
+## Keeping footage
+
+An incident can still list sightings after some or all of the recording has expired. To keep the full sequence, use **View in Timeline** while the video is available, [export a clip](exports.md) and download or protect it. See [Recordings & storage](storage.md).
+
 ## What does not become an incident
 
-SurvNG ignores things that do not move, such as a car that has been parked in the same place for a few minutes, and anything that only happens inside an Ignore [zone](zones.md). Activity that SurvNG saw but could not confirm is kept under **Observations**: open it from **Review observations** on an incident that was not confirmed.
+By default a car that SurvNG has learned is parked does not start another incident just by staying in view. In a [zone](zones.md), ignoring objects and ignoring motion are separate choices. To exclude both, set **Objects** and **Motion** to **Ignore**. For activity SurvNG could not confirm, choose **Review observations** on the unconfirmed incident.
 
 ## More detail
 

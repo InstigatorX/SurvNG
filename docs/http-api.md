@@ -238,9 +238,8 @@ Names also reach incidents (`identities`), search results and MQTT
 
 How classifiers name objects, train and publish: see [Object classifiers](object-classifiers.md).
 
-Reads need the read role, and every change needs the admin role, as does
-`POST .../visits` (a lookup, but a POST like the rest of the Classifier page's
-tagging flow).
+Reads require the read role. Changes and the classifier lookup
+`POST /api/object-classifiers/{key}/search` require the admin role.
 
 | Method | Path | Purpose |
 | --- | --- | --- |

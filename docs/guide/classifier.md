@@ -11,8 +11,7 @@ pictures yield no name, it can use a live picture. If main-stream pictures
 give conflicting names, the object stays unnamed. Your tags always take priority.
 
 **Delivery vehicle** identifies carriers. A pickup without a recognizable
-carrier can still appear as **Car**. The Incidents gallery marks automatic
-names with **auto**. A name belongs to the incident, which can contain
+carrier can still appear as **Car**. A sparkle beside a name in the Incidents gallery means nobody has confirmed it yet. A name belongs to the incident, which can contain
 several vehicles even when its cover shows just one.
 
 ## What you see
@@ -36,7 +35,7 @@ available, with larger pictures first within each source.
 1. Open **To review**. It shows vehicles SurvNG thinks are almost, but not quite, one of the classes, most likely first.
 2. On each card, select the right class, **Not** (not any of these), or **Ignore** (you cannot tell).
 3. To find more examples, open **Search**, describe what you are looking for, such as "a brown UPS truck", and press **Search**. Untick the wrong cards, then tag the rest together with the bar at the top.
-4. **Tagged** lists what you have tagged for each class. Remove a wrong tag there.
+4. To undo a choice, open **Tagged** and choose **Remove tag**. For an ignored visit, choose **Ignored** and then **Stop ignoring**. Both actions still work when a card says **No retained picture**.
 
 Select a card's picture to preview the incident.
 

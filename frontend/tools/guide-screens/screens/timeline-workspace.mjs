@@ -1,8 +1,6 @@
 // Timeline (/timeline) on a desktop for Front Driveway today: the player is
-// paused on a recorded frame of this morning's grey car and the person walking
-// out to it (07:18 AM), the rail beside it shows continuous recording from
-// about 4 AM to about 9:35 with the morning's incident cards and marks, and
-// the date and playback controls sit on one row over the bottom of the video.
+// paused on the blue car and a person on the driveway at 07:18 AM.
+// The rail beside it shows continuous recording and incident cards.
 //
 // The viewport is 1520x760 so the player area is 16:9 and the video fills it
 // (at 1440x900 it is letterboxed with a wide black band above the picture).
@@ -21,21 +19,21 @@ const SEGMENT_SECONDS = 10;
 const PLAYBACK_WINDOW_SECONDS = 15 * 60;
 const VIEWPORT = { width: 1520, height: 760 };
 
-// What the recording shows at the playhead (07:18 AM): the grey car parked on
+// What the recording shows at the playhead (07:18 AM): the blue car parked on
 // the driveway overnight and someone walking out to it. It leaves at 07:58.
-const GREY_CAR = { kind: "car", x: 360, y: 560, s: 1.15, color: "#8a8f96" };
+const PARKED_CAR = { kind: "car", x: 360, y: 560, s: 1.15, color: "#8a8f96" };
 const WALKER = { kind: "person", x: 700, y: 610, s: 1.1, color: "#4a5d3a" };
-const FRAME_SUBJECTS = [GREY_CAR, WALKER];
+const FRAME_SUBJECTS = [PARKED_CAR, WALKER];
 const PLAYHEAD_CLOCK = "07:18:31";
 
-/** The parked grey car is in the picture but, standing still, is not an object of the incident. */
-const withParkedCar = (card) => ({ ...card, _subjects: [GREY_CAR, ...card._subjects] });
+/** The parked blue car is in the picture but, standing still, is not an object of the incident. */
+const withParkedCar = (card) => ({ ...card, _subjects: [PARKED_CAR, ...card._subjects] });
 
 /**
  * Front Driveway's incidents this morning, oldest first. They follow the
  * shell's story: before dawn a car turns around at the end of the driveway
  * (06:14) and the newspaper is delivered (06:38); someone walks out to the
- * grey car parked on the driveway overnight (07:18, the playhead) and it
+ * blue car parked on the driveway overnight (07:18, the playhead) and it
  * leaves at 07:58 (shell); the household's blue car leaves the garage at 08:52
  * (Garage camera) and drives out; a delivery van stops at 09:13; a silver car
  * turns around at 09:58 (Street camera); the blue car comes back at 10:24
@@ -59,12 +57,12 @@ function morningIncidents(h) {
     // Before dawn: a car turns around at the end of the driveway.
     withParkedCar(incidentCard({ id: "incident-front-driveway-0614", camera: CAMERA, at: at("06:14:08"), seconds: 12, event: 851, zones: ["Driveway"],
       subjects: [{ kind: "car", x: 860, y: 480, s: 0.55, color: "#2f3a46" }] })),
-    // The newspaper delivery walks up the driveway, past the parked grey car.
+    // The newspaper delivery walks up the driveway, past the parked blue car.
     withParkedCar(incidentCard({ id: "incident-front-driveway-0638", camera: CAMERA, at: at("06:38:52"), seconds: 21, event: 857, zones: ["Driveway"],
       subjects: [{ kind: "person", x: 820, y: 520, s: 0.85, color: "#5b4a3a" }] })),
     // A shadow across the lawn, motion only.
     incidentCard({ id: "incident-front-driveway-0712", camera: CAMERA, at: at("07:12:40"), seconds: 5, event: 863 }),
-    // Someone walks out to the grey car; it leaves at 07:58 (shell). The playhead.
+    // Someone walks out to the blue car; it leaves at 07:58 (shell). The playhead.
     incidentCard({ id: "incident-front-driveway-0718", camera: CAMERA, at: at("07:18:12"), seconds: 40, event: 868, zones: ["Driveway"],
       subjects: FRAME_SUBJECTS }),
     // Wind in the hedge, motion only.
@@ -116,7 +114,7 @@ function cropFromQuery(url) {
 async function encodeSegment(browser, h, dir) {
   // The camera's own clock and name overlay are off, so the paused frame
   // does not show a time that disagrees with the player's readout.
-  const svg = h.sceneSvg(CAMERA, { subjects: FRAME_SUBJECTS }).replace(/<text[^>]*>[^<]*<\/text>/g, "");
+  const svg = h.sceneSvg(CAMERA, { subjects: FRAME_SUBJECTS });
   const context = await browser.newContext({ viewport: { width: 1280, height: 720 }, deviceScaleFactor: 1 });
   const page = await context.newPage();
   await page.setContent(`<html><body style="margin:0">${svg}</body></html>`);

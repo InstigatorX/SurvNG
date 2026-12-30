@@ -32,12 +32,14 @@ The SurvNG integration for Home Assistant, installed in Home Assistant, shows yo
 2. In Home Assistant, add the SurvNG integration and give it SurvNG's address and the token.
 3. Keep SurvNG and the Home Assistant integration updated together.
 
+A zone sensor can stay occupied briefly after a parked vehicle leaves. SurvNG waits for checks at least 60 seconds apart to agree that it is gone. A person clears on the first check that no longer sees them. See [Integrations reference](../integrations-reference.md).
+
 ## Choose what is notified
 
 Under **Admin → Integrations → MQTT/HA**, the **General** settings apply to both Home Assistant and MQTT:
 
 - **Enable incident notifications** turns all incident notifications on or off. Detection and recording carry on either way.
-- **Exclude motion-only incidents** sends only incidents in which an object or person was found.
+- **Exclude motion-only incidents** suppresses notifications for motion alone. [Doorbells](cameras.md#doorbells) and [speech](../speech-detection.md) have their own notification settings.
 - **Notification URL** is the address used in notification links, for example `https://survng.example.com/survng`. Leave it blank if links already work.
 
 You can also silence one camera or one zone:

@@ -30,7 +30,7 @@ Set per camera in **Admin → Cameras → Settings → Live view framing**. Thes
 | (none) | `lens.center_x`, `lens.center_y` | 50, 50 | Fisheye circle centre, % of frame width and height |
 | Vertical field of view (°, blank = automatic) | `lens.vertical_fov_degrees` | `null` | Panorama only; 20 to 180; `null` derives it from the frame shape |
 
-Framing applies separately to the Main (`main`) and Sub (`live`) streams. A flattened view is drawn in the browser. In the enlarged live view, the Timeline player and the incident preview it can be dragged and zoomed; tiles always use the panning view. **Fit / Pan** is stored in the browser and applies to every fisheye and panorama camera. Detection boxes, tracks and the Timeline AI overlay are drawn on the round picture so they line up.
+Framing applies separately to the Main (`main`) and Sub (`live`) streams. A flattened view is drawn in the browser. In the enlarged live view, the Timeline player and the incident preview it can be dragged and zoomed; tiles always use the panning view. **Fit / Pan** is stored in the browser and applies to every fisheye and panorama camera. Detection boxes and the Timeline AI overlay use the original picture so they line up with the objects.
 
 ## Property
 

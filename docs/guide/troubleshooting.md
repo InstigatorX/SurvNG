@@ -18,18 +18,18 @@ Start with **Admin → Overview**. It lists what needs attention, each camera's 
 
 - Walk past the camera, then wait a minute. Incidents appear once SurvNG has had a closer look.
 - Check object detection is on in **Admin → Detection**.
-- Check your zones: activity only inside an ignore zone never becomes an incident. See [Zones](zones.md).
+- Check **Objects** and **Motion** separately in your zones. Ignoring an object can still allow its movement to create a motion incident. See [Zones](zones.md).
 - **Admin → Motion Audit** shows what SurvNG looked at and why it did not keep it.
 
 ## Too many incidents
 
-- Draw an ignore zone over trees, a busy road or a flag. See [Zones](zones.md).
+- Draw a zone over trees, a busy road or a flag. Set **Motion** to **Ignore** to exclude movement there and **Objects** to **Ignore** for any object classes you want to exclude. See [Zones](zones.md).
 - Raise **Incident confidence** in **Admin → Detection**. See [Motion & detection](motion-detection.md).
 - **Admin → System review** suggests site-wide changes based on what it has seen.
 
 ## Disk is filling up
 
-SurvNG deletes the oldest recordings on its own to stay within your limits. To keep less, lower the retention in **Admin → Storage & Retention**. See [Recordings & storage](storage.md).
+Automatic media cleanup is off by default. Open **Admin → Storage & Retention → Retention & Cleanup** and select **Recalculate** to preview what would be removed. Check the plan before choosing **Clean up now** for a single run. For ongoing cleanup, enable **Automatically remove expired recordings and snapshots** and save. See [Recordings & storage](storage.md).
 
 ## I cannot sign in
 

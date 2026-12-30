@@ -1,6 +1,12 @@
 # Admin operations
 
-This page covers the operational parts of Admin: Health, Motion Audit, System review, Diagnostics, Storage Maintenance and updates. It supports the [Admin](guide/admin.md) guide page.
+Use [Admin](guide/admin.md) to check activity and camera health, investigate motion, run diagnostics and manage updates.
+
+## Activity
+
+**Admin → Activity** and **Admin → Health** share three tabs. **Activity** counts incidents with qualifying objects. A visit with several events counts once. Motion-only, doorbell-only and speech-only incidents and parked vehicles in the background do not add to the totals.
+
+Select a priority above the chart to filter the page. Select a day to open the matching incidents, or a colour within the bar to see only that priority. See [Incident priority](guide/incidents.md#incident-priority) for rules and examples.
 
 ## Health
 

@@ -14,7 +14,7 @@ Face capture is off until an administrator turns it on:
 
 From then on SurvNG looks through recorded person events in the background, keeps each person's best faces, and groups faces that look like the same person.
 
-The label next to the **People** title shows whether face capture is **Capturing**, **Stopped** or **Off**. The line at the right of the tabs says what it is doing, such as how far it has got through previous incidents.
+The label next to the **People** title shows whether face capture is **Capturing**, **Stopped** or **Off**. The line at the right of the tabs says what it is doing, such as how far it has got through previous incidents. **Catching up** means the oldest person event waiting for a face check is at least an hour old. A recent visit may still be waiting for a name.
 
 ## Name people
 
@@ -38,11 +38,11 @@ Once a person is named, SurvNG names their new faces automatically when it is co
 
 ## People on incidents
 
-The incident page has a **People** section showing the faces seen in that incident. Unnamed faces can be named or marked **Not a person** right there. In [Incidents](incidents.md), the **People** filter shows only incidents with the people you tick.
+On an incident page, **People** under **Observed objects** shows named people. Select a name to find other incidents featuring that person or to open **People**. To identify an unnamed face, go to **People → To name**. The **People** filter in [Incidents](incidents.md) narrows the gallery to the people you select.
 
 ## Privacy
 
-Faces never leave your SurvNG server. Treat them as sensitive household or workplace information, and check the rules that apply where you live before naming people.
+SurvNG processes faces locally. If you use [AI incident titles or reviews](assistant.md#privacy), the provider can receive evidence images and names associated with the incident. Treat them as sensitive household or workplace information, and check the rules that apply where you live before naming people.
 
 ## More detail
 

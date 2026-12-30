@@ -3,15 +3,11 @@
 // the left, and the matches (pictures, match strength, camera and time,
 // attribute chips) on the right. The two matches from this morning are the
 // shell's 09:20 Side Yard and 08:52 Garage incidents (blue jacket); the rest
-// are from earlier days in the 30-day window. The viewport is tall enough for
-// the whole left column (cameras, every attribute group and Recent searches,
-// which search.md mentions) to show without scrolling or a cut-off row.
+// are from earlier days in the 30-day window.
 import { CONFIG, incidentById, incidentPicture, subjectBox } from "../shell.mjs";
 
 const QUERY = "person in a blue jacket";
-// Header (110 px) plus the left column's full height with two earlier
-// searches and this one in Recent searches.
-const VIEWPORT_HEIGHT = 1264;
+const VIEWPORT_HEIGHT = 856;
 const BLUE = "#2f4f7f";
 
 // Every attribute the server offers (semantic_attributes.DEFAULT_PERSON_ATTRIBUTES,
@@ -59,7 +55,7 @@ function matches(h) {
       score: 0.3312, strength: "strong_match", attributes: { male: 0.93, jacket: 0.87, trousers: 0.82 } },
     { event: 851, incident: "incident-front-door-1124-1742", camera: "front-door", at: days(24, 17, 42), match: 0,
       subjects: [{ kind: "person", x: 640, y: 610, s: 1.25, color: BLUE }],
-      score: 0.3271, strength: "strong_match", attributes: { male: 0.91, jacket: 0.84, trousers: 0.8 } },
+      score: 0.3271, strength: "strong_match", attributes: { female: 0.91, jacket: 0.84, trousers: 0.8 } },
     { event: 896, incident: "incident-garage-0852", camera: "garage", at: Date.parse(garage.card.created_at) / 1000 - h.NOW / 1000, subjects: garage.subjects, match: 1,
       score: 0.3205, strength: "strong_match", attributes: { male: 0.9, jacket: 0.79, trousers: 0.77 } },
     { event: 812, incident: "incident-front-driveway-1123-0814", camera: "front-driveway", at: days(23, 8, 14), match: 1,
@@ -71,24 +67,12 @@ function matches(h) {
     { event: 731, incident: "incident-street-1119-1233", camera: "street", at: days(19, 12, 33), match: 0,
       subjects: [{ kind: "person", x: 700, y: 448, s: 0.8, color: BLUE }, { kind: "car", x: 980, y: 560, s: 0.75, color: "#8c2f2f" }],
       score: 0.2962, strength: "possible_match", attributes: { male: 0.84, jacket: 0.68 } },
-    { event: 688, incident: "incident-side-yard-1117-0948", camera: "side-yard", at: days(17, 9, 48), match: 0,
-      subjects: [{ kind: "person", x: 560, y: 600, s: 1.0, color: "#2d5fa8" }],
-      score: 0.2911, strength: "possible_match", attributes: { male: 0.87, long_sleeves: 0.66, trousers: 0.79 } },
+    { event: 688, incident: "incident-front-driveway-1117-0948", camera: "front-driveway", at: days(17, 9, 48), match: 0,
+      subjects: [{ kind: "person", x: 530, y: 410, s: 1.0, color: BLUE }],
+      score: 0.29, strength: "possible_match", attributes: { jacket: 0.83 } },
     { event: 642, incident: "incident-front-door-1114-1508", camera: "front-door", at: days(14, 15, 8), match: 0,
-      subjects: [{ kind: "person", x: 520, y: 600, s: 1.2, color: "#35507a" }, { kind: "package", x: 650, y: 585, s: 1 }],
-      score: 0.2874, strength: "possible_match", attributes: { male: 0.89, jacket: 0.71, trousers: 0.83 } },
-    { event: 603, incident: "incident-garage-1112-0741", camera: "garage", at: days(12, 7, 41), match: 0,
-      subjects: [{ kind: "person", x: 900, y: 620, s: 1.15, color: BLUE }],
-      score: 0.2841, strength: "possible_match", attributes: { male: 0.9, jacket: 0.69, trousers: 0.8 } },
-    { event: 561, incident: "incident-back-patio-1109-1322", camera: "back-patio", at: days(9, 13, 22), match: 0,
-      subjects: [{ kind: "person", x: 300, y: 615, s: 1.05, color: "#2b4a78" }],
-      score: 0.2809, strength: "possible_match", attributes: { male: 0.85, long_sleeves: 0.71, trousers: 0.78 } },
-    { event: 517, incident: "incident-front-driveway-1106-1805", camera: "front-driveway", at: days(6, 18, 5), match: 0,
-      subjects: [{ kind: "person", x: 560, y: 600, s: 1.0, color: BLUE }],
-      score: 0.2783, strength: "possible_match", attributes: { female: 0.83, jacket: 0.66, trousers: 0.74 } },
-    { event: 470, incident: "incident-street-1103-1117", camera: "street", at: days(3, 11, 17), match: 0,
-      subjects: [{ kind: "person", x: 420, y: 450, s: 0.8, color: "#2d5fa8" }],
-      score: 0.2752, strength: "possible_match", attributes: { male: 0.82, jacket: 0.64 } },
+      subjects: [{ kind: "person", x: 700, y: 610, s: 1.2, color: BLUE }, { kind: "package", x: 650, y: 585, s: 1 }],
+      score: 0.27, strength: "visually_similar", attributes: { jacket: 0.78 } },
   ];
 }
 
@@ -134,7 +118,7 @@ export default async function ({ browser, origin, outdir, h }) {
     const spec = match && specs.find((item) => item.event === Number(match[1]));
     if (spec) {
       if (spec.incident.startsWith("incident-") && incidentById(spec.incident)) return ctx.svg(incidentPicture(incidentById(spec.incident))), true;
-      return ctx.svg(h.sceneSvg(spec.camera, { subjects: spec.subjects, stamp: h.NOW + spec.at * 1000 })), true;
+      return ctx.svg(h.sceneSvg(spec.camera, { subjects: spec.subjects })), true;
     }
     return false;
   };
@@ -161,7 +145,7 @@ export default async function ({ browser, origin, outdir, h }) {
   await page.getByText(`${specs.length} visual matches`).waitFor();
   await page.waitForFunction(() => [...document.querySelectorAll(".semantic-result-image img")].every((image) => image.complete && image.naturalWidth > 0));
   // Move the pointer off the results so no card shows a hover state.
-  await page.mouse.move(1430, 890);
+  await page.mouse.move(1430, 846);
   const file = `${outdir}/search-workspace.png`;
   await h.shoot(page, file, { settleMs: 900 });
   await context.close();

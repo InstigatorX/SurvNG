@@ -77,17 +77,15 @@ function exportsFixture(h) {
 
 // What each finished export's first frame shows, so the paused player has a picture.
 const FIRST_FRAMES = {
-  "front-door": { subjects: [{ kind: "person", x: 470, y: 640, s: 1.25, color: "#5b3a1e" }, { kind: "package", x: 680, y: 585, s: 1 }], offset: -1110, seconds: 120 },
+  "front-door": { scene: "courier", seconds: 120 },
 };
 
 /** A WebM of a still scene, as long as the export (Chromium here plays WebM, not the H.264 MP4 SurvNG writes). */
-async function sceneClip(browser, h, cameraId, { subjects, offset, seconds }) {
+async function sceneClip(browser, h, cameraId, { scene, seconds }) {
   const dir = await mkdtemp(join(tmpdir(), "survng-guide-exports-"));
   try {
     const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
-    // Burn the time and camera name in along the top of the picture, as many cameras do, so the
-    // player's own controls bar along the bottom does not sit on top of them.
-    const svg = h.sceneSvg(cameraId, { subjects, stamp: h.NOW + offset * 1000 }).replace(/(<text x="[^"]+") y="696"/g, '$1 y="48"');
+    const svg = h.sceneSvg(cameraId, { scene });
     await page.setContent(`<body style="margin:0">${svg}</body>`);
     await page.screenshot({ path: join(dir, "frame.png") });
     await page.close();
