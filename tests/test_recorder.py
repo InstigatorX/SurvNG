@@ -974,6 +974,36 @@ class RecorderTest(unittest.TestCase):
             recorder._store_recording_rows("gate", "main", [self._row(first, start_epoch=1000)])
             self.assertTrue(recorder.recording_clocks_current("gate", {str(first): 1000}, fresh=False))
 
+    def test_cut_clock_uses_indexed_adjacency_and_tolerates_sub_microsecond_live_rounding(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            recorder = Recorder("ffmpeg", root, segment_seconds=10)
+            left, right = self._indexed_segments(recorder, root, [1000., 1010.])
+            starts = deque()
+            recorder.processes[("gate", "main")] = (None, None, SimpleNamespace(closed_starts=starts))
+            for shift in (-.25e-6, .25e-6, -2e-6, 2e-6):
+                for path in (left, right):
+                    with self.subTest(shift=shift, side=path.stem):
+                        starts.clear()
+                        starts.append((path, (1000. if path == left else 1010.) + shift))
+                        self.assertEqual(recorder.recording_clocks_current(
+                            "gate", {str(right): 1010.}, fresh=True, cuts={str(left): (1000., str(right))},
+                        ), abs(shift) < 1e-6)
+
+    def test_closed_cut_read_is_indexed_bounded_and_does_not_wait_for_a_writer(self):
+        import sqlite3
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            recorder = Recorder("ffmpeg", root, segment_seconds=10)
+            self._indexed_segments(recorder, root, [990, 1000, 1010, 1020])
+            self.assertEqual(len(recorder.recording_cut_rows("gate", 1000, 1010)), 2)
+            self.assertLessEqual(len(recorder.recording_cut_rows("gate", 980, 1100)), 3)
+            with recorder._index_connection() as db:
+                db.execute("pragma journal_mode=delete")
+                db.execute("begin exclusive")
+                with self.assertRaises(sqlite3.OperationalError):
+                    recorder.recording_cut_rows("gate", 1000, 1010)
+
     def test_multi_segment_clock_check_seeks_only_the_selected_paths(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
