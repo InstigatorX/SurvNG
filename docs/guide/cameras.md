@@ -46,7 +46,11 @@ Saving a change of transport reloads all camera workers. With **Push**, check th
 
 ## Doorbells
 
-If the camera is a doorbell, tick **This camera is a doorbell** under **ONVIF**. A button press then opens an incident, even when nobody is detected. **Doorbell notifications** chooses whether a press always notifies, follows the motion-only rules, or notifies only when a person or other object is found. Many cameras send doorbell events without having a button, so tick this only on real doorbells.
+For a camera with a real button, enable ONVIF and tick **This camera is a doorbell** under **Settings → ONVIF**. Many cameras advertise doorbell events without having a button. The default topic is Reolink's `RuleEngine/MyRuleDetector/Visitor`.
+
+The ONVIF Inspector shows each recognized button press as `PRESS`. SurvNG ignores the initial state report when it subscribes. A press can open a **Doorbell** incident even when nobody is detected or the visitor is outside your zones. **Doorbell notifications** chooses whether a press always notifies, follows the motion-only rules, or notifies only when a person or other object is found.
+
+By default, SurvNG waits 30 seconds between incident checks and allows up to five checks in five minutes. [Home Assistant's MQTT doorbell event](integrations.md#doorbell-event) still fires for every recognized press.
 
 ## Live view framing and lens
 
