@@ -962,6 +962,39 @@ class EventStoreTest(unittest.TestCase):
             self.assertEqual(order, ["39", "first", "41", "second", "40", "later", "55"])
             self.assertEqual(store.detection_job_status("gate")["completed"], 7)
 
+    def test_paused_event_gets_its_turn_when_later_frames_are_ready(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir, patch("survng.app.event_store.jobs.time") as clock:
+            store = EventStore(Path(tmpdir))
+            start = 1_800_000_000
+            clock.time.return_value = start
+            store.enqueue_detection_job(
+                job_id="event", camera_id="drive", dedupe_key="event",
+                payload={"existing_event_id": 7, "evidence_ready_epoch": start},
+            )
+            first = store.claim_detection_job("drive", lease_owner="worker", event_maximum_age_seconds=60)
+            self.assertEqual(first["id"], "event")
+            clock.time.return_value = start + 1.6
+            resumed = {**first["payload"], "evidence_ready_epoch": start + 3,
+                       "qualification": {"refinement_resume_stage": 1}}
+            self.assertTrue(store.reschedule_detection_job(
+                "event", resumed, available_at=start + 3, lease_owner="worker",
+            ))
+
+            # The worker becomes free in the event's final window with a fresh route due.
+            clock.time.return_value = start + 58
+            store.enqueue_detection_job(
+                job_id="route", camera_id="drive", dedupe_key="route",
+                payload={"qualification": {"detection_intent_id": "route:crossing"}},
+            )
+            order = []
+            for tick in (59, 63):
+                clock.time.return_value = start + tick
+                claim = store.claim_detection_job("drive", lease_owner="worker", event_maximum_age_seconds=60)
+                self.assertIsNotNone(claim)
+                order.append(claim["id"])
+                store.complete_detection_job(claim["id"], claim["payload"].get("existing_event_id"), lease_owner="worker")
+            self.assertEqual(order, ["event", "route"])
+
     def test_expired_zero_attempt_evidence_separates_deferred_from_unclaimed(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir, patch("survng.app.event_store.jobs.time") as clock:
             store = EventStore(Path(tmpdir))

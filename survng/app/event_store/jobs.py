@@ -911,9 +911,9 @@ class EventStoreJobsMixin:
                 "order by created_at asc, id asc limit 1",
                 (camera_id, now, lease_owner),
             ).fetchone()
-            # Reserve at most every other queued turn for an untouched event
-            # entering its final probe window. Never extend a deadline or
-            # spend the reserved turn on a retry, route or scene sample.
+            # Reserve at most every other queued turn for an event in its
+            # final probe window with no charged attempts. A pause for later
+            # frames or a shutdown returns the attempt. A failed retry does not.
             reserved = False
             event_age = event_maximum_age_seconds or 0.0
             probe_age = max(0.0, maximum_age_seconds)
@@ -926,7 +926,7 @@ class EventStoreJobsMixin:
                 cutoff = now - (event_age - probe_age)
                 row = conn.execute(
                     "select * from detection_jobs where camera_id = ? and state = 'queued' "
-                    "and available_at <= ? and attempts = 0 and released_at is null "
+                    "and available_at <= ? and attempts = 0 "
                     "and route_watch_id is null and created_at <= ? "
                     "and json_extract(payload_json, '$.existing_event_id') is not null "
                     "and json_extract(payload_json, '$.qualification.scene_discovery') is not 1 "
