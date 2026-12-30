@@ -403,7 +403,8 @@ class RecordedBatchPolicyTest(unittest.TestCase):
         from survng.app.recording_process.recorder import Recorder
 
         for mode in ("covered", "nonmonotonic", "corrupt", "missing", "disagreement",
-                     "unpaired", "wrong_frame", "damaged", "budget", "changed", "decoder_error"):
+                     "unpaired", "wrong_frame", "damaged", "budget", "changed", "decoder_error",
+                     "probe_warning", "unobserved_stderr"):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
                 recorder = Recorder("ffmpeg", Path(tmp), segment_seconds=10, hardware_acceleration="off")
                 name = "19700101-001633.050000+0000-" + "d" * 32 + "-000000004.mp4"
@@ -430,7 +431,9 @@ class RecordedBatchPolicyTest(unittest.TestCase):
                     packets.pop()
                 metadata = dict(format=dict(duration=10., start_time=0.), streams=[dict(time_base="1/1000")],
                                 packets=packets)
-                answer = SimpleNamespace(returncode=0, stderr="", stdout=json.dumps(metadata))
+                answer = SimpleNamespace(returncode=0, stdout=json.dumps(metadata))
+                if mode != "unobserved_stderr":
+                    answer.stderr = "invalid packet" if mode == "probe_warning" else ""
                 red = np.zeros((16, 16, 3), np.uint8)
                 green = np.ones_like(red)
 
