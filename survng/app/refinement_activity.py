@@ -36,9 +36,10 @@ _SAMPLE_COUNTS = (
     "refinement_plan_samples", "recording_samples_requested", "recording_samples_decoded",
     "recording_fallback_samples", "recording_batch_processes", "recording_index_hole_lookups",
     "recording_cut_rechecks", "recording_open_segment_lookups", "refinement_early_exit_skipped",
+    "recording_tail_probes", "recording_tail_recoveries",
 )
 _SAMPLE_DURATIONS = (
-    "recording_wait_ms", "frame_decode_ms", "detector_request_ms",
+    "recording_wait_ms", "frame_decode_ms", "detector_request_ms", "recording_tail_probe_ms",
     "temporal_confirmation_wait_ms", "decode_budget_wait_ms", "workflow_ms",
 )
 
