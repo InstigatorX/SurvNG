@@ -14,6 +14,7 @@ from urllib.parse import quote
 from .activity_events import ActivityEventBus, ActivityTransition
 from .homekit import HomeKitService
 from .camera import CameraWorker
+from .onvif_handoff import PushContinuity, PushHandoffBusy
 from .camera_capture import (
     CaptureOpenLimiter,
     FfmpegCaptureOptions,
@@ -451,6 +452,7 @@ class AppManager:
         self.speech = self._build_speech(config)
         self._process_started_monotonic = time.monotonic()
         self._process_started_at = datetime.now(timezone.utc).isoformat()
+        self.push_continuity: PushContinuity | None = None
         self._lifecycle_lock = threading.RLock()
         # Camera, recording, and detection preferences are restored by the
         # control service. In-process reloads explicitly transfer the same
@@ -1142,6 +1144,9 @@ class AppManager:
         with self._lifecycle_lock:
             if self._closed:
                 return self.runtime_preferences()
+            continuity = getattr(self, "push_continuity", None)
+            if continuity is not None:
+                continuity.prepare(self.workers.values())
             self._stopping = True
             try:
                 preferences = self._shutdown_components()
@@ -1188,6 +1193,15 @@ class AppManager:
             # cannot be drained; a replacement must not share its identity.
             self.homekit.close()
         preferences = self.camera_controls.quiesce()
+        continuity = getattr(self, "push_continuity", None)
+        if continuity is not None:
+            self.camera_fleet.cancel_admission()
+            for camera_id, worker in self.workers.items():
+                if (
+                    preferences["camera_enabled"].get(camera_id, True)
+                    and preferences["detection_enabled"].get(camera_id, True)
+                ):
+                    continuity.park(worker)
         self.ema_route_candidates.close_admission()
         media_sessions = getattr(self, "media_sessions", None)
         if media_sessions is not None:
@@ -1569,6 +1583,12 @@ class AppManager:
                     "motion reconfiguration is fenced after an incomplete rollback; "
                     "reload the application manager before applying another motion change"
                 )
+            if restart_camera_ids and not self.camera_fleet.status().get("complete") and any(
+                camera_id in cameras and cameras[camera_id].onvif.enabled
+                and cameras[camera_id].onvif.transport == "push"
+                for camera_id in restart_camera_ids
+            ):
+                raise PushHandoffBusy("camera startup is still in progress")
             self._motion_analysis_limiter.set_capacity(
                 config.motion_qualification.max_concurrent_analysis
             )
@@ -1603,8 +1623,12 @@ class AppManager:
                     replacements[camera_id] = self._create_camera_worker(camera)
 
                 for camera_id, old_worker in previous.items():
-                    old_worker.stop()
                     replacement = replacements[camera_id]
+                    with PushContinuity([cameras[camera_id]]) as continuity:
+                        if enabled[camera_id] and detection[camera_id] and self.camera_fleet.status().get("complete"):
+                            continuity.park(old_worker)
+                        old_worker.stop()
+                        continuity.adopt(replacement)
                     replacement.set_detection_enabled(detection[camera_id])
                     if enabled[camera_id]:
                         # start() can fail after launching a subset of owned
@@ -1623,11 +1647,23 @@ class AppManager:
             except BaseException as error:
                 rollback_incomplete = False
                 replacement_stopped: dict[str, bool] = {}
+                retained: set[str] = set()
                 for camera_id, replacement in replacements.items():
                     replacement_stopped[camera_id] = True
                     if camera_id in replacement_start_attempted:
                         try:
-                            replacement.stop()
+                            with PushContinuity([previous[camera_id].camera]) as rollback:
+                                rollback.park(replacement)
+                                replacement.stop()
+                                rollback.adopt(previous[camera_id])
+                        except PushHandoffBusy:
+                            # This replacement is still serving callbacks. Keep
+                            # it reachable by shutdown even after partial publication.
+                            retained.add(camera_id)
+                            publication_attempted.add(camera_id)
+                            replacement_stopped[camera_id] = False
+                            rollback_incomplete = True
+                            LOGGER.exception("busy replacement retained for camera %s", camera_id)
                         except Exception:
                             LOGGER.exception(
                                 "failed to stop replacement camera %s during rollback",
@@ -1646,6 +1682,12 @@ class AppManager:
                             rollback_incomplete = True
                 for camera_id in publication_attempted:
                     old_worker = previous[camera_id]
+                    if camera_id in retained:
+                        try:
+                            old_worker.close()
+                        except Exception:
+                            LOGGER.exception("failed to close retired camera %s", camera_id)
+                        old_worker = replacements[camera_id]
                     old_camera = old_worker.camera
                     self.workers[camera_id] = old_worker
                     for label, restore in (
@@ -1673,7 +1715,8 @@ class AppManager:
                                 camera_id,
                             )
                             rollback_incomplete = True
-                    self.motion_evidence[camera_id] = previous_evidence[camera_id]
+                    if camera_id not in retained:
+                        self.motion_evidence[camera_id] = previous_evidence[camera_id]
                 for camera_id in previous.keys() - publication_attempted:
                     self.motion_evidence[camera_id] = previous_evidence[camera_id]
                 for camera_id, old_worker in previous.items():

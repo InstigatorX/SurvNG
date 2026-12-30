@@ -127,6 +127,9 @@ class TlsConfig(BaseModel):
 class OnvifConfig(BaseModel):
     enabled: bool = False
     transport: Literal["pullpoint", "push"] = "pullpoint"
+    push_lease_seconds: Literal[105, 300, 600] = 105
+    # Read old trial configs without silently changing an experimental policy.
+    push_renewal_profile: Literal["standard"] = Field(default="standard", exclude=True)
     host: str = Field(default="", max_length=255)
     port: int = Field(default=8000, ge=1, le=65535)
     username: str = Field(default="", max_length=256)

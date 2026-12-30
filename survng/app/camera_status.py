@@ -43,6 +43,8 @@ class CameraStatusProvider(Protocol):
 
 
 class CameraLifecycleStatusProvider(Protocol):
+    onvif: OnvifEventListener
+
     def runtime_status(self) -> dict[str, Any]: ...
 
 
@@ -79,7 +81,6 @@ class CameraStatusService:
         capture: CameraCaptureService,
         motion_analysis: MotionAnalysisService,
         motion_evidence: MotionEvidenceRepository,
-        onvif: OnvifEventListener,
         qualification_pipeline: MotionPipeline,
         observation_pipeline: MotionPipeline,
         fusion_pipeline: MotionPipeline,
@@ -99,7 +100,6 @@ class CameraStatusService:
         self.capture = capture
         self.motion_analysis = motion_analysis
         self.motion_evidence = motion_evidence
-        self.onvif = onvif
         self.qualification_pipeline = qualification_pipeline
         self.observation_pipeline = observation_pipeline
         self.fusion_pipeline = fusion_pipeline
@@ -115,6 +115,7 @@ class CameraStatusService:
         self.monotonic = monotonic
 
     def snapshot(self) -> dict[str, Any]:
+        onvif = self.lifecycle.onvif
         with self.runtime_state.lock:
             enabled = self.runtime_state.enabled
             detection_enabled = self.runtime_state.detection_enabled
@@ -232,15 +233,15 @@ class CameraStatusService:
             "capture_stats": capture["capture_stats"],
             "stream_dimensions": capture["stream_dimensions"],
             "onvif_enabled": self.camera.onvif.enabled,
-            "onvif_connected": self.onvif.connected,
-            "onvif_last_event_at": self.onvif.last_event_at,
-            "onvif_last_camera_event_at": self.onvif.last_camera_event_at,
-            "onvif_last_motion_event_at": self.onvif.last_motion_event_at,
+            "onvif_connected": onvif.connected,
+            "onvif_last_event_at": onvif.last_event_at,
+            "onvif_last_camera_event_at": onvif.last_camera_event_at,
+            "onvif_last_motion_event_at": onvif.last_motion_event_at,
             "spatial_alignment": alignment,
             "last_motion_at": last_motion_at,
             "detection_enabled": detection_enabled,
             "incidents": self.incidents.status(),
-            **self._onvif_diagnostics(),
+            **self._onvif_diagnostics(onvif),
             "motion_qualification": motion,
             "lifecycle": self.lifecycle.runtime_status(),
         }
@@ -253,7 +254,8 @@ class CameraStatusService:
     def _rounded(age: float | None) -> float | None:
         return round(age, 3) if age is not None else None
 
-    def _onvif_diagnostics(self) -> dict[str, Any]:
+    @staticmethod
+    def _onvif_diagnostics(onvif: OnvifEventListener) -> dict[str, Any]:
         fields = (
             "last_error", "last_connected_at", "last_poll_success_at",
             "last_poll_error", "last_poll_error_at", "retry_attempts",
@@ -268,13 +270,13 @@ class CameraStatusService:
             "subscription_termination_time", "subscription_lifetime_seconds",
         )
         diagnostics = {
-            f"onvif_{field}": getattr(self.onvif, field)
+            f"onvif_{field}": getattr(onvif, field)
             for field in fields
         }
-        diagnostics["onvif_unreachable"] = bool(getattr(self.onvif, "unreachable", False))
-        diagnostics["onvif_abandoned_workers"] = int(getattr(self.onvif, "abandoned_workers", 0) or 0)
+        diagnostics["onvif_unreachable"] = bool(getattr(onvif, "unreachable", False))
+        diagnostics["onvif_abandoned_workers"] = int(getattr(onvif, "abandoned_workers", 0) or 0)
         effectiveness_snapshot = getattr(
-            self.onvif, "effectiveness_snapshot", None
+            onvif, "effectiveness_snapshot", None
         )
         if callable(effectiveness_snapshot):
             diagnostics.update(

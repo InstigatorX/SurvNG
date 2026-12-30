@@ -506,3 +506,13 @@ def test_close_never_marks_camera_closed_with_residual_worker(
     assert owned.state.phase is CameraLifecyclePhase.FAILED
     owned.motion_runtime.close.assert_not_called()
     owned.capture.close.assert_not_called()
+
+
+@pytest.mark.parametrize("transport", ["pullpoint", "push"])
+def test_only_push_resets_transferred_history_on_disable_and_stop(transport):
+    service, owned = _service()
+    owned.onvif.camera.onvif.transport = transport
+    service.start()
+    service.set_detection_enabled(False)
+    service.stop()
+    assert owned.motion_runtime.ingress.reset_push_history.call_count == (2 if transport == "push" else 0)
