@@ -69,8 +69,9 @@ bucket holding that rank, capped at the window maximum).
     measures pending commits at context exit and calls to `commit()`.
     On `main` it is normally one sync of the write-ahead log. The
     `survng-database-checkpoint` thread copies the log into the database file
-    every 30 seconds without the writer lock. A commit does so itself only
-    if the log passes 8,192 pages or that thread is not running.
+    every 30 seconds and on request between retention batches, without the
+    writer lock. New connections keep an automatic checkpoint threshold of
+    8,192 frames while the worker is available and SQLite's default otherwise.
   - `write_lock_wait_ms` measures only contended main writer acquisitions.
     `write_lock_hold_ms` totals the time the context owned the main writer.
     Holds overlap SQL execution, commit and work between statements.
@@ -105,6 +106,37 @@ transaction ends or the connection closes.
 
 The production soak collector (`scripts/production-soak.py`) records these
 fields in each sample and flags threshold breaches in `--summarize`.
+
+### Investigating nightly database retention
+
+On the service host, inspect the active run or the last run in this process.
+
+```sh
+./survngctl status | jq '.database_retention | {timing: (.current_checkpoint_timing // .last_run.checkpoint_timing), late_checkpoint}'
+```
+
+- Compare `requests`, `declined`, `wait_timeouts` and `interrupted_waits`.
+  The maximum wait includes queue time. A timeout stops retention waiting
+  for that pass. If the last timed-out request finishes after the run ends,
+  `database_retention.late_checkpoint` keeps that result separately until
+  the next run starts. Worker failure and shutdown also release waiters.
+- `passes` counts worker passes ending during the run, including periodic ones.
+  `requested_passes` counts those started for a request. Requests can coalesce.
+  `slowest_pass.duration_ms` includes retries. Frame counts come from the
+  final passive checkpoint in a pass. `copied_frames` is cumulative for the
+  current WAL, and `backlog_frames` is the remaining difference. A partial
+  pass can reflect a reader or concurrent writes. Unknown counts and failed
+  passes leave backlog null and are counted separately.
+- For each deleting stage, `slow_holds` counts committed batches holding the
+  writer for at least one second. `peak_commit` keeps timings from one batch,
+  including changed rows since the last accepted request. `worker_active`,
+  `last_pass` and `next_pass` refer to the observation just after both locks
+  were released. The preceding pass may predate the run. The following pass
+  is absent until one finishes during the run. Times are Unix seconds.
+
+These observations use existing work only. They cannot establish whether a
+particular commit performed an automatic checkpoint. Capture the snapshot
+before restarting the service or running retention again.
 
 ## Legacy removal requirement
 

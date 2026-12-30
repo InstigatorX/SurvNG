@@ -1298,6 +1298,8 @@ def test_retention_waits_for_checkpoint_without_either_lock_and_stop_interrupts(
         run = pool.submit(retention.run_once, dry_run=False)
         try:
             assert requested.wait(5)
+            current = retention.status()["current_checkpoint_timing"]
+            assert current["stages"]["acquired_samples"]["batches"] == 2
             assert store._lock.acquire(False)
             try:
                 assert store._database_write_lock.acquire(False)
@@ -1314,18 +1316,27 @@ def test_retention_waits_for_checkpoint_without_either_lock_and_stop_interrupts(
             result = run.result(timeout=2)
             assert result["interrupted"]
             assert result["steps"]["acquired_samples"]["deleted"] == 2
+            metrics = result["checkpoint_timing"]
+            assert metrics["requests"] == metrics["interrupted_waits"] == 1
+            assert metrics["wait_timeouts"] == 0
+            assert retention.status()["current_checkpoint_timing"] is None
         finally:
             done.set()
 
 
 def test_retention_retries_declined_request_and_bounds_stalled_checkpoint(tmp_path, monkeypatch):
+    from survng.app.local_observability import _database_retention_snapshot
+
     store = EventStore(tmp_path)
     done = threading.Event()
     requests = []
 
     def request():
         requests.append(True)
-        return None if len(requests) == 1 else done
+        if len(requests) == 1:
+            return None
+        timing.start_pass()
+        return done
 
     monkeypatch.setattr(database_retention, "CHECKPOINT_CHANGES", 2)
     monkeypatch.setattr(database_retention, "BATCH_ROWS", 1)
@@ -1335,12 +1346,89 @@ def test_retention_retries_declined_request_and_bounds_stalled_checkpoint(tmp_pa
             "insert into scene_activity_decisions values (?,'gate','[]','unsupported',null,'r','1','{}',1)",
             [('a',), ('b',), ('c',)],
         )
-    retention = DatabaseRetention(store, DatabaseRetentionConfig, pause_seconds=0, request_checkpoint=request)
+    timing = database_retention.DatabaseRetentionTiming()
+    retention = DatabaseRetention(
+        store, DatabaseRetentionConfig, pause_seconds=0, request_checkpoint=request, checkpoint_timing=timing,
+    )
     with ThreadPoolExecutor(1) as pool:
         run = pool.submit(retention.run_once, dry_run=False)
         try:
             result = run.result(timeout=5)
             assert result["steps"]["activity_decisions"]["deleted"] == 3
             assert len(requests) == 2
+            metrics = result["checkpoint_timing"]
+            assert metrics["requests"] == 2 and metrics["declined"] == 1
+            assert metrics["wait_timeouts"] == 1 and metrics["max_wait_ms"] >= 45
+            assert metrics["last_timeout_at_epoch_seconds"] > 0
+            assert metrics["stages"]["activity_decisions"]["batches"] == 3
+            assert retention.status()["late_checkpoint"] is None
+            timing.end_pass(done, (300, 275))
+            timing.start_pass()
+            timing.end_pass(None, (300, 300))
+            observed = _database_retention_snapshot(retention)
+            assert observed["late_checkpoint"]["backlog_frames"] == 25
+            assert observed["last_run"]["checkpoint_timing"]["passes"] == 0
+            retention.run_once(dry_run=True)
+            assert retention.status()["late_checkpoint"] is None
         finally:
             done.set()
+
+
+def test_retention_keeps_peak_commit_with_checkpoint_context(store, monkeypatch):
+    from survng.app.local_observability import _database_retention_snapshot
+    from survng.app.main_database import MainDatabaseCheckpointer
+
+    worker = MainDatabaseCheckpointer(store.db_path, interval=60)
+    retention = DatabaseRetention(
+        store, DatabaseRetentionConfig, pause_seconds=0, clock=lambda: NOW,
+        request_checkpoint=worker.request_checkpoint, checkpoint_timing=worker.retention_timing,
+    )
+    monkeypatch.setattr(database_retention, "CHECKPOINT_CHANGES", 1)
+    worker.start()
+    try:
+        deadline = time.monotonic() + 5
+        while worker.request_checkpoint() is None:
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        result = retention.run_once(dry_run=False)
+        metrics = result["checkpoint_timing"]
+        assert metrics["requested_passes"] >= 1
+        assert metrics["failed_passes"] == metrics["wait_timeouts"] == 0
+        assert metrics["slowest_pass"]["duration_ms"] > 0
+        assert metrics["max_backlog_frames"] == 0
+        peak = metrics["stages"]["acquired_samples"]["peak_commit"]
+        assert peak["commit_ms"] > 0 and peak["changes"] > 0
+        assert peak["writer_hold_ms"] >= peak["commit_ms"]
+        assert peak["last_pass"]["requested"] == 1
+        assert peak["next_pass"]["logged_frames"] > 0
+        assert peak["next_pass"]["backlog_frames"] == 0
+        snapshot = _database_retention_snapshot(retention)["last_run"]["checkpoint_timing"]
+        assert snapshot["stages"]["acquired_samples"]["peak_commit"] == peak
+        empty = retention.run_once(dry_run=True)["checkpoint_timing"]
+        assert empty["requests"] == 0 and not empty["stages"]
+        assert metrics["requests"] > 0
+    finally:
+        worker.stop()
+
+
+def test_checkpoint_context_preserves_matching_samples_and_unknown_backlog():
+    timing = database_retention.DatabaseRetentionTiming()
+    timing.start_run()
+    timing.start_pass()
+    timing.end_pass(None, (-1, -1))
+    assert timing.snapshot()["max_backlog_frames"] is None
+    timing.start_pass()
+    timing.batch("activity_decisions", 30, 300, 1500, 1600, 80, 1000)
+    timing.end_pass(threading.Event(), (5000, 2800))
+    timing.batch("activity_decisions", 60, 360, 10, 2000, 1850, 1000)
+    timing.start_pass()
+    timing.end_pass(threading.Event(), (5200, 5200))
+    result = timing.snapshot(finish=True)
+    assert result["unknown_passes"] == 1 and result["incomplete_passes"] == 1
+    assert result["max_backlog_frames"] == 2200
+    stage = result["stages"]["activity_decisions"]
+    assert stage["slow_holds"] == 2 and stage["max_hold_ms"] == 2000
+    peak = stage["peak_commit"]
+    assert peak["changes_since_request"] == 300 and peak["commit_ms"] == 1500
+    assert peak["worker_active"] == 1 and peak["last_pass"]["backlog_frames"] is None
+    assert peak["next_pass"]["backlog_frames"] == 2200

@@ -619,9 +619,17 @@ def test_runtime_status_includes_resources_without_semantic_service() -> None:
 
 def test_database_retention_status_is_allowlisted() -> None:
     secret = "rtsp://admin:secret@camera"
+    timing = {
+        "requests": 2, "wait_timeouts": 1, "error": secret,
+        "slowest_pass": {"duration_ms": 50, "logged_frames": secret, "path": secret},
+        "stages": {secret: {}, "motion_audits": {"peak_commit": {
+            "commit_ms": 5, "sql": secret, "next_pass": {"backlog_frames": 8, "path": secret},
+        }}},
+    }
     manager = _manager()
     manager.database_retention = SimpleNamespace(status=Mock(return_value={
         "enabled": True, "dry_run": True, "running": False, "runs": 2,
+        "current_checkpoint_timing": timing,
         "next_run_at": "2026-11-12T03:00:00+00:00",
         "policy": {"empty_discovery_hours": 24.0, "activity_days": 30,
                    "motion_audit_days": 30, "interval_hours": 24.0, "run_at": "03:00",
@@ -629,6 +637,7 @@ def test_database_retention_status_is_allowlisted() -> None:
         "last_run": {
             "started_at": "2026-11-11T03:00:00+00:00", "dry_run": True,
             "duration_seconds": 42.5, "error": secret,
+            "checkpoint_timing": timing,
             "steps": {"motion_audits": {"eligible": 7, "deleted": 0, "sql": secret}},
             "motion_sample_files_deleted": 0,
             "motion_sample_file_failures": {"volume_unknown": 3, secret: 1, "os_error": secret},
@@ -640,6 +649,11 @@ def test_database_retention_status_is_allowlisted() -> None:
     )["database_retention"]
 
     failures = status["last_run"]["motion_sample_file_failures"]
+    observed = status["last_run"]["checkpoint_timing"]
+    assert observed == status["current_checkpoint_timing"]
+    assert observed["wait_timeouts"] == 1
+    assert observed["slowest_pass"]["logged_frames"] is None
+    assert observed["stages"]["motion_audits"]["peak_commit"]["next_pass"]["backlog_frames"] == 8
     assert failures["volume_unknown"] == 3
     assert failures["os_error"] == 0
     assert sum(failures.values()) == 3

@@ -469,6 +469,7 @@ def test_admin_get_does_not_hold_manager_lock_and_filters_health_data(tmp_path):
         "enabled": True, "running": False, "last_error": "secret",
         "last_run": {
             "duration_seconds": "secret", "path": "secret",
+            "checkpoint_timing": {"wait_timeouts": 1, "error": "secret"},
             "steps": {
                 "candidate_jobs": {"deleted": 3, "eligible": "secret", "error": "secret"},
                 "unknown": {"deleted": "secret"},
@@ -486,4 +487,5 @@ def test_admin_get_does_not_hold_manager_lock_and_filters_health_data(tmp_path):
     report = route.endpoint()
     assert "secret" not in json.dumps(report)
     assert report["retention"]["last_run"]["steps"]["candidate_jobs"]["deleted"] == 3
+    assert "checkpoint_timing" not in report["retention"]["last_run"]
     assert report["retention"]["error"]

@@ -116,8 +116,13 @@ def test_requested_pass_runs_on_worker_and_failure_releases_waiter(path: Path, m
             raise sqlite3.OperationalError("disk I/O error")
 
         monkeypatch.setattr(worker, "checkpoint", fail)
+        worker.retention_timing.start_run()
         done = worker.request_checkpoint()
         assert done is not None and done.wait(5)
+        metrics = worker.retention_timing.snapshot(finish=True)
+        assert metrics["failed_passes"] == metrics["requested_passes"] == 1
+        assert metrics["max_backlog_frames"] is None
+        assert metrics["slowest_pass"]["failed"] == 1
         _wait(lambda: _autocheckpoint(path) != main_database.BACKSTOP_CHECKPOINT_PAGES)
         assert worker.request_checkpoint() is None
     finally:
@@ -163,8 +168,13 @@ def test_requested_checkpoint_backs_off_when_reader_pins_wal(path: Path) -> None
             reader.execute("begin")
             reader.execute("select * from t").fetchall()
             _write(path, 1)
+            worker.retention_timing.start_run()
             done = worker.request_checkpoint()
             assert done is not None and done.wait(5)
+            metrics = worker.retention_timing.snapshot(finish=True)
+            assert metrics["incomplete_passes"] == 1
+            sample = metrics["slowest_pass"]
+            assert metrics["max_backlog_frames"] == sample["logged_frames"] - sample["copied_frames"] > 0
             assert worker.request_checkpoint() is None
             assert not reader.execute("select * from t").fetchall()
         _wait(lambda: worker.request_checkpoint() is not None)

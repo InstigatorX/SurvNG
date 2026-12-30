@@ -910,6 +910,45 @@ def _retention_run_at(value: object) -> str | None:
     return text if re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", text) else None
 
 
+def _checkpoint_pass_snapshot(raw: object) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    return _numeric_fields(raw, (
+        "at_epoch_seconds", "duration_ms", "requested", "failed",
+        "logged_frames", "copied_frames", "backlog_frames",
+    ))
+
+
+def _checkpoint_timing_snapshot(raw: object) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    result = _numeric_fields(raw, (
+        "requests", "declined", "interrupted_waits", "wait_timeouts", "max_wait_ms",
+        "last_timeout_at_epoch_seconds", "passes", "requested_passes", "failed_passes",
+        "unknown_passes", "incomplete_passes", "max_backlog_frames", "metric_failures",
+    ))
+    result["slowest_pass"] = _checkpoint_pass_snapshot(raw.get("slowest_pass"))
+    stages = raw.get("stages") if isinstance(raw.get("stages"), dict) else {}
+    result["stages"] = {}
+    for name in _RETENTION_STEPS:
+        row = stages.get(name)
+        if not isinstance(row, dict):
+            continue
+        stage = _numeric_fields(row, ("batches", "slow_holds", "max_hold_ms"))
+        peak = row.get("peak_commit")
+        if isinstance(peak, dict):
+            stage["peak_commit"] = {
+                **_numeric_fields(peak, (
+                    "at_epoch_seconds", "commit_ms", "writer_hold_ms", "statements_ms",
+                    "changes", "changes_since_request", "worker_active",
+                )),
+                "last_pass": _checkpoint_pass_snapshot(peak.get("last_pass")),
+                "next_pass": _checkpoint_pass_snapshot(peak.get("next_pass")),
+            }
+        result["stages"][name] = stage
+    return result
+
+
 def _database_retention_snapshot(service: Any) -> dict[str, Any]:
     """Report pruning policy and the last run's per-table counts."""
     status_source = getattr(service, "status", None)
@@ -929,6 +968,8 @@ def _database_retention_snapshot(service: Any) -> dict[str, Any]:
         "dry_run": bool(raw.get("dry_run")),
         "running": bool(raw.get("running")),
         "runs": int(_number(raw.get("runs"))),
+        "current_checkpoint_timing": _checkpoint_timing_snapshot(raw.get("current_checkpoint_timing")),
+        "late_checkpoint": _checkpoint_pass_snapshot(raw.get("late_checkpoint")),
         "next_run_at": str(raw.get("next_run_at") or "")[:40],
         "policy": {
             **_numeric_fields(policy, (
@@ -949,6 +990,7 @@ def _database_retention_snapshot(service: Any) -> dict[str, Any]:
             "dry_run": bool(last.get("dry_run")),
             "interrupted": bool(last.get("interrupted")),
             "duration_seconds": _optional_number(last.get("duration_seconds")),
+            "checkpoint_timing": _checkpoint_timing_snapshot(last.get("checkpoint_timing")),
             "steps": {
                 name: _numeric_fields(steps.get(name), ("eligible", "deleted", "skipped_batches"))
                 for name in _RETENTION_STEPS

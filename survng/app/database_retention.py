@@ -41,7 +41,8 @@ from typing import Any, Callable, Iterator, Literal, Sequence
 
 from .config import DatabaseRetentionConfig
 from .incident_utils import event_snapshot_path
-from .main_database import MainDatabaseConnection
+from .main_database import SLOW_TRANSACTION_MS, MainDatabaseConnection
+from .retention_metrics import DatabaseRetentionTiming
 
 LOGGER = logging.getLogger(__name__)
 
@@ -220,12 +221,14 @@ class DatabaseRetention:
         startup_delay_seconds: float = STARTUP_DELAY_SECONDS,
         tz: tzinfo | None = None,
         request_checkpoint: Callable[[], threading.Event | None] | None = None,
+        checkpoint_timing: DatabaseRetentionTiming | None = None,
     ) -> None:
         self._events = events
         self._config = config
         self._clock = clock
         self._pause_seconds = pause_seconds
         self._request_checkpoint = request_checkpoint
+        self._checkpoint_timing = checkpoint_timing or DatabaseRetentionTiming()
         self._changes_since_request = 0
         # Rows per deleting batch, by stage; adapts to how long batches hold the writer.
         self._batch_rows: dict[str, int] = {}
@@ -272,6 +275,8 @@ class DatabaseRetention:
                 "enabled": bool(config.enabled),
                 "dry_run": bool(config.dry_run),
                 "running": self._running,
+                "current_checkpoint_timing": self._checkpoint_timing.snapshot(),
+                "late_checkpoint": self._checkpoint_timing.late_pass(),
                 "policy": {
                     "empty_discovery_hours": float(config.empty_discovery_hours),
                     "activity_days": int(config.activity_days),
@@ -388,6 +393,7 @@ class DatabaseRetention:
         }
         started = time.monotonic()
         with self._status_lock:
+            self._checkpoint_timing.start_run()
             self._running = True
         result: dict[str, Any] = {
             "started_at": _iso(now),
@@ -418,6 +424,7 @@ class DatabaseRetention:
         finally:
             result["duration_seconds"] = round(time.monotonic() - started, 1)
             with self._status_lock:
+                result["checkpoint_timing"] = self._checkpoint_timing.snapshot(finish=True)
                 self._running = False
                 self._status["runs"] = int(self._status.get("runs") or 0) + 1
                 self._status["last_run"] = result
@@ -992,7 +999,7 @@ class DatabaseRetention:
                 self._check_stop()
                 with self._events._connect() as conn:
                     warm(conn, batch)
-            held = self._write(step, lambda conn, batch=batch: operation(conn, batch), durable=durable)
+            held = self._write(step, lambda conn, batch=batch: operation(conn, batch), durable=durable, stage=stage)
             if held > WRITE_HOLD_TARGET_SECONDS:
                 rows = max(MIN_BATCH_ROWS, rows // 2)
             elif held < WRITE_HOLD_TARGET_SECONDS * WRITE_HOLD_GROW_BELOW:
@@ -1001,6 +1008,7 @@ class DatabaseRetention:
 
     def _write(
         self, step: dict[str, int], operation: Callable[[MainDatabaseConnection], int], *, durable: bool = True,
+        stage: str = "",
     ) -> float:
         """Run one deleting transaction; returns how long it held the writer.
 
@@ -1029,6 +1037,11 @@ class DatabaseRetention:
         else:
             step["deleted"] += deleted
             self._changes_since_request += changes
+            if stage:
+                self._checkpoint_timing.batch(
+                    stage, changes, self._changes_since_request, conn._commit_ms,
+                    conn._write_lock_held_ms, conn._statements_ms, SLOW_TRANSACTION_MS,
+                )
         # Yield the writer as long as it was held (capped), so live work
         # waiting behind the job gets its turn.
         pause = max(self._pause_seconds, min(held, MAX_YIELD_SECONDS)) if self._pause_seconds else 0.0
@@ -1045,15 +1058,23 @@ class DatabaseRetention:
         self._check_stop()
         done = self._request_checkpoint()
         if done is None:
+            self._checkpoint_timing.request("declined", 0.0)
             return  # Worker unavailable or backing off. Retry after the next batch.
         self._changes_since_request = 0
-        deadline = time.monotonic() + CHECKPOINT_WAIT_SECONDS
-        while not done.is_set():
-            self._check_stop()
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            done.wait(min(remaining, 0.1))
+        started = time.monotonic()
+        deadline = started + CHECKPOINT_WAIT_SECONDS
+        outcome = "interrupted"
+        try:
+            while not done.is_set():
+                self._check_stop()
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    outcome = "timeout"
+                    return
+                done.wait(min(remaining, 0.1))
+            outcome = "signalled"
+        finally:
+            self._checkpoint_timing.request(outcome, started, done)
 
     def _check_stop(self) -> None:
         if self._stop.is_set():

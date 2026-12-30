@@ -422,6 +422,7 @@ class AppManager:
         self.database_retention = DatabaseRetention(
             self.events, lambda: self.config.database_retention,
             request_checkpoint=self.database_checkpointer.request_checkpoint,
+            checkpoint_timing=self.database_checkpointer.retention_timing,
         )
         try:
             self.mqtt = MqttLifecycle(config.mqtt, self._build_mqtt_service)

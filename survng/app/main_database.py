@@ -17,6 +17,7 @@ from typing import Any, Literal, Self
 from weakref import WeakSet
 
 from .perf_samples import SlowSiteTable, caller_site
+from .retention_metrics import DatabaseRetentionTiming
 from .runtime_metrics import LatencyHistogram
 
 LOGGER = logging.getLogger(__name__)
@@ -897,6 +898,7 @@ class MainDatabaseCheckpointer:
         self._condition = threading.Condition()
         self._pending: threading.Event | None = None
         self._accept_after = float("inf")  # unavailable until the initial pass succeeds
+        self.retention_timing = DatabaseRetentionTiming()
 
     def request_checkpoint(self) -> threading.Event | None:
         """Wake the worker. The event signals the end of an attempt, even on failure."""
@@ -944,7 +946,13 @@ class MainDatabaseCheckpointer:
             done = None
             try:
                 while not self._stop.is_set():
-                    logged, copied = self.checkpoint(connection)
+                    frames = None
+                    self.retention_timing.start_pass()
+                    try:
+                        frames = self.checkpoint(connection)
+                    finally:
+                        self.retention_timing.end_pass(done, frames)
+                    logged, copied = frames
                     with self._condition:
                         # Back off if a reader pins the log or another checkpoint is busy.
                         self._accept_after = time.monotonic()
