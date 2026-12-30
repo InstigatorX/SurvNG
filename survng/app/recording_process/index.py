@@ -203,8 +203,24 @@ class RecordingIndexMixin:
                 return True
         return uncertain_recording_time(path, self._clock_faults, allow_approximate=allow_approximate)
 
+    def recording_cut_rows(self, camera_id: str, start: float, end: float) -> list[dict]:
+        """A best-effort indexed pair after a clean EOF. Never wait for a writer."""
+        with connect_database(self.index_path, "recording_index", mode="ro", timeout=0) as conn:
+            rows = conn.execute(
+                "SELECT path,start_epoch,end_epoch,playback_duration_seconds,playable "
+                "FROM recordings INDEXED BY recordings_range "
+                "WHERE camera_id=? AND source='main' AND start_epoch BETWEEN ? AND ? "
+                "ORDER BY start_epoch,end_epoch LIMIT 3",
+                (camera_id, start, end + 1e-6),
+            ).fetchall()
+        # Keep a third row to expose ambiguity. Never skip an unusable cut.
+        if any(not row["playable"] or self.recording_time_uncertain(row["path"]) for row in rows):
+            return []
+        return [self._bound_recording_availability(dict(row)) for row in rows]
+
     def recording_clocks_current(
         self, camera_id: str, clocks: dict[str, float], *, fresh: bool,
+        cuts: dict[str, tuple[float, str]] | None = None,
     ) -> bool:
         """Check only the files used for inference, without media I/O or discovery."""
         if not clocks:
@@ -212,10 +228,11 @@ class RecordingIndexMixin:
         # Including camera and source in the predicate can turn a few
         # primary-key lookups into a scan of this camera's entire history.
         # A conflicting row must not look like an unindexed open fragment.
+        paths = tuple(dict.fromkeys((*clocks, *cuts))) if cuts else tuple(clocks)
         with self._index_connection() as conn:
             rows = conn.execute(
-                "select path,camera_id,source,start_epoch,playable from recordings "
-                f"where path in ({','.join('?' for _ in clocks)})", tuple(clocks),
+                "select path,camera_id,source,start_epoch,playable,end_epoch,playback_duration_seconds from recordings "
+                f"where path in ({','.join('?' for _ in paths)})", paths,
             ).fetchall()
         if any(r["camera_id"] != camera_id or r["source"] != "main" or not r["playable"] for r in rows):
             return False
@@ -232,7 +249,7 @@ class RecordingIndexMixin:
                         starts.setdefault(str(recent[0]), recent[1])
             item = self.processes.get(key)
             closed = getattr(item[2], "closed_starts", None) if item else None
-            for name in clocks:
+            for name in paths:
                 if name not in starts:
                     return False
                 measured = self._closed_cut_result_locked(key, Path(name))
@@ -244,6 +261,18 @@ class RecordingIndexMixin:
                 for path, start in list(closed):
                     if first_cut_epoch(path) is None:
                         starts[str(path)] = start
+        if cuts:
+            # An unchanged origin does not rule out a shorter measured clip.
+            # Check the same boundary again for split and reused negatives.
+            indexed = {r["path"]: self._bound_recording_availability(dict(r)) for r in rows}
+            for left, (start, right) in cuts.items():
+                if (left not in indexed or right not in indexed or right not in clocks
+                        or self.recording_time_uncertain(left) or self.recording_time_uncertain(right)
+                        or start != indexed[left]["start_epoch"]
+                        or not math.isclose(start, starts[left], rel_tol=0, abs_tol=1e-6)
+                        or not math.isclose(starts[right], indexed[right]["start_epoch"], rel_tol=0, abs_tol=1e-6)
+                        or not 0 <= indexed[right]["start_epoch"] - indexed[left]["end_epoch"] <= 1e-6):
+                    return False
         return all(math.isclose(
             starts[name] - recording_video_lead({"path": name, "start_epoch": starts[name]}),
             origin, rel_tol=0, abs_tol=1e-6,

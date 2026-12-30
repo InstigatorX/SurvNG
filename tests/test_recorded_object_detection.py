@@ -264,6 +264,159 @@ class RecordedBatchPolicyTest(unittest.TestCase):
                 self.assertIsNotNone(result.sampling_failure)
                 self.assertFalse(result.sampled_offsets)
 
+    def test_closed_cut_published_during_decoder_wait_completes_the_sample_pair(self):
+        for mode in ("consecutive", "withdrawn", "corrected", "shorter", "overlap",
+                     "ambiguous", "gap", "open", "uncertain", "invalidated", "restart"):
+            with self.subTest(mode=mode):
+                first = "19700101-001635.000000+0000-" + "d" * 32 + "-000000004.mp4"
+                generation = "e" if mode == "restart" else "d"
+                second = "19700101-001640.040000+0000-" + generation * 32 + "-000000005.mp4"
+                before = dict(path=first, start_epoch=995., end_epoch=1000.04)
+                after = dict(path=second, start_epoch=1000.04, end_epoch=1010.,
+                             open=mode == "open", timing_uncertain=mode == "uncertain")
+                if mode in ("overlap", "gap"):
+                    after["start_epoch"] += -.01 if mode == "overlap" else .01
+                current = dict(before)
+                if mode == "corrected":
+                    current["start_epoch"] += .02
+                if mode == "shorter":
+                    current["end_epoch"] -= .01
+                rows = [before]
+                backend = self.backend(stages=[[-.5, 0]], event_refinement_retry_seconds=12)
+                backend._detect_objects.side_effect = lambda *a, **kw: []
+                backend.recorder.recording_rows_between = Mock(side_effect=lambda *a, **kw: list(rows))
+                backend.recorder.recording_cut_rows = Mock(side_effect=lambda *a: list(rows))
+                backend.recorder.recording_clocks_current = Mock(return_value=mode != "invalidated")
+                backend.decode_budget = Mock()
+                lease = Mock()
+
+                def reserve(**kwargs):
+                    rows[:] = [current, after] if mode != "withdrawn" else [after]
+                    if mode == "ambiguous":
+                        rows.append(dict(after, path="another.mp4"))
+                    return lease
+
+                backend.decode_budget.reserve_workflow.side_effect = reserve
+
+                def decode(path, offsets, **kwargs):
+                    if str(path) == first:
+                        offsets = [offset for offset in offsets if offset < 4.99]
+                    return self.decode(path, offsets, **kwargs)
+
+                backend._read_recorded_frames.side_effect = decode
+                backend._read_recorded_frame.return_value = np.zeros((100, 100, 3), np.uint8)
+                result = backend.detect(self.event)
+                lease.release.assert_called_once()
+                if mode == "consecutive":
+                    self.assertIsNone(result.sampling_failure)
+                    self.assertEqual(len(result.sampled_offsets), 2)
+                    self.assertAlmostEqual(result.sampled_offsets[0], -.5)
+                    self.assertAlmostEqual(result.sampled_offsets[1], .04)
+                    backend._read_recorded_frame.assert_not_called()
+                else:
+                    self.assertIsNotNone(result.sampling_failure)
+                backend.recorder.recording_rows_between.assert_called_once()
+                backend.recorder.recording_cut_rows.assert_called_once_with("gate", 995., 1000.04)
+                self.assertEqual(result.timings_ms["recording_cut_rechecks"], 1)
+
+    def test_eof_index_recheck_is_bounded_and_skips_expired_or_unrelated_reads(self):
+        first = "19700101-001635.000000+0000-" + "d" * 32 + "-000000004.mp4"
+        row = dict(path=first, start_epoch=995., end_epoch=1000.04)
+        for mode in ("absent", "expired", "distant", "failed", "unavailable"):
+            with self.subTest(mode=mode):
+                recorder = SimpleNamespace(recording_cut_rows=Mock(return_value=[row]))
+                if mode == "unavailable":
+                    recorder.recording_cut_rows.side_effect = OSError("no index")
+                sampler = _EventRecordedSampler(
+                    camera_id="gate", recorder=recorder, frame_reader=Mock(return_value=None),
+                    batch_frame_reader=Mock(return_value=({}, 1)), rows=[row],
+                    may_follow_cut=lambda: mode != "failed",
+                )
+                offsets = [3., 3.1] if mode == "distant" else [4.97, 5.]
+                frames, _, _ = sampler.frames_at(
+                    Path(first), offsets, deadline=0 if mode == "expired" else None,
+                )
+                self.assertFalse(frames)
+                expected = 1 if mode in ("absent", "unavailable") else 0
+                self.assertEqual(recorder.recording_cut_rows.call_count, expected)
+
+    def test_a_shortened_cut_invalidates_an_exact_pair_and_its_cached_negative(self):
+        from survng.app.recording_process.recorder import Recorder
+        for phase in ("before_decode", "during_decode", "reuse"):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                recorder = Recorder("ffmpeg", root, segment_seconds=10)
+                base = "d" * 32
+                first = root / f"19700101-001635.000000+0000-{base}-000000004.mp4"
+                second = root / f"19700101-001640.040000+0000-{base}-000000005.mp4"
+
+                def store(path, start, end):
+                    path.write_bytes(b"test")
+                    recorder._store_recording_rows("gate", "main", [
+                        dict(path=str(path), name=path.name, size_bytes=4, modified_at=0,
+                             start_epoch=start, end_epoch=end, duration_seconds=end - start, source="main"),
+                    ])
+
+                def shorten():
+                    with recorder._index_connection() as db:
+                        db.execute("update recordings set playback_duration_seconds=4.98 where path=?", (str(first),))
+
+                store(first, 995., 1000.04)
+                if phase != "before_decode":
+                    store(second, 1000.04, 1010.)
+                backend = self.backend(stages=[[-.5, 0]], event_refinement_retry_seconds=12)
+                backend.recorder = recorder
+                backend._detect_objects.side_effect = lambda *a, **kw: []
+                backend._read_recorded_frame.return_value = np.zeros((100, 100, 3), np.uint8)
+
+                def decode(path, offsets, **kwargs):
+                    if path == first:
+                        if phase == "before_decode":
+                            store(second, 1000.04, 1010.)
+                            shorten()
+                        offsets = [t for t in offsets if t < 4.99]
+                    elif phase == "during_decode":
+                        shorten()
+                    return self.decode(path, offsets, **kwargs)
+
+                backend._read_recorded_frames.side_effect = decode
+                qualification = {"refinement_split_allowed": True}
+                result = backend.detect(self.event, qualification=qualification)
+                if phase != "reuse":
+                    self.assertIsNotNone(result.sampling_failure)
+                    self.assertFalse(result.sampled_offsets)
+                else:
+                    self.assertIsNone(result.sampling_failure)
+                    look = json.loads(json.dumps(result.sampled_look))
+                    self.assertTrue(backend.sampled_look_current(self.event, qualification, look))
+                    old = dict(look, version=2)
+                    old.pop("cuts")
+                    self.assertFalse(backend.sampled_look_current(self.event, qualification, old))
+                    incomplete = dict(look)
+                    incomplete.pop("cuts")
+                    self.assertFalse(backend.sampled_look_current(self.event, qualification, incomplete))
+                    shorten()
+                    self.assertFalse(backend.sampled_look_current(self.event, qualification, look))
+
+    def test_rejected_cut_does_not_hold_an_extra_picture(self):
+        first = dict(path="old.mp4", start_epoch=995., end_epoch=1000.04)
+        second = dict(path="new.mp4", start_epoch=1000.04, end_epoch=1010.)
+        fallback = np.zeros((8, 8, 3), np.uint8)
+        rejected = np.ones_like(fallback)
+
+        def decode(path, offsets, **kwargs):
+            if path.name == "old.mp4":
+                return {}, 1
+            return {0.: _DecodedRecordedFrame(rejected, .6, True)}, 1
+
+        sampler = _EventRecordedSampler(
+            camera_id="gate", recorder=SimpleNamespace(), frame_reader=Mock(return_value=fallback),
+            batch_frame_reader=decode, rows=[first, second], may_follow_cut=lambda: True,
+        )
+        frames, _, _ = sampler.frames_at(Path("old.mp4"), [5.], deadline=None)
+        self.assertIs(frames[5.].frame, fallback)
+        self.assertEqual({id(f.frame) for f in sampler._frames.values() if f is not None}, {id(fallback)})
+
     def test_unpaired_or_damaged_batch_is_not_a_clean_end_of_cut(self):
         from survng.app.recorded_decoder import DecodeResult
         from survng.app.motion_pipeline.recorded_evidence import SamplingFailure

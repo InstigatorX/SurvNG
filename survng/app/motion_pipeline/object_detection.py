@@ -5,6 +5,7 @@ import json
 import logging
 import math
 import re
+import sqlite3
 import threading
 import time
 from collections import deque
@@ -270,6 +271,7 @@ class RecordedDetectionResult:
     sampled_window: tuple[float, float] | None = None
     sampled_offsets: tuple[float, ...] = ()
     sampled_clocks: dict[str, float] | None = None
+    sampled_cuts: dict[str, tuple[float, str]] | None = None
     sampled_look: dict[str, Any] | None = None
     # Before qualification, consensus and presentation can hide observations.
     had_raw_observations: bool = False
@@ -394,6 +396,8 @@ class _EventRecordedSampler:
         # Instants in an index hole and the row found for each.
         self._hole_rows: dict[float, tuple[float, dict[str, Any] | None]] = {}
         self.index_hole_lookups = 0
+        self.cut_rechecked = False
+        self.cut_wait_ms = 0.0
         self.time_rejected = False
 
     def recording_at(self, epoch: float, *, indexed_only: bool = False) -> dict[str, Any] | None:
@@ -552,6 +556,40 @@ class _EventRecordedSampler:
             return self._frames.get(key)
         return self._frames[key]
 
+    def _recheck_cut(
+        self, before: dict[str, Any], end: float, deadline: float | None,
+    ) -> dict[str, Any] | None:
+        # Prefetch precedes the workflow memory lease. A consecutive segment
+        # can be indexed while we wait for that lease or decode the first file.
+        # Check once per job without requesting discovery or polling open files.
+        lookup = getattr(self.recorder, "recording_cut_rows", None)
+        if (self.cut_rechecked or not callable(lookup) or before.get("open")
+                or before.get("timing_uncertain") or not GENERATED_SUFFIX.search(str(before["path"]))
+                or (deadline is not None and time.monotonic() >= deadline)):
+            return None
+        check_evidence_cancellation()
+        self.cut_rechecked = True
+        started = time.monotonic()
+        try:
+            rows = lookup(self.camera_id, float(before["start_epoch"]), end)
+        except (OSError, sqlite3.Error):
+            LOGGER.debug("closed cut lookup unavailable for %s", self.camera_id, exc_info=True)
+            return None
+        finally:
+            self.cut_wait_ms += (time.monotonic() - started) * 1000.0
+        check_evidence_cancellation()
+        if len(rows) != 2 or (deadline is not None and time.monotonic() >= deadline):
+            return None
+        current, following = rows
+        # A rewritten, withdrawn or ambiguous predecessor is not proof of
+        # adjacency for the pictures we decoded using the earlier clock.
+        if (current.get("open") or current.get("timing_uncertain")
+                or current.get("path") != before["path"]
+                or current.get("start_epoch") != before["start_epoch"]
+                or current.get("end_epoch") != end):
+            return None
+        return following
+
     def _next_at_eof(
         self, path: Path, offset: float, deadline: float | None,
     ) -> tuple[_DecodedRecordedFrame | None, int]:
@@ -563,13 +601,19 @@ class _EventRecordedSampler:
         """
         if self.may_follow_cut is None or not self.may_follow_cut():
             return None, 0
-        for before, after in zip(self._rows, self._rows[1:]):
+        for index, before in enumerate(self._rows):
             if str(before.get("path")) != str(path) or before.get("end_epoch") is None:
                 continue
             end = float(before["end_epoch"])
             target = float(before["start_epoch"]) + offset - recording_video_lead(before)
+            if not target <= end <= target + RECORDED_OPEN_SEGMENT_TAIL_SECONDS:
+                return None, 0
+            trailing = index + 1 == len(self._rows)
+            after = self._recheck_cut(before, end, deadline) if trailing else self._rows[index + 1]
+            if after is None:
+                return None, 0
             start = float(after["start_epoch"])
-            if not target <= end <= start <= target + RECORDED_OPEN_SEGMENT_TAIL_SECONDS:
+            if not end <= start <= target + RECORDED_OPEN_SEGMENT_TAIL_SECONDS:
                 return None, 0
             following = Path(str(after["path"]))
             if (after.get("open") or after.get("timing_uncertain") or following == path
@@ -582,6 +626,8 @@ class _EventRecordedSampler:
             ):
                 return None, 0
             lead = recording_video_lead(after)
+            key = (str(following), round(lead, 3))
+            cached = key in self._frames
             frames, processes, _ = self.frames_at(
                 following, [lead], deadline=deadline, single_frame_fallback=False,
             )
@@ -592,7 +638,12 @@ class _EventRecordedSampler:
                 and target <= start + frame.actual_offset - lead <= target + RECORDED_OPEN_SEGMENT_TAIL_SECONDS
                 and not self.time_uncertain(following)
             ):
+                if trailing:
+                    self._rows.append(after)
                 return replace(frame, source_row=after), processes
+            if not cached:
+                # The fallback uses the same reserved sample slot.
+                self._frames.pop(key, None)
             return None, processes
         return None, 0
 
@@ -761,7 +812,8 @@ class RecordedMotionObjectDetector:
         self, event_at: datetime, qualification: dict[str, Any], look: object, *, resume_stage: int = 0,
     ) -> bool:
         """Validate a previous negative outside the jobs writer, including after restart."""
-        if not isinstance(look, dict) or look.get("version") != 2 or look.get("resume_stage") != resume_stage:
+        # Version 2 did not retain dependencies on the preceding segment end.
+        if not isinstance(look, dict) or look.get("version") != 3 or look.get("resume_stage") != resume_stage:
             return False
         epoch = look.get("event_epoch")
         if type(epoch) not in (int, float) or not math.isfinite(epoch) or (resume_stage and epoch != event_at.timestamp()):
@@ -785,20 +837,31 @@ class RecordedMotionObjectDetector:
             low, high = qualification.get("route_requested_window") or (event_at.timestamp(),) * 2
             if start > low or end < high:
                 return False
-        return self._clocks_current(clocks, epoch, plan)
+        cuts = look.get("cuts")
+        if not isinstance(cuts, dict) or len(cuts) > len(plan):
+            return False
+        for path, pair in cuts.items():
+            if not (isinstance(path, str) and isinstance(pair, (list, tuple)) and len(pair) == 2
+                    and type(pair[0]) in (int, float) and math.isfinite(pair[0])
+                    and isinstance(pair[1], str) and pair[1] in clocks):
+                return False
+        return self._clocks_current(clocks, epoch, plan, cuts=cuts)
 
     def _clocks_current(
         self, clocks: dict[str, float], epoch: float, plan: tuple[float, ...],
         prefetched: list[dict[str, Any]] | None = None,
+        cuts: dict[str, tuple[float, str]] | None = None,
     ) -> bool:
         # The index can correct a closed cut in place. A filename alone
         # no longer proves when the previously decoded pictures occurred.
         fresh = prefetched is not None
         verify = getattr(self.recorder, "recording_clocks_current", None)
         if callable(verify):
-            verdict = verify(self.camera.id, clocks, fresh=fresh)
+            verdict = verify(self.camera.id, clocks, fresh=fresh, **({"cuts": cuts} if cuts else {}))
             if isinstance(verdict, bool):
                 return verdict
+        if cuts:
+            return False
         # Offline and legacy providers may only implement range discovery.
         rows = self._prefetch_recording_rows(event_epoch=epoch, planned_offsets=plan)
         check = getattr(self.recorder, "recording_time_uncertain", None)
@@ -1076,8 +1139,9 @@ class RecordedMotionObjectDetector:
             look = None
             if valid and policy and clocks and not result.had_raw_observations:
                 look = {
-                    "version": 2, "policy": policy, "event_epoch": epoch,
+                    "version": 3, "policy": policy, "event_epoch": epoch,
                     "resume_stage": result.resume_stage or 0, "offsets": offsets, "clocks": clocks,
+                    "cuts": {**prior.get("cuts", {}), **(result.sampled_cuts or {})},
                 }
             result = replace(
                 result, sampled_offsets=offsets if valid else (), sampled_look=look,
@@ -1355,6 +1419,7 @@ class RecordedMotionObjectDetector:
             "refinement_route_dense_plan": float(route_dense),
             "recording_open_segment_lookups": 0.0,
             "recording_index_hole_lookups": 0.0,
+            "recording_cut_rechecks": 0.0,
         }
         event_epoch = event_at.timestamp()
         planned_offsets = _flatten_refinement_stages(stages)
@@ -1542,6 +1607,7 @@ class RecordedMotionObjectDetector:
         samples_by_source_frame: dict[tuple, _RecordedDetectionSample] = {}
         required_by_stage: dict[int, tuple[float, ...]] = {}
         origins: dict[str, float] = {}
+        cuts: dict[str, tuple[float, str]] = {}
         had_raw_observations = False
         damaged_pictures = False
         gap_rechecked = False
@@ -1587,7 +1653,7 @@ class RecordedMotionObjectDetector:
             result: RecordedDetectionResult, *, confirmed_prefix: bool = False,
         ) -> RecordedDetectionResult:
             if (any(sampler.time_uncertain(p) for p in origins)
-                    or not self._clocks_current(origins, event_epoch, planned_offsets, prefetched_rows)):
+                    or not self._clocks_current(origins, event_epoch, planned_offsets, prefetched_rows, cuts)):
                 if result.gallery is not None:
                     result.gallery.close()
                 return invalid_clock()
@@ -1614,6 +1680,7 @@ class RecordedMotionObjectDetector:
                 ),
                 sampled_offsets=successful if issue is None else (),
                 sampled_clocks=origins if issue is None else None,
+                sampled_cuts=cuts if issue is None else None,
                 had_raw_observations=had_raw_observations,
                 confirmed_early=(
                     confirmed_prefix and not complete and failure is None
@@ -1717,7 +1784,7 @@ class RecordedMotionObjectDetector:
             ):
                 resume_at = self._predicted_index_epoch(event_epoch + max(stage_offsets), settle_seconds)
                 if resume_at - time.time() > RECORDED_SPLIT_MINIMUM_WAIT_SECONDS:
-                    if not self._clocks_current(origins, event_epoch, planned_offsets, prefetched_rows):
+                    if not self._clocks_current(origins, event_epoch, planned_offsets, prefetched_rows, cuts):
                         return invalid_clock()
                     timing["refinement_resume_stage"] = float(stage_index)
                     return replace(
@@ -1728,7 +1795,7 @@ class RecordedMotionObjectDetector:
                         resume_stage=stage_index,
                         resume_at=resume_at,
                         sampled_offsets=tuple(sample.offset for sample in samples),
-                        sampled_clocks=origins,
+                        sampled_clocks=origins, sampled_cuts=cuts,
                     )
             adaptive_stage = bool(
                 stage_index == 0
@@ -1842,6 +1909,7 @@ class RecordedMotionObjectDetector:
                             width, height = dimensions
                             self.decode_budget.observe_frame_bytes(width * height * 3)
                     decode_started = time.monotonic()
+                    cut_wait_before = sampler.cut_wait_ms
                     prefetch: tuple[float, ...] = ()
                     if adaptive_stage and not single_pass and not open_segment and adaptive_limit < len(ordered_stage_offsets):
                         # Limit lookahead to the already indexed core in this
@@ -1861,6 +1929,7 @@ class RecordedMotionObjectDetector:
                         prefetch=prefetch,
                         **({"single_frame_fallback": False} if open_segment else {}),
                     )
+                    timing["recording_cut_rechecks"] = float(sampler.cut_rechecked)
                     if open_segment and len(frames) < len(
                         {round(frame_offset, 3) for _, frame_offset, _ in pending}
                     ):
@@ -1876,9 +1945,9 @@ class RecordedMotionObjectDetector:
                         # row to size their memory reservation from.
                         self._last_frame_bytes = int(decoded_frame.frame.nbytes)
                         break
-                    timing["frame_decode_ms"] += (
-                        time.monotonic() - decode_started
-                    ) * 1000.0
+                    cut_wait = sampler.cut_wait_ms - cut_wait_before
+                    timing["recording_wait_ms"] += cut_wait
+                    timing["frame_decode_ms"] += (time.monotonic() - decode_started) * 1000.0 - cut_wait
                     timing["recording_batch_processes"] += batch_processes
                     timing["recording_fallback_samples"] += fallback_count
                     timing["recording_samples_requested"] += len(pending)
@@ -1895,6 +1964,9 @@ class RecordedMotionObjectDetector:
                         if decoded is None:
                             continue
                         if decoded.source_row is not None:
+                            if (GENERATED_SUFFIX.search(path.name)
+                                    and callable(getattr(self.recorder, "recording_cut_rows", None))):
+                                cuts[str(path)] = (float(row["start_epoch"]), str(decoded.source_row["path"]))
                             row = decoded.source_row
                         source_path = str(row["path"])
                         # One path can close and acquire a corrected start
