@@ -70,6 +70,11 @@ def _route_origin(
     return (camera_id, event_id) if camera_id and event_id > 0 else None
 
 
+def _may_have_prior_route_owner(qualification: dict[str, Any]) -> bool:
+    # The worker numbers attempts from one. Older callers may omit the counter.
+    return bool(qualification.get("route_occurrence_id")) and qualification.get("route_refinement_attempt") != 1
+
+
 def _route_confirmation(event_at: datetime, eligible: list[dict[str, Any]]) -> datetime | None:
     """A retry can move an alert back only to the first confirmed sighting."""
     first = None
@@ -567,11 +572,20 @@ class MotionDecisionHandler:
                 return replay
             origin = _route_origin(qualification)
             admitted = getattr(self.events, "route_target_admitted", None)
-            if (
+            covered = (
                 origin is not None
                 and callable(admitted)
                 and admitted(*origin, self.camera_id, at_or_before=event_at) is True
-            ):
+            )
+            if origin is not None and (covered or _may_have_prior_route_owner(qualification)):
+                # A previous owner may have committed after the initial miss.
+                # Unsupported acquisitions and later confirmations have a
+                # receipt even when the trigger is not covered.
+                check_evidence_cancellation()
+                replay = self._route_replay(qualification, recorded=True)
+                if replay is not None:
+                    return replay
+            if covered and origin is not None:
                 # This check cannot move the start of the incident earlier.
                 self._close_route_watch(origin)
                 return MotionDecisionOutcome(
@@ -602,6 +616,8 @@ class MotionDecisionHandler:
             lookup = getattr(self.events, "route_occurrence_result", None)
             if callable(lookup):
                 result = lookup(self.camera_id, occurrence, recorded, watch_id=qualification.get("detection_intent_id"))
+                if recorded:
+                    check_evidence_cancellation()
         if not isinstance(result, dict):
             return None
         if result.get("qualification"):
@@ -686,11 +702,26 @@ class MotionDecisionHandler:
             if evidence_provider is not None
             else provider(event_at, provider_qualification)
         )
+
+        def discard_gallery() -> None:
+            release_gallery_reservation()
+            gallery = getattr(provider_result, "gallery", None)
+            if gallery is not None:
+                gallery.close()
+
+        replay = None
         try:
             check_evidence_cancellation()
+            # A negative look can bypass the event writer entirely. Prefer
+            # the recorded receipt if it arrived while this retry sampled.
+            if recorded_check and existing_event_id is None and _may_have_prior_route_owner(qualification):
+                replay = self._route_replay(qualification, recorded=True)
         except BaseException:
-            release_gallery_reservation()
+            discard_gallery()
             raise
+        if replay is not None:
+            discard_gallery()
+            return replay
         resume_at = getattr(provider_result, "resume_at", None)
         if resume_at is not None:
             release_gallery_reservation()
@@ -1083,12 +1114,6 @@ class MotionDecisionHandler:
                 rejection_reason=str(failure), processing_timing=processing_timing,
                 retry_recording=not ((route_probe and confirmed_prefix) or gap_exhausted),
             )
-
-        def discard_gallery() -> None:
-            release_gallery_reservation()
-            gallery = getattr(provider_result, "gallery", None)
-            if gallery is not None:
-                gallery.close()
 
         check_evidence_cancellation()
         # Only the final, policy-qualified confirmation can move an existing

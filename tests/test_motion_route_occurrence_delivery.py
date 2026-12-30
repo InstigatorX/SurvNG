@@ -570,6 +570,18 @@ def test_unsupported_route_observation_leaves_watch_for_supported_occurrence(tmp
     assert reopened.motion_audits(outcome="clear")[1] == 0
 
 
+def _insert_sampled_route_sibling(conn):
+    conn.execute(
+        "insert into detection_jobs(id,camera_id,dedupe_key,payload_json,state,available_at,created_at,"
+        "updated_at,route_watch_id,route_policy,sampled_from,sampled_to) "
+        "select 'sibling',camera_id,'check:sibling',json_set(payload_json,'$.refined_outcome',json(?)),"
+        "'completed',available_at,created_at,updated_at,route_watch_id,route_policy,requested_from,"
+        "requested_to from detection_jobs",
+        (json.dumps({"sampled_look": {"fixture": "verified"}, "object_detected": False,
+                     "rejection_reason": "no_eligible_object"}),),
+    )
+
+
 @pytest.mark.parametrize("supported", [True, False])
 @pytest.mark.parametrize("recovery", ["lease", "terminal", "sibling"])
 def test_reclaimed_route_result_after_event_commit_precedes_the_shared_watch(tmp_path, supported, recovery):
@@ -602,15 +614,7 @@ def test_reclaimed_route_result_after_event_commit_precedes_the_shared_watch(tmp
         elif recovery == "sibling":
             # A sibling's empty result cannot supersede an occurrence
             # which already acquired its own evidence.
-            conn.execute(
-                "insert into detection_jobs(id,camera_id,dedupe_key,payload_json,state,available_at,created_at,"
-                "updated_at,route_watch_id,route_policy,sampled_from,sampled_to) "
-                "select 'sibling',camera_id,'check:sibling',json_set(payload_json,'$.refined_outcome',json(?)),"
-                "'completed',available_at,created_at,updated_at,route_watch_id,route_policy,requested_from,"
-                "requested_to from detection_jobs",
-                (json.dumps({"sampled_look": {"fixture": "verified"}, "object_detected": False,
-                             "rejection_reason": "no_eligible_object"}),),
-            )
+            _insert_sampled_route_sibling(conn)
     forget_startup_recovery()
     camera.store = camera.incidents.refinement_store = EventStore(tmp_path)
     camera.incidents.decision_processor = handler()
@@ -645,6 +649,152 @@ def _refine_recorded_route(handler, job):
         dict(job["qualification"]), existing_event_id=None,
         require_eligible_object=True, require_motion_correlation=True,
     )
+
+
+@pytest.mark.parametrize("when", ["after_miss", "during_sampling", "during_sibling_validation"])
+@pytest.mark.parametrize("kind", ["admission", "unsupported", "extension"])
+def test_reclaimed_route_owner_replays_an_overlapping_commit(tmp_path, monkeypatch, kind, when):
+    from tests.test_scene_zone_admission import policy, zone
+
+    camera = _WatchedCamera(tmp_path, _nothing_seen_live())
+    camera.route_motion(1)
+    camera.decide("adaptive/visual_backup")
+    first = EventStore(tmp_path)
+    job = first.claim_detection_job("downstairs", lease_owner="original")
+    payload = job["payload"]
+    with first._connect_jobs() as conn:
+        conn.execute("update detection_jobs set lease_expires_at=0 where id=?", (job["id"],))
+        if when == "during_sibling_validation":
+            _insert_sampled_route_sibling(conn)
+
+    def first_look(at, _qualification):
+        offset = 1 if kind == "extension" and at == camera.at(1) else 0
+        result = _route_person(at + timedelta(seconds=offset), in_zone=kind != "unsupported")
+        result.objects[0]["temporal_first_confirmed_offset_seconds"] = offset
+        return result
+
+    sampled = Mock(side_effect=first_look)
+    gallery = Mock()
+
+    def empty_sample(at, _qualification):
+        if when == "during_sampling":
+            commit_original()
+        return replace(_route_person(at, in_zone=True), objects=[], gallery=gallery)
+
+    negative = Mock(side_effect=empty_sample)
+    published = Mock()
+    zones = policy(zone("Yard", "incident", .4, .9)) if kind == "unsupported" else _full_frame_policy()
+
+    def handler(store):
+        return MotionDecisionHandler(
+            "downstairs", store, sampled if store is first else negative,
+            lambda *_: "snapshots/original.webp", json.dumps,
+            event_callback=published, establishment_zone_policy=lambda: zones,
+        )
+
+    if kind == "extension":
+        # Even after extension the incident starts later than this trigger.
+        later = {**payload, "event_at": camera.at(12).isoformat(),
+                 "qualification": {**payload["qualification"], "route_occurrence_id": "later"}}
+        assert _refine_recorded_route(handler(first), later).event_id is not None
+    committed = []
+    lookup = camera.store.route_occurrence_result
+
+    def commit_original():
+        # The old owner finishes the event transaction after losing the
+        # job lease. It cannot checkpoint the result on the new lease.
+        qualification = {**payload["qualification"], "route_refinement_attempt": job["attempts"]}
+        outcome = _refine_recorded_route(handler(first), {**payload, "qualification": qualification})
+        committed.append(outcome.event_id)
+        assert not first.checkpoint_detection_job(job["id"], payload, lease_owner="original")
+
+    def commit_after_miss(*args, **kwargs):
+        result = lookup(*args, **kwargs)
+        if result is None and not committed and when == "after_miss":
+            commit_original()
+        return result
+
+    if when == "during_sibling_validation":
+        validate = camera.incidents.sampled_look_current
+
+        def validate_sibling(*args):
+            accepted = validate(*args)
+            commit_original()
+            return accepted
+
+        monkeypatch.setattr(camera.incidents, "sampled_look_current", validate_sibling)
+    monkeypatch.setattr(camera.store, "route_occurrence_result", commit_after_miss)
+    camera.incidents.decision_processor = handler(camera.store)
+    _run_worker(camera)
+    with camera.store._connect() as conn:
+        event, = conn.execute("select id,created_at from events")
+        audit, = conn.execute("select * from motion_audits")
+    with camera.store._connect_jobs() as conn:
+        saved, = conn.execute(
+            "select state, event_id, payload_json from detection_jobs where id=?", (job["id"],),
+        )
+    expected_id = event["id"] if kind != "unsupported" else None
+    assert committed == [expected_id]
+    if kind == "extension":
+        assert event["created_at"] == camera.at(2).isoformat()
+    assert saved["state"] == "completed"
+    assert saved["event_id"] == audit["event_id"] == expected_id
+    assert json.loads(saved["payload_json"])["refined_outcome"]["object_detected"] is True
+    assert json.loads(audit["features_json"])["refinement_attempt"] == job["attempts"]
+    assert audit["snapshot_path"] == ("" if kind == "extension" else "snapshots/original.webp")
+    assert audit["reason"] == ("scene_activity_unsupported" if kind == "unsupported" else "visual_backup_trigger")
+    assert [c.args[0] for c in published.call_args_list] == ([] if kind == "unsupported" else ["incident", "object"])
+    assert sampled.call_count == (2 if kind == "extension" else 1)
+    assert negative.call_count == (when == "during_sampling")
+    assert gallery.close.call_count == negative.call_count
+
+
+@pytest.mark.parametrize("mode", ["legacy_job", "legacy_store", "cancel_admission", "cancel_receipt"])
+def test_route_skip_before_sampling_respects_legacy_stores_and_cancellation(tmp_path, monkeypatch, mode):
+    from survng.app.evidence_work import EvidenceWorkPreempted, cancellable_evidence_work
+
+    camera = _WatchedCamera(tmp_path, _nothing_seen_live())
+    camera.route_motion(1)
+    camera.decide("adaptive/visual_backup")
+    job, = camera.jobs().values()
+    winner = camera.store.add_event(
+        "downstairs", "motion", created_at=camera.at(0).isoformat(), detection_intent_id=ROUTE_ID,
+        route_origin_camera_id="foyer", route_origin_event_id=222271,
+    )
+    assert winner["route_admitted"]
+    sampled, writer, closed = Mock(), Mock(), Mock()
+    handler = MotionDecisionHandler(
+        "downstairs", camera.store, sampled, writer, json.dumps,
+        route_admission_callback=closed, establishment_zone_policy=_full_frame_policy,
+    )
+    if mode.startswith("cancel_"):
+        stop = threading.Event()
+        target = "route_occurrence_result" if mode == "cancel_receipt" else "route_target_admitted"
+        resolve = getattr(camera.store, target)
+        calls = 0
+
+        def cancel(*args, **kwargs):
+            nonlocal calls
+            result = resolve(*args, **kwargs)
+            calls += 1
+            if calls == (2 if mode == "cancel_receipt" else 1):
+                stop.set()
+            return result
+
+        monkeypatch.setattr(camera.store, target, cancel)
+        with pytest.raises(EvidenceWorkPreempted), cancellable_evidence_work(stop.is_set):
+            _refine_recorded_route(handler, job)
+        closed.assert_not_called()
+    else:
+        if mode == "legacy_job":
+            job["qualification"].pop("route_occurrence_id")
+        else:
+            monkeypatch.setattr(camera.store, "route_occurrence_result", None)
+        skipped = _refine_recorded_route(handler, job)
+        assert skipped.event_id is None and skipped.rejection_reason == "route_target_already_admitted"
+        closed.assert_called_once_with("downstairs", "foyer", 222271)
+    sampled.assert_not_called()
+    writer.assert_not_called()
 
 
 @pytest.mark.parametrize("confirmation", [None, 11., 12.])

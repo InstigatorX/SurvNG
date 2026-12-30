@@ -954,6 +954,25 @@ class MotionIncidentService:
             # The pass defers its own lease; a preemption outside it holds none.
             return True
 
+    def _can_reuse_route_look(
+        self, job: _RefinementJob, qualification: dict[str, Any], claimed: dict[str, Any],
+    ) -> bool:
+        if not claimed.get("sampled_by") or self.sampled_look_current is None:
+            return False
+        occurrence = qualification.get("route_occurrence_id")
+        lookup = getattr(self.refinement_store, "route_occurrence_result", None)
+
+        def acquired() -> bool:
+            return bool(occurrence) and callable(lookup) and isinstance(lookup(
+                self.camera_id, occurrence, True, watch_id=qualification.get("detection_intent_id"),
+            ), dict)
+
+        # An acquisition may survive a crash before the jobs checkpoint, or
+        # commit while we validate a sibling's negative against the recorder.
+        if acquired() or not self.sampled_look_current(job.event_at, qualification, claimed.get("sampled_look")):
+            return False
+        return claimed["attempts"] == 1 or not acquired()
+
     @database_polling_session()
     def _run_refinements_until_error(self) -> None:
         last_prune = 0.0
@@ -1116,15 +1135,6 @@ class MotionIncidentService:
                 refinement_qualification["detection_intent_id"] = job_id
             else:
                 refinement_qualification["route_refinement_attempt"] = int(claimed["attempts"])
-                # A crash can leave our own committed acquisition without
-                # a jobs checkpoint. Prefer it to a sibling's empty interval.
-                if claimed.get("sampled_by"):
-                    occurrence = job.qualification.get("route_occurrence_id")
-                    lookup = getattr(self.refinement_store, "route_occurrence_result", None)
-                    if occurrence and callable(lookup) and isinstance(lookup(
-                        self.camera_id, occurrence, True, watch_id=job.qualification.get("detection_intent_id"),
-                    ), dict):
-                        claimed.pop("sampled_by")
             reschedule = getattr(self.refinement_store, "reschedule_detection_job", None)
             if callable(reschedule) and job.refined_outcome is None:
                 refinement_qualification["refinement_split_allowed"] = True
@@ -1149,10 +1159,7 @@ class MotionIncidentService:
                             outcome = MotionDecisionOutcome(
                                 outcome.event_id, "", None, rejection_reason=SamplingFailure.INCOMPLETE,
                             )
-                    elif (
-                        claimed.get("sampled_by") and self.sampled_look_current is not None
-                        and self.sampled_look_current(job.event_at, refinement_qualification, claimed.get("sampled_look"))
-                    ):
+                    elif self._can_reuse_route_look(job, refinement_qualification, claimed):
                         # Reuse a completed negative but finish this occurrence's
                         # own audit and callback, including after restart.
                         outcome = MotionDecisionOutcome(
