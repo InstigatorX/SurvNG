@@ -322,6 +322,14 @@ class OnvifEventListener(NotificationDecoder):
         self.unrecognized_notifications = 0
         # Doorbell button state per normalized topic, from this subscription.
         self._doorbell_states: dict[str, bool] = {}
+        # Listener-lifetime totals survive state resets and compatible handoffs.
+        self.doorbell_state_resets = 0
+        self.doorbell_parsed = 0
+        self.doorbell_duplicates = 0
+        self.doorbell_motion_priority = 0
+        self.doorbell_inactive = 0
+        self.doorbell_unknown_state = 0
+        self.doorbell_handoff_attempts = 0
         self.doorbell_notifications = 0
         self.doorbell_presses = 0
         self.last_doorbell_press_at = ""
@@ -741,6 +749,7 @@ class OnvifEventListener(NotificationDecoder):
                     # A release missed while disconnected must not hide the
                     # next press. Reset both histories for this subscription.
                     self._doorbell_states.clear()
+                    self.doorbell_state_resets += 1
                     # The new subscription's first report of the current state is
                     # delivered even when it repeats the last one.
                     self._last_delivered = {}
@@ -1087,6 +1096,7 @@ class OnvifEventListener(NotificationDecoder):
             self.subscription_lifetime_seconds = None
             self.subscription_termination_time = ""
             self._doorbell_states.clear()
+            self.doorbell_state_resets += 1
             self._last_delivered = {}
             self._push_consumer = consumer
             self._push.manager_decision = None
@@ -1345,6 +1355,10 @@ class OnvifEventListener(NotificationDecoder):
             )
             topic, message = event.notice.topic, event.notice.message_xml
             event_at = event.camera_timestamp
+            doorbell = getattr(self.camera, "doorbell", None)
+            button_topic = (
+                doorbell is not None and doorbell.enabled and doorbell_topic_matches(topic, doorbell.topics)
+            )
             stamped = (
                 getattr(notification, "UtcTime", None) is not None
                 or UTC_TIME_ATTRIBUTE.search(message) is not None
@@ -1355,6 +1369,10 @@ class OnvifEventListener(NotificationDecoder):
                 if stop_event.is_set() or generation != self._generation:
                     return delivered
                 repeated = self._is_repeated_notification_locked(topic, message, stamped)
+                if button_topic:
+                    self.doorbell_parsed += 1
+                    if repeated:
+                        self.doorbell_duplicates += 1
             if repeated:
                 self.duplicate_notifications += 1
                 self.handoff.flow.finish(event.notice.admission, "filtered")
@@ -1373,8 +1391,6 @@ class OnvifEventListener(NotificationDecoder):
             )
             if motion_state is None:
                 motion_state = self._motion_event_state(topic, message)
-            # None: not a configured doorbell topic. Only notices
-            # that are not motion are examined.
             doorbell_pressed = (
                 self._evaluate_doorbell(
                     topic,
@@ -1385,13 +1401,15 @@ class OnvifEventListener(NotificationDecoder):
                     generation=generation,
                     stop_event=stop_event,
                 )
-                if motion_state is None
+                if button_topic and motion_state is None
                 else None
             )
             # Classification can overlap retirement. Leave interrupted Push
             # tickets unclaimed for the batch's stopped disposition.
             if stop_event.is_set() or not self._generation_matches(generation):
                 return delivered
+            if button_topic and motion_state is not None:
+                self.doorbell_motion_priority += 1
             try:
                 ONVIF_INSPECTOR.record(
                     camera_id=event.camera_id,
@@ -2239,18 +2257,8 @@ class OnvifEventListener(NotificationDecoder):
         *,
         generation: int,
         stop_event: threading.Event,
-    ) -> bool | None:
-        """Track a configured doorbell topic: True for a new press.
-
-        Returns None for any topic that is not a configured doorbell topic on a
-        camera marked as a doorbell. The caller only passes notices that are
-        not motion, so a doorbell setting can never take over a motion notice.
-        """
-        doorbell = getattr(self.camera, "doorbell", None)
-        if doorbell is None or not doorbell.enabled:
-            return None
-        if not doorbell_topic_matches(topic, doorbell.topics):
-            return None
+    ) -> bool:
+        """Track a configured non-motion button notice and report a new press."""
         key = self._normalized_topic(topic)
         state = reported_notice_state(message, simple_items)
         # Classification can overlap a restart. Exchange state only for
@@ -2261,9 +2269,12 @@ class OnvifEventListener(NotificationDecoder):
             previous = self._doorbell_states.get(key)
             if state is not None:
                 self._doorbell_states[key] = state
-        pressed = doorbell_press(message, previous, simple_items)
-        self.doorbell_notifications += 1
-        return pressed
+            if state is False:
+                self.doorbell_inactive += 1
+            elif state is None:
+                self.doorbell_unknown_state += 1
+            self.doorbell_notifications += 1
+        return doorbell_press(message, previous, simple_items)
 
     def _deliver_doorbell_press(
         self,
@@ -2279,6 +2290,8 @@ class OnvifEventListener(NotificationDecoder):
         self.last_doorbell_press_at = received_at.isoformat()
         if self.on_doorbell is None:
             return
+        # Push may park or discard this press. Only ingress confirms admission.
+        self.doorbell_handoff_attempts += 1
         try:
             self.handoff.deliver(
                 self, stop_event, received_at, "on_doorbell",

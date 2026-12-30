@@ -364,6 +364,48 @@ def _database_snapshot(
     }
 
 
+def _doorbell_sources(manager: Any) -> dict[str, tuple[Any, Any]]:
+    """A parked worker can retain its identity while receiving an idle listener."""
+    workers = getattr(manager, "workers", None)
+    if not isinstance(workers, Mapping):
+        return {}
+    sources = {}
+    for camera_id, worker in dict(workers).items():
+        listener = getattr(worker, "onvif", None)
+        camera = getattr(listener, "camera", None)
+        if (getattr(camera, "id", None) == camera_id
+                and getattr(getattr(camera, "doorbell", None), "enabled", False) is True
+                and getattr(listener, "running", False) is True):
+            sources[camera_id] = (worker, listener)
+    return sources
+
+
+def _doorbell_counters(
+    manager: Any, raw: dict[str, Any], sources: dict[str, tuple[Any, Any]],
+) -> dict[str, Any]:
+    camera_id = raw.get("id")
+    incidents = raw.get("incidents")
+    if not isinstance(camera_id, str) or camera_id not in sources or not isinstance(incidents, dict):
+        return {}
+    worker, listener = sources[camera_id]
+    activity = getattr(getattr(worker, "motion_incidents", None), "refinement_activity", None)
+    if not isinstance(activity, RefinementActivity) or activity.instance != incidents.get("refinement_instance"):
+        return {}
+    counters = {
+        f"onvif_{name}": _optional_number(getattr(listener, name, None))
+        for name in (
+            "doorbell_parsed", "doorbell_duplicates", "doorbell_motion_priority", "doorbell_notifications",
+            "doorbell_inactive", "doorbell_unknown_state", "doorbell_presses", "doorbell_handoff_attempts",
+            "doorbell_state_resets",
+        )
+    }
+    workers = getattr(manager, "workers", None)
+    if (not isinstance(workers, Mapping) or workers.get(camera_id) is not worker
+            or getattr(worker, "onvif", None) is not listener):
+        return {}
+    return counters
+
+
 def _camera_snapshot(raw: dict[str, Any]) -> dict[str, Any]:
     incidents = raw.get("incidents")
     incidents = incidents if isinstance(incidents, dict) else {}
@@ -1038,6 +1080,7 @@ def build_runtime_status(
     log_rows: Sequence[Mapping[str, Any]] = (),
 ) -> dict[str, Any]:
     """Build an allowlisted snapshot; never serialize config/status objects whole."""
+    sources = _doorbell_sources(manager)
     try:
         raw_cameras = manager.statuses()
     except Exception as error:
@@ -1047,7 +1090,7 @@ def build_runtime_status(
         )
         raw_cameras = []
     cameras = [
-        _camera_snapshot(item)
+        {**_camera_snapshot(item), **_doorbell_counters(manager, item, sources)}
         for item in raw_cameras
         if isinstance(item, dict)
     ]

@@ -326,6 +326,101 @@ def test_motion_projection_excludes_payloads_and_preserves_unavailable_values() 
     assert build_runtime_status(AppConfig(), manager, instance_id="one", uptime_seconds=10, stopping=False)["cameras"][0]["motion"] is None
 
 
+def test_owner_button_counters_are_numeric_and_worker_scoped() -> None:
+    from survng.app.config import CameraConfig
+    from survng.app.onvif_events import OnvifEventListener
+    from survng.app.refinement_activity import RefinementActivity
+
+    manager = _manager()
+    raw = manager.statuses.return_value[0]
+    activity = RefinementActivity()
+    camera = CameraConfig.model_validate({
+        "id": "gate", "name": "Gate", "stream_url": "rtsp://example.invalid/main",
+        "doorbell": {"enabled": True, "topics": ["private-topic"]},
+    })
+    listener = OnvifEventListener(camera, Mock(), register=False)
+    listener._thread = SimpleNamespace(is_alive=lambda: True)
+    listener.doorbell_parsed = 9
+    listener.doorbell_notifications = 7
+    listener.doorbell_presses = 2
+    listener.doorbell_duplicates = "private-topic"
+    listener.last_doorbell_press_at = "private-topic"
+    manager.workers = {"gate": SimpleNamespace(
+        motion_incidents=SimpleNamespace(refinement_activity=activity), onvif=listener,
+    )}
+    raw["incidents"]["refinement_instance"] = activity.instance
+
+    def snapshot():
+        return build_runtime_status(AppConfig(), manager, instance_id="one", uptime_seconds=1, stopping=False)
+
+    status = snapshot()
+    assert "private-topic" not in json.dumps(status, allow_nan=False)
+    counters = {k: v for k, v in status["cameras"][0].items() if k.startswith("onvif_doorbell_")}
+    assert counters == {
+        "onvif_doorbell_parsed": 9, "onvif_doorbell_duplicates": None,
+        "onvif_doorbell_motion_priority": 0, "onvif_doorbell_notifications": 7,
+        "onvif_doorbell_inactive": 0, "onvif_doorbell_unknown_state": 0,
+        "onvif_doorbell_presses": 2, "onvif_doorbell_handoff_attempts": 0,
+        "onvif_doorbell_state_resets": 0,
+    }
+    raw["incidents"]["refinement_instance"] = "previous"
+    assert "onvif_doorbell_parsed" not in snapshot()["cameras"][0]
+    raw["incidents"]["refinement_instance"] = activity.instance
+    camera.doorbell.enabled = False
+    assert "onvif_doorbell_parsed" not in snapshot()["cameras"][0]
+
+
+def test_owner_button_counters_skip_listener_replaced_during_status() -> None:
+    from survng.app.config import CameraConfig
+    from survng.app.onvif_events import OnvifEventListener
+    from survng.app.onvif_handoff import PushContinuity
+    from survng.app.refinement_activity import RefinementActivity
+
+    manager = _manager()
+    activity = RefinementActivity()
+    raw = manager.statuses.return_value[0]
+    raw["incidents"]["refinement_instance"] = activity.instance
+    camera = CameraConfig.model_validate({
+        "id": "gate", "name": "Gate", "stream_url": "rtsp://example.invalid/main",
+        "onvif": {"enabled": True, "transport": "push", "host": "example.invalid", "username": "test"},
+        "doorbell": {"enabled": True},
+    })
+    listener = OnvifEventListener(camera, Mock(), register=False)
+    listener._thread = SimpleNamespace(is_alive=lambda: True)
+    listener.doorbell_parsed = 7
+    worker = SimpleNamespace(
+        camera=camera, motion_incidents=SimpleNamespace(refinement_activity=activity),
+        onvif=listener, lifecycle=SimpleNamespace(), status_reporter=SimpleNamespace(),
+        handle_motion_event=Mock(), handle_doorbell_press=Mock(),
+    )
+    manager.workers = {"gate": worker}
+    continuity = PushContinuity([camera])
+
+    def park_after_status():
+        continuity.park(worker)
+        assert worker.onvif is not listener
+        return [raw]
+
+    def counters():
+        status = build_runtime_status(AppConfig(), manager, instance_id="one", uptime_seconds=1, stopping=False)
+        return status["cameras"][0]
+
+    assert counters()["onvif_doorbell_parsed"] == 7
+    manager.statuses.side_effect = park_after_status
+    assert "onvif_doorbell_parsed" not in counters()
+    manager.statuses.side_effect = None
+    assert "onvif_doorbell_parsed" not in counters()  # Still parked on the idle copy.
+
+    def start_another_listener():
+        worker.onvif = listener.idle_copy()
+        worker.onvif._thread = listener._thread
+        return [raw]
+
+    worker.onvif = listener
+    manager.statuses.side_effect = start_another_listener
+    assert "onvif_doorbell_parsed" not in counters()
+
+
 def test_owner_refinement_activity_is_bounded_allowlisted_and_generation_scoped(monkeypatch) -> None:
     from survng.app import local_observability as module
     from survng.app.refinement_activity import MAX_ACTIVITY_ROWS, RefinementActivity
