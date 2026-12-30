@@ -233,6 +233,7 @@ class CameraStatusService:
             "capture_stats": capture["capture_stats"],
             "stream_dimensions": capture["stream_dimensions"],
             "onvif_enabled": self.camera.onvif.enabled,
+            "doorbell_enabled": self.camera.onvif.enabled and self.camera.doorbell.enabled,
             "onvif_connected": onvif.connected,
             "onvif_last_event_at": onvif.last_event_at,
             "onvif_last_camera_event_at": onvif.last_camera_event_at,

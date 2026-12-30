@@ -769,3 +769,43 @@ def test_unfiltered_web_stream_still_sends_every_type() -> None:
     telemetry = SimpleNamespace(system_status=Mock(return_value={}))
     chunks = asyncio.run(read_chunks(stream_handler(manager, telemetry), StreamRequest(query_cursor=first.id), 2))
     assert "event: object" in chunks[1]
+
+
+@pytest.mark.parametrize("opt_in", [False, True])
+def test_native_doorbells_are_live_only_even_during_resume(opt_in):
+    async def run():
+        broker = StateEventBroker()
+        seed = broker.publish("activity", {})
+        historical = broker.publish("doorbell", {"camera_id": "gate", "event_type": "press"})
+        telemetry = SimpleNamespace(system_status=Mock(return_value={}))
+        request = _state_request(query_cursor=seed.id)
+        if opt_in:
+            request.query_params["doorbells"] = "1"
+        response = await stream_handler(_state_manager(broker), telemetry)(request)
+        iterator = response.body_iterator
+        try:
+            assert "retry:" in await anext(iterator)
+            # Already subscribed, but the server has not read replay history yet.
+            first = broker.publish("doorbell", {"camera_id": "gate", "event_type": "press"})
+            assert "event: cameras_state" in await anext(iterator)
+            assert "event: system_state" in await anext(iterator)
+            connected = await anext(iterator)
+            assert "event: connected" in connected
+            if opt_in:
+                assert f"id: {historical.id}" in connected
+            second = broker.publish("doorbell", {
+                "camera_id": "gate", "event_type": "press", "incident_check_queued": False,
+            })
+            broker.publish("camera_state", {"id": "gate", "running": True, "doorbell_enabled": True})
+            broker.publish("zone_occupancy", {"camera_id": "gate"})
+            if opt_in:
+                press = await anext(iterator)
+                assert "event: doorbell" in press and f"id: {first.id}" in press
+                press = await anext(iterator)
+                assert f"id: {second.id}" in press and '"incident_check_queued":false' in press
+            assert "event: camera_state" in await anext(iterator)
+            assert "event: zone_occupancy" in await anext(iterator)
+        finally:
+            await iterator.aclose()
+
+    asyncio.run(asyncio.wait_for(run(), 2))

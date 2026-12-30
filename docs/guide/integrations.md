@@ -60,9 +60,11 @@ MQTT is a messaging system many home automation tools use. SurvNG can publish ca
 
 Other tools can switch a camera off by publishing `OFF` to `survng/camera/front-door/power/set` (use your camera's ID, and your **Topic Prefix** if you changed it). `ON` switches it back on.
 
-### Doorbell event
+## Doorbell event
 
-With **Home Assistant Discovery** on, cameras with ONVIF and [Doorbells](cameras.md#doorbells) enabled get a **Doorbell** event entity in Home Assistant 2023.8 or later. Use the `press` event to trigger an automation such as a chime.
+Enable ONVIF and [Doorbells](cameras.md#doorbells) on the camera. With a version of the native SurvNG integration that supports doorbells, the **Doorbell** event entity receives each live `press` over the authenticated event stream. A chime automation can use the `survng_doorbell` event filtered by `camera_id`. Presses missed while disconnected are skipped on reconnect.
+
+If you use MQTT discovery instead, **Home Assistant Discovery** creates a **Doorbell** event entity in Home Assistant 2023.8 or later. Leave discovery off when using the native integration to avoid duplicate devices.
 
 SurvNG publishes one unretained MQTT message per recognized press to `survng/camera/CAMERA_ID/doorbell`. Use your camera's ID and your **Topic Prefix** if you changed it.
 
