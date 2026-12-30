@@ -40,9 +40,8 @@ _DETECTOR_FIELD_CATEGORIES = {
 # open the semantic fast path.
 DETECTOR_FIELD_BASIS = "detector_field"
 _STATE_FIELDS = CAMERA_STATE_FIELDS
-# The ONVIF listener's start/stop fields. IsInside stays out: the listener has
-# no FieldDetector topic, so admitting it would hinge on incidental payload
-# words such as a rule named "MotionZone".
+# Only FieldDetector/ObjectsInside uses IsInside for motion. Never infer it
+# from an incidental keyword in the message, such as a rule named MotionZone.
 LISTENER_STATE_FIELDS = CAMERA_STATE_FIELDS - {"isinside"}
 _INACTIVE = {"false", "0", "off", "inactive"}
 _ACTIVE = {"true", "1", "on", "active"}
@@ -267,6 +266,21 @@ def _notice_items(message: str, items: Iterable[tuple[str, str]] | None) -> list
         if parsed:
             return parsed
     return _explicit_items(str(message or "").strip())
+
+
+def field_detector_state(
+    message: str, data: Iterable[tuple[str, str]] | None = None,
+) -> bool | None:
+    """Use grouped Data when available, or explicit items in a Zeep message."""
+    items = _explicit_items(message) if data is None else data
+    for name, value in items:
+        if name.strip().lower() == "isinside":
+            state = value.strip().lower()
+            if state in _ACTIVE:
+                return True
+            if state in _INACTIVE:
+                return False
+    return None
 
 
 def reported_notice_state(

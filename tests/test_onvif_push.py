@@ -4,6 +4,7 @@ import socket
 import threading
 import time
 from contextlib import ExitStack, closing
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from http.client import BadStatusLine, HTTPConnection
 from pathlib import Path
@@ -19,6 +20,8 @@ from requests import Response
 from zeep.exceptions import Fault
 
 from survng.app import onvif_events as events
+from survng.app.onvif_inspector import OnvifInspector
+from survng.app.onvif_push_consumer import _parse_notify
 from survng.app.onvif_transport import discovery_camera_class
 from survng.app.config import CameraConfig
 from survng.app.onvif_push import WSA, subscribe_push
@@ -860,6 +863,126 @@ def test_transport_neutral_event_preserves_raw_camera_fields(tmp_path):
         assert event.notice.data == (("IsMotion", "True"),)
         assert event.notice.simple_items == (("channel", "upper"), ("ismotion", "true"))
     assert events_by_transport[0].notice == events_by_transport[1].notice
+
+
+def _field_notice(transport, rule, object_id, inside, *, category=None):
+    wrapper = "n:Notify" if transport == "push" else "t:PullMessagesResponse"
+    typed = f'<tt:SimpleItem Name="ObjectType" Value="{category}"/>' if category else ""
+    xml = f"""
+        <s:Envelope xmlns:s="{SOAP}" xmlns:n="{WSN}" xmlns:tt="http://www.onvif.org/ver10/schema"
+            xmlns:t="http://www.onvif.org/ver10/events/wsdl">
+        <s:Body><{wrapper}><n:NotificationMessage>
+          <n:Topic>tns1:RuleEngine/FieldDetector/ObjectsInside</n:Topic>
+          <n:Message><tt:Message PropertyOperation="Changed">
+            <tt:Source><tt:SimpleItem Name="VideoSourceConfigurationToken" Value="00000"/>
+              <tt:SimpleItem Name="Rule" Value="{rule}"/></tt:Source>
+            <tt:Key><tt:SimpleItem Name="ObjectId" Value="{object_id}"/></tt:Key>
+            <tt:Data><tt:SimpleItem Name="IsInside" Value="{str(inside).lower()}"/>{typed}</tt:Data>
+          </tt:Message></n:Message>
+        </n:NotificationMessage></{wrapper}></s:Body></s:Envelope>"""
+    if transport == "push":
+        return _parse_notify(xml.encode())[0]
+    return events.NotificationDecoder._raw_pullmessages_notifications(xml)[0]
+
+
+@pytest.mark.parametrize("transport", ["push", "pullpoint"])
+@pytest.mark.parametrize("rule", ["Person", "Vehicle", "Animal"])
+def test_field_detector_matches_object_exits_and_labels_rules(tmp_path, monkeypatch, transport, rule):
+    inspector = OnvifInspector()
+    monkeypatch.setattr(events, "ONVIF_INSPECTOR", inspector)
+    callback = Mock()
+    worker = listener(tmp_path, callback)
+    worker.camera.onvif.transport = transport
+    for object_id, inside, occupied in (
+        ("67", True, True), ("68", True, True), ("67", False, True), ("68", False, False),
+    ):
+        raw = _field_notice(transport, rule, object_id, inside)
+        assert raw.key == (("ObjectId", object_id),)
+        worker._dispatch_notifications([(None, raw)], worker._generation, worker._stop)
+        event = inspector.events_after(changes_only=True)["events"][-1]
+        assert event["classification"] == "motion"
+        assert event["rule_class"] == rule.lower()
+        assert event["active"] is event["reported_state"] is inside
+        state = inspector.state_snapshot()["cameras"]["test"]
+        assert state["rules"][rule.lower()]["active"] is occupied
+        assert state["classes"]["motion"]["active"] is occupied
+        assert rule.lower() not in state["classes"]
+    assert len(inspector.events_after(changes_only=True)["events"]) == 4
+    assert [call.kwargs["active"] for call in callback.call_args_list] == [True, True, False]
+    assert 'Value="67"' in callback.call_args_list[0].args[1]
+    assert 'Value="68"' in callback.call_args_list[-1].args[1]
+
+
+def test_field_detector_object_ids_are_local_to_the_rule(tmp_path, monkeypatch):
+    inspector = OnvifInspector()
+    monkeypatch.setattr(events, "ONVIF_INSPECTOR", inspector)
+    callback = Mock()
+    worker = listener(tmp_path, callback)
+    notices = [
+        (None, _field_notice("push", rule, "67", inside))
+        for rule, inside in [("Person", True), ("Vehicle", True), ("Person", False)]
+    ]
+    worker._dispatch_notifications(notices, worker._generation, worker._stop)
+    rules = inspector.state_snapshot()["cameras"]["test"]["rules"]
+    assert not rules["person"]["active"] and rules["vehicle"]["active"]
+    assert [call.kwargs["active"] for call in callback.call_args_list] == [True, True]
+
+
+def test_field_detector_preserves_identity_when_pull_capture_is_missing(tmp_path, monkeypatch):
+    inspector = OnvifInspector()
+    monkeypatch.setattr(events, "ONVIF_INSPECTOR", inspector)
+    callback = Mock()
+    worker = listener(tmp_path, callback)
+    worker.camera.onvif.transport = "pullpoint"
+    client = service(LocalTransport(BASE, "")).zeep_client
+    holder = client.get_element(f"{{{WSN}}}NotificationMessage")
+    for object_id, inside in (("67", True), ("68", True), ("67", False), ("68", False)):
+        raw = _field_notice("pullpoint", "Animal", object_id, inside)
+        xml = etree.fromstring(
+            f'<n:NotificationMessage xmlns:n="{WSN}"><n:Topic Dialect="fixture">{raw.topic}</n:Topic>'
+            f'{raw.message_xml}</n:NotificationMessage>'
+        )
+        parsed = holder.parse(xml, client.wsdl.types)
+        worker._dispatch_notifications([(parsed, None)], worker._generation, worker._stop)
+    observed = inspector.events_after(changes_only=True)["events"]
+    assert [event["rule_class"] for event in observed] == ["animal"] * 4
+    assert [call.kwargs["active"] for call in callback.call_args_list] == [True, True, False]
+
+
+def test_field_detector_explicit_class_lasts_until_last_matching_exit(tmp_path, monkeypatch):
+    inspector = OnvifInspector()
+    monkeypatch.setattr(events, "ONVIF_INSPECTOR", inspector)
+    worker = listener(tmp_path, Mock())
+    for object_id, inside, occupied in (
+        ("67", True, True), ("68", True, True), ("67", False, True), ("68", False, False),
+    ):
+        raw = _field_notice("push", "Person", object_id, inside, category="Vehicle" if inside else None)
+        worker._dispatch_notifications([(None, raw)], worker._generation, worker._stop)
+        state = inspector.state_snapshot()["cameras"]["test"]
+        assert not state["rules"]
+        assert state["classes"]["vehicle"]["active"] is occupied
+        assert state["classes"]["motion"]["active"] is occupied
+
+
+@pytest.mark.parametrize("other_detector", [False, True])
+def test_field_detector_long_dwell_reconciles_only_its_own_classes(tmp_path, monkeypatch, other_detector):
+    inspector = OnvifInspector()
+    monkeypatch.setattr(events, "ONVIF_INSPECTOR", inspector)
+    worker = listener(tmp_path, Mock())
+    for inside, elapsed in ((True, 0), (False, 180)):
+        raw = _field_notice("push", "Vehicle", "67", inside, category="Vehicle" if inside else None)
+        notice = replace(raw, receipt=(datetime.now(timezone.utc), elapsed))
+        worker._dispatch_notifications([(None, notice)], worker._generation, worker._stop)
+        if inside and other_detector:
+            inspector.record(
+                camera_id="test", topic="tns1:RuleEngine/MyRuleDetector/VehicleDetect",
+                normalized_topic="ruleengine/myruledetector/vehicledetect", active=True,
+            )
+    observed = inspector.events_after(changes_only=True)["events"]
+    assert observed[-1]["active"] is False
+    classes = inspector.state_snapshot()["cameras"]["test"]["classes"]
+    assert classes["vehicle"]["active"] is other_detector
+    assert classes["motion"]["active"] is False
 
 
 def test_saturated_discovery_does_not_strand_stops_or_block_release(tmp_path, monkeypatch):

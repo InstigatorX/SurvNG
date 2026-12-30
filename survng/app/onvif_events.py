@@ -17,6 +17,7 @@ from typing import Any
 from uuid import uuid4
 
 from .config import CameraConfig
+from .onvif_field import FieldOccupancy
 from .onvif_normalization import NotificationDecoder, _RawOnvifNotification
 from .onvif_subscription import PushAdmissions, PushLease
 from .onvif_dispatch import OrderedDelivery
@@ -33,7 +34,9 @@ from .onvif_inspector import ONVIF_INSPECTOR
 from .onvif_handoff import PushHandoff
 from .onvif_transport import CancellableSession, canonical_onvif_host, discovery_camera_class
 from .motion_topics import (
+    FIELD_DETECTOR_TOPIC,
     is_unclassified_detector_topic,
+    normalize_motion_topic,
     semantic_motion_kind,
 )
 from .camera_semantics import (
@@ -41,6 +44,8 @@ from .camera_semantics import (
     active_camera_semantic_kind,
     doorbell_press,
     doorbell_topic_matches,
+    field_detector_state,
+    reported_notice_category,
     reported_notice_state,
 )
 
@@ -321,6 +326,7 @@ class OnvifEventListener(NotificationDecoder):
         self.unrecognized_notifications = 0
         # Doorbell button state per normalized topic, from this subscription.
         self._doorbell_states: dict[str, bool] = {}
+        self._field_occupancy = FieldOccupancy()
         self.doorbell_notifications = 0
         self.doorbell_presses = 0
         self.last_doorbell_press_at = ""
@@ -734,8 +740,9 @@ class OnvifEventListener(NotificationDecoder):
                     if stop_event.is_set() or generation != self._generation:
                         return
                     # A release missed while disconnected must not hide the
-                    # next press. Reset both histories for this subscription.
+                    # next press. Reset event histories for this subscription.
                     self._doorbell_states.clear()
+                    self._field_occupancy = FieldOccupancy()
                     # The new subscription's first report of the current state is
                     # delivered even when it repeats the last one.
                     self._last_delivered = {}
@@ -1082,6 +1089,7 @@ class OnvifEventListener(NotificationDecoder):
             self.subscription_lifetime_seconds = None
             self.subscription_termination_time = ""
             self._doorbell_states.clear()
+            self._field_occupancy = FieldOccupancy()
             self._last_delivered = {}
             self._push_consumer = consumer
             self._push.manager_decision = None
@@ -1361,13 +1369,16 @@ class OnvifEventListener(NotificationDecoder):
             self.last_camera_event_at = event_at.isoformat() if event_at else ""
             self.last_topic = topic
             LOGGER.debug("ONVIF event %s: %s", topic, message[:300])
-            motion_state = (
-                self._raw_notification_motion_state(raw_notification)
-                if raw_notification is not None
-                else None
-            )
-            if motion_state is None:
-                motion_state = self._motion_event_state(topic, message)
+            motion_state = self._motion_event_state(topic, message, event.notice)
+            field = None
+            if event.notice.normalized_topic == FIELD_DETECTOR_TOPIC and motion_state is not None:
+                category = reported_notice_category(topic, message, event.notice.simple_items)
+                with self._lifecycle_lock:
+                    if stop_event.is_set() or generation != self._generation:
+                        return delivered
+                    field = self._field_occupancy.observe(
+                        event.notice, motion_state, event.received_monotonic, category,
+                    )
             # None: not a configured doorbell topic. Only notices
             # that are not motion are examined.
             doorbell_pressed = (
@@ -1398,6 +1409,7 @@ class OnvifEventListener(NotificationDecoder):
                     received_at=received_at,
                     event_at=event_at,
                     doorbell_press=doorbell_pressed,
+                    field=field,
                 )
             except Exception:
                 LOGGER.debug(
@@ -1423,6 +1435,11 @@ class OnvifEventListener(NotificationDecoder):
                         self.camera.id,
                     )
             elif motion_state is False:
+                # This object left, but the motion callback is camera-wide.
+                # Do not end motion while another field object is still inside.
+                if field is not None and field.occupied:
+                    self.handoff.flow.finish(event.notice.admission, "filtered")
+                    continue
                 self.inactive_motion_events += 1
                 try:
                     self.handoff.deliver(
@@ -2207,6 +2224,9 @@ class OnvifEventListener(NotificationDecoder):
     def _raw_notification_motion_state(
         notification: _RawOnvifNotification,
     ) -> bool | None:
+        if notification.normalized_topic == FIELD_DETECTOR_TOPIC:
+            data = notification.data if notification.simple_items else None
+            return field_detector_state(notification.message_xml, data)
         if notification.normalized_topic not in REOLINK_MOTION_TOPICS:
             return None
         state_values = [
@@ -2287,7 +2307,17 @@ class OnvifEventListener(NotificationDecoder):
                 "ONVIF doorbell callback failed for %s", self.camera.id
             )
 
-    def _motion_event_state(self, topic: str, message: str) -> bool | None:
+    def _motion_event_state(
+        self, topic: str, message: str, raw: _RawOnvifNotification | None = None,
+    ) -> bool | None:
+        if raw is not None:
+            state = self._raw_notification_motion_state(raw)
+            if state is not None:
+                return state
+        elif normalize_motion_topic(topic) == FIELD_DETECTOR_TOPIC:
+            state = field_detector_state(message)
+            if state is not None:
+                return state
         searchable = f"{topic} {message}".lower()
         if (
             semantic_motion_kind(topic) is None

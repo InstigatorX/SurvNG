@@ -422,6 +422,11 @@ def test_camera_rescue_semantic_notice_bypasses_ema_qualification(
     (CELL_MOTION_TOPIC, CELL_MOTION_ACTIVE),
     ("onvif/motion", "motion"),
     ("tns1:VideoSource/MotionAlarm", ACTIVE),
+    # A camera-local track under a rule named Person still needs normal validation.
+    ("tns1:RuleEngine/FieldDetector/ObjectsInside",
+     '<Message><Source><SimpleItem Name="Rule" Value="Person"/></Source>'
+     '<Key><SimpleItem Name="ObjectId" Value="67"/></Key>'
+     '<Data><SimpleItem Name="IsInside" Value="true"/></Data></Message>'),
     # Cleared, ambiguous, malformed and unknown vendor payloads.
     ("tns1:RuleEngine/MyRuleDetector/PeopleDetect", INACTIVE),
     ("tns1:RuleEngine/MyRuleDetector/PeopleDetect", '<tt:SimpleItem Name="State" Value="unknown"/>'),
