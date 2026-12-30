@@ -1078,6 +1078,7 @@ class MotionIncidentService:
             except (KeyError, TypeError, ValueError, OverflowError) as error:
                 # This claimed occurrence cannot be processed. Quarantine it
                 # under our lease so later valid work can proceed immediately.
+                activity.prepare_retry("invalid_payload")
                 retrying = self.refinement_store.retry_detection_job(
                     job_id,
                     f"invalid_refinement_payload: {redact_secret_text(error)[:500]}",
@@ -1181,6 +1182,7 @@ class MotionIncidentService:
                     self._defer_refinement(job_id)
                     return
                 except Exception as error:
+                    activity.prepare_retry("execution")
                     self._set_refinement_stage("release")
                     failure = {
                         "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -1279,6 +1281,21 @@ class MotionIncidentService:
                          or int(claimed["attempts"]) >= REFINEMENT_MAXIMUM_ATTEMPTS)
                 )
                 if outcome.object_detected is None and not terminal_unknown and not reused_checkpoint:
+                    # Route replay can restore historical qualification without
+                    # running a timed pass. On a fresh pass the shallow copy can
+                    # still carry an old failure or an unmodified phase map.
+                    timing = outcome.processing_timing
+                    sampling = None
+                    if type(timing) is dict:
+                        reported = refinement_qualification.get("recording_sampling_failure")
+                        if (type(reported) in (str, SamplingFailure)
+                                and reported != job.qualification.get("recording_sampling_failure")):
+                            sampling = reported
+                        if timing.get("phases_ms") is job.qualification.get("object_detection_phases_ms"):
+                            timing = {"workflow_ms": timing.get("workflow_ms")}
+                    activity.prepare_retry(
+                        "nonterminal", rejection=outcome.rejection_reason, sampling=sampling, timing=timing,
+                    )
                     self._set_refinement_stage("release")
                     retrying = self.refinement_store.retry_detection_job(
                         job_id,
@@ -1329,7 +1346,7 @@ class MotionIncidentService:
                         self._record_worker_stage("completion", completion_started)
                     except Exception as error:
                         self._record_refinement_completion_failure(job, error)
-                        self._retry_refinement_completion(job_id, error)
+                        self._retry_refinement_completion(job_id, error, reason="completion_handler")
                         continue
                 elif job.callback is not None and not stop.is_set():
                     # Compatibility-only callbacks have no durable replay
@@ -1361,7 +1378,7 @@ class MotionIncidentService:
                         raise RuntimeError("refinement completion lost its owner lease")
                 except Exception as error:
                     self._record_refinement_completion_failure(job, error)
-                    self._retry_refinement_completion(job_id, error)
+                    self._retry_refinement_completion(job_id, error, reason="complete")
                     continue
                 activity.finish("complete")
                 completed = True
@@ -1395,7 +1412,7 @@ class MotionIncidentService:
             self._record_worker_stage("checkpoint", started)
         except Exception as error:
             self._record_refinement_completion_failure(job, error)
-            retrying = self._retry_refinement_completion(job_id, error)
+            retrying = self._retry_refinement_completion(job_id, error, reason="checkpoint")
             if not retrying:
                 with self._status_lock:
                     self._refinement_progress.pop(job_id, None)
@@ -1438,7 +1455,10 @@ class MotionIncidentService:
         self,
         job_id: str,
         error: Exception,
+        *,
+        reason: str,
     ) -> bool:
+        self.refinement_activity.prepare_retry(reason)
         self._set_refinement_stage("release")
         try:
             retrying = self.refinement_store.retry_detection_job(

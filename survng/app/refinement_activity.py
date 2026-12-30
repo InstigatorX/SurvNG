@@ -25,6 +25,52 @@ _EVIDENCE_STAGES = frozenset({
     "recording_lookup", "decode_memory_wait", "decode_process_wait", "frame_decode",
     "inference", "recorded_refinement", "checkpoint", "completion", "complete", "release",
 })
+_RETRY_REASONS = frozenset({
+    "execution", "nonterminal", "checkpoint", "completion_handler", "complete", "invalid_payload",
+})
+_DECISION_REASONS = frozenset({
+    "refinement_unavailable_preserved", "no_eligible_object", "object_not_motion_correlated",
+    "scene_activity_unsupported",
+})
+_SAMPLE_COUNTS = (
+    "refinement_plan_samples", "recording_samples_requested", "recording_samples_decoded",
+    "recording_fallback_samples", "recording_batch_processes", "recording_index_hole_lookups",
+    "recording_open_segment_lookups", "refinement_early_exit_skipped",
+)
+_SAMPLE_DURATIONS = (
+    "recording_wait_ms", "frame_decode_ms", "detector_request_ms",
+    "temporal_confirmation_wait_ms", "decode_budget_wait_ms", "workflow_ms",
+)
+
+
+def _decision_fields(rejection: object, sampling: object, timing: object) -> dict[str, Any]:
+    # Keep the recording pipeline out of the local status client's imports.
+    from .motion_pipeline.recorded_evidence import SamplingFailure
+
+    def failure(value: object) -> str | None:
+        if type(value) in (str, SamplingFailure):
+            return next((item.value for item in SamplingFailure if item.value == value), None)
+        return None
+
+    reason = rejection if type(rejection) is str else None
+    fields: dict[str, Any] = {
+        "sampling_failure": failure(rejection) or failure(sampling),
+        "decision_reason": reason if reason in _DECISION_REASONS else None,
+    }
+    if type(timing) is not dict:
+        return fields
+    phases = timing.get("phases_ms")
+    phases = phases if type(phases) is dict else {}
+    # Counts arrive as floats. Missing or invalid measurements are not zeros.
+    for key in _SAMPLE_COUNTS:
+        value = phases.get(key)
+        if type(value) in (float, int) and 0 <= value < 2**53 and value == int(value):
+            fields[key] = int(value)
+    for key in _SAMPLE_DURATIONS:
+        value = (timing if key == "workflow_ms" else phases).get(key)
+        if type(value) in (float, int) and 0 <= value < 2**53:
+            fields[key] = round(value, 3)
+    return fields
 
 
 def _epoch(value: object) -> float | None:
@@ -50,6 +96,7 @@ class RefinementActivity:
         self._recent: deque[dict[str, Any]] = deque(maxlen=MAX_ACTIVITY_ROWS)
         self._sequence = 0
         self._job: str | None = None
+        self._retry_fields: dict[str, Any] | None = None
         self._stage = "stopped"
         self._started = self._stage_started = time.monotonic()
         self._stage_ms: dict[str, float] = {}
@@ -66,6 +113,7 @@ class RefinementActivity:
             self._started = self._stage_started = time.monotonic()
             self._stage = stage if stage in _PHASES else "other"
             self._job = None
+            self._retry_fields = None
             self._stage_ms = {}
 
     def empty_claim(self) -> None:
@@ -119,6 +167,15 @@ class RefinementActivity:
                 self._account(time.monotonic())
                 self._stage = stage
 
+    def prepare_retry(
+        self, reason: str, *, rejection: object = None, sampling: object = None, timing: object = None,
+    ) -> None:
+        """Retain why release was requested even if the ledger write fails."""
+        category = reason if type(reason) is str and reason in _RETRY_REASONS else None
+        fields = _decision_fields(rejection, sampling, timing) if category == "nonterminal" else {}
+        with self._lock:
+            self._retry_fields = {"retry_reason": category, "retry_stage": self._stage, **fields}
+
     def finish(self, action: str, *, count: int | None = None) -> None:
         with self._lock:
             now = time.monotonic()
@@ -130,9 +187,12 @@ class RefinementActivity:
             if self._job:
                 self._account(now)
                 fields["job"] = self._job
+                if self._retry_fields:
+                    fields.update(self._retry_fields)
                 fields["stage_ms"] = {key: round(ms, 3) for key, ms in self._stage_ms.items()}
             self._append(action if action in _ACTIONS else "other", **fields)
             self._job = None
+            self._retry_fields = None
             self._stage = "between_turns"
             self._started = self._stage_started = now
 

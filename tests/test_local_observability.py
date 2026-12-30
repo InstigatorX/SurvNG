@@ -347,6 +347,14 @@ def test_owner_refinement_activity_is_bounded_allowlisted_and_generation_scoped(
             "lease_owner": "secret-payload", "available_at": "secret-payload",
         })
         activity.evidence_stage("secret-payload")
+        activity.prepare_retry("nonterminal", rejection="secret-payload", timing={
+            "workflow_ms": float("inf"), "phases_ms": {
+                "secret-payload": 4, "recording_samples_decoded": True,
+                "recording_samples_requested": 1.5, "recording_batch_processes": -1,
+                "refinement_plan_samples": 2**2000, "recording_wait_ms": float("nan"),
+                "decode_budget_wait_ms": "secret-payload", "detector_request_ms": 2.12345,
+            },
+        })
         activity.retry(True)
     activity.begin("secret-payload")
 
@@ -363,6 +371,14 @@ def test_owner_refinement_activity_is_bounded_allowlisted_and_generation_scoped(
     assert len(detail["recent"]) == detail["evicted"] == MAX_ACTIVITY_ROWS
     assert detail["recent"][-2]["action"] == "reclaim"
     assert detail["recent"][-1]["action"] == "retry"
+    row = detail["recent"][-1]
+    assert row["sampling_failure"] is row["decision_reason"] is None
+    assert row["detector_request_ms"] == 2.123
+    assert not set(row).intersection({
+        "workflow_ms", "recording_samples_decoded", "recording_samples_requested",
+        "recording_batch_processes", "refinement_plan_samples", "recording_wait_ms",
+        "decode_budget_wait_ms", "phases_ms",
+    })
     detail["recent"][-1]["stage_ms"]["inference"] = 5
     monkeypatch.setattr(module, "MAX_REFINEMENT_ROWS", 1)
     latest = snapshot()["refinement_activity"]["gate"]
