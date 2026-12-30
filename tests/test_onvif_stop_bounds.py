@@ -1039,6 +1039,64 @@ def test_a_doorbell_press_after_a_resubscribe_is_not_lost():
     )
     assert listener.doorbell_presses == 1
     assert on_doorbell.call_count == 1
+    assert listener.doorbell_state_resets == 2
+    assert listener.doorbell_parsed == listener.doorbell_notifications == 3
+    assert listener.doorbell_inactive == 2
+    assert listener.doorbell_duplicates == 0
+
+
+def test_button_counters_track_configured_notices_through_push_handoff():
+    camera = _camera()
+    camera.onvif.transport = "push"
+    camera.doorbell.enabled = True
+    camera.doorbell.topics.append(_MOTION_TOPIC)
+    callback = Mock(return_value=False)
+    listener = OnvifEventListener(camera, Mock(), on_doorbell=callback, register=False)
+    topic = "tns1:RuleEngine/MyRuleDetector/Visitor"
+    high = _tapo_xml(True).replace("IsMotion", "State")
+    low = high.replace('Value="true"', 'Value="false"')
+    notices = listener._raw_pullmessages_notifications(_soap([
+        ("tns1:Other", high),
+        (topic, high.replace('Value="true"', 'Value="unknown"')),
+        (topic, high.replace("Changed", "Initialized")),
+        (topic, high),  # Already high, but a different notice.
+        (topic, low),
+        (topic, high),
+        (topic, high),  # Exact duplicate.
+        (_MOTION_TOPIC, _tapo_xml(True)),
+    ]))
+    inputs = listener._notification_inputs([], notices)
+    listener.handoff.release(park=True)
+    listener._dispatch_notifications(inputs, listener._generation + 1, listener._stop)
+    assert listener.doorbell_parsed == 0
+    listener._dispatch_notifications(inputs, listener._generation, listener._stop)
+    assert listener.doorbell_parsed == 7
+    assert listener.doorbell_duplicates == listener.duplicate_notifications == 1
+    assert listener.doorbell_motion_priority == listener.motion_events_received == 1
+    assert listener.doorbell_notifications == 5
+    assert listener.doorbell_unknown_state == listener.doorbell_inactive == 1
+    assert listener.doorbell_presses == listener.doorbell_handoff_attempts == 1
+    callback.assert_not_called()
+    listener.handoff.resume(listener)
+    callback.assert_called_once()
+    assert listener.doorbell_handoff_attempts == 1
+    assert listener.idle_copy().doorbell_parsed == 0
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_button_counters_without_callback_or_enabled_topic(enabled):
+    camera = _camera()
+    camera.doorbell.enabled = enabled
+    listener = OnvifEventListener(camera, Mock(), register=False)
+    high = _tapo_xml(True).replace("IsMotion", "State")
+    notice = ("tns1:RuleEngine/MyRuleDetector/Visitor", high)
+    notices = listener._raw_pullmessages_notifications(_soap([notice, notice]))
+    inputs = listener._notification_inputs([], notices)
+    listener._dispatch_notifications(inputs, listener._generation, listener._stop)
+    assert listener.duplicate_notifications == 1
+    assert listener.doorbell_parsed == (2 if enabled else 0)
+    assert listener.doorbell_duplicates == listener.doorbell_presses == int(enabled)
+    assert listener.doorbell_handoff_attempts == 0
 
 
 def test_a_timestamp_in_the_data_alone_does_not_enable_dedupe():
