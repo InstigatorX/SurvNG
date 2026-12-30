@@ -491,6 +491,82 @@ def test_owner_refinement_activity_is_bounded_allowlisted_and_generation_scoped(
     assert "refinement_activity" not in snapshot()
 
 
+def test_refinement_burst_uses_spare_socket_capacity_without_starving_other_workers(monkeypatch) -> None:
+    from survng.app import local_observability as module
+    from survng.app import refinement_activity as activity
+
+    now = 100.0
+    monkeypatch.setattr(activity, "time", SimpleNamespace(monotonic=lambda: now, time=lambda: 1.0))
+    workers = {str(i): activity.RefinementActivity() for i in range(13)}
+    manager = SimpleNamespace(workers={
+        key: SimpleNamespace(motion_incidents=SimpleNamespace(refinement_activity=worker))
+        for key, worker in workers.items()
+    })
+    cameras = [{"id": key, "incidents": {"refinement_instance": worker.instance}}
+               for key, worker in workers.items()]
+
+    def turns(worker, count):
+        for i in range(count):
+            worker.begin("claim")
+            worker.claimed({"id": i, "attempts": 1})
+            worker.finish("complete")
+
+    def counts():
+        result = module._refinement_activity(manager, cameras)
+        assert sum(len(status["recent"]) for status in result.values()) <= module.MAX_REFINEMENT_ROWS
+        for status in result.values():
+            rows = status["recent"]
+            assert [r["seq"] for r in rows] == list(range(status["evicted"] + 1, rows[-1]["seq"] + 1))
+        return {key: len(status["recent"]) for key, status in result.items()}
+
+    for worker in workers.values():
+        turns(worker, 37)
+    now += 60
+    assert set(counts().values()) == {24}
+    # Reproduce the observed 62 changes with 31 synthetic turns. Keep the
+    # ordinary response size for unrelated, previously busy workers.
+    turns(workers["0"], 31)
+    assert counts() == {key: 62 if key == "0" else 24 for key in workers}
+
+    turns(workers["1"], 15)
+    assert counts() == {key: {"0": 62, "1": 30}.get(key, 24) for key in workers}
+    turns(workers["1"], 24)
+    assert counts() == {key: 60 if key in {"0", "1"} else 24 for key in workers}
+    # A replacement's data and its demand must both be fenced out.
+    cameras[1]["incidents"]["refinement_instance"] = "retired"
+    assert "1" not in counts()
+    assert counts()["0"] == 62
+    now += 60
+    assert set(counts().values()) == {24}
+    monkeypatch.setattr(module, "MAX_REFINEMENT_ROWS", len(cameras) * 4)
+    turns(workers["0"], 32)
+    assert set(counts().values()) == {4}
+
+
+def test_owner_socket_trims_bursts_before_existing_history_and_ingress(monkeypatch) -> None:
+    from survng.app import local_observability as module
+    from survng.app.refinement_activity import RefinementActivity
+
+    worker = RefinementActivity()
+    for _ in range(71):
+        worker.finish("discovery")
+
+    worker_snapshot = worker.snapshot(64)
+
+    def response(limit):
+        return {"status": {
+            "ingress_activity": {"first": {"sequence": 4}},
+            "refinement_activity": {"first": {
+                **worker_snapshot, "evicted": 71 - limit, "recent": worker_snapshot["recent"][-limit:],
+            }},
+        }}
+
+    ordinary, expanded = response(24), response(64)
+    monkeypatch.setattr(module, "MAX_RESPONSE_BYTES", len(module._encode_response(ordinary)))
+    assert json.loads(module._encode_response(expanded)) == ordinary
+    assert expanded == response(64)
+
+
 def test_refinement_worker_timing_is_numeric_and_allowlisted() -> None:
     manager = _manager()
     raw = manager.statuses.return_value[0]

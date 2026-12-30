@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any, Callable
 
 from .main_database import database_metrics_snapshot
 from .perf_samples import ACQUISITION_PROFILE_FIELDS
-from .refinement_activity import RefinementActivity
+from .refinement_activity import NORMAL_ACTIVITY_ROWS, RefinementActivity
 from .runtime_metrics import EventLoopLagMonitor
 from .security import redact_secret_text
 from .runtime_directory import SERVICE_RUNTIME_DIRECTORY, prepare_private_directory
@@ -1022,10 +1022,9 @@ def _database_retention_snapshot(service: Any) -> dict[str, Any]:
 def _refinement_activity(manager: Any, cameras: list[dict[str, Any]]) -> dict[str, Any]:
     """Copy bounded, typed worker history only here, never on ordinary status calls."""
     workers = getattr(manager, "workers", None)
-    result: dict[str, Any] = {}
     if not isinstance(workers, Mapping) or not cameras:
-        return result
-    limit = MAX_REFINEMENT_ROWS // len(cameras)
+        return {}
+    activities: dict[str, RefinementActivity] = {}
     for camera in cameras:
         if not isinstance(camera, dict):
             continue
@@ -1038,8 +1037,19 @@ def _refinement_activity(manager: Any, cameras: list[dict[str, Any]]) -> dict[st
         # A replacement can win the race with manager.statuses(). Never
         # attribute the replacement's history to its predecessor's counters.
         if isinstance(activity, RefinementActivity) and activity.instance == incidents.get("refinement_instance"):
-            result[camera_id] = activity.snapshot(limit)
-    return result
+            activities[camera_id] = activity
+
+    # Preserve the old per-camera share. Split spare capacity among bursts,
+    # satisfying smaller requests first to avoid wasting their excess share.
+    limit = min(NORMAL_ACTIVITY_ROWS, MAX_REFINEMENT_ROWS // len(cameras))
+    spare = MAX_REFINEMENT_ROWS - NORMAL_ACTIVITY_ROWS * len(cameras)
+    extra: dict[str, int] = {}
+    if spare > 0:
+        demand = sorted((activity.burst_rows(), key) for key, activity in activities.items())
+        for index, (wanted, key) in enumerate(demand):
+            extra[key] = min(wanted, spare // (len(demand) - index))
+            spare -= extra[key]
+    return {key: activity.snapshot(limit + extra.get(key, 0)) for key, activity in activities.items()}
 
 
 def _ingress_activity(manager: Any, cameras: list[dict[str, Any]]) -> dict[str, Any]:
@@ -1176,6 +1186,20 @@ def _encode_response(response: dict[str, Any]) -> bytes:
     status = response.get("status")
     if not isinstance(status, dict):
         return encoded
+    # A burst must not displace ordinary history or ingress diagnostics.
+    activity = status.get("refinement_activity")
+    if isinstance(activity, dict):
+        trimmed = {}
+        for camera, detail in activity.items():
+            rows = detail.get("recent") if isinstance(detail, dict) else None
+            if isinstance(rows, list) and len(rows) > NORMAL_ACTIVITY_ROWS:
+                trimmed[camera] = {
+                    **detail, "recent": rows[-NORMAL_ACTIVITY_ROWS:],
+                    "evicted": detail["evicted"] + len(rows) - NORMAL_ACTIVITY_ROWS,
+                }
+        if trimmed:
+            reduced = {**status, "refinement_activity": {**activity, **trimmed}}
+            return _encode_response({**response, "status": reduced})
     for key in ("ingress_activity", "refinement_activity", "retention_timing"):
         if key in status:
             # Drop optional detail first, without changing the shared snapshot.

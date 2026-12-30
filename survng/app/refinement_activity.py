@@ -13,7 +13,11 @@ from typing import Any
 
 # The jobs ledger owns durable identity, readiness, releases and terminal state.
 # This short window explains which work occupied the worker between ledger writes.
-MAX_ACTIVITY_ROWS = 24
+# A single worker drained 62 transitions between ten-second owner polls.
+# Keep slack for one burst, without expanding ordinary socket responses.
+NORMAL_ACTIVITY_ROWS = 24
+MAX_ACTIVITY_ROWS = 64
+BURST_WINDOW_SECONDS = 15.0
 SLOW_EMPTY_CLAIM_SECONDS = 0.1
 _OPTIONAL_STAGES = frozenset({"verification", "cover", "discovery", "best_cover"})
 _PHASES = _OPTIONAL_STAGES | {"stopped", "maintenance", "claim", "idle"}
@@ -94,7 +98,7 @@ class RefinementActivity:
     def __init__(self) -> None:
         self.instance = uuid.uuid4().hex
         self._lock = threading.Lock()
-        self._recent: deque[dict[str, Any]] = deque(maxlen=MAX_ACTIVITY_ROWS)
+        self._recent: deque[tuple[float, dict[str, Any]]] = deque(maxlen=MAX_ACTIVITY_ROWS)
         self._sequence = 0
         self._job: str | None = None
         self._retry_fields: dict[str, Any] | None = None
@@ -104,9 +108,20 @@ class RefinementActivity:
 
     def _append(self, action: str, **fields: Any) -> None:
         self._sequence += 1
-        self._recent.append({
+        self._recent.append((time.monotonic(), {
             "seq": self._sequence, "at": time.time(), "action": action, **fields,
-        })
+        }))
+
+    def burst_rows(self) -> int:
+        """Advisory demand for spare socket rows, independent of reader state."""
+        with self._lock:
+            cutoff = time.monotonic() - BURST_WINDOW_SECONDS
+            count = 0
+            for stamp, _ in reversed(self._recent):
+                if stamp < cutoff:
+                    break
+                count += 1
+            return max(0, count - NORMAL_ACTIVITY_ROWS)
 
     def begin(self, stage: str) -> None:
         """Enter a worker phase. Idle polling must not evict substantive history."""
@@ -201,6 +216,8 @@ class RefinementActivity:
         self.finish("lease_lost" if retrying is None else "retry" if retrying else "failed")
 
     def snapshot(self, limit: int = MAX_ACTIVITY_ROWS) -> dict[str, Any]:
+        # evicted counts the prefix omitted from this snapshot. It may shrink
+        # as the limit grows. Compare (instance, seq) across polls.
         with self._lock:
             now = time.monotonic()
             keep = min(len(self._recent), max(0, limit))
@@ -214,6 +231,6 @@ class RefinementActivity:
                 "evicted": self._sequence - keep,
                 "recent": [
                     {**row, "stage_ms": dict(row["stage_ms"])} if "stage_ms" in row else dict(row)
-                    for row in islice(self._recent, len(self._recent) - keep, None)
+                    for _, row in islice(self._recent, len(self._recent) - keep, None)
                 ],
             }
