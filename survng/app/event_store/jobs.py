@@ -50,15 +50,6 @@ _EVIDENCE_READY_SQL = (
     "where w.camera_id=detection_jobs.camera_id and w.route_watch_id=detection_jobs.route_watch_id),0) end)"
 )
 
-# Restrict both uses to due queued work. A redelivery deadline can shorten
-# the probe window even when evidence readiness moved forward.
-_WAITING_PROBE_SQL = (
-    "json_extract(payload_json, '$.existing_event_id') is null "
-    "and json_type(payload_json, '$.refined_outcome') is not 'object' "
-    "and json_extract(payload_json, '$.qualification.scene_discovery') is not 1 "
-    f"and (redelivery_deadline <= ? or (created_at <= ? and {_EVIDENCE_READY_SQL} <= ?))"
-)
-
 _STALE_EVENT_SQL = (
     "state='failed' and last_error='stale_refinement' and attempts=0 "
     "and json_extract(payload_json, '$.existing_event_id') is not null"
@@ -310,7 +301,6 @@ class EventStoreJobsMixin:
     def _init_jobs_db(self) -> None:
         """Initialize the small local security-work ledger independently."""
         # Scheduling hints only, under _jobs_lock. The durable queue owns leases.
-        self._yield_to_probes: set[str] = set()
         self._last_probe_turn: dict[str, tuple[bool, str | None]] = {}
         with self._connect_jobs() as conn:
             preflight_schema(conn, "jobs")
@@ -901,7 +891,6 @@ class EventStoreJobsMixin:
                 now=now,
                 now_iso=now_iso,
             )
-            last_route, last_watch = self._last_probe_turn.get(camera_id, (None, None))
             # Reclaim expired/owned running leases before LIFO queued work.
             # Otherwise continuous fresh enqueue can starve zombie running rows
             # forever (expire_stale only fails queued jobs).
@@ -911,67 +900,10 @@ class EventStoreJobsMixin:
                 "order by created_at asc, id asc limit 1",
                 (camera_id, now, lease_owner),
             ).fetchone()
-            # Reserve at most every other queued turn for an event in its
-            # final probe window with no charged attempts. A pause for later
-            # frames or a shutdown returns the attempt. A failed retry does not.
-            reserved = False
-            event_age = event_maximum_age_seconds or 0.0
-            probe_age = max(0.0, maximum_age_seconds)
-            protect_at = now - probe_age / 2 if event_age > probe_age > 0 else None
-            protection = (
-                (now + probe_age / 2, datetime.fromtimestamp(protect_at, timezone.utc).isoformat(), protect_at)
-                if protect_at is not None else (None, None, None)
-            )
-            if row is None and camera_id not in self._yield_to_probes and protect_at is not None:
-                cutoff = now - (event_age - probe_age)
-                row = conn.execute(
-                    "select * from detection_jobs where camera_id = ? and state = 'queued' "
-                    "and available_at <= ? and attempts = 0 "
-                    "and route_watch_id is null and created_at <= ? "
-                    "and json_extract(payload_json, '$.existing_event_id') is not null "
-                    "and json_extract(payload_json, '$.qualification.scene_discovery') is not 1 "
-                    "and json_type(payload_json, '$.refined_outcome') is not 'object' "
-                    "and coalesce(json_extract(payload_json, '$.evidence_ready_epoch'), 0) <= ? "
-                    "and not exists (select 1 from detection_jobs where camera_id = ? "
-                    f"and state = 'queued' and available_at <= ? and {_WAITING_PROBE_SQL}) "
-                    "order by max((julianday(created_at) - 2440587.5) * 86400, "
-                    "coalesce(json_extract(payload_json, '$.evidence_ready_epoch'), 0)), "
-                    "created_at, id limit 1",
-                    (camera_id, now, datetime.fromtimestamp(cutoff, timezone.utc).isoformat(),
-                     cutoff, camera_id, now, *protection),
-                ).fetchone()
-                reserved = row is not None
             if row is None:
-                row = conn.execute(
-                    "select * from detection_jobs where camera_id = ? and "
-                    "state = 'queued' and available_at <= ? "
-                    # A security re-check of a live miss is the only path to an
-                    # incident that does not exist yet, and has the shortest
-                    # freshness window. Admitted events already alerted; their
-                    # refinement improves evidence. Discovery follows live
-                    # inference. Checkpointed bookkeeping has its own budget.
-                    "order by case "
-                    "when json_type(payload_json, '$.refined_outcome') = 'object' then 3 "
-                    "when json_extract(payload_json, '$.qualification.scene_discovery') = 1 then 2 "
-                    "when json_extract(payload_json, '$.existing_event_id') is not null then 1 "
-                    "else 0 end, "
-                    # An aging security check can expire before the next
-                    # turn. Use its effective deadline across probe classes
-                    # and watches, keeping fresh work in the normal rotation.
-                    f"case when {_WAITING_PROBE_SQL} then "
-                    "min(coalesce(redelivery_deadline, 1e30), "
-                    f"max((julianday(created_at)-2440587.5)*86400, {_EVIDENCE_READY_SQL}) + ?) "
-                    "end asc nulls last, "
-                    # Alternate live misses and route checks at equal urgency.
-                    # Otherwise the newest handoff of one busy watch keeps
-                    # promoting its oldest sibling until unrelated misses expire.
-                    # Remember the previous watch across an ordinary turn.
-                    "(route_watch_id is not null) = ?, route_watch_id = ?, "
-                    # After restart, processing an old backlog before a current
-                    # incident makes the current event unrecoverably stale.
-                    "created_at desc, id desc limit 1",
-                    (camera_id, now, *protection, probe_age, last_route, last_watch),
-                ).fetchone()
+                row = self._next_queued_detection_job(
+                    conn, camera_id, now, maximum_age_seconds, event_maximum_age_seconds,
+                )
                 if row is not None:
                     row = self._first_due_check_of_route_watch(conn, row, now)
             result = None
@@ -1007,22 +939,72 @@ class EventStoreJobsMixin:
                     if previous and previous["sampled_look"]:
                         result["sampled_by"] = previous["id"]
                         result["sampled_look"] = json.loads(previous["sampled_look"])
-                # A failed commit rolls back the lease. Keep the protected
-                # turn and watch order intact until that lease is durable.
+                # Advance the watch rotation only after the lease is durable.
                 conn.commit()
                 payload = result["payload"]
                 completion = isinstance(payload.get("refined_outcome"), dict)
-                if reserved:
-                    self._yield_to_probes.add(camera_id)
-                elif row["state"] == "queued" and not completion:
-                    self._yield_to_probes.discard(camera_id)
                 qualification = payload.get("qualification")
                 discovery = isinstance(qualification, dict) and qualification.get("scene_discovery")
                 if payload.get("existing_event_id") is None and not discovery and not completion:
+                    _, last_watch = self._last_probe_turn.get(camera_id, (None, None))
                     self._last_probe_turn[camera_id] = (watch is not None, watch or last_watch)
         if expired:
             self.reconcile_motion_audits()
         return result
+
+    def _next_queued_detection_job(
+        self, conn: sqlite3.Connection, camera_id: str, now: float,
+        maximum_age_seconds: float, event_maximum_age_seconds: float | None,
+    ) -> sqlite3.Row | None:
+        """Choose among due jobs on the same clock used to expire them.
+
+        Either a probe or a linked event can establish an incident. Once a
+        linked event has one probe window left, compare their claim deadlines.
+        A planned pause returns its attempt. A failed retry stays in normal
+        event order. For a shared watch, its earliest deadline competes for
+        the turn and the oldest due occurrence runs first. Probes win
+        ties, rotating between watches and ordinary notices on equal urgency.
+        """
+        last_route, last_watch = self._last_probe_turn.get(camera_id, (None, None))
+        probe_age = max(0.0, maximum_age_seconds)
+        event_age = event_maximum_age_seconds or 0.0
+        # Sort job keys only. The ledger writes created_at in UTC ISO format.
+        # Parse whole seconds and the fraction separately so SQLite's millisecond
+        # rounding cannot move a tie or the start of the final window.
+        return conn.execute(
+            f"""
+            with due as (
+                select id, created_at, route_watch_id, attempts, redelivery_deadline,
+                       max(unixepoch(substr(created_at, 1, 19)) +
+                           case when substr(created_at, 20, 1) = '.'
+                                then cast(substr(created_at, 20, 7) as real) else 0 end,
+                           {_EVIDENCE_READY_SQL}) as ready,
+                       case
+                           when json_type(payload_json, '$.refined_outcome') = 'object' then 3
+                           when json_extract(payload_json, '$.qualification.scene_discovery') = 1 then 2
+                           when json_extract(payload_json, '$.existing_event_id') is not null then 1
+                           else 0
+                       end as kind
+                from detection_jobs
+                where camera_id = :camera and state = 'queued' and available_at <= :now
+            )
+            select * from detection_jobs where id = (
+                select id from due
+                order by case
+                    when :event_age <= :probe_age then null
+                    when kind = 0 then min(coalesce(redelivery_deadline, 1e30), ready + :probe_age)
+                    when kind = 1 and attempts = 0 and ready + :event_age <= :now + :probe_age
+                        then ready + :event_age
+                end asc nulls last,
+                kind, (route_watch_id is not null) = :last_route, route_watch_id = :last_watch,
+                created_at desc, id desc limit 1
+            )
+            """,
+            {
+                "camera": camera_id, "now": now, "probe_age": probe_age, "event_age": event_age,
+                "last_route": last_route, "last_watch": last_watch,
+            },
+        ).fetchone()
 
     @staticmethod
     def _first_due_check_of_route_watch(

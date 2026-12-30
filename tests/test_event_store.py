@@ -935,10 +935,42 @@ class EventStoreTest(unittest.TestCase):
                 store.complete_detection_job(claimed["id"], None, lease_owner="worker")
             self.assertEqual(order, ["probe", "event", "discovery"])
 
-    def test_busy_worker_bounds_first_evidence_wait_and_yields_to_security(self) -> None:
+    def test_busy_worker_claims_competing_jobs_before_their_deadlines(self) -> None:
+        # Slots are times the same worker becomes free. The 20 s probe and
+        # 60 s event windows limit when a claim can start, not when it ends.
         with tempfile.TemporaryDirectory() as tmpdir, patch("survng.app.event_store.jobs.time") as clock:
             store = EventStore(Path(tmpdir))
-            start = time.time()
+            start = 1_800_000_000
+            for camera, events, watches, slots in (
+                # Both independent watches expire before the third turn.
+                ("watches-first", (0,), (31, 34), (40, 48, 56)),
+                # The watch has waited 11 s but the linked event expires first.
+                ("event-first", (0,), (46,), (57, 61)),
+                # No probes are waiting. Both older events need a turn.
+                ("events-only", (0, 1, 50), (), (54, 58, 62)),
+            ):
+                with self.subTest(camera=camera):
+                    for tick in (*events, *watches):
+                        clock.time.return_value = start + tick
+                        job = f"{camera}-{tick}"
+                        payload = (
+                            {"existing_event_id": tick + 1} if tick in events
+                            else {"qualification": {"detection_intent_id": f"route:{tick}"}}
+                        )
+                        store.enqueue_detection_job(job_id=job, camera_id=camera, dedupe_key=job, payload=payload)
+                    for tick in slots:
+                        clock.time.return_value = start + tick
+                        claim = store.claim_detection_job(camera, lease_owner="worker", event_maximum_age_seconds=60)
+                        self.assertIsNotNone(claim)
+                        self.assertTrue(store.complete_detection_job(
+                            claim["id"], claim["payload"].get("existing_event_id"), lease_owner="worker",
+                        ))
+                    self.assertEqual(store.detection_job_status(camera)["completed"], len(slots))
+
+    def test_busy_worker_breaks_equal_claim_deadlines_in_favor_of_probes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir, patch("survng.app.event_store.jobs.time") as clock:
+            store = EventStore(Path(tmpdir))
+            start = 1_800_000_000.0006  # SQLite's date functions round this up to 1 ms.
             clock.time.return_value = start
             for job, ready in (("later", 15), ("first", 0), ("second", 1)):
                 store.enqueue_detection_job(
@@ -959,7 +991,8 @@ class EventStoreTest(unittest.TestCase):
                 if claim:
                     order.append(claim["id"])
                     store.complete_detection_job(claim["id"], None, lease_owner="worker")
-            self.assertEqual(order, ["39", "first", "41", "second", "40", "later", "55"])
+            # At 40 and 41 the new probes tie the first and second deadlines.
+            self.assertEqual(order, ["39", "40", "first", "41", "second", "later", "55"])
             self.assertEqual(store.detection_job_status("gate")["completed"], 7)
 
     def test_paused_event_gets_its_turn_when_later_frames_are_ready(self) -> None:
@@ -1016,7 +1049,7 @@ class EventStoreTest(unittest.TestCase):
     def test_continuous_new_events_cannot_starve_older_evidence(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir, patch("survng.app.event_store.jobs.time") as clock:
             store = EventStore(Path(tmpdir))
-            start = time.time()
+            start = 1_800_000_000.0006  # Must enter the final window without rounding up.
             order = []
             for tick in (0, 39, 40, 45, 50, 55, 60):
                 clock.time.return_value = start + tick
@@ -1032,7 +1065,7 @@ class EventStoreTest(unittest.TestCase):
             self.assertEqual(order[:2], ["39", "0"])
             self.assertNotIn("failed", store.detection_job_status("gate"))
 
-    def test_reclaimed_event_does_not_consume_security_turn(self) -> None:
+    def test_reclaim_precedes_queued_work_then_deadlines_apply(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir, patch("survng.app.event_store.jobs.time") as clock:
             store = EventStore(Path(tmpdir))
             start = time.time()
@@ -1043,7 +1076,7 @@ class EventStoreTest(unittest.TestCase):
                     payload={"existing_event_id": 7} if tick < 42 else {},
                 )
             order = []
-            for tick in (42, 44, 46):
+            for tick in (42, 44, 46, 48):
                 clock.time.return_value = start + tick
                 claim = store.claim_detection_job(
                     "gate", maximum_age_seconds=20, event_maximum_age_seconds=60,
@@ -1052,7 +1085,7 @@ class EventStoreTest(unittest.TestCase):
                 order.append(claim["id"])
                 if tick != 42:
                     store.complete_detection_job(claim["id"], None, lease_owner=str(tick))
-            self.assertEqual(order, ["0", "0", "42"])
+            self.assertEqual(order, ["0", "0", "1", "42"])
 
     def test_busy_worker_recovers_displaced_probes_before_expiry(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir, patch("survng.app.event_store.jobs.time") as clock:
@@ -1119,19 +1152,14 @@ class EventStoreTest(unittest.TestCase):
                         self.assertEqual([claim(20), claim(22)], ["first", "rival"])
                         self.assertNotIn("failed", store.detection_job_status(camera))
 
-    def test_rolled_back_claim_preserves_the_protected_probe_turn(self) -> None:
+    def test_rolled_back_claim_preserves_probe_rotation_at_equal_deadlines(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir, patch("survng.app.event_store.jobs.time") as clock:
             store = EventStore(Path(tmpdir))
             start = 1_800_000_000
-            for tick in (0, 1, 42):
-                clock.time.return_value = start + tick
-                store.enqueue_detection_job(
-                    job_id=str(tick), camera_id="gate", dedupe_key=str(tick),
-                    payload={"existing_event_id": 7} if tick < 42 else {},
-                )
-            first = store.claim_detection_job("gate", event_maximum_age_seconds=60)
-            self.assertEqual(first["id"], "0")
-            store.complete_detection_job(first["id"], None)
+            clock.time.return_value = start
+            route = {"qualification": {"detection_intent_id": "route:entry"}}
+            for name, payload in (("route", route), ("notice", {})):
+                store.enqueue_detection_job(job_id=name, camera_id="gate", dedupe_key=name, payload=payload)
             connect = store._connect_jobs
 
             def reject_commit():
@@ -1142,12 +1170,12 @@ class EventStoreTest(unittest.TestCase):
                 )
                 return connection
 
-            clock.time.return_value = start + 43
+            clock.time.return_value = start + 1
             with patch.object(store, "_connect_jobs", reject_commit), self.assertRaises(sqlite3.DatabaseError):
                 store.claim_detection_job("gate", event_maximum_age_seconds=60)
-            clock.time.return_value = start + 44
+            clock.time.return_value = start + 2
             retry = store.claim_detection_job("gate", event_maximum_age_seconds=60)
-            self.assertEqual((retry["id"], retry["attempts"]), ("42", 1))
+            self.assertEqual((retry["id"], retry["attempts"]), ("route", 1))
 
     def test_stale_status_seeks_only_linked_failures(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
