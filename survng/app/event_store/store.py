@@ -1221,6 +1221,19 @@ class EventStore(
                 conn.execute("delete from route_admission_releases where event_id=?", (row["event_id"],))
         return len(rows)
 
+    @staticmethod
+    def _current_route_target(
+        conn: sqlite3.Connection, origin_camera_id: str, origin_event_id: int, target_camera_id: str,
+    ) -> sqlite3.Row | None:
+        return conn.execute(
+            "select e.id, e.created_at from route_incident_admissions a join events e on e.id=a.event_id "
+            "join scene_event_establishment x on x.event_id=e.id "
+            "join scene_activity_decisions d on d.id=x.decision_id and d.verdict='supported' "
+            "join scene_event_membership m on m.event_id=e.id "
+            "where a.origin_camera_id=? and a.origin_event_id=? and a.target_camera_id=?",
+            (str(origin_camera_id), int(origin_event_id), str(target_camera_id)),
+        ).fetchone()
+
     def route_target_admitted(
         self,
         origin_camera_id: str,
@@ -1231,17 +1244,34 @@ class EventStore(
     ) -> bool:
         """Earlier unresolved motion still needs evaluation after a later alert."""
         with self._connect() as conn:
-            row = conn.execute(
-                "select e.created_at from route_incident_admissions a join events e on e.id=a.event_id "
-                "join scene_event_establishment x on x.event_id=e.id "
-                "join scene_activity_decisions d on d.id=x.decision_id and d.verdict='supported' "
-                "join scene_event_membership m on m.event_id=e.id "
-                "where a.origin_camera_id=? and a.origin_event_id=? and a.target_camera_id=?",
-                (str(origin_camera_id), int(origin_event_id), str(target_camera_id)),
-            ).fetchone()
+            row = self._current_route_target(conn, origin_camera_id, origin_event_id, target_camera_id)
         return row is not None and (
             at_or_before is None or datetime.fromisoformat(row["created_at"]) <= at_or_before
         )
+
+    def resolved_recorded_route(
+        self, origin_camera_id: str, origin_event_id: int, target_camera_id: str, *,
+        occurrence_id: str, confirmation: datetime | None,
+    ) -> dict[str, Any] | None:
+        """Resolve only decisions for which add_event cannot adopt the new image."""
+        # A missing or possibly earlier observation still needs a cover.
+        # Leave the shared writer free on that path.
+        if not self.route_target_admitted(
+            origin_camera_id, origin_event_id, target_camera_id, at_or_before=confirmation,
+        ):
+            return None
+        with self._connect() as conn:
+            # Serialize the final decision just like add_event. A WAL reader
+            # alone can miss a previous owner's in-flight extension receipt.
+            conn.execute("begin immediate")
+            receipt = self._route_occurrence_result(conn, target_camera_id, occurrence_id, True)
+            if receipt is not None:
+                return {"id": receipt["acquisition_event_id"], "route_occurrence_result": receipt}
+            row = self._current_route_target(conn, origin_camera_id, origin_event_id, target_camera_id)
+            if row is None or (confirmation is not None and confirmation.timestamp() < _epoch(row["created_at"])):
+                # Even an unsuccessful extension can retain scene samples.
+                return None
+            return {"id": row["id"], "created": False, "route_admitted": True}
 
     def telemetry_activity(
         self,

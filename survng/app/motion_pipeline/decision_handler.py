@@ -1084,9 +1084,41 @@ class MotionDecisionHandler:
                 retry_recording=not ((route_probe and confirmed_prefix) or gap_exhausted),
             )
 
+        def discard_gallery() -> None:
+            release_gallery_reservation()
+            gallery = getattr(provider_result, "gallery", None)
+            if gallery is not None:
+                gallery.close()
+
         check_evidence_cancellation()
+        # Only the final, policy-qualified confirmation can move an existing
+        # incident earlier. Sample first, then avoid encoding a discarded cover.
+        route_origin = _route_origin(qualification)
+        can_confirm = route_probe and detection_completed and requirement_evidence
+        confirmation = (
+            _route_confirmation(normalized_event_at, eligible_objects)
+            if can_confirm and eligible_objects else None
+        )
+        resolved = None
+        if (
+            can_confirm and route_origin is not None and not failure and not cover_only
+            and acquisition is None and qualification.get("route_occurrence_id")
+        ):
+            lookup = getattr(self.events, "resolved_recorded_route", None)
+            if callable(lookup):
+                try:
+                    result = lookup(
+                        *route_origin, self.camera_id,
+                        occurrence_id=str(qualification["route_occurrence_id"]), confirmation=confirmation,
+                    )
+                    check_evidence_cancellation()
+                except BaseException:
+                    discard_gallery()
+                    raise
+                if isinstance(result, dict) and result:
+                    resolved = result
         snapshot_path = acquisition["snapshot_path"] if acquisition else ""
-        if frame is not None and acquisition is None:
+        if frame is not None and acquisition is None and resolved is None:
             snapshot_at = (
                 datetime.fromtimestamp(float(frame_captured_at_epoch), timezone.utc)
                 if frame_captured_at_epoch is not None
@@ -1263,11 +1295,10 @@ class MotionDecisionHandler:
         ]
         if bool(getattr(provider_result, "refinement_pending", False)):
             stored_objects.append({"status": "face_evidence_pending"})
-        route_origin = _route_origin(qualification)
         route_admission_duplicate = False
         snapshot_adoption_refused = False
         if existing_event_id is None:
-            event = self.events.add_event(
+            event = resolved or self.events.add_event(
                 camera_id=self.camera_id,
                 kind="motion",
                 topic=topic,
@@ -1292,17 +1323,10 @@ class MotionDecisionHandler:
                     "refinement_attempt": qualification.get("route_refinement_attempt"),
                     "refinement_pending": getattr(provider_result, "refinement_pending", False),
                 }} if route_origin and qualification.get("route_occurrence_id") else {}),
-                # Provisional scene evidence can open a candidate but cannot
-                # move an already admitted incident to an earlier frame.
-                **({"route_confirmation": _route_confirmation(normalized_event_at, eligible_objects)} if (
-                    route_probe and detection_completed and requirement_evidence and eligible_objects
-                ) else {}),
+                **({"route_confirmation": confirmation} if can_confirm and eligible_objects else {}),
             )
             if event.get("route_occurrence_result"):
-                release_gallery_reservation()
-                gallery = getattr(provider_result, "gallery", None)
-                if gallery is not None:
-                    gallery.close()
+                discard_gallery()
                 replay = self._route_replay(
                     qualification, recorded=recorded_check, result=event["route_occurrence_result"],
                 )
@@ -1368,10 +1392,7 @@ class MotionDecisionHandler:
             if supported is False:
                 # The event is a retained acquisition only. It cannot close
                 # the watch, claim this episode, or trigger incident callbacks.
-                release_gallery_reservation()
-                gallery = getattr(provider_result, "gallery", None)
-                if gallery is not None:
-                    gallery.close()
+                discard_gallery()
                 return MotionDecisionOutcome(
                     event_id=None, snapshot_path=snapshot_path,
                     object_detected=has_scene_evidence if detection_completed and not failure else None,
@@ -1382,7 +1403,7 @@ class MotionDecisionHandler:
                 )
             self._close_route_watch(route_origin)
         if route_admission_duplicate:
-            release_gallery_reservation()
+            discard_gallery()
             if event.get("route_start_extended"):
                 return MotionDecisionOutcome(
                     event_id=event_id, snapshot_path="", object_detected=True,

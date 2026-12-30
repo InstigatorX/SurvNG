@@ -639,6 +639,215 @@ def test_reclaimed_route_result_after_event_commit_precedes_the_shared_watch(tmp
     assert recorded.call_count == 1
 
 
+def _refine_recorded_route(handler, job):
+    return handler.refine(
+        job["topic"], job["message"], datetime.fromisoformat(job["event_at"]),
+        dict(job["qualification"]), existing_event_id=None,
+        require_eligible_object=True, require_motion_correlation=True,
+    )
+
+
+@pytest.mark.parametrize("confirmation", [None, 11., 12.])
+def test_recorded_sibling_still_samples_but_skips_a_discarded_cover(tmp_path, confirmation):
+    camera = _WatchedCamera(tmp_path, _nothing_seen_live())
+    for seconds in (1, 12):
+        camera.route_motion(seconds)
+        camera.decide("adaptive/visual_backup")
+    early, winner = camera.jobs().values()
+    sampled = []
+    saved = []
+    notified = Mock()
+    gallery = Mock()
+
+    def recorded(at, _qualification):
+        sampled.append(at)
+        result = _route_person(at, in_zone=True)
+        if at == camera.at(1):
+            result.objects[0]["temporal_first_confirmed_offset_seconds"] = confirmation
+            return replace(result, gallery=gallery)
+        return result
+
+    def write_snapshot(_frame, at):
+        saved.append(at)
+        return f"snapshots/{len(saved)}.webp"
+
+    handler = MotionDecisionHandler(
+        "downstairs", camera.store, recorded, write_snapshot, json.dumps,
+        event_callback=notified, establishment_zone_policy=_full_frame_policy,
+    )
+
+    original = _refine_recorded_route(handler, winner)
+    assert original.event_id is not None
+    duplicate = _refine_recorded_route(handler, early)
+    assert duplicate.rejection_reason == "route_target_already_admitted"
+    assert duplicate.event_id is None and not duplicate.snapshot_path
+    assert sampled == [camera.at(12), camera.at(1)]
+    assert [c.args[0] for c in notified.call_args_list].count("incident") == 1
+    with camera.store._connect() as conn:
+        event, = conn.execute("select id,created_at,snapshot_path from events")
+        assert tuple(event) == (original.event_id, camera.at(12).isoformat(), "snapshots/1.webp")
+        assert conn.execute("select count(*) from route_occurrence_results").fetchone()[0] == 1
+    assert saved == [camera.at(12)]
+    gallery.close.assert_called_once_with()
+
+
+@pytest.mark.parametrize("stage", ["sampling", "writer"])
+def test_recorded_route_redelivery_honors_another_owners_receipt(tmp_path, stage):
+    camera = _WatchedCamera(tmp_path, _nothing_seen_live())
+    camera.route_motion(1)
+    camera.decide("adaptive/visual_backup")
+    job, = camera.jobs().values()
+    notified = Mock()
+    other = MotionDecisionHandler(
+        "downstairs", EventStore(tmp_path), lambda at, _: _route_person(at, in_zone=True),
+        lambda *_: "snapshots/accepted.webp", json.dumps, event_callback=notified,
+        establishment_zone_policy=_full_frame_policy,
+    )
+
+    def recorded(at, _qualification):
+        if stage == "sampling":
+            _refine_recorded_route(other, job)
+        return _route_person(at, in_zone=True)
+
+    def save(_frame, _at):
+        # A concurrent commit must also succeed while the image is being written.
+        _refine_recorded_route(other, job)
+        return "snapshots/late.webp"
+
+    writer = Mock(side_effect=save)
+    handler = MotionDecisionHandler(
+        "downstairs", camera.store, recorded, writer, json.dumps, event_callback=notified,
+        establishment_zone_policy=_full_frame_policy,
+    )
+    outcome = _refine_recorded_route(handler, job)
+    assert outcome.event_id is not None and outcome.snapshot_path == "snapshots/accepted.webp"
+    assert outcome.object_detected and not outcome.rejection_reason
+    assert writer.call_count == (stage == "writer")
+    assert [c.args[0] for c in notified.call_args_list].count("incident") == 1
+    with camera.store._connect() as conn:
+        assert conn.execute("select count(*) from events").fetchone()[0] == 1
+        assert conn.execute("select event_id from route_occurrence_results").fetchone()[0] == outcome.event_id
+
+
+@pytest.mark.parametrize("failure", ["cancel", "read_error", "write_error"])
+def test_recorded_route_keeps_a_possible_earlier_cover_and_checks_cancellation(tmp_path, monkeypatch, failure):
+    import sqlite3
+
+    from survng.app.evidence_work import EvidenceWorkPreempted, cancellable_evidence_work
+
+    camera = _WatchedCamera(tmp_path, _nothing_seen_live())
+    camera.route_motion(1)
+    camera.decide("adaptive/visual_backup")
+    job, = camera.jobs().values()
+    winner = camera.store.add_event(
+        "downstairs", "motion", created_at=camera.at(12).isoformat(), detection_intent_id=ROUTE_ID,
+        route_origin_camera_id="foyer", route_origin_event_id=222271,
+    )
+    assert winner["route_admitted"]
+    gallery = Mock()
+
+    def recorded(at, _qualification):
+        result = _route_person(at, in_zone=True)
+        result.objects[0]["temporal_first_confirmed_offset_seconds"] = 10.999999
+        return replace(result, gallery=gallery if failure != "write_error" else None)
+
+    writer = Mock(side_effect=OSError("encode failed"))
+    handler = MotionDecisionHandler(
+        "downstairs", camera.store, recorded, writer, json.dumps, establishment_zone_policy=_full_frame_policy,
+    )
+    cancelled = threading.Event()
+    lookup = camera.store.resolved_recorded_route
+
+    def cancel_during_read(*args, **kwargs):
+        result = lookup(*args, **kwargs)
+        cancelled.set()
+        return result
+
+    if failure == "write_error":
+        with pytest.raises(OSError, match="encode failed"):
+            _refine_recorded_route(handler, job)
+        writer.assert_called_once()
+    else:
+        if failure == "cancel":
+            monkeypatch.setattr(camera.store, "resolved_recorded_route", cancel_during_read)
+            with pytest.raises(EvidenceWorkPreempted), cancellable_evidence_work(cancelled.is_set):
+                _refine_recorded_route(handler, job)
+        else:
+            failing = Mock(side_effect=sqlite3.OperationalError("busy"))
+            monkeypatch.setattr(camera.store, "resolved_recorded_route", failing)
+            with pytest.raises(sqlite3.OperationalError, match="busy"):
+                _refine_recorded_route(handler, job)
+        writer.assert_not_called()
+        gallery.close.assert_called_once_with()
+    assert camera.store.route_event_admitted(winner["id"])
+
+
+def test_recorded_route_waits_for_an_inflight_extension_receipt(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import contextmanager
+
+    from survng.app.main_database import MainDatabaseConnection
+
+    camera = _WatchedCamera(tmp_path, _nothing_seen_live())
+    for seconds in (1, 12):
+        camera.route_motion(seconds)
+        camera.decide("adaptive/visual_backup")
+    early, later = camera.jobs().values()
+    published = Mock()
+
+    def handler(store, offset, writer):
+        def sample(at, _qualification):
+            result = _route_person(at, in_zone=True)
+            result.objects[0]["temporal_first_confirmed_offset_seconds"] = offset
+            return result
+
+        return MotionDecisionHandler(
+            "downstairs", store, sample, writer, json.dumps, event_callback=published,
+            establishment_zone_policy=_full_frame_policy,
+        )
+
+    other = EventStore(tmp_path)
+    original = handler(other, 0., lambda *_: "")
+    winner = _refine_recorded_route(original, later)
+    assert winner.event_id is not None
+    inserted = threading.Event()
+    resume = threading.Event()
+    write = other._recording_write
+
+    @contextmanager
+    def pause_before_commit(*args):
+        with write(*args) as conn:
+            yield conn
+            assert conn.execute("select count(*) from route_occurrence_results").fetchone()[0] == 2
+            inserted.set()
+            assert resume.wait(5)
+
+    # Release the original writer as soon as the reclaimed owner requests
+    # serialization. An ordinary WAL reader instead sees the old winner.
+    acquire = MainDatabaseConnection._acquire_writer
+
+    def let_writer_commit(conn):
+        resume.set()
+        return acquire(conn)
+
+    monkeypatch.setattr(other, "_recording_write", pause_before_commit)
+    writer = Mock(return_value="")
+    reclaimed = handler(camera.store, None, writer)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        extension = pool.submit(_refine_recorded_route, original, early)
+        try:
+            assert inserted.wait(5)
+            monkeypatch.setattr(MainDatabaseConnection, "_acquire_writer", let_writer_commit)
+            result = _refine_recorded_route(reclaimed, early)
+        finally:
+            resume.set()
+        assert extension.result(timeout=5).event_id == winner.event_id
+    assert result.event_id == winner.event_id and result.object_detected
+    assert not result.rejection_reason and not result.snapshot_path
+    writer.assert_not_called()
+    assert [c.args[0] for c in published.call_args_list].count("incident") == 1
+
+
 def test_later_occurrence_on_same_watch_cannot_refine_another_live_winner(tmp_path):
     camera = _WatchedCamera(tmp_path, _nothing_seen_live())
     for seconds in (1, 2):
@@ -2125,13 +2334,14 @@ def test_upgrade_never_leaves_the_previous_provisional_audit_clear(tmp_path, mon
     assert audit["reason"] == ("stale_refinement" if state == "failed" else "refinement_failed")
 
 
-@pytest.mark.parametrize("when", ["read", "checkpoint", "restart"])
+@pytest.mark.parametrize("when", ["read", "hint", "resolution", "checkpoint", "restart"])
 def test_release_during_an_inflight_route_skip_preserves_the_occurrence(tmp_path, monkeypatch, when):
     camera = _WatchedCamera(tmp_path, _nothing_seen_live())
     camera.route_motion(1)
     camera.decide("adaptive/visual_backup")
+    later = when in {"hint", "resolution"}
     winner = camera.store.add_event(
-        "downstairs", "motion", created_at=camera.at(0).isoformat(), detection_intent_id=ROUTE_ID,
+        "downstairs", "motion", created_at=camera.at(12 if later else 0).isoformat(), detection_intent_id=ROUTE_ID,
         route_origin_camera_id="foyer", route_origin_event_id=222271,
     )
     assert winner["route_admitted"]
@@ -2145,8 +2355,9 @@ def test_release_during_an_inflight_route_skip_preserves_the_occurrence(tmp_path
             other._release_route_admission(conn, winner["id"])
         withdrawn.append(other.finish_released_route_watches())
 
-    if when == "read":
-        admitted = camera.store.route_target_admitted
+    if when in {"read", "hint", "resolution"}:
+        method = "resolved_recorded_route" if when == "resolution" else "route_target_admitted"
+        admitted = getattr(camera.store, method)
 
         def pause_after_read(*args, **kwargs):
             answer = admitted(*args, **kwargs)
@@ -2154,7 +2365,7 @@ def test_release_during_an_inflight_route_skip_preserves_the_occurrence(tmp_path
                 withdraw()
             return answer
 
-        monkeypatch.setattr(camera.store, "route_target_admitted", pause_after_read)
+        monkeypatch.setattr(camera.store, method, pause_after_read)
     elif when == "checkpoint":
         checkpoint = camera.store.checkpoint_detection_job
 
@@ -2176,14 +2387,23 @@ def test_release_during_an_inflight_route_skip_preserves_the_occurrence(tmp_path
         with other._connect_jobs() as conn:
             conn.execute("update detection_jobs set lease_expires_at=0 where state='running'")
         camera.store = camera.incidents.refinement_store = EventStore(tmp_path)
-    recorded = Mock(side_effect=lambda at, _: _route_person(at, in_zone=True))
+
+    def sample(at, _qualification):
+        result = _route_person(at, in_zone=True)
+        if later and not withdrawn:
+            result.objects[0]["temporal_first_confirmed_offset_seconds"] = None
+        return result
+
+    recorded = Mock(side_effect=sample)
+    writer = Mock(return_value="")
     camera.incidents.decision_processor = MotionDecisionHandler(
-        "downstairs", camera.store, recorded, lambda *_: "", json.dumps,
+        "downstairs", camera.store, recorded, writer, json.dumps,
         establishment_zone_policy=_full_frame_policy,
     )
     _run_worker(camera)
     assert withdrawn == [1]
-    assert [call.args[0] for call in recorded.call_args_list] == [camera.at(1)]
+    assert [call.args[0] for call in recorded.call_args_list] == [camera.at(1)] * (2 if when == "resolution" else 1)
+    writer.assert_called_once()
     assert camera.store.route_target_admitted("foyer", 222271, "downstairs")
     (audit,), total = camera.store.motion_audits()
     assert total == 1 and audit["event_id"] != winner["id"] and audit["object_detected"] == 1
