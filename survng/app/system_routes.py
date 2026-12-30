@@ -122,7 +122,7 @@ class _EventStreamResponse(StreamingResponse):
 # these keeps a state=1 stream from overflowing its subscriber queue.
 INTEGRATION_CAMERA_FIELDS = (
     "name", "running", "connected", "frame_fresh", "detection_enabled", "recording",
-    "onvif_connected", "last_motion_at", "recording_enabled", "incident_notifications_enabled",
+    "onvif_connected", "doorbell_enabled", "last_motion_at", "recording_enabled", "incident_notifications_enabled",
 )
 
 
@@ -253,6 +253,7 @@ def create_system_router(deps: SystemRouteDependencies) -> SystemRouteBundle:
                 # Opt-in for integrations: camera snapshots and changes plus a
                 # light periodic system summary, so they need not poll.
                 include_state = incidents_only and query_params.get("state") == "1"
+                include_doorbells = incidents_only and query_params.get("doorbells") == "1"
                 # Web pages may name the event types they read (?types=a,b);
                 # others are not sent. "connected" is always sent.
                 wanted_types = {
@@ -273,6 +274,11 @@ def create_system_router(deps: SystemRouteDependencies) -> SystemRouteBundle:
                     or query_params.get("last_event_id", "")
                 )
                 replay = active_manager.state_events.events_after(last_event_id)
+                if include_doorbells and replay is not None:
+                    # Presses are live only. Leave everything received since
+                    # subscription in the queue, in order, for after connected.
+                    boundary = active_manager.state_events.sequence(subscription_cursor)
+                    replay = [item for item in replay if active_manager.state_events.sequence(item.id) <= boundary]
                 replayed_ids: set[str] = set()
                 snapshot_sequence: int | None = None
                 if replay is None:
@@ -378,6 +384,9 @@ def create_system_router(deps: SystemRouteDependencies) -> SystemRouteBundle:
                         # from the last delivered cursor instead of skipping data.
                         return
                     last_sequence = event_sequence
+                    if include_doorbells and event.type == "doorbell":
+                        yield _sse_message(event.type, event.data, event.id)
+                        continue
                     if incidents_only:
                         chunk = _incidents_stream_chunk(
                             active_manager, event, camera_views=camera_views,

@@ -247,3 +247,11 @@ def test_capture_connectivity_reports_paused_when_camera_is_disabled() -> None:
 
     assert status["capture_connectivity"] == "paused"
     assert status["capture_running"] is True
+
+
+def test_doorbell_capability_requires_onvif_and_the_doorbell_setting() -> None:
+    service = _service()
+    for onvif, doorbell in ((False, True), (True, False), (True, True)):
+        service.camera.onvif.enabled = onvif
+        service.camera.doorbell.enabled = doorbell
+        assert service.snapshot()["doorbell_enabled"] is (onvif and doorbell)
