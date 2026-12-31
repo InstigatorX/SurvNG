@@ -1448,6 +1448,13 @@ class EventStore(
             ).fetchall()
         return self._event_views(rows)
 
+    def timeline_incidents(self, start_at: str, end_at: str, camera_id: str = "") -> list[dict]:
+        from .timeline import timeline_markers
+
+        with self._connect() as conn:
+            conn.execute("begin")
+            return timeline_markers(conn, start_at, end_at, camera_id, 5000 if camera_id else self.MAX_COMPACT_WINDOW_ROWS)
+
     def between_compact(
         self,
         start_at: str,

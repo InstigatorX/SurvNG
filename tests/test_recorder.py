@@ -1413,6 +1413,14 @@ class RecorderTest(unittest.TestCase):
                     # Walking the 12,000-row history costs > 80k VM steps.
                     self.assertLess(steps, 10_000)
 
+            # A full day on a part-time camera can have more than 512
+            # segments. Seek past old history even when the camera is idle.
+            with patch.object(recorder, "_index_connection", side_effect=measured):
+                steps = 0
+                rows = recorder.recording_rows_between("gate", last - 7000, last + 79400, discover_missing=False)
+                self.assertEqual(len(rows), 700)
+                self.assertLess(steps, 60_000)
+
             # The planner's work limit must never truncate actual results.
             for start, end in ((first + 60_000, first + 60_060), (last - 7_000, last)):
                 rows = recorder.recording_rows_between("gate", start, end, discover_missing=False)
@@ -2207,7 +2215,11 @@ class RecorderTest(unittest.TestCase):
 
             # The most recent and oldest minutes should each cost a small
             # range lookup. Scanning all 12,000 segments takes > 80k VM steps.
-            for start in (now - 60, first):
+            for start, end, budget in (
+                (now - 60, now, 10_000),
+                (first, first + 60, 10_000),
+                (now - 7000, now, 60_000),
+            ):
                 with self.subTest(start=start):
                     steps = 0
 
@@ -2219,9 +2231,9 @@ class RecorderTest(unittest.TestCase):
                     connection = recorder._index_connection()
                     connection.set_progress_handler(progress, 100)
                     with patch.object(recorder, "_index_connection", return_value=connection):
-                        grid = recorder.recording_grid_availability_between(["gate"], start, start + 60)
-                    self.assertEqual(grid["gate"]["main"]["segment_count"], 6)
-                    self.assertLess(steps, 10_000)
+                        grid = recorder.recording_grid_availability_between(["gate"], start, end)
+                    self.assertEqual(grid["gate"]["main"]["segment_count"], (end - start) // 10)
+                    self.assertLess(steps, budget)
 
     def test_live_grid_keeps_long_overlaps_and_matches_legacy_index(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:

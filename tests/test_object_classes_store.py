@@ -3,6 +3,7 @@ import json
 import sqlite3
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
@@ -194,6 +195,47 @@ class ObjectClassStoreTest(unittest.TestCase):
                          ["delivery_vehicle:ups"])
         self.assertEqual(self.store.scene_incident_facets()["object_classes"],
                          ["delivery_vehicle:fedex", "delivery_vehicle:ups"])
+
+    def test_cached_facets_survive_unrelated_days_and_follow_late_tags(self):
+        early = self.add(objects=[car(zones=["Curb"])])
+        window = dict(start_epoch=BASE, end_epoch=BASE + 86400, object_class="delivery_vehicle:ups")
+        facets = self.store.scene_incident_facets
+        self.assertEqual(facets(**window)["zones"], [])
+        self.add(86400)
+        with patch.object(self.store, "_query_scene_incident_facets", side_effect=AssertionError), \
+             patch.object(self.store, "_query_scene_incident_zones", side_effect=AssertionError):
+            self.assertEqual(facets(**window)["object_classes"], [])
+        incident = self.incident(early)
+        self.tag(incident, incident["scene_objects"][0]["id"], "ups", self.observations(early))
+        self.assertEqual(facets(**window)["zones"], ["Curb"])
+        self.assertEqual(facets(**window)["object_classes"], ["delivery_vehicle:ups"])
+        # An automatic hint is still offered even if the manual tag wins.
+        self.result(self.observations(early)[0], "fedex")
+        self.assertEqual(facets(**window)["object_classes"], ["delivery_vehicle:fedex", "delivery_vehicle:ups"])
+
+    def test_split_invalidates_the_gap_between_the_new_incidents(self):
+        first = self.incident(self.add())
+        last = self.incident(self.add(86400, camera="gate"))
+        window = dict(start_epoch=BASE + 300, end_epoch=BASE + 600)
+        facets = self.store.scene_incident_facets
+        self.assertEqual(facets(**window)["camera_ids"], [])
+        merged = self.store.correct_scene_incident(first["id"], first["revision"], {
+            "operation": "merge", "incident_ids": [last["id"]], "expected_revisions": {last["id"]: last["revision"]}})
+        self.assertEqual(facets(**window)["camera_ids"], ["drive", "gate"])
+        self.store.correct_scene_incident(first["id"], merged["revision"], {
+            "operation": "split", "episode_ids": [last["episodes"][0]["id"]]})
+        self.assertEqual(facets(**window)["camera_ids"], [])
+
+    def test_facet_miss_during_an_uncommitted_change_is_not_cached(self):
+        event = self.add()
+        incident = self.incident(event)
+        facets = self.store.scene_incident_facets
+        with self.store._connect() as conn:
+            conn.execute("update scene_objects set label_override='truck'")
+            self.store._scene_changed(conn, incident["id"], notify=False)
+            with ThreadPoolExecutor(1) as readers:
+                self.assertEqual(readers.submit(facets, start_epoch=BASE).result()["labels"], ["car"])
+        self.assertEqual(facets(start_epoch=BASE)["labels"], ["truck"])
 
     def test_bounded_class_facets_use_indexes_for_both_tags_and_crops(self):
         event = self.add()

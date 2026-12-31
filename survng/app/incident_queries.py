@@ -526,6 +526,7 @@ class IncidentQueryService:
         gap_seconds: int = DEFAULT_INCIDENT_GAP_SECONDS,
         min_confidence: float = 0.0,
         compact: bool = False,
+        defer_facets: bool = False,
         review: str = "",
         object_class: str = "",
         start_day: str = "",
@@ -560,7 +561,6 @@ class IncidentQueryService:
             if len(filter_values(object_class)) > MAX_OBJECT_CLASS_VALUES:
                 raise HTTPException(status_code=422, detail=f"at most {MAX_OBJECT_CLASS_VALUES} object_class values")
             filters["object_class"] = object_class
-        facets = manager.events.scene_incident_facets(**bounds, camera_id=camera_id, object_label=object_label, object_class=filters.get("object_class", ""))
         # One id, or several separated by commas; an incident with any of them matches.
         selected_person_id = _person_ids(person_id)
         bounded_limit = max(1, min(limit, 100))
@@ -611,8 +611,14 @@ class IncidentQueryService:
             "time_zone": time_zone,
             "start_at": day_start.astimezone(timezone.utc).isoformat(),
             "end_at": day_end.astimezone(timezone.utc).isoformat(),
-            "facets": facets,
         }
+        # The gallery opens with a small preview followed immediately by
+        # the rest of the first chunk. If it fits, no second request follows.
+        if not (defer_facets and compact and bounded_offset == 0
+                and len(items) == bounded_limit and total > bounded_limit):
+            result["facets"] = manager.events.scene_incident_facets(
+                **bounds, camera_id=camera_id, object_label=object_label, object_class=filters.get("object_class", ""),
+            )
         if ranged and (bounded_offset == 0 or selected_person_id):
             result["day_counts"] = _day_counts(starts, day_start)
         return result
@@ -873,6 +879,7 @@ def create_incident_query_router(
         gap_seconds: int = DEFAULT_INCIDENT_GAP_SECONDS,
         min_confidence: float = 0.0,
         compact: bool = False,
+        defer_facets: bool = False,
         review: str = "",
         object_class: str = "",
         start_day: str = "",
@@ -901,6 +908,7 @@ def create_incident_query_router(
                 gap_seconds=gap_seconds,
                 min_confidence=min_confidence,
                 compact=compact,
+                defer_facets=defer_facets,
                 review=review,
                 object_class=object_class,
             )

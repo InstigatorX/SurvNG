@@ -88,6 +88,7 @@ export function recordingDayUrl(cameraId, startEpoch, endEpoch, source, includeI
     source,
     include_identities: includeIdentities ? "true" : "false",
   });
+  if (!includeIdentities) params.set("compact", "true");
   return appUrl(`/api/cameras/${cameraId}/recordings/day?${params.toString()}`);
 }
 
@@ -165,6 +166,7 @@ export function recordingGridDayUrl(startEpoch, endEpoch, source, includeIdentit
     source,
     include_identities: includeIdentities ? "true" : "false",
   });
+  if (!includeIdentities) params.set("compact", "true");
   return appUrl(`/api/recordings/grid/day?${params.toString()}`);
 }
 

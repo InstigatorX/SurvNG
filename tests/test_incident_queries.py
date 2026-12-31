@@ -138,6 +138,25 @@ class IncidentQueryRouterTest(unittest.TestCase):
             whole = IncidentQueryService.search(manager, day="2026-01-01", time_zone="UTC", event_type="all")
             self.assertEqual(whole["facets"]["zones"], ["drive", "front", "road"])
 
+    def test_gallery_defers_filter_choices_only_when_another_page_follows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = EventStore(Path(tmp))
+            for camera in ("gate", "yard"):
+                store.add_event(camera, "motion", created_at="2026-01-01T12:00:00+00:00")
+            manager = SimpleNamespace(events=store)
+            search = create_incident_query_router(IncidentQueryDependencies(
+                get_manager=lambda: manager, manager_lock=threading.RLock(),
+            ), IncidentQueryService()).handlers["incident_search"]
+            store.scene_incident_facets = Mock(wraps=store.scene_incident_facets)
+            opening = dict(day="2026-01-01", event_type="all", compact=True, defer_facets=True)
+            first = search(**opening, limit=1)
+            self.assertEqual(len(first["items"]), 1)
+            self.assertNotIn("facets", first)
+            store.scene_incident_facets.assert_not_called()
+            following = search(**opening, limit=1, offset=1)
+            self.assertEqual(following["facets"]["camera_ids"], ["gate", "yard"])
+            self.assertEqual(search(**opening, limit=2)["facets"], following["facets"])
+
     def test_search_covers_a_range_of_days_with_counts_per_day(self):
         with tempfile.TemporaryDirectory() as tmp:
             store = EventStore(Path(tmp))
