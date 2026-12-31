@@ -153,6 +153,20 @@ assert.match(brokenOnvif.detail, /delivery is currently unverified/);
 assert.equal(cameraOnvifHealthy({ onvif: { enabled: false, connected: false } }), null);
 const emaOnlyCamera = { onvif: { enabled: true, connected: false } };
 assert.equal(cameraOnvifHealthy(emaOnlyCamera, "adaptive"), null);
+for (const paused of [{ detection_enabled: false }, { expected_enabled: false }]) {
+  assert.equal(cameraOnvifHealthy({ ...emaOnlyCamera, ...paused }, "camera_rescue"), null);
+}
+const counters = { enabled: true, connected: true, ema_window_onvif_matches: 2, ema_window_without_onvif: 1 };
+assert.deepEqual(backupCorrelation([
+  { mode: "camera_rescue", onvif: counters },
+  { mode: "camera_rescue", onvif: counters, detection_enabled: false },
+  { mode: "camera_rescue", onvif: { ...counters, enabled: false } },
+  { mode: "adaptive", onvif: counters },
+], (camera) => camera.mode), { matches: 2, without: 1 });
+const pausedReport = incidentSplitVerdict({ emaObjects: 3, detectionActive: false, onvifHealthy: null, backupEnabled: false });
+assert.equal(pausedReport.tone, OCCUPANCY_TONES.idle);
+assert.match(pausedReport.detail, /detection is off/i);
+assert.doesNotMatch(pausedReport.suggestion, /Select ONVIF/);
 const emaOnly = incidentSplitVerdict({
   onvifHealthy: siteOnvifHealthy([emaOnlyCamera], () => "adaptive"), emaObjects: 6,
 });

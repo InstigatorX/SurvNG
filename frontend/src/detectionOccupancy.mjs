@@ -311,8 +311,12 @@ export function doubleCheckVerdict({ checks = 0, rescues = 0 } = {}) {
   };
 }
 
+export function cameraDetectionActive(camera) {
+  return camera?.expected_enabled !== false && camera?.detection_enabled !== false;
+}
+
 export function cameraOnvifHealthy(camera, mode) {
-  if (mode === "adaptive" || !camera?.onvif || camera.onvif.enabled === false) return null;
+  if (!cameraDetectionActive(camera) || mode === "adaptive" || !camera?.onvif || camera.onvif.enabled === false) return null;
   if (camera.onvif.connected === false) return false;
   return true;
 }
@@ -325,8 +329,12 @@ export function siteOnvifHealthy(cameras = [], modeFor = () => null) {
   return relevant.some(Boolean);
 }
 
-export function backupCorrelation(cameras = []) {
-  return (cameras || []).reduce((total, camera) => ({
+export function backupCorrelation(cameras = [], modeFor = () => "camera_rescue") {
+  // Only cameras running both sources can measure agreement. A disconnected
+  // subscription is still relevant while EMA continues to observe motion.
+  return (cameras || []).filter((camera) => (
+    cameraDetectionActive(camera) && modeFor(camera) === "camera_rescue" && camera?.onvif?.enabled !== false
+  )).reduce((total, camera) => ({
     matches: total.matches + asCount(camera?.onvif?.ema_window_onvif_matches ?? camera?.onvif?.ema_onvif_matches ?? camera?.motion?.visual_backup_onvif_matches),
     without: total.without + asCount(camera?.onvif?.ema_window_without_onvif ?? camera?.onvif?.ema_without_onvif),
   }), { matches: 0, without: 0 });
@@ -354,6 +362,7 @@ const WEAK_MOTION_SETTING = Object.freeze({
 export function incidentSplitVerdict({
   cameraObjects = 0,
   emaObjects = 0,
+  detectionActive = true,
   backupEnabled = true,
   onvifHealthy = true,
   backupMatchedNotices = 0,
@@ -369,7 +378,7 @@ export function incidentSplitVerdict({
   const headline = total
     ? `${emaCount.toLocaleString()} EMA object events · ${cameraCount.toLocaleString()} camera or other`
     : "No object events in these groups in the last 7 days";
-  const agreement = observed && backupEnabled
+  const agreement = detectionActive && observed && backupEnabled
     ? `ONVIF matched ${matched.toLocaleString()} of ${observed.toLocaleString()} qualified EMA episodes in the live counters.`
     : "";
   // The first trigger and the other source's agreement are independent.
@@ -380,7 +389,12 @@ export function incidentSplitVerdict({
     : "Waiting for object events to compare trigger sources.";
   let suggestion = `In ONVIF + EMA mode, the ${formatGraceSeconds(backupGraceSeconds)} setting applies only to weaker motion. Strong motion can qualify sooner.`;
   let setting = WEAK_MOTION_SETTING;
-  if (onvifHealthy === false) {
+  if (!detectionActive) {
+    tone = OCCUPANCY_TONES.idle;
+    detail = "Detection is off. The counts include earlier events.";
+    suggestion = "Live trigger comparisons resume when detection is on.";
+    setting = null;
+  } else if (onvifHealthy === false) {
     tone = OCCUPANCY_TONES.warning;
     detail = "ONVIF delivery is currently unverified.";
     suggestion = backupEnabled
@@ -877,6 +891,7 @@ export function buildOccupancyReport({
   runningWorkerCount,
   backend,
   requireZone,
+  detectionActive,
   backupEnabled,
   onvifHealthy,
   backupMatchedNotices = 0,
@@ -898,6 +913,7 @@ export function buildOccupancyReport({
     incidentSplitVerdict({
       cameraObjects: effectiveness?.camera_object_events,
       emaObjects: effectiveness?.ema_object_events,
+      detectionActive,
       backupEnabled,
       onvifHealthy,
       backupMatchedNotices,
