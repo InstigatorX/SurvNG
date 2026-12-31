@@ -8,7 +8,7 @@ import re
 import threading
 import time
 import uuid
-from collections import deque
+from collections import OrderedDict, deque
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, replace
@@ -317,13 +317,19 @@ class _DecodedRecordedFrame:
 
 
 class _RouteAnalysis:
-    """One camera's current watch. Only successful raw predictions are shared."""
+    """One watch's successful raw predictions, independent of its turn in the queue."""
 
-    def __init__(self, watch: str, policy: str, config: DetectorConfig) -> None:
-        self.watch = watch
+    # Cover overlapping dense lookbacks across a burst without retaining
+    # images. Cap both the number of frames and the cost of crowded scenes.
+    MAX_WATCHES = 4
+    MAX_FRAMES = 192
+    MAX_OBJECTS = 512
+
+    def __init__(self, policy: str, config: DetectorConfig) -> None:
         self.policy = policy
         self.config = config
-        self._predictions: dict[tuple, list[dict[str, Any]]] = {}
+        self._predictions: OrderedDict[tuple, list[dict[str, Any]]] = OrderedDict()
+        self._object_count = 0
         self._lock = threading.Lock()
 
     def infer(
@@ -343,6 +349,8 @@ class _RouteAnalysis:
             )
         with self._lock:
             prior = self._predictions.get(key)
+            if prior is not None:
+                self._predictions.move_to_end(key)
         if prior is not None:
             if timing is not None:
                 timing["route_inference_reused"] = timing.get("route_inference_reused", 0.0) + 1
@@ -351,10 +359,11 @@ class _RouteAnalysis:
         check_evidence_cancellation()
         if all(isinstance(obj, dict) and obj.get("label") and not obj.get("status") for obj in objects):
             with self._lock:
-                # Enough for two dense 22-frame checks, even on a long watch.
-                if len(self._predictions) >= 48:
-                    self._predictions.pop(next(iter(self._predictions)))
-                self._predictions[key] = deepcopy(objects)
+                if key not in self._predictions and len(objects) <= self.MAX_OBJECTS:
+                    self._predictions[key] = deepcopy(objects)
+                    self._object_count += len(objects)
+                    while len(self._predictions) > self.MAX_FRAMES or self._object_count > self.MAX_OBJECTS:
+                        self._object_count -= len(self._predictions.popitem(last=False)[1])
         return objects
 
 
@@ -787,10 +796,25 @@ class RecordedMotionObjectDetector:
         # A failed route lookup can share its discovery wait, never a
         # detection result. The hint is local to this camera and worker.
         self._route_gaps: dict[tuple[str, int], float] = {}
-        self._route_analysis: _RouteAnalysis | None = None
+        self._route_analyses: dict[str, _RouteAnalysis] = {}
+        self._route_analyses_lock = threading.Lock()
 
     def stop_requested(self) -> bool:
         return self._camera_stop_requested() or evidence_cancelled()
+
+    def _watch_analysis(self, watch: str, policy: str, pending: bool) -> _RouteAnalysis | None:
+        # Scheduling alternates watches for fairness. Retire only the watch
+        # whose last sibling was claimed, and bound abandoned sessions.
+        with self._route_analyses_lock:
+            analysis = self._route_analyses.pop(watch, None)
+            if analysis and (analysis.policy != policy or analysis.config is not self.detector.config):
+                analysis = None
+            if pending:
+                analysis = analysis or _RouteAnalysis(policy, self.detector.config)
+                if len(self._route_analyses) >= _RouteAnalysis.MAX_WATCHES:
+                    self._route_analyses.pop(next(iter(self._route_analyses)))
+                self._route_analyses[watch] = analysis
+            return analysis
 
     def remember_scene_frame(self, sample: TimestampedLiveFrame) -> None:
         """Keep only scheduled discovery frames while their durable jobs wait.
@@ -1115,14 +1139,7 @@ class RecordedMotionObjectDetector:
                 )
         analysis = None
         if route_probe and policy and qualification:
-            pending_siblings = qualification.get("route_siblings_pending")
-            analysis = self._route_analysis
-            if (
-                analysis is None or analysis.watch != watch or analysis.policy != policy
-                or analysis.config is not self.detector.config
-            ):
-                analysis = _RouteAnalysis(watch, policy, self.detector.config) if pending_siblings else None
-            self._route_analysis = analysis if pending_siblings else None
+            analysis = self._watch_analysis(watch, policy, bool(qualification.get("route_siblings_pending")))
         result = self._detect(
             event_at,
             stages=stages,

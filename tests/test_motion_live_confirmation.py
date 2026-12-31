@@ -37,7 +37,7 @@ class LiveCamera:
         )
 
     def send(self, admission, at, captured, received, *, objects=(), generation=1, trusted=True,
-             source="camera", regions=(), correlate=False):
+             source="camera", regions=(), correlate=False, notices=()):
         self.frame = TimestampedLiveFrame(
             picture(), captured, time.monotonic(), self.detect.call_count + 1, 1, generation,
             geometry_trusted=trusted,
@@ -55,6 +55,8 @@ class LiveCamera:
             "camera_notice_admission": admission, "features": {"motion_regions": list(regions)},
             "evidence_lifecycle_generation": 1, "motion_episode_sequence": self.frame.sequence,
         }
+        if notices:
+            qualification["motion_evidence"] = {"camera": list(notices)}
         if semantic:
             qualification["camera_semantics"] = {"reports": [
                 {"category": category, "topic": topic} for category in admission["categories"]
@@ -89,6 +91,55 @@ def test_direct_report_keeps_the_alert_decision_on_the_exact_live_box(tmp_path):
                            (item["observation_id"],)).fetchone()
     assert row["captured_epoch"] == t + .93
     assert json.loads(row["payload_json"])["box"]["x1"] == 20
+
+
+def test_direct_person_report_refreshes_the_event_that_already_owns_the_frame(tmp_path):
+    store = EventStore(tmp_path)
+    camera = LiveCamera(store)
+    manager = manager_with_mocks()
+    manager.config.cameras = [camera.camera]
+    manager.config.integration_notifications.exclude_motion = True
+    published = []
+    lifecycle = IncidentLifecycle(store, published.append)
+    t = int(time.time()) - 5
+    anchor = camera.send(GENERIC_NOTICE, t, t + .1, t + .2, regions=[[.1, .5, .3, .8]])
+    assert lifecycle.run_once() == 1
+    camera.send(GENERIC_NOTICE, t + 1, t + 1.1, t + 1.2, objects=[subject()])
+    assert lifecycle.run_once() == 0
+    camera.send(PERSON_NOTICE, t + 1.2, t + 1.1, t + 1.3, objects=[subject()])
+    assert lifecycle.run_once() == 1
+    assert published[-1]["kind"] == "object"
+    assert manager.incident_notification_allowed(published[-1])
+    assert [entry["event_id"] for entry in published[-1]["alert_decisions"] if entry["eligible"]] == [anchor]
+
+
+@pytest.mark.parametrize("intervening", [GENERIC_NOTICE, VEHICLE_NOTICE])
+def test_unrelated_notices_do_not_hide_a_recent_person_claim(tmp_path, intervening):
+    store = EventStore(tmp_path)
+    camera = LiveCamera(store)
+    t = int(time.time()) - 5
+    camera.send(PERSON_NOTICE, t, t + .05, t + .1)
+    for at in (t + .5, t + 1, t + 1.5, t + 2):
+        camera.send(intervening, at, at + .05, at + .1)
+    camera.send(GENERIC_NOTICE, t + 2.5, t + 2.55, t + 2.6, objects=[subject()])
+    [pending] = store.scene_pending_notifications()
+    assert pending["payload"]["kind"] == "object"
+
+
+def test_a_later_merged_person_claim_cannot_borrow_the_earlier_trigger_clock(tmp_path):
+    store = EventStore(tmp_path)
+    camera = LiveCamera(store)
+    t = int(time.time()) - 6
+    camera.send(GENERIC_NOTICE, t, t + .1, t + .2, objects=[subject()])
+    # An earlier vehicle trigger represents both notices. The person claim
+    # that joined its queue is outside the live confirmation interval.
+    combined = {**VEHICLE_NOTICE, "categories": ["vehicle", "person"],
+                "compatible_labels": ["car", "person"]}
+    camera.send(combined, t + 2.8, t + 3.65, t + 2.9, notices=[
+        {"topic": "RuleEngine/MyRuleDetector/PeopleDetect", "classes": ["person"], "event_at": t + 3.6},
+        {"topic": "RuleEngine/MyRuleDetector/VehicleDetect", "classes": ["vehicle"], "event_at": t + 2.8},
+    ])
+    assert not store.scene_pending_notifications()
 
 
 def test_generic_live_sighting_then_empty_person_notice_promotes_the_existing_incident(tmp_path):

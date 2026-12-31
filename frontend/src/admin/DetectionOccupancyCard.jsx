@@ -5,6 +5,7 @@ import {
   OCCUPANCY_TONES,
   backupCorrelation,
   buildOccupancyReport,
+  cameraDetectionActive,
   cameraEffectiveness,
   cameraOnvifHealthy,
   coverageFromCameraMotion,
@@ -133,9 +134,10 @@ export function DetectionOccupancyCard({
   const backend = detectorHealth.backend || config?.detector?.backend || "openvino";
   const configured = new Map(configCameras.map((camera) => [camera.id, camera]));
   const modeFor = (camera) => cameraMode(config, configured.get(camera?.id));
+  const active = cameras.filter(cameraDetectionActive);
   const usesEma = (camera) => ["camera_rescue", "adaptive"].includes(modeFor(camera));
   const selectedConfigCamera = configured.get(selected?.id);
-  const correlation = backupCorrelation(selected ? [selected] : cameras);
+  const correlation = backupCorrelation(selected ? [selected] : active, modeFor);
   const graceSeconds = backupGraceSeconds(config, selectedConfigCamera);
 
   const siteReport = buildOccupancyReport({
@@ -151,7 +153,8 @@ export function DetectionOccupancyCard({
     requireZone: selected
       ? cameraRequiresZone(config, selectedConfigCamera || selected)
       : config?.detector?.require_incident_zone !== false,
-    backupEnabled: selected ? usesEma(selected) : cameras.some(usesEma),
+    detectionActive: selected ? cameraDetectionActive(selected) : active.length > 0,
+    backupEnabled: selected ? usesEma(selected) : active.some(usesEma),
     onvifHealthy: selected
       ? cameraOnvifHealthy(selected, modeFor(selected))
       : siteOnvifHealthy(cameras, modeFor),
@@ -162,8 +165,9 @@ export function DetectionOccupancyCard({
     includeDetectorHealth: true,
   });
 
-  const attentionCameras = selected ? [] : cameras.map((camera) => {
+  const attentionCameras = selected ? [] : active.map((camera) => {
     const configCamera = configured.get(camera.id);
+    const agreement = backupCorrelation([camera], modeFor);
     const report = buildOccupancyReport({
       coverage: coverageFromCameraMotion(camera),
       effectiveness: cameraEffectiveness(byCamera, camera.id, cameraMode(config, configCamera)),
@@ -175,8 +179,8 @@ export function DetectionOccupancyCard({
       requireZone: cameraRequiresZone(config, configCamera || camera),
       backupEnabled: usesEma(camera),
       onvifHealthy: cameraOnvifHealthy(camera, cameraMode(config, configCamera)),
-      backupMatchedNotices: backupCorrelation([camera]).matches,
-      backupWithoutNotices: backupCorrelation([camera]).without,
+      backupMatchedNotices: agreement.matches,
+      backupWithoutNotices: agreement.without,
       backupGraceSeconds: backupGraceSeconds(config, configCamera),
       includeDetectorHealth: false,
     });
