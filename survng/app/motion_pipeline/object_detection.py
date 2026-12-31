@@ -322,7 +322,7 @@ class _RouteAnalysis:
     # Cover overlapping dense lookbacks across a burst without retaining
     # images. Cap both the number of frames and the cost of crowded scenes.
     MAX_WATCHES = 4
-    MAX_FRAMES = 192
+    MAX_FRAMES = 256
     MAX_OBJECTS = 512
 
     def __init__(self, policy: str, config: DetectorConfig) -> None:
