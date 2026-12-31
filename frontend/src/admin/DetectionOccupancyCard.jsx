@@ -131,11 +131,10 @@ export function DetectionOccupancyCard({
   const { configured: configuredWorkerCount, running: runningWorkerCount } = detectorHealth;
   const workerCount = runningWorkerCount || configuredWorkerCount;
   const backend = detectorHealth.backend || config?.detector?.backend || "openvino";
-  const backupEnabled = (config?.motion_qualification?.mode || "camera_rescue") === "camera_rescue"
-    || (config?.motion_qualification?.mode || "") === "adaptive";
-  const selectedConfigCamera = selected
-    ? configCameras.find((camera) => camera.id === selected.id)
-    : null;
+  const configured = new Map(configCameras.map((camera) => [camera.id, camera]));
+  const modeFor = (camera) => cameraMode(config, configured.get(camera?.id));
+  const usesEma = (camera) => ["camera_rescue", "adaptive"].includes(modeFor(camera));
+  const selectedConfigCamera = configured.get(selected?.id);
   const correlation = backupCorrelation(selected ? [selected] : cameras);
   const graceSeconds = backupGraceSeconds(config, selectedConfigCamera);
 
@@ -152,14 +151,10 @@ export function DetectionOccupancyCard({
     requireZone: selected
       ? cameraRequiresZone(config, selectedConfigCamera || selected)
       : config?.detector?.require_incident_zone !== false,
-    backupEnabled: selected
-      ? ["camera_rescue", "adaptive"].includes(cameraMode(config, selectedConfigCamera))
-      : backupEnabled,
+    backupEnabled: selected ? usesEma(selected) : cameras.some(usesEma),
     onvifHealthy: selected
-      ? cameraOnvifHealthy(selected, cameraMode(config, selectedConfigCamera))
-      : siteOnvifHealthy(cameras, (camera) => (
-        cameraMode(config, configCameras.find((item) => item.id === camera.id))
-      )),
+      ? cameraOnvifHealthy(selected, modeFor(selected))
+      : siteOnvifHealthy(cameras, modeFor),
     backupMatchedNotices: correlation.matches,
     backupWithoutNotices: correlation.without,
     backupGraceSeconds: graceSeconds,
@@ -168,7 +163,7 @@ export function DetectionOccupancyCard({
   });
 
   const attentionCameras = selected ? [] : cameras.map((camera) => {
-    const configCamera = configCameras.find((item) => item.id === camera.id);
+    const configCamera = configured.get(camera.id);
     const report = buildOccupancyReport({
       coverage: coverageFromCameraMotion(camera),
       effectiveness: cameraEffectiveness(byCamera, camera.id, cameraMode(config, configCamera)),
@@ -178,7 +173,7 @@ export function DetectionOccupancyCard({
       runningWorkerCount,
       backend,
       requireZone: cameraRequiresZone(config, configCamera || camera),
-      backupEnabled: ["camera_rescue", "adaptive"].includes(cameraMode(config, configCamera)),
+      backupEnabled: usesEma(camera),
       onvifHealthy: cameraOnvifHealthy(camera, cameraMode(config, configCamera)),
       backupMatchedNotices: backupCorrelation([camera]).matches,
       backupWithoutNotices: backupCorrelation([camera]).without,
