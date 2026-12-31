@@ -827,7 +827,9 @@ class EventStoreJobsMixin:
                 (camera_id, now, now),
             ).fetchone() is not None
 
-    def next_camera_work_delay_seconds(self, camera_id: str) -> float | None:
+    def next_camera_work_delay_seconds(
+        self, camera_id: str, *, scene_probe_seconds: float | None = None,
+    ) -> float | None:
         """Read the next durable camera deadline without reserving a writer.
 
         This is only a sleeping hint. Claim transactions remain authoritative,
@@ -845,20 +847,27 @@ class EventStoreJobsMixin:
             # CROSS JOIN keeps event_cover_requirements first, so SQLite starts
             # from its few pending rows (idx_cover_requirements_due) instead of
             # walking every event the camera ever recorded (about 100 ms).
+            # Only a fresh candidate can use early verification. Anchor its
+            # next probe to the later of now and the last required frame so
+            # missing footage never leaves a permanently overdue sleep hint.
             main = conn.execute(
                 """select min(due_at) from (
-                    select max(min(available_at_epoch,deadline_epoch),
+                    select max(min(available_at_epoch, deadline_epoch,
+                               case when :probe is not null and state='pending'
+                                         and generation=1 and attempts=0
+                                    then max(end_epoch,:now) + :probe
+                                    else available_at_epoch end),
                                coalesce(lease_expires_at_epoch,0)) as due_at
                     from scene_candidate_jobs
-                    where camera_id=? and state in ('pending','running')
+                    where camera_id=:camera and state in ('pending','running')
                     union all
                     select max(case when attempts>=3 then 0
                                     else min(r.available_at_epoch,r.deadline_epoch) end,
                                coalesce(r.lease_expires_at_epoch,0)) as due_at
                     from event_cover_requirements r cross join events e on e.id=r.event_id
-                    where e.camera_id=? and r.state='pending'
+                    where e.camera_id=:camera and r.state='pending'
                 )""",
-                (camera_id, camera_id),
+                {"camera": camera_id, "now": now, "probe": scene_probe_seconds},
             ).fetchone()[0]
         due = [float(value) for value in (detection, main) if value is not None]
         return max(0.0, min(due) - now) if due else None

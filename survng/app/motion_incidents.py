@@ -104,6 +104,7 @@ REFINEMENT_MAX_QUEUE_AGE_SECONDS = DETECTION_JOB_MAXIMUM_AGE_SECONDS
 REFINEMENT_EVENT_MAX_QUEUE_AGE_SECONDS = DETECTION_EVENT_JOB_MAXIMUM_AGE_SECONDS
 REFINEMENT_STALE_EXPIRY_INTERVAL_SECONDS = 5.0
 REFINEMENT_RECOVERY_POLL_SECONDS = 5.0
+SCENE_PROBE_INTERVAL_SECONDS = 1.0
 # Matches the retired durable discovery expiry. The retained live frame stays
 # usable, but an older sample no longer describes the current scene.
 SCENE_DISCOVERY_MAX_AGE_SECONDS = 60.0
@@ -460,7 +461,14 @@ class MotionIncidentService:
         next_due = getattr(self.refinement_store, "next_camera_work_delay_seconds", None)
         if callable(next_due):
             try:
-                delay = next_due(self.camera_id)
+                if self.scene_evidence_ready is not None and drain_deadline is None:
+                    # An unrelated wake during the cooldown must not restart it.
+                    remaining = self._next_scene_probe - time.monotonic()
+                    delay = next_due(
+                        self.camera_id, scene_probe_seconds=remaining if remaining > 0 else SCENE_PROBE_INTERVAL_SECONDS,
+                    )
+                else:
+                    delay = next_due(self.camera_id)
                 if delay is not None and math.isfinite(float(delay)):
                     timeout = min(timeout, max(0.05, float(delay)))
             except Exception:
@@ -818,7 +826,7 @@ class MotionIncidentService:
         return preempted
 
     def _scene_ready(self, captured: float, start: float, end: float) -> bool:
-        self._next_scene_probe = time.monotonic() + 1.0
+        self._next_scene_probe = time.monotonic() + SCENE_PROBE_INTERVAL_SECONDS
         try:
             if self.scene_evidence_ready is None or self.scene_evidence_ready(captured, start, end) is not True:
                 return False

@@ -394,7 +394,7 @@ class MemoryDetectionJobStore:
             )
             return result
 
-    def next_camera_work_delay_seconds(self, camera_id):
+    def next_camera_work_delay_seconds(self, camera_id, *, scene_probe_seconds=None):
         """Return when this fallback store's next durable job can be claimed."""
         now = time.monotonic()
         with self._lock:

@@ -849,3 +849,67 @@ def test_durable_retry_preempts_running_early_verification(tmp_path, monkeypatch
     with store._connect() as conn:
         row = conn.execute("select state, reason, available_at_epoch from scene_candidate_jobs").fetchone()
         assert tuple(row) == ("pending", "verification_preempted", 1015)
+
+
+@pytest.mark.parametrize("extra_wake", [False, True])
+def test_wait_for_next_scene_probe_preserves_other_deadlines(tmp_path, monkeypatch, extra_wake):
+    from tests.test_motion_incidents import _service
+
+    now = 1000
+    monkeypatch.setattr("time.time", lambda: now)
+    monkeypatch.setattr("time.monotonic", lambda: now)
+    store = EventStore(tmp_path)
+    service, _ = _service(acquire(store, tmp_path), refinement_store=store)
+    service.decision_processor = processor(store, confirmation_result(), tmp_path)
+    probes = []
+
+    def ready(*_):
+        probes.append(now)
+        return now >= 1006
+
+    service.scene_evidence_ready = ready
+    assert service._recovery_wait_seconds(None) == 5
+    if extra_wake:
+        now = 1004  # Another wake before the last required frame.
+        assert not service._run_scene_candidate()
+        assert not probes
+        assert service._recovery_wait_seconds(None) == 2
+    else:
+        now += service._recovery_wait_seconds(None)
+        assert not service._run_scene_candidate()
+        assert service._recovery_wait_seconds(None) == 1
+        assert service._recovery_wait_seconds(now + 20) == 5
+        assert store.next_camera_work_delay_seconds("gate") == 10
+        now = 1005.5  # A wake during the cooldown must not restart it.
+        assert not service._run_scene_candidate()
+        assert service._recovery_wait_seconds(None) == .5
+    now += service._recovery_wait_seconds(None)
+    assert service._run_scene_candidate()
+    assert probes == ([1006] if extra_wake else [1005, 1006])
+    assert len(store.list_scene_incidents()) == 1
+    assert service._recovery_wait_seconds(None) == 5
+
+
+def test_scene_polling_only_shortens_wait_for_fresh_candidates(tmp_path, monkeypatch):
+    from tests.test_motion_incidents import _service
+
+    now = 1000
+    monkeypatch.setattr("time.time", lambda: now)
+    store = EventStore(tmp_path)
+    service, _ = _service(acquire(store, tmp_path), refinement_store=store)
+    now = 1007
+    assert service._recovery_wait_seconds(None) == 5
+    service.scene_evidence_ready = lambda *_: False
+    assert service._recovery_wait_seconds(None) == 1
+    with store._connect() as conn:
+        conn.execute("update scene_candidate_jobs set attempts=1")
+        conn.commit()
+        assert service._recovery_wait_seconds(None) == 5
+        conn.execute("update scene_candidate_jobs set attempts=0, generation=2")
+        conn.commit()
+        assert service._recovery_wait_seconds(None) == 5
+        conn.execute("update scene_candidate_jobs set generation=1, seed_sample_ids_json='[]'")
+    assert not service._run_scene_candidate()
+    assert service._recovery_wait_seconds(None) == 1
+    store.enqueue_detection_job(job_id="retry", camera_id="gate", dedupe_key="retry", payload={}, available_at=now+.25)
+    assert service._recovery_wait_seconds(None) == .25
