@@ -7,7 +7,7 @@ import random
 import re
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass
@@ -250,6 +250,13 @@ class _SubscriptionManagerAddressing:
         return envelope, http_headers
 
 
+@dataclass(slots=True)
+class _EmaObservation:
+    recorded_monotonic: float
+    observed_at: str
+    matched: bool
+
+
 class OnvifEventListener(NotificationDecoder):
     def __init__(
         self,
@@ -340,9 +347,8 @@ class OnvifEventListener(NotificationDecoder):
         self.last_ema_observation_at = ""
         self.last_ema_onvif_match_at = ""
         self.last_ema_without_onvif_at = ""
-        self._ema_effectiveness_window: deque[tuple[float, bool]] = deque(
-            maxlen=EFFECTIVENESS_OBSERVATION_LIMIT
-        )
+        self._last_evicted_miss_at = ""
+        self._ema_observations: OrderedDict[str | int, _EmaObservation] = OrderedDict()
         self.callback_errors = 0
         self.renewal_attempts = 0
         self.renewals = 0
@@ -2004,11 +2010,13 @@ class OnvifEventListener(NotificationDecoder):
         self,
         matched_onvif: bool,
         observed_at: datetime | float | None = None,
-    ) -> None:
-        """Record whether one qualified EMA observation matched camera motion.
+        *,
+        episode_id: str | None = None,
+    ) -> bool:
+        """Return True only for the first camera match of a qualified EMA episode.
 
-        This is diagnostic only. It never changes transport state, motion
-        admission, or ONVIF subscription behavior.
+        Retain the original observation time when ONVIF arrives second. Calls
+        without an ID are independent samples. Agreement is diagnostic only.
         """
         if isinstance(observed_at, datetime):
             observed = observed_at
@@ -2020,8 +2028,30 @@ class OnvifEventListener(NotificationDecoder):
         else:
             observed = datetime.now(timezone.utc)
         value = observed.isoformat()
-        observed_monotonic = time.monotonic()
         with self._effectiveness_lock:
+            history = self._ema_observations
+            key = episode_id if episode_id is not None else self.ema_qualified_observations
+            previous = history.get(key)
+            if previous is not None:
+                if previous.matched or not matched_onvif:
+                    return False
+                previous.matched = True
+                self.ema_without_onvif -= 1
+                self.ema_onvif_matches += 1
+                self.last_ema_onvif_match_at = next(
+                    item.observed_at for item in reversed(history.values()) if item.matched
+                )
+                self.last_ema_without_onvif_at = next(
+                    (item.observed_at for item in reversed(history.values()) if not item.matched),
+                    self._last_evicted_miss_at,
+                )
+                return True
+
+            history[key] = _EmaObservation(time.monotonic(), value, matched_onvif)
+            if len(history) > EFFECTIVENESS_OBSERVATION_LIMIT:
+                _, oldest = history.popitem(last=False)
+                if not oldest.matched:
+                    self._last_evicted_miss_at = oldest.observed_at
             self.ema_qualified_observations += 1
             self.last_ema_observation_at = value
             if matched_onvif:
@@ -2030,17 +2060,19 @@ class OnvifEventListener(NotificationDecoder):
             else:
                 self.ema_without_onvif += 1
                 self.last_ema_without_onvif_at = value
-            self._ema_effectiveness_window.append(
-                (observed_monotonic, bool(matched_onvif))
-            )
-            self._prune_effectiveness_window(observed_monotonic)
+            return matched_onvif
 
     def effectiveness_snapshot(self) -> dict[str, Any]:
-        now = time.monotonic()
         with self._effectiveness_lock:
-            self._prune_effectiveness_window(now)
-            observations = len(self._ema_effectiveness_window)
-            matches = sum(1 for _, matched in self._ema_effectiveness_window if matched)
+            # Keep IDs in bounded history after expiry so duplicate observations
+            # cannot renew the diagnostic window for a long-running episode.
+            cutoff = time.monotonic() - EFFECTIVENESS_WINDOW_SECONDS
+            observations = matches = 0
+            for item in reversed(self._ema_observations.values()):
+                if item.recorded_monotonic < cutoff:
+                    break
+                observations += 1
+                matches += item.matched
             mismatches = observations - matches
             match_rate = matches / observations if observations else None
             recognized = self.motion_events_received + self.inactive_motion_events
@@ -2097,14 +2129,6 @@ class OnvifEventListener(NotificationDecoder):
                     self._unknown_notification_samples
                 ),
             }
-
-    def _prune_effectiveness_window(self, now: float) -> None:
-        cutoff = now - EFFECTIVENESS_WINDOW_SECONDS
-        while (
-            self._ema_effectiveness_window
-            and self._ema_effectiveness_window[0][0] < cutoff
-        ):
-            self._ema_effectiveness_window.popleft()
 
     def _record_unknown_notification(
         self,
