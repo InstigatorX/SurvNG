@@ -598,6 +598,28 @@ class RecordedBatchPolicyTest(unittest.TestCase):
         probe(1000)
         self.assertNotIn("route_fingerprint_ms", probe(1000.5, "route:2").timings_ms)
 
+    def test_interleaved_watches_reuse_only_their_own_exact_predictions(self):
+        backend = self.backend()
+        del backend._detect_objects
+        backend.detector.detect = Mock(side_effect=lambda *a, **kw: [
+            detected(label, .95, (20, 20, 75, 75)),
+        ])
+        first_calls = 0
+        for epoch in (1000, 1000.5):
+            for label in ("person", "car"):
+                result = backend.detect(datetime.fromtimestamp(epoch, timezone.utc), {
+                    "route_requested_window": [epoch, epoch], "route_refinement_attempt": 1,
+                    "detection_intent_id": f"route:{label}", "route_occurrence_id": str(epoch),
+                    "route_siblings_pending": epoch == 1000,
+                })
+                self.assertEqual(result.objects[0]["label"], label)
+                if epoch == 1000:
+                    self.assertNotIn("route_inference_reused", result.timings_ms)
+                    first_calls = backend.detector.detect.call_count
+                else:
+                    self.assertGreater(result.timings_ms.get("route_inference_reused", 0), 0)
+        self.assertEqual(backend.detector.detect.call_count, first_calls + 2)
+
     def test_route_sibling_rechecks_changed_pixels_and_unavailable_inference(self):
         backend = self.backend()
         del backend._detect_objects
