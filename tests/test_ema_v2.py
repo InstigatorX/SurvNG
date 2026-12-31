@@ -1136,6 +1136,57 @@ def test_distinct_queued_visual_tracks_keep_their_own_qualified_frames() -> None
     assert controller.intent(camera.intent.intent_id).ema == first
 
 
+@pytest.mark.parametrize("state", ["queued", "running", "completed"])
+def test_disjoint_followup_during_cooldown_is_independent_of_worker_speed(state) -> None:
+    controller = MotionEpisodeController("drive", cooldown_seconds=20)
+
+    def observe(track, at, region):
+        return controller.observe_ema(
+            _qualified_region(camera="drive", track_id=track, region=region, started_at=at - 1),
+            generation=0,
+        )
+
+    _admit_and_complete(controller, observe(1, 6, (.7, .1, .9, .3)), 1006.1)
+    second = observe(2, 11, (.1, .1, .4, .3))
+    key = second.intent.intent_id
+    controller.acknowledge_admission(key, admitted=True, occurred_monotonic=1011.1)
+    if state == "running":
+        controller.mark_running(key, occurred_monotonic=1011.2)
+    elif state == "completed":
+        controller.complete(key, occurred_monotonic=1011.2)
+    third = observe(3, 12.6, (.1, .6, .4, .9))
+    assert third.reason is EpisodeDecisionReason.FOLLOWUP_RESERVED
+    assert third.intent.ema.captured_at == 12.6
+    assert controller.snapshot()["followup_count"] == 2
+
+
+def test_generic_notice_follows_one_track_into_an_unchecked_area() -> None:
+    controller = MotionEpisodeController("drive")
+    notice = controller.observe_camera(CameraNotice("drive", 10, 1010, "motion"), generation=0)
+    upper = (.1, .1, .4, .3)
+    controller.mark_camera_covered(notice.intent.intent_id, [upper], 1)
+    _admit_and_complete(controller, notice, 1010.1)
+    inside = _qualified_region(camera="drive", track_id=1, region=upper, started_at=9.8)
+    assert controller.observe_ema(inside, generation=0).reason is EpisodeDecisionReason.FOLLOWUP_DUPLICATE
+    moved = _qualified_region(camera="drive", track_id=1, region=(.1, .6, .4, .9), started_at=11.4)
+    later = controller.observe_ema(moved, generation=0)
+    assert later.reason is EpisodeDecisionReason.FOLLOWUP_RESERVED
+    assert later.intent.ema == moved
+    assert later.intent.sources == ("camera", "ema")
+
+
+def test_rate_limited_track_cannot_replace_the_queued_frame_during_camera_merge() -> None:
+    controller = MotionEpisodeController("drive", maximum_ema_requests_5m=1)
+    first = _qualified_region(camera="drive", track_id=1, region=(.1, .1, .4, .3), started_at=10)
+    queued = controller.observe_ema(first, generation=0)
+    controller.acknowledge_admission(queued.intent.intent_id, admitted=True, occurred_monotonic=1011.1)
+    second = _qualified_region(camera="drive", track_id=2, region=(.6, .6, .9, .9), started_at=11.6)
+    assert controller.observe_ema(second, generation=0).reason is EpisodeDecisionReason.EMA_RATE_LIMITED
+    notice = controller.observe_camera(CameraNotice("drive", 12.7, 1012.7, "motion"), generation=0)
+    assert notice.intent.intent_id == queued.intent.intent_id
+    assert notice.intent.ema == first
+
+
 @pytest.mark.parametrize("separate", [True, False])
 def test_a_measured_camera_region_only_covers_its_own_activity(separate) -> None:
     controller = MotionEpisodeController("gate")
