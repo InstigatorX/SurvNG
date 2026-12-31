@@ -345,6 +345,40 @@ class RecordedBatchPolicyTest(unittest.TestCase):
                     self.assertIsNotNone(result.sampling_failure)
                     self.assertFalse(result.sampled_offsets)
 
+    def test_clean_eof_inside_a_nominal_cut_measures_the_tail_once(self):
+        generation = "d" * 32
+        first = dict(path=f"19700101-001630.000000+0000-{generation}-000000004.mp4",
+                     start_epoch=990, end_epoch=1000, playback_duration_seconds=None)
+        second = dict(path=f"19700101-001640.010000+0000-{generation}-000000005.mp4",
+                      start_epoch=1000.010, end_epoch=1010)
+
+        def decode(path, offsets, **kwargs):
+            # At 29.97 fps both requests are past the last PTS (999.9766).
+            if str(path) == first["path"]:
+                offsets = [t for t in offsets if t <= 9.9766]
+            return self.decode(path, offsets)
+
+        for measured_end in (1000.010, 1000.005, None):
+            with self.subTest(measured_end=measured_end):
+                backend = self.backend(stages=[[-.5, -.009, 0, .5]], rows=[first, second],
+                                       event_refinement_retry_seconds=0)
+                backend.recorder.recording_for_index_hole = Mock(return_value=(
+                    dict(first, end_epoch=measured_end) if measured_end is not None else None
+                ))
+                backend._read_recorded_frames.side_effect = decode
+                backend._detect_objects.side_effect = lambda *a, **kw: []
+                result = backend.detect(datetime.fromtimestamp(999.994, timezone.utc))
+                backend.recorder.recording_for_index_hole.assert_called_once_with("gate", 1000)
+                if measured_end == second["start_epoch"]:
+                    backend._read_recorded_frame.assert_not_called()
+                    self.assertIsNone(result.sampling_failure)
+                    self.assertEqual(len(result.sampled_offsets), 3)
+                    self.assertAlmostEqual(result.sampled_offsets[1], .016)
+                    self.assertEqual(result.timings_ms["recording_index_hole_lookups"], 1)
+                else:
+                    self.assertIsNotNone(result.sampling_failure)
+                    self.assertFalse(result.sampled_offsets)
+
     def test_unpaired_or_damaged_batch_is_not_a_clean_end_of_cut(self):
         from survng.app.recorded_decoder import DecodeResult
         from survng.app.motion_pipeline.recorded_evidence import SamplingFailure

@@ -544,16 +544,8 @@ class _EventRecordedSampler:
                 # The re-read after a waited discovery always asks: the
                 # segment that closes the hole may be what was just indexed.
                 return known[1] if known[1] is not None else ends_here
-            for_hole = getattr(self.recorder, "recording_for_index_hole", None)
-            row = for_hole(self.camera_id, epoch) if callable(for_hole) else None
-            # Kept by instant, not by range: the row may start after it.
-            self._hole_rows[hole_key] = (
-                time.monotonic(), dict(row) if row is not None else None,
-            )
-            if row is not None:
-                self.index_hole_lookups += 1
-                return self._hole_rows[hole_key][1]
-            return ends_here
+            row = self._read_index_hole(epoch)
+            return row if row is not None else ends_here
         if row is not None and row.get("start_epoch") is not None:
             normalized = dict(row)
             if normalized.get("end_epoch") is None:
@@ -566,6 +558,16 @@ class _EventRecordedSampler:
             )
             return normalized
         return row
+
+    def _read_index_hole(self, epoch: float) -> dict[str, Any] | None:
+        for_hole = getattr(self.recorder, "recording_for_index_hole", None)
+        row = for_hole(self.camera_id, epoch) if callable(for_hole) else None
+        found = dict(row) if row is not None else None
+        # Kept by instant, not by range: the row may start after it.
+        self._hole_rows[round(epoch, 3)] = (time.monotonic(), found)
+        if found is not None:
+            self.index_hole_lookups += 1
+        return found
 
     def first_read_of_open(self, path: Path) -> bool:
         """True the first time this job reads ``path`` while it is open."""
@@ -620,15 +622,21 @@ class _EventRecordedSampler:
             return self._frames.get(key)
         return self._frames[key]
 
-    def _measured_end(self, row: dict[str, Any], target: float) -> float | None:
+    def _measured_end(self, row: dict[str, Any], target: float, next_start: float) -> float | None:
         duration = row.get("playback_duration_seconds")
         if isinstance(duration, (int, float)) and math.isfinite(duration) and duration > 0:
             return float(row["start_epoch"]) + duration
 
         # An index-hole lookup can measure the file on demand. It extends
         # the returned row to the video end without updating the index.
-        known = self._hole_rows.get(round(target, 3))
-        hole = known[1] if known else None
+        # A clean EOF can also fall just inside a capped row, where the
+        # target needed no lookup. Probe the start of the hole once per cut.
+        cutoff = float(row["end_epoch"])
+        known = self._hole_rows.get(round(max(target, cutoff), 3))
+        if known is None and target < cutoff and next_start - cutoff > 1e-6:
+            hole = self._read_index_hole(cutoff)
+        else:
+            hole = known[1] if known else None
         if (hole and hole.get("path") == row["path"] and hole.get("start_epoch") == row["start_epoch"]
                 and not hole.get("open") and not hole.get("timing_uncertain")):
             end = hole.get("end_epoch")
@@ -646,6 +654,8 @@ class _EventRecordedSampler:
         the seek backwards. Never bridge a changed clock or a decoder error.
         """
         if self.may_follow_cut is None or not self.may_follow_cut():
+            return None, 0
+        if deadline is not None and time.monotonic() >= deadline:
             return None, 0
         for before, after in zip(self._rows, self._rows[1:]):
             if str(before.get("path")) != str(path) or before.get("end_epoch") is None:
@@ -667,14 +677,14 @@ class _EventRecordedSampler:
                     return None, 0
                 # Use the same continuity rule before and after validation
                 # replaces the nominal index end with the measured video end.
-                measured = self._measured_end(before, target)
+                measured = self._measured_end(before, target, start)
                 if measured is not None:
                     if measured < start or max(end, measured) >= start + .001:
                         return None, 0
                     end = start
                 elif start - end > 1e-6:
                     return None, 0
-            if not target <= end <= start:
+            if not target <= end <= start or not self.may_follow_cut():
                 return None, 0
             lead = recording_video_lead(after)
             frames, processes, _ = self.frames_at(
@@ -1818,7 +1828,7 @@ class RecordedMotionObjectDetector:
             frame_reader=frame_reader,
             batch_frame_reader=batch_frame_reader,
             rows=prefetched_rows,
-            may_follow_cut=lambda: failure is None,
+            may_follow_cut=lambda: failure is None and not self.stop_requested(),
         )
 
         progressive_route = (
@@ -1957,7 +1967,6 @@ class RecordedMotionObjectDetector:
 
                 sampler.request_index_refresh = True
                 timing["recording_open_segment_lookups"] = float(sampler.open_segment_lookups)
-                timing["recording_index_hole_lookups"] = float(sampler.index_hole_lookups)
                 batches = list(pending_by_path.items())
                 if (
                     progressive_route and stage_index > start_stage
@@ -2127,6 +2136,7 @@ class RecordedMotionObjectDetector:
                                 stage_consensus = True
                                 required_count = requested_stage_offsets.index(sample_offset) + 1
 
+                timing["recording_index_hole_lookups"] = float(sampler.index_hole_lookups)
                 # On retry, the stage can confirm before its originally
                 # planned end. Keep the prefix it used and any earlier
                 # stages, including holes, but not a deliberately skipped tail.
