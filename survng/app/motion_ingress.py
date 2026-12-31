@@ -262,17 +262,19 @@ class MotionEventIngressService:
                     source="manual" if manual else "onvif",
                 ).to_payload() | {"event_timing": event_timing.to_payload()},
             )
-            episode = self.events.episode_controller.observe_camera(
-                CameraNotice(
-                    camera_id=self.camera_id,
-                    event_at=normalized_event_at.timestamp(),
-                    observed_monotonic=time.monotonic(),
-                    topic=topic,
-                    message=message,
-                    manual=manual,
-                ),
-                generation=generation,
+            notice = CameraNotice(
+                camera_id=self.camera_id,
+                event_at=normalized_event_at.timestamp(),
+                observed_monotonic=time.monotonic(),
+                topic=topic,
+                message=message,
+                manual=manual,
             )
+            episode = self.events.episode_controller.observe_camera(notice, generation=generation)
+            if episode.reason is EpisodeDecisionReason.MERGED_WITH_REQUEST:
+                if episode.intent and any(n is notice for n in episode.intent.camera_notices):
+                    self.events.retain_peer_evidence(episode.intent)
+                return
             if episode.reason not in {
                 EpisodeDecisionReason.REQUEST_RESERVED,
                 EpisodeDecisionReason.FOLLOWUP_RESERVED,
@@ -305,7 +307,9 @@ class MotionEventIngressService:
                     admitted=queued,
                     occurred_monotonic=time.monotonic(),
                 )
-                if not queued:
+                if queued:
+                    self.events.retain_peer_evidence(admission.intent)
+                else:
                     self._enqueue_ema_fallback(admission)
         finally:
             self.state.end_ingress(generation)

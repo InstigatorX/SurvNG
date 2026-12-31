@@ -1477,6 +1477,8 @@ class MotionAnalysisService:
             )
             intent = episode.intent
         if episode is not None and episode.reason is EpisodeDecisionReason.MERGED_WITH_REQUEST:
+            if intent is not None and intent.ema is qualified:
+                self.events.retain_peer_evidence(intent)
             if trigger_mode == "adaptive":
                 self.state.increment_stat("adaptive_triggers_deferred", 1)
             return False
@@ -1559,7 +1561,9 @@ class MotionAnalysisService:
                         admitted=trigger_enqueued,
                         occurred_monotonic=time.monotonic(),
                     )
-                    if not trigger_enqueued:
+                    if trigger_enqueued:
+                        self.events.retain_peer_evidence(replacement.intent)
+                    else:
                         self._enqueue_replacement_camera_notice(replacement)
                 except ValueError:
                     pass

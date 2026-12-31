@@ -114,7 +114,9 @@ def test_busy_scene_readiness_is_not_coupled_to_rejected_motion() -> None:
 
 def test_one_borderline_dropout_does_not_erase_persistent_motion() -> None:
     conditioner = EmaSignalConditioner("gate")
-    policy = _policy(warmup_seconds=0.0)
+    # Isolate the strong path. Shorter settings can qualify the weak
+    # sample before the fourth score arrives.
+    policy = _policy(warmup_seconds=0.0, grace_seconds=1.5)
     for at in (1.0, 1.5, 2.0):
         conditioner.evaluate(
             _result(0.0, accepted=False, reason="no_motion_blobs"),
@@ -445,9 +447,10 @@ def test_in_flight_intent_cannot_be_orphaned_by_episode_rollover() -> None:
         CameraNotice("gate", 60.0, 1060.0, "motion"), generation=8
     )
 
-    assert later.reason is EpisodeDecisionReason.MERGED_WITH_REQUEST
+    assert later.reason is EpisodeDecisionReason.FOLLOWUP_RESERVED
     assert later.intent is not None
-    assert later.intent.intent_id == first.intent.intent_id
+    assert later.intent.intent_id != first.intent.intent_id
+    assert controller.intent(first.intent.intent_id) == first.intent
     controller.complete(first.intent.intent_id, occurred_monotonic=1061.0)
 
 
@@ -485,7 +488,7 @@ def test_cooldown_starts_only_after_completed_detection() -> None:
     assert during.intent.intent_id != first.intent.intent_id
 
 
-def test_completed_camera_request_cools_down_only_ema_rescue() -> None:
+def test_completed_camera_request_cannot_cool_down_fresh_ema() -> None:
     controller = MotionEpisodeController(
         "gate", episode_gap_seconds=0.5, cooldown_seconds=10.0
     )
@@ -506,8 +509,8 @@ def test_completed_camera_request_cools_down_only_ema_rescue() -> None:
         CameraNotice("gate", 11.1, 1011.1, "motion"), generation=1
     )
 
-    assert ema.reason is EpisodeDecisionReason.COOLDOWN_ACTIVE
-    assert camera.reason is EpisodeDecisionReason.REQUEST_RESERVED
+    assert ema.reason is EpisodeDecisionReason.REQUEST_RESERVED
+    assert camera.reason is EpisodeDecisionReason.MERGED_WITH_REQUEST
 
 
 def test_episode_transitions_explain_every_request_boundary() -> None:
@@ -901,3 +904,96 @@ def test_motion_inactive_clears_terminal_episode() -> None:
     assert second.reason is EpisodeDecisionReason.REQUEST_RESERVED
     assert second.intent is not None
     assert second.intent.followup is False
+
+
+def test_qualified_motion_after_camera_clears_gets_a_fresh_check() -> None:
+    controller = MotionEpisodeController("gate", cooldown_seconds=20)
+    first = controller.observe_camera(CameraNotice("gate", 3, 1003, "motion"), generation=0)
+    controller.acknowledge_admission(first.intent.intent_id, admitted=True, occurred_monotonic=1003.1)
+    controller.complete(first.intent.intent_id, occurred_monotonic=1003.2)
+    controller.note_motion_inactive(observed_monotonic=1004, generation=0)
+    second = controller.observe_ema(_qualified(), generation=0)
+    assert second.reason == EpisodeDecisionReason.REQUEST_RESERVED
+    assert second.intent.sources == ("ema",)
+
+
+def test_claim_during_inference_queues_one_new_check_without_mutating_running_work() -> None:
+    controller = MotionEpisodeController("gate")
+    first = controller.observe_ema(_qualified(), generation=0).intent
+    controller.acknowledge_admission(first.intent_id, admitted=True, occurred_monotonic=1011.1)
+    controller.mark_running(first.intent_id, occurred_monotonic=1011.2)
+    notice = CameraNotice("gate", 11.3, 1011.3, "RuleEngine/VehicleDetect")
+    late = controller.observe_camera(notice, generation=0)
+    assert late.reason == EpisodeDecisionReason.FOLLOWUP_RESERVED
+    assert late.intent.intent_id != first.intent_id
+    assert controller.intent(first.intent_id) == first
+    controller.acknowledge_admission(late.intent.intent_id, admitted=True, occurred_monotonic=1011.4)
+    controller.complete(first.intent_id, occurred_monotonic=1011.5)
+    assert controller.snapshot()["request_status"] == "admitted"
+    controller.mark_running(late.intent.intent_id, occurred_monotonic=1011.6)
+    assert controller.observe_camera(notice, generation=0).reason == EpisodeDecisionReason.MERGED_WITH_REQUEST
+    controller.complete(late.intent.intent_id, occurred_monotonic=1011.8)
+    later = controller.observe_camera(CameraNotice("gate", 19, 1019, "motion"), generation=0)
+    assert later.intent.camera_notice.topic == "motion"
+    assert later.intent.sources == ("camera",)
+    assert later.intent.ema is None
+
+
+def test_onvif_clear_does_not_reset_visual_track_coverage() -> None:
+    controller = MotionEpisodeController("gate")
+    ema = _qualified_region(track_id=8, region=(.1, .1, .4, .4), started_at=10)
+    first = controller.observe_ema(ema, generation=0).intent
+    controller.acknowledge_admission(first.intent_id, admitted=True, occurred_monotonic=1011.1)
+    controller.observe_camera(CameraNotice("gate", 11.2, 1011.2, "motion"), generation=0)
+    controller.complete(first.intent_id, occurred_monotonic=1011.5)
+    controller.link_incident(42)
+    controller.note_motion_inactive(observed_monotonic=1012, generation=0)
+    same = controller.observe_ema(replace(ema, captured_at=14, observed_monotonic=1014), generation=0)
+    assert same.reason == EpisodeDecisionReason.FOLLOWUP_DUPLICATE
+    assert controller.active_incident_event_id() == 42
+
+
+def test_a_weak_pass_still_qualifies_in_the_default_window() -> None:
+    policy = _policy(warmup_seconds=0, grace_seconds=1.5)
+    signal = EmaSignalConditioner("gate")
+    for at in (1, 1.5, 2):
+        signal.evaluate(_result(0, accepted=False), at, at, policy, detection_enabled=True)
+    decisions = [
+        signal.evaluate(_result(.61), at, at, policy, detection_enabled=True)
+        for at in (10, 10.5, 11, 11.5)
+    ]
+    assert all(item.qualified is None for item in decisions[:-1])
+    assert decisions[-1].qualified is not None
+    assert decisions[-1].result.features["security_verification_reason"] == "persistent_ema"
+
+
+def test_queued_visitor_does_not_borrow_next_visitors_notice_or_link() -> None:
+    controller = MotionEpisodeController("gate")
+    first = controller.observe_ema(_qualified(), generation=0).intent
+    controller.acknowledge_admission(first.intent_id, admitted=True, occurred_monotonic=1011.1)
+    second = controller.observe_camera(
+        CameraNotice("gate", 17, 1017, "RuleEngine/PeopleDetect"), generation=0
+    ).intent
+    assert first.episode_id != second.episode_id
+    assert controller.intent(first.intent_id).camera_notice is None
+    controller.acknowledge_admission(second.intent_id, admitted=True, occurred_monotonic=1017.1)
+    controller.mark_running(first.intent_id, occurred_monotonic=1018)
+    assert not controller.link_incident(12, expected_sequence=controller.current_sequence(first.intent_id))
+    controller.complete(first.intent_id, occurred_monotonic=1018.2)
+    assert controller.intent(second.intent_id).camera_notice.categories == ("person",)
+    assert controller.active_incident_event_id() is None
+
+
+def test_distinct_later_visitor_in_same_doorway_bypasses_repeat_cooldown() -> None:
+    controller = MotionEpisodeController("gate", cooldown_seconds=20)
+    def arrive(track, time):
+        return controller.observe_ema(
+            _qualified_region(track_id=track, region=(.1, .1, .4, .4), started_at=time),
+            generation=0,
+        )
+    _admit_and_complete(controller, arrive(1, 10), 1011.1)
+    controller.link_incident(16)
+    assert arrive(1, 14).reason is EpisodeDecisionReason.FOLLOWUP_DUPLICATE
+    second = arrive(2, 18)
+    assert second.reason is EpisodeDecisionReason.FOLLOWUP_RESERVED
+    assert not second.intent.live_probe

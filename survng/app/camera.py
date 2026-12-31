@@ -531,11 +531,13 @@ class CameraWorker:
             cache_dir=onvif_cache_dir or storage_dir / "onvif",
             on_doorbell=self.handle_doorbell_press,
         )
-        self.motion_analysis.set_onvif_effectiveness_observer(
-            lambda *args, **kwargs: self.onvif.record_ema_observation(*args, **kwargs)
-        )
+
+        def observe_agreement(episode_id: str, captured_at: float, matched: bool) -> None:
+            if self.onvif.record_ema_observation(matched, captured_at, episode_id=episode_id):
+                self.motion_state.increment_stat("visual_backup_onvif_matches", 1)
+
+        self.motion_events.episode_controller.on_agreement = observe_agreement
         self.motion_analysis.set_security_verification_context(
-            onvif_effectiveness=lambda: self.onvif.effectiveness_snapshot(),
             route_watch=route_detection_watch,
             record_ema_candidate=record_ema_route_candidate,
             load_ema_candidates=load_ema_route_candidates,

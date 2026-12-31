@@ -440,7 +440,7 @@ SETTING_GUIDE: dict[str, dict[str, str]] = {
     },
     "motion.visual_backup_min_consecutive": {
         "label": "Strong samples",
-        "what": "How many strong samples EMA needs to start a check. Weaker motion needs two extra qualifying samples.",
+        "what": "How many strong samples EMA needs to start a check. Weaker motion must also meet the persistence interval.",
         "higher": "More samples can filter out brief changes.",
         "lower": "Fewer samples can start a check sooner.",
         "unit": "count",

@@ -1484,6 +1484,23 @@ class EventStoreJobsMixin:
             ))
             return len(rows)
 
+    def update_motion_evidence(
+        self, job_id: str, camera_id: str, evidence: dict[str, Any], *, lease_owner: str,
+    ) -> None:
+        """Retain newly joined observations without changing the original claim.
+
+        Producers can finish out of order. Each request only adds evidence,
+        so an older snapshot may never replace a more complete one.
+        """
+        payload = durable_json_dumps(evidence, sort_keys=True)
+        with self._jobs_lock, self._connect_jobs() as conn:
+            conn.execute(
+                "update motion_trigger_jobs set payload_json=json_set(payload_json,'$.peer_evidence',json(?)) "
+                "where id=? and camera_id=? and (state='queued' or (state='running' and lease_owner=?)) "
+                "and coalesce(json_extract(payload_json,'$.peer_evidence.count'),0) < ?",
+                (payload, job_id, camera_id, lease_owner, evidence["count"]),
+            )
+
     def enqueue_motion_trigger(
         self,
         *,

@@ -189,8 +189,8 @@ SurvNG has three current trigger models:
    may validate them. Manual and semantic ONVIF notices bypass ordinary validation.
 2. In camera_triggered_with_visual_backup, ONVIF and EMA can each start a check.
    The legacy primary and backup names describe sources. Neither waits for the other.
-   Strong EMA motion qualifies once enough samples agree. Weaker motion needs two additional
-   samples and must persist for visual_backup_grace_seconds. For EMA-only checks an object must
+   Strong EMA motion qualifies once enough samples agree. Weaker motion also needs to persist
+   for visual_backup_grace_seconds. For EMA-only checks an object must
    overlap credible motion or move across detector samples before creating an incident.
 3. visual_triggered: Enhanced Motion Analysis (EMA) is the only automatic trigger.
    ONVIF notices are diagnostic only and cannot start object detection.
