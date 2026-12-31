@@ -625,20 +625,31 @@ class _EventRecordedSampler:
         for before, after in zip(self._rows, self._rows[1:]):
             if str(before.get("path")) != str(path) or before.get("end_epoch") is None:
                 continue
+            origin = float(before["start_epoch"])
             end = float(before["end_epoch"])
-            target = float(before["start_epoch"]) + offset - recording_video_lead(before)
+            target = origin + offset - recording_video_lead(before)
             start = float(after["start_epoch"])
-            if not target <= end <= start <= target + RECORDED_OPEN_SEGMENT_TAIL_SECONDS:
+            if not target <= start <= target + RECORDED_OPEN_SEGMENT_TAIL_SECONDS:
                 return None, 0
             following = Path(str(after["path"]))
-            if (after.get("open") or after.get("timing_uncertain") or following == path
+            if (before.get("open") or before.get("timing_uncertain")
+                    or after.get("open") or after.get("timing_uncertain") or following == path
                     or self.time_uncertain(path) or self.time_uncertain(following)):
                 return None, 0
             left, right = GENERATED_SUFFIX.search(path.name), GENERATED_SUFFIX.search(following.name)
-            if (left or right) and not (
-                left and right and left[1] == right[1] and int(right[2]) == int(left[2]) + 1
-                and start - end <= 1e-6
-            ):
+            if left or right:
+                if not (left and right and left[1] == right[1] and int(right[2]) == int(left[2]) + 1):
+                    return None, 0
+                # The index can cap a cut at its nominal duration. Only use
+                # the measured video tail if it reaches the next cut without
+                # a gap or an overlap of a millisecond or more.
+                duration = before.get("playback_duration_seconds")
+                if (end < start and isinstance(duration, (int, float))
+                        and start <= origin + duration < start + .001):
+                    end = start
+                if start - end > 1e-6:
+                    return None, 0
+            if not target <= end <= start:
                 return None, 0
             lead = recording_video_lead(after)
             frames, processes, _ = self.frames_at(
