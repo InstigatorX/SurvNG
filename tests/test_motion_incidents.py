@@ -1770,3 +1770,66 @@ def test_late_refinement_exit_drains_once_at_original_off_cutoff(
         release.set()
         worker.stop()
         assert not worker.motion_runtime.active_workers()
+
+
+def test_busy_camera_gives_waiting_watches_one_bounded_first_turn(recovery_store, route_clock):
+    def enqueue(name, second, watch=None):
+        ready = route_clock(second)
+        recovery_store.enqueue_detection_job(
+            job_id=name, camera_id="drive", dedupe_key=name, available_at=ready,
+            payload={"evidence_ready_epoch": ready, "qualification": {
+                "detection_intent_id": f"route:drive:{watch or name}", "route_occurrence_id": name,
+                "route_requested_window": [ready, ready],
+            }},
+        )
+
+    def claim(second):
+        route_clock(second)
+        return recovery_store.claim_detection_job("drive", lease_owner="worker", event_maximum_age_seconds=60)
+
+    # One earlier check from the waiting watch had already finished.
+    enqueue("earlier", 20, watch="waiting")
+    assert claim(20)["id"] == "earlier"
+    enqueue("active", 33.657)
+    enqueue("waiting", 34.292)
+    enqueue("third", 35.092)
+    enqueue("last", 38.177)
+    route_clock(40)
+    assert recovery_store.complete_detection_job("earlier", None, lease_owner="worker")
+    assert claim(49.926)["id"] == "active"
+    route_clock(56.411)
+    assert recovery_store.complete_detection_job("active", None, lease_owner="worker")
+    # The still-fresh check goes first, then the oldest waiting watch.
+    fresh = claim(56.424)
+    assert fresh and fresh["id"] == "last"
+    assert fresh["route_siblings_pending"]
+    route_clock(63.266)
+    assert recovery_store.complete_detection_job("last", None, lease_owner="worker")
+    assert claim(63.271)["id"] == "waiting"
+    route_clock(95.2)
+    assert recovery_store.complete_detection_job("waiting", None, lease_owner="worker")
+    assert claim(95.3) is None
+    assert _recovery_row(recovery_store, "third")["last_error"] == "stale_refinement"
+
+
+def test_waiting_route_does_not_displace_an_earlier_event_deadline(recovery_store, route_clock):
+    def add(name, second, payload):
+        ready = route_clock(second)
+        recovery_store.enqueue_detection_job(
+            job_id=name, camera_id="drive", dedupe_key=name, payload={**payload, "evidence_ready_epoch": ready},
+        )
+
+    def claim(second):
+        route_clock(second)
+        return recovery_store.claim_detection_job("drive", lease_owner="worker", event_maximum_age_seconds=60)
+
+    add("first", 0, {"qualification": {"detection_intent_id": "route:drive:first"}})
+    assert claim(0)["id"] == "first"
+    add("linked", 1, {"existing_event_id": 1})
+    add("waiting", 19, {"qualification": {"detection_intent_id": "route:drive:waiting"}})
+    route_clock(40)
+    assert recovery_store.complete_detection_job("first", None, lease_owner="worker")
+    assert claim(40)["id"] == "linked"
+    route_clock(42)
+    assert recovery_store.complete_detection_job("linked", 1, lease_owner="worker")
+    assert claim(42)["id"] == "waiting"

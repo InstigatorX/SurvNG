@@ -935,11 +935,12 @@ class EventStoreJobsMixin:
                 result["payload"] = json.loads(str(row["payload_json"]))
                 watch = row["route_watch_id"]
                 if watch is not None:
-                    # Only pay to fingerprint frames when a sibling can reuse them.
-                    # This hint belongs to the lease, never to the durable evidence.
+                    # The camera owns the frames. Different watches can use the
+                    # same pixels, but only this watch can supply a prior verdict.
                     result["route_siblings_pending"] = conn.execute(
-                        "select 1 from detection_jobs where camera_id=? and route_watch_id=? "
-                        "and state='queued' limit 1", (camera_id, watch),
+                        "select 1 from detection_jobs indexed by idx_detection_jobs_claim "
+                        "where camera_id=? and route_watch_id is not null "
+                        "and state='queued' limit 1", (camera_id,),
                     ).fetchone() is not None
                 if (
                     row["requested_from"] is not None and not result["payload"].get("refined_outcome")
@@ -978,7 +979,7 @@ class EventStoreJobsMixin:
         """Choose among due jobs by how long each job or watch has waited.
 
         Either a probe or a linked event can establish an incident. Once a
-        linked event has one probe window left, compare their claim deadlines.
+        linked event competes with a probe, compare their claim deadlines.
         A planned pause returns its attempt. A failed retry stays in normal
         event order. For a shared watch, its earliest deadline competes for
         the turn and the oldest due occurrence runs first. Probes win
@@ -993,6 +994,7 @@ class EventStoreJobsMixin:
             f"""
             with due as (
                 select id, created_at, route_watch_id, attempts, redelivery_deadline,
+                       max({_CREATED_EPOCH_SQL}, {_PREDICTED_READY_SQL}) as own_ready,
                        max({_CREATED_EPOCH_SQL}, {_PREDICTED_READY_SQL},
                            case when route_watch_id is null then 0
                                 else coalesce({_WATCH_RELEASE_SQL}, 0) end) as ready,
@@ -1009,9 +1011,13 @@ class EventStoreJobsMixin:
                 select id from due
                 order by case
                     when :event_age <= :probe_age then null
+                    -- A first check kept alive by progress on another route
+                    -- competes on its extended deadline, not an expired one.
+                    when kind = 0 and route_watch_id is not null and attempts = 0
+                         and redelivery_deadline is null and ready + :probe_age <= :now
+                         then own_ready + :event_age
                     when kind = 0 then min(coalesce(redelivery_deadline, 1e30), ready + :probe_age)
-                    when kind = 1 and attempts = 0 and ready + :event_age <= :now + :probe_age
-                        then ready + :event_age
+                    when kind = 1 and attempts = 0 then ready + :event_age
                 end asc nulls last,
                 kind, (route_watch_id is not null) = :last_route, route_watch_id = :last_watch,
                 created_at desc, id desc limit 1
@@ -1076,10 +1082,8 @@ class EventStoreJobsMixin:
         now: float,
         now_iso: str,
     ) -> int:
-        probe_cutoff = datetime.fromtimestamp(
-            now - max(0.0, float(maximum_age_seconds)),
-            timezone.utc,
-        ).isoformat()
+        probe_deadline = now - max(0.0, float(maximum_age_seconds))
+        probe_cutoff = datetime.fromtimestamp(probe_deadline, timezone.utc).isoformat()
         event_maximum_age = (
             float(maximum_age_seconds)
             if event_maximum_age_seconds is None
@@ -1113,12 +1117,22 @@ class EventStoreJobsMixin:
             "when json_extract(payload_json, '$.existing_event_id') is not null "
             "or json_extract(payload_json, '$.qualification.scene_discovery') = 1 "
             f"then created_at <= ? and {_EXPIRY_READY_SQL} <= ? "
-            f"else created_at <= ? and {_EXPIRY_READY_SQL} <= ? end) and (state = 'queued' "
+            f"else created_at <= ? and {_EXPIRY_READY_SQL} <= ? "
+            # A camera has one worker. While it is finishing other routes,
+            # allow a first check up to the event deadline measured from
+            # its own readiness. Later completions cannot move that cap.
+            "and not (route_watch_id is not null and attempts=0 and redelivery_deadline is null "
+            f"and max({_CREATED_EPOCH_SQL}, {_PREDICTED_READY_SQL}) > ? "
+            "and exists (select 1 from detection_jobs as recent indexed by idx_detection_jobs_terminal "
+            "where recent.state='completed' and recent.updated_at > ? and recent.camera_id=? "
+            "and recent.route_watch_id is not null and recent.released_at > ?)) "
+            "end) and (state = 'queued' "
             "or (state = 'running' and lease_expires_at <= ?))",
             (
                 now_iso, camera_id, completion_cutoff, now,
                 event_cutoff, now - event_maximum_age,
-                probe_cutoff, now - max(0.0, float(maximum_age_seconds)),
+                probe_cutoff, probe_deadline, now - event_maximum_age,
+                probe_cutoff, camera_id, probe_deadline,
                 now,
             ),
         )
@@ -1159,13 +1173,14 @@ class EventStoreJobsMixin:
         *,
         lease_owner: str = "",
     ) -> bool:
-        now_iso = datetime.now(timezone.utc).isoformat()
+        now = time.time()
+        now_iso = datetime.fromtimestamp(now, timezone.utc).isoformat()
         with self._jobs_lock, self._connect_jobs() as conn:
             cursor = conn.execute(
                 "update detection_jobs set state = 'completed', event_id = ?, released_at = ?, "
                 "lease_expires_at = null, lease_owner = '', last_error = '', updated_at = ? "
                 "where id = ? and state = 'running' and (lease_owner = ? or ? = '')",
-                (event_id, time.time(), now_iso, job_id, lease_owner, lease_owner),
+                (event_id, now, now_iso, job_id, lease_owner, lease_owner),
             )
             return cursor.rowcount > 0
 

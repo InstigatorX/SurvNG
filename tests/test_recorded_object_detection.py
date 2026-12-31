@@ -801,29 +801,33 @@ class RecordedBatchPolicyTest(unittest.TestCase):
         backend.detector.config = SimpleNamespace(**vars(backend.detector.config))
         self.assertNotIn("route_fingerprint_ms", probe(1000.5).timings_ms)
         probe(1000)
-        self.assertNotIn("route_fingerprint_ms", probe(1000.5, "route:2").timings_ms)
+        other = probe(1000.5, "route:2")
+        self.assertEqual(other.timings_ms["route_inference_reused"], calls - 1)
+        self.assertNotIn("route_fingerprint_ms", probe(1000.5, "route:3").timings_ms)
 
-    def test_interleaved_watches_reuse_only_their_own_exact_predictions(self):
+    def test_interleaved_watches_share_predictions_and_keep_independent_results(self):
         backend = self.backend()
         del backend._detect_objects
         backend.detector.detect = Mock(side_effect=lambda *a, **kw: [
-            detected(label, .95, (20, 20, 75, 75)),
+            detected("person", .95, (20, 20, 75, 75)),
         ])
-        first_calls = 0
         for epoch in (1000, 1000.5):
-            for label in ("person", "car"):
+            for watch in ("first", "second"):
+                before = backend.detector.detect.call_count
                 result = backend.detect(datetime.fromtimestamp(epoch, timezone.utc), {
                     "route_requested_window": [epoch, epoch], "route_refinement_attempt": 1,
-                    "detection_intent_id": f"route:{label}", "route_occurrence_id": str(epoch),
-                    "route_siblings_pending": epoch == 1000,
+                    "detection_intent_id": f"route:{watch}", "route_occurrence_id": str(epoch),
+                    "route_siblings_pending": epoch == 1000 or watch == "first",
                 })
-                self.assertEqual(result.objects[0]["label"], label)
-                if epoch == 1000:
-                    self.assertNotIn("route_inference_reused", result.timings_ms)
-                    first_calls = backend.detector.detect.call_count
+                self.assertEqual(result.objects[0]["label"], "person")
+                if watch == "first":
+                    self.assertGreater(backend.detector.detect.call_count, before)
+                    captured = result.frame_captured_at_epoch
+                    result.objects[0]["label"] = "modified"
                 else:
-                    self.assertGreater(result.timings_ms.get("route_inference_reused", 0), 0)
-        self.assertEqual(backend.detector.detect.call_count, first_calls + 2)
+                    self.assertEqual(result.frame_captured_at_epoch, captured)
+                    self.assertEqual(backend.detector.detect.call_count, before)
+                    self.assertGreater(result.timings_ms["route_inference_reused"], 0)
 
     def test_route_sibling_rechecks_changed_pixels_and_unavailable_inference(self):
         backend = self.backend()
