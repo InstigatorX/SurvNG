@@ -12,8 +12,10 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Protocol
 
 from .config import MotionQualificationConfig
+from .ema_v2 import CameraNotice, EmaQualified
 from .database_polling import database_polling_session
 from .motion import MotionQualificationResult
+from .object_motion import temporal_object_motion_evidence
 from .motion_audits import AUDITED_MODES, refinement_audit
 from .motion_topics import (
     MotionTriggerKind,
@@ -25,6 +27,7 @@ from .camera_semantics import (
     CAMERA_NOTICE_ADMISSION_VERSION,
     camera_notice_admission,
     camera_semantic_reports,
+    semantic_label_compatible,
 )
 from .motion_events import (
     MotionEventCoordinator,
@@ -91,9 +94,7 @@ _TRIGGER_CLASS_PRECEDENCE = (
     TRIGGER_GENERIC_CAMERA,
     TRIGGER_ADAPTIVE,
 )
-# Classes whose notice is primary evidence in camera_rescue: they skip EMA
-# qualification and the burst-coalescing delay. Generic camera motion is not
-# among them; it is validated like any other motion.
+# Generic camera reports still need measured evidence to place motion in a zone.
 CAMERA_PRIMARY_TRIGGER_CLASSES = frozenset(
     {TRIGGER_MANUAL, TRIGGER_DOORBELL, TRIGGER_SPEECH, TRIGGER_SEMANTIC_CAMERA}
 )
@@ -223,6 +224,8 @@ class _BatchShape:
     # restarts replay the same notice policy. Mutable: the decision adds
     # ``motion_validated`` for generic camera notices once EMA has run.
     camera_notice_policy: dict[str, Any]
+    retained_notices: list[CameraNotice]
+    ema: EmaQualified | None
 
     @property
     def camera_primary(self) -> bool:
@@ -374,17 +377,16 @@ class MotionDecisionOrchestrator:
                 self._events.release_deliveries(claimed)
                 return
             mode, _sensitivity, _frame_width = self._qualification.settings()
-            immediate_camera_primary = bool(
-                mode == "camera_rescue"
-                and first.retry_batch is None
-                and classify_motion_trigger(first.topic, first.message)
-                in CAMERA_PRIMARY_TRIGGER_CLASSES
+            # Managed episodes already merge queued observations. Keep
+            # burst gathering for untracked legacy visual deliveries.
+            immediate = mode == "camera_rescue" and (
+                first.detection_intent_id or not motion_trigger_kind(first.topic).is_ema
             )
             triggers = self._events.coalesce(
                 first,
                 quiet_seconds=(
                     0.0
-                    if immediate_camera_primary
+                    if immediate
                     else self._config.burst_quiet_seconds
                 ),
                 stop_event=stop_event,
@@ -431,6 +433,7 @@ class MotionDecisionOrchestrator:
             speech=batch.speech_trigger,
             camera_primary=batch.camera_primary,
             doorbell=batch.doorbell_trigger,
+            ema=batch.ema,
         )
         if stop_event.is_set():
             self._abort_episode_intents(triggers)
@@ -449,7 +452,20 @@ class MotionDecisionOrchestrator:
         if batch.trigger_class == TRIGGER_GENERIC_CAMERA:
             # Measured motion regions may place a generic notice in a zone only
             # when SurvNG's own qualification accepted that motion.
-            batch.camera_notice_policy["motion_validated"] = bool(result.accepted)
+            batch.camera_notice_policy["motion_validated"] = bool(
+                result.accepted and result.reason not in {
+                    "insufficient_frames", "no_temporal_signal", "validation_unavailable_fail_open",
+                    "illumination_verification_probe",
+                }
+            )
+            if (
+                batch.camera_notice_policy["motion_validated"]
+                and result.features.get("motion_regions") and representative.detection_intent_id
+            ):
+                self._events.episode_controller.mark_camera_covered(
+                    representative.detection_intent_id, result.features["motion_regions"],
+                    result.features.get("motion_region_track_id"),
+                )
             # A late background verdict can classify the scene as persistent
             # after the subject that triggered the notice has moved on. Verify
             # the object without treating the motion as validated.
@@ -551,18 +567,28 @@ class MotionDecisionOrchestrator:
 
     def _classify_batch(self, triggers: MotionTriggerBatch) -> "_BatchShape":
         """Derive what raised a coalesced batch and how it must be handled."""
-        intents = [
-            intent
-            for item in triggers
-            if item.detection_intent_id
-            for intent in (self._events.episode_controller.intent(item.detection_intent_id),)
-            if intent is not None
-        ]
-        authoritative_sources = {
-            source.value
-            for intent in intents
-            for source in intent.sources
-        }
+        authoritative_sources: set[str] = set()
+        retained_notices: list[CameraNotice] = []
+        ema = None
+        for item in triggers:
+            if not item.detection_intent_id:
+                continue
+            intent = self._events.episode_controller.intent(item.detection_intent_id)
+            if intent is not None:
+                authoritative_sources.update(source.value for source in intent.sources)
+                # A trigger may have been claimed before the last merge.
+                # Retain the frozen observations for retries as well.
+                if intent.observation_count > 1:
+                    item.peer_notices = intent.camera_notices
+                    item.peer_ema = intent.ema
+                retained_notices.extend(intent.camera_notices)
+                ema = ema or intent.ema
+            elif item.peer_notices:
+                retained_notices.extend(item.peer_notices)
+                authoritative_sources.update(
+                    "manual" if n.manual else "camera" for n in item.peer_notices
+                )
+                ema = ema or item.peer_ema
         priority_triggers = [
             item for item in triggers if priority_motion_topic(item.topic, item.message)
         ]
@@ -583,11 +609,6 @@ class MotionDecisionOrchestrator:
             ),
             None,
         )
-        retained_notices = [
-            intent.camera_notice
-            for intent in intents
-            if intent.camera_notice is not None
-        ]
         semantic_reports: list[dict[str, object]] = []
         report_keys: set[tuple[str, str, str, str, tuple[str, ...]]] = set()
         sources = [
@@ -712,6 +733,8 @@ class MotionDecisionOrchestrator:
             live_probe=live_probe,
             trigger_class=trigger_class,
             camera_notice_policy=camera_notice_policy,
+            retained_notices=retained_notices,
+            ema=ema,
         )
 
     def _qualification_payload(
@@ -767,7 +790,7 @@ class MotionDecisionOrchestrator:
                 }
             ),
             "would_suppress": bool(mode in AUDITED_MODES and not result.accepted),
-            "motion_episode_sequence": self._events.current_episode_sequence(),
+            "motion_episode_sequence": self._events.current_episode_sequence(representative.detection_intent_id),
             "motion_episode_managed": bool(
                 representative.detection_intent_id
                 and self._events.episode_controller.intent(
@@ -785,6 +808,37 @@ class MotionDecisionOrchestrator:
                 and representative.prequalified.features.get("ema_v2")
             ),
         }
+        if batch.retained_notices or batch.ema:
+            # Keep source clocks distinct even when a different trigger
+            # represents this decision. Do not copy raw XML into the audit.
+            evidence: dict[str, Any] = {}
+            if batch.retained_notices:
+                evidence["camera"] = [
+                    {"topic": n.topic, "event_at": n.event_at, "classes": list(n.categories)}
+                    for n in batch.retained_notices if not n.manual
+                ]
+            if batch.ema:
+                ema = batch.ema
+                if (
+                    batch.trigger_class == TRIGGER_GENERIC_CAMERA
+                    and ema.evidence_frame_at_epoch is not None
+                    and ema.evidence_capture_generation and ema.evidence_frame_sequence
+                ):
+                    qualification.update(
+                        evidence_frame_at_epoch=ema.evidence_frame_at_epoch,
+                        evidence_frame_sequence=ema.evidence_frame_sequence,
+                        evidence_capture_generation=ema.evidence_capture_generation,
+                        evidence_frame_required=True,
+                    )
+                evidence["ema"] = {
+                    "captured_at": ema.captured_at,
+                    "started_at": ema.candidate_started_at,
+                    "frame_at": ema.evidence_frame_at_epoch,
+                    "frame_sequence": ema.evidence_frame_sequence,
+                    "capture_generation": ema.evidence_capture_generation,
+                    "track_id": ema.result.features.get("motion_region_track_id"),
+                }
+            qualification["motion_evidence"] = evidence
         if batch.semantic_reports:
             qualification["camera_semantics"] = {"reports": batch.semantic_reports}
         # Persisted so establishment and every later refinement or restart
@@ -834,6 +888,7 @@ class MotionDecisionOrchestrator:
         speech: bool = False,
         camera_primary: bool = False,
         doorbell: bool = False,
+        ema: EmaQualified | None = None,
     ) -> tuple[MotionQualificationResult, dict[str, Any]]:
         prequalified = [
             item.prequalified for item in triggers if item.prequalified is not None
@@ -908,9 +963,13 @@ class MotionDecisionOrchestrator:
             result = self._qualification.with_pipeline_telemetry(
                 max(prequalified, key=lambda item: item.score)
             )
+        elif mode == "camera_rescue" and ema is not None:
+            # The camera reserved first, but visual evidence also arrived
+            # before classification. Use that same measured result.
+            result = self._qualification.with_pipeline_telemetry(ema.result)
         else:
             result, diagnostics = self._qualification.qualify_burst(
-                event_at, received_at, sensitivity, self._analysis
+                event_at, received_at, sensitivity, self._analysis,
             )
         return result, diagnostics
 
@@ -969,7 +1028,7 @@ class MotionDecisionOrchestrator:
         durable_incident = False
         episode_sequence = int(qualification["motion_episode_sequence"])
         try:
-            outcome = self._incidents.process(
+            decision = self._incidents.process(
                 representative.topic,
                 representative.message,
                 event_at,
@@ -1017,7 +1076,8 @@ class MotionDecisionOrchestrator:
                         qualification.get("motion_episode_managed")
                     ),
                 },
-            ).as_dict()
+            )
+            outcome = decision.as_dict()
             event_id = outcome.get("event_id")
             if event_id is not None:
                 durable_incident = True
@@ -1029,6 +1089,18 @@ class MotionDecisionOrchestrator:
                         int(event_id),
                         expected_sequence=episode_sequence,
                     )
+                    # Persisted activities include unconfirmed observations.
+                    # Only an eligible match covers this semantic claim.
+                    labels = qualification["camera_notice_admission"].get("compatible_labels")
+                    if labels and qualification.get("alert_eligible"):
+                        boxes = [
+                            temporal_object_motion_evidence(item).normalized_box
+                            for item in decision.detected_objects
+                            if item.get("alert_eligible") and item.get("frame_geometry_trusted") is True
+                            and item.get("frame_source") == "live_fast_path"
+                            and semantic_label_compatible(item.get("label"), labels)
+                        ]
+                        self._events.episode_controller.mark_camera_covered(representative.detection_intent_id, boxes)
             object_outcome = outcome.get("object_detected")
             if object_outcome is False and (
                 outcome.get("refinement_pending") or outcome.get("rejection_reason") == "route_target_already_admitted"

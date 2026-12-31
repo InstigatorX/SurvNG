@@ -6,13 +6,13 @@ import threading
 import time
 import uuid
 from collections import deque
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from enum import StrEnum
 from typing import Any, Callable, Iterable, Iterator, Protocol
 
 from .motion import MotionQualificationResult
-from .ema_v2 import MotionEpisodeController
+from .ema_v2 import CameraNotice, DetectionIntent, EmaQualified, MotionEpisodeController
 
 StatCallback = Callable[[str], None]
 TerminalRetryCallback = Callable[["MotionTriggerBatch"], None]
@@ -21,6 +21,9 @@ RecordedWindow = Callable[[datetime, dict[str, Any]], tuple[float, float]]
 
 
 class MotionTriggerStore(Protocol):
+    def update_motion_evidence(
+        self, job_id: str, camera_id: str, evidence: dict[str, Any], *, lease_owner: str,
+    ) -> None: ...
     def enqueue_motion_trigger(self, *, job_id: str, camera_id: str, payload: dict[str, Any]) -> bool: ...
     def claim_motion_trigger(
         self, camera_id: str, job_id: str | None = None, *, lease_seconds: float = 60.0,
@@ -98,6 +101,8 @@ class MotionTrigger:
     # Scheduling hints belong to one claim, never to its durable identity.
     overtook_route: bool = False
     route_backlog: bool = False
+    peer_notices: tuple[CameraNotice, ...] = ()
+    peer_ema: EmaQualified | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.topic, str) or not self.topic.strip():
@@ -190,6 +195,20 @@ class MotionTrigger:
             ))).hex
         return self.detection_intent_id or uuid.uuid4().hex
 
+    @staticmethod
+    def peer_payload(
+        notices: tuple[CameraNotice, ...], ema: EmaQualified | None,
+    ) -> dict[str, Any]:
+        return {
+            "count": len(notices) + int(ema is not None),
+            "notices": [
+                {"camera_id": n.camera_id, "topic": n.topic, "message": n.message,
+                 "manual": n.manual, "event_at": n.event_at}
+                for n in notices
+            ],
+            "ema": asdict(ema) if ema else None,
+        }
+
     def durable_payload(self) -> dict[str, Any]:
         return {
             "topic": self.topic,
@@ -214,6 +233,8 @@ class MotionTrigger:
             "evidence_capture_generation": self.evidence_capture_generation,
             "camera_semantics": self.camera_semantics,
             "source_topic": self.source_topic,
+            **({"peer_evidence": self.peer_payload(self.peer_notices, self.peer_ema)}
+               if self.peer_notices else {}),
         }
 
     @classmethod
@@ -224,6 +245,17 @@ class MotionTrigger:
         *,
         retry_count: int = 0,
     ) -> "MotionTrigger":
+        peers = payload.get("peer_evidence") or {}
+        if not isinstance(peers, dict):
+            raise ValueError("invalid peer evidence")
+        notices = tuple(
+            CameraNotice(**item, observed_monotonic=0.0) for item in peers.get("notices", ())
+        )
+        ema = None
+        if peers.get("ema"):
+            values = dict(peers["ema"])
+            values["result"] = MotionQualificationResult(**values["result"])
+            ema = EmaQualified(**values)
         prequalified = payload.get("prequalified")
         retry_qualification = payload.get("retry_qualification_result")
         timing = payload.get("event_timing")
@@ -232,6 +264,8 @@ class MotionTrigger:
                 raise ValueError("invalid motion qualification features")
         return cls(
             topic=str(payload["topic"]),
+            peer_notices=notices,
+            peer_ema=ema,
             message=str(payload.get("message") or ""),
             event_at=datetime.fromisoformat(str(payload["event_at"])),
             received_at=float(payload["received_at"]),
@@ -375,6 +409,16 @@ class MotionEventCoordinator:
             "durable_wake_evictions": 0,
             "durable_deferred": 0,
         }
+
+    def retain_peer_evidence(self, intent: DetectionIntent | None) -> None:
+        """Persist a growing set of observations without a second queue wake."""
+        if self.durable_store is None or intent is None or intent.observation_count < 2:
+            return
+        self.durable_store.update_motion_evidence(
+            intent.intent_id, self.camera_id,
+            MotionTrigger.peer_payload(intent.camera_notices, intent.ema),
+            lease_owner=self._lease_owner,
+        )
 
     def enqueue(
         self,
@@ -776,9 +820,9 @@ class MotionEventCoordinator:
             self._active_triggers = None
             return failed
 
-    def current_episode_sequence(self) -> int:
+    def current_episode_sequence(self, intent_id: str = "") -> int:
         with self._lock:
-            return self.episode_controller.current_sequence()
+            return self.episode_controller.current_sequence(intent_id)
 
     def link_incident(
         self,

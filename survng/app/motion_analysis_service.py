@@ -18,6 +18,7 @@ from .config import MotionQualificationConfig
 from .detection_watch import DetectionWatch, RouteWatchProvider
 from .domain_events import MotionObserved
 from .ema_v2 import (
+    MIN_SAMPLE_INTERVAL_RATIO,
     DetectionIntent,
     EmaPolicy,
     EmaQualified,
@@ -204,7 +205,6 @@ class MotionAnalysisService:
         self.events = events
         self.evidence = evidence
         self.ema_v2 = EmaSignalConditioner(camera_id)
-        self.ema_verification = EmaSignalConditioner(camera_id)
         self.audit_recorder = audit_recorder
         self.debug_store = debug_store
         self.config = config
@@ -255,10 +255,6 @@ class MotionAnalysisService:
         self.last_scene_change_at = float("-inf")
         self._visual_lock = threading.Lock()
         self._visual_nonpromotion_episode: _VisualBackupNonpromotionEpisode | None = None
-        self._onvif_effectiveness_observer: (
-            Callable[[bool, float], None] | None
-        ) = None
-        self._onvif_effectiveness_provider: Callable[[], dict[str, Any]] | None = None
         self._route_watch_provider: RouteWatchProvider | None = None
         self._ema_candidate_sink: (
             Callable[[str, float, dict[str, Any]], object] | None
@@ -349,19 +345,10 @@ class MotionAnalysisService:
     def reset_ema_policy_state(self) -> None:
         with self._visual_lock:
             self.ema_v2.reset()
-            self.ema_verification.reset()
-
-    def set_onvif_effectiveness_observer(
-        self,
-        observer: Callable[[bool, float], None] | None,
-    ) -> None:
-        """Attach diagnostic-only EMA/ONVIF correlation instrumentation."""
-        self._onvif_effectiveness_observer = observer
 
     def set_security_verification_context(
         self,
         *,
-        onvif_effectiveness: Callable[[], dict[str, Any]] | None = None,
         route_watch: RouteWatchProvider | None = None,
         record_ema_candidate: (
             Callable[[str, float, dict[str, Any]], object] | None
@@ -371,8 +358,7 @@ class MotionAnalysisService:
         ) = None,
         is_route_target: Callable[[str], bool] | None = None,
     ) -> None:
-        """Attach advisory signals that may accelerate persistent EMA checks."""
-        self._onvif_effectiveness_provider = onvif_effectiveness
+        """Attach route watches and the cache for delayed cross-camera evidence."""
         self._route_watch_provider = route_watch
         self._ema_candidate_sink = record_ema_candidate
         self._ema_candidate_source = load_ema_candidates
@@ -434,7 +420,6 @@ class MotionAnalysisService:
         self.clear_queue()
         with self._visual_lock:
             self.ema_v2.reset()
-            self.ema_verification.reset()
             self._visual_nonpromotion_episode = None
 
     def schedule(self, captured_at: float, stop_event: threading.Event) -> None:
@@ -543,7 +528,7 @@ class MotionAnalysisService:
             return False
         interval = 1.0 / max(1.0, self.config.sample_fps)
         with self.frame_lock:
-            if frame_clock - self.last_sample_clock < interval * 0.85:
+            if frame_clock - self.last_sample_clock < interval * MIN_SAMPLE_INTERVAL_RATIO:
                 return False
             self.last_sample_clock = frame_clock
         return True
@@ -705,7 +690,6 @@ class MotionAnalysisService:
         self.limiter.cancel(self.camera_id)
         with self._visual_lock:
             self.ema_v2.reset()
-            self.ema_verification.reset()
         self.events.reset_timebase()
         with self._telemetry_lock:
             self._telemetry["clock_discontinuity_resets"] += 1
@@ -1413,7 +1397,7 @@ class MotionAnalysisService:
             )
         observed_monotonic = time.monotonic()
         if trigger_mode == "adaptive":
-            decision = self._adaptive_signal_decision(
+            decision = self._single_sample_decision(
                 result, captured_at, observed_monotonic,
             )
         else:
@@ -1436,9 +1420,8 @@ class MotionAnalysisService:
             else:
                 self._flush_visual_backup_nonpromotion(settings)
             return False
-        # A stronger candidate, a matching camera notification, or startup
-        # learning means the preceding low-score observations were not a
-        # completed missed-rescue episode.
+        # A stronger candidate, persistent verification or startup learning
+        # supersedes any pending low-score audit.
         self._discard_visual_backup_nonpromotion()
         if decision.action == EmaSignalAction.LEARNING:
             self.state.increment_stat("visual_backup_not_ready", 1)
@@ -1494,27 +1477,10 @@ class MotionAnalysisService:
                 generation=generation,
             )
             intent = episode.intent
-        matched_onvif = bool(
-            intent is not None
-            and MotionSource.CAMERA in intent.sources
-        )
-        observer = self._onvif_effectiveness_observer
-        if observer is not None and not standalone_route:
-            try:
-                observer(matched_onvif, captured_at)
-            except Exception:
-                # Health instrumentation must never interfere with detection.
-                LOGGER.exception(
-                    "ONVIF effectiveness observer failed for %s",
-                    self.camera_id,
-                )
         if episode is not None and episode.reason is EpisodeDecisionReason.MERGED_WITH_REQUEST:
-            if (
-                episode.intent is not None
-                and MotionSource.CAMERA in episode.intent.sources
-            ):
-                self.state.increment_stat("visual_backup_onvif_matches", 1)
-            elif trigger_mode == "adaptive":
+            if intent is not None and intent.ema is qualified:
+                self.events.retain_peer_evidence(intent)
+            if trigger_mode == "adaptive":
                 self.state.increment_stat("adaptive_triggers_deferred", 1)
             return False
         followup = bool(
@@ -1596,7 +1562,9 @@ class MotionAnalysisService:
                         admitted=trigger_enqueued,
                         occurred_monotonic=time.monotonic(),
                     )
-                    if not trigger_enqueued:
+                    if trigger_enqueued:
+                        self.events.retain_peer_evidence(replacement.intent)
+                    else:
                         self._enqueue_replacement_camera_notice(replacement)
                 except ValueError:
                     pass
@@ -1637,7 +1605,11 @@ class MotionAnalysisService:
                 ),
                 "visual_backup_consecutive": decision.qualifying_samples,
                 "visual_backup_window_samples": decision.window_samples,
-                "visual_backup_grace_seconds": settings["grace_seconds"],
+                "visual_backup_grace_seconds": (
+                    settings["grace_seconds"]
+                    if result.features.get("security_verification_reason") == "persistent_ema"
+                    else 0.0
+                ),
             },
             telemetry=dict(result.telemetry),
         )
@@ -1659,7 +1631,7 @@ class MotionAnalysisService:
                 message=(
                     "new credible motion during active EMA episode"
                     if followup
-                    else "adaptive visual backup after missing camera notice"
+                    else "qualified visual motion"
                     if trigger_mode == "camera_rescue"
                     else "adaptive motion episode"
                 ),
@@ -1692,13 +1664,13 @@ class MotionAnalysisService:
         )
         return fused, trigger
 
-    def _adaptive_signal_decision(
+    def _single_sample_decision(
         self,
         result: MotionQualificationResult,
         captured_at: float,
         observed_monotonic: float,
     ) -> EmaSignalDecision | None:
-        """In EMA-triggered mode every accepted sample is a qualified edge."""
+        """Adaptive mode and route watches can act on one accepted sample."""
         if not self.state.detection_enabled() or not result.accepted:
             return None
         qualified = EmaQualified(
@@ -1729,162 +1701,62 @@ class MotionAnalysisService:
         observed_monotonic: float,
         replay_watch: DetectionWatch | None = None,
     ) -> EmaSignalDecision | None:
-        """Condition EMA backup motion through the rescue and verification lanes."""
+        """Qualify ordinary motion or immediately verify a matching route."""
         with self._visual_lock:
-            watch, effectiveness = self._security_verification_inputs(captured_at, replay_watch)
+            watch = self._route_watch(captured_at, replay_watch)
             if replay_watch is not None and watch is not replay_watch:
-                # The requested occurrence may have been consumed while loading
-                # cached evidence. Never substitute another watch or ordinary EMA.
+                # A consumed occurrence cannot borrow a different route.
                 return None
-            policy = self.qualification.visual_backup_policy()
-            decision = self.ema_v2.evaluate(
+
+            # Replayed evidence can predate the live visual model. Keep it
+            # out of both the current learning clock and the candidate window.
+            decision = None
+            if replay_watch is None:
+                decision = self.ema_v2.evaluate(
+                    result,
+                    captured_at,
+                    observed_monotonic,
+                    self.qualification.visual_backup_policy(),
+                    detection_enabled=self.state.detection_enabled(),
+                )
+            if (
+                watch is None
+                or not result.accepted
+                or result.reason in VISUAL_BACKUP_EXCLUDED_REASONS
+            ):
+                return decision
+            if replay_watch is None:
+                self.ema_v2.clear_candidate()
+            routed = replace(
                 result,
-                captured_at,
-                observed_monotonic,
-                policy,
-                detection_enabled=self.state.detection_enabled(),
-            )
-            onvif_degraded = bool(effectiveness.get("signal_degraded"))
-            onvif_unavailable = bool(
-                effectiveness.get("signal_effectiveness_status")
-                == "transport_unavailable"
-            )
-            verification_reason = (
-                "route_watch"
-                if watch is not None
-                else "onvif_degraded"
-                if onvif_degraded
-                else "onvif_unavailable"
-                if onvif_unavailable
-                else "persistent_ema"
-            )
-            watch_payload = (
-                watch.as_dict()
-                if watch is not None and hasattr(watch, "as_dict")
-                else {}
-            )
-            verification_result = MotionQualificationResult(
-                accepted=result.accepted,
-                score=result.score,
-                threshold=result.threshold,
-                reason=result.reason,
-                frame_count=result.frame_count,
                 features={
                     **result.features,
                     "security_verification": True,
-                    "security_verification_bypass_limits": watch is not None,
-                    "security_verification_reason": verification_reason,
-                    "route_detection_watch": watch_payload,
-                    "onvif_signal_effectiveness_status": effectiveness.get(
-                        "signal_effectiveness_status"
-                    ),
+                    "security_verification_bypass_limits": True,
+                    "security_verification_reason": "route_watch",
+                    "route_detection_watch": watch.as_dict(),
                 },
-                telemetry=dict(result.telemetry),
             )
-            # The ordinary edge remains the efficient primary path.  A
-            # second conditioner guarantees that accepted, persistent
-            # motion is eventually verified even below the operator's
-            # rescue score.  Route evidence or proven ONVIF degradation
-            # accelerates that verification; otherwise it requires more
-            # persistence to keep nuisance cost bounded.
-            verification_policy = replace(
-                policy,
-                minimum_score=min(
-                    float(policy.minimum_score),
-                    float(result.threshold),
-                ),
-                score_margin=0.0,
-                minimum_consecutive=(
-                    1
-                    if watch is not None
-                    else policy.minimum_consecutive
-                    if onvif_degraded or onvif_unavailable
-                    else policy.minimum_consecutive + 2
-                ),
-                grace_seconds=(
-                    0.0
-                    if watch is not None
-                    else policy.grace_seconds
-                    if onvif_degraded or onvif_unavailable
-                    else policy.grace_seconds + 1.0
-                ),
-            )
-            verification = self.ema_verification.evaluate(
-                verification_result,
-                captured_at,
-                observed_monotonic,
-                verification_policy,
-                detection_enabled=self.state.detection_enabled(),
-            )
-            route_verification = bool(
-                watch is not None
-                and verification_result.accepted
-                and verification_result.reason
-                not in VISUAL_BACKUP_EXCLUDED_REASONS
-                and self.state.detection_enabled()
-            )
-            if route_verification:
-                qualified = EmaQualified(
-                    camera_id=self.camera_id,
-                    captured_at=captured_at,
-                    observed_monotonic=observed_monotonic,
-                    result=verification_result,
-                    required_score=float(result.threshold),
-                    qualifying_samples=1,
-                    window_samples=1,
-                    candidate_started_at=captured_at,
-                )
-                decision = EmaSignalDecision(
-                    action=EmaSignalAction.QUALIFIED,
-                    result=verification_result,
-                    required_score=float(result.threshold),
-                    scene_ready=True,
-                    qualifying_samples=1,
-                    window_samples=1,
-                    qualified=qualified,
-                )
-                self.ema_v2.clear_candidate()
-                self.ema_verification.clear_candidate()
-            elif decision.action is EmaSignalAction.QUALIFIED:
-                self.ema_verification.clear_candidate()
-            elif verification.action is EmaSignalAction.QUALIFIED:
-                self.ema_v2.clear_candidate()
-                decision = verification
-        return decision
+            return self._single_sample_decision(routed, captured_at, observed_monotonic)
 
-    def _security_verification_inputs(
+    def _route_watch(
         self,
         captured_at: float,
         replay_watch: DetectionWatch | None,
-    ) -> tuple[DetectionWatch | None, dict[str, Any]]:
-        """Return the active route watch and ONVIF effectiveness, failing soft."""
+    ) -> DetectionWatch | None:
+        provider = self._route_watch_provider
+        if provider is None:
+            return None
         try:
-            provider = self._route_watch_provider
-            if provider is None:
-                watch = None
-            elif replay_watch is None:
-                watch = provider(self.camera_id, captured_at)
-            else:
-                watch = provider(self.camera_id, captured_at, replay_watch)
+            if replay_watch is None:
+                return provider(self.camera_id, captured_at)
+            return provider(self.camera_id, captured_at, replay_watch)
         except Exception:
-            watch = None
             LOGGER.exception(
                 "route detection watch lookup failed for %s",
                 self.camera_id,
             )
-        try:
-            effectiveness = (
-                self._onvif_effectiveness_provider()
-                if self._onvif_effectiveness_provider is not None
-                else {}
-            )
-        except Exception:
-            effectiveness = {}
-            LOGGER.exception(
-                "ONVIF effectiveness lookup failed for %s",
-                self.camera_id,
-            )
-        return watch, effectiveness
+            return None
 
     def consider_route_watch(self, watch: Any) -> bool:
         """Replay recent accepted EMA evidence when route confirmation is late."""

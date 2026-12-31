@@ -17,9 +17,9 @@ export const MOTION_MODE_OPTIONS = Object.freeze([
   }),
   Object.freeze({
     value: "camera_rescue",
-    label: "Camera + EMA backup (Recommended)",
-    status: "Camera primary · EMA backup",
-    description: "Camera ONVIF notices remain primary. Person, vehicle, animal and face notices skip EMA filtering; generic motion notices are checked against EMA. Continuous EMA can still rescue a silent camera; an eligible object must overlap that motion or move across detector samples. Pays extra CPU for recall, not for fewer false positives.",
+    label: "ONVIF + EMA (Recommended)",
+    status: "ONVIF + EMA",
+    description: "ONVIF notices and qualified EMA motion can independently start a check. SurvNG combines reports of the same activity and applies the usual object and zone rules.",
   }),
   Object.freeze({
     value: "adaptive",
@@ -48,9 +48,9 @@ export const MOTION_BEHAVIOR_OPTIONS = Object.freeze([
   }),
   Object.freeze({
     value: "camera_rescue",
-    label: "Camera + EMA backup",
-    status: "Camera primary · EMA backup",
-    description: "ONVIF starts object detection immediately. Strong, persistent EMA motion may independently rescue a missing camera notice using additional safeguards. Use this so silent cameras are not missed; it does not filter ONVIF false positives.",
+    label: "ONVIF + EMA",
+    status: "ONVIF + EMA",
+    description: "Either an ONVIF notice or qualified visual motion can start a check. EMA runs continuously and can detect movement even when the camera sends no notice.",
     mode: "camera_rescue",
     adaptiveEnabled: true,
   }),

@@ -616,6 +616,75 @@ class CaptureProtocolTest(unittest.TestCase):
         self.assertEqual(status["signal_effectiveness_status"], "insufficient_data")
         self.assertFalse(status["signal_degraded"])
 
+    def test_onvif_effectiveness_counts_one_match_in_either_arrival_order(self) -> None:
+        listener = OnvifEventListener(camera(onvif=True), Mock())
+        listener.connected = True
+        first = datetime.now(timezone.utc)
+        second = first + timedelta(seconds=10)
+        record = listener.record_ema_observation
+
+        self.assertTrue(record(True, first, episode_id="camera-first"))
+        self.assertFalse(record(False, first, episode_id="camera-first"))
+        self.assertFalse(record(False, second, episode_id="ema-first"))
+        self.assertFalse(record(False, second, episode_id="ema-first"))
+        pending = listener.effectiveness_snapshot()
+        self.assertEqual(pending["ema_window_observations"], 2)
+        self.assertEqual(pending["ema_without_onvif"], 1)
+        self.assertEqual(pending["last_ema_without_onvif_at"], second.isoformat())
+
+        later = second + timedelta(seconds=1)
+        self.assertTrue(record(True, later, episode_id="ema-first"))
+        self.assertFalse(record(True, later, episode_id="ema-first"))
+        status = listener.effectiveness_snapshot()
+        self.assertEqual(status["ema_qualified_observations"], 2)
+        self.assertEqual(status["ema_onvif_matches"], 2)
+        self.assertEqual(status["ema_without_onvif"], 0)
+        self.assertEqual(status["ema_window_observations"], 2)
+        self.assertEqual(status["ema_window_match_rate"], 1.0)
+        self.assertEqual(status["last_ema_observation_at"], second.isoformat())
+        self.assertEqual(status["last_ema_onvif_match_at"], second.isoformat())
+        self.assertEqual(status["last_ema_without_onvif_at"], "")
+
+    def test_onvif_effectiveness_late_match_restores_previous_miss_and_original_window(self) -> None:
+        listener = OnvifEventListener(camera(onvif=True), Mock())
+        listener.connected = True
+        first = datetime.now(timezone.utc)
+        second = first + timedelta(seconds=5)
+        with patch("survng.app.onvif_events.time.monotonic") as clock:
+            clock.return_value = 0.0
+            listener.record_ema_observation(False, first, episode_id="earlier")
+            clock.return_value = 5.0
+            listener.record_ema_observation(False, second, episode_id="later")
+            clock.return_value = 8.0
+            self.assertTrue(listener.record_ema_observation(True, second, episode_id="later"))
+            status = listener.effectiveness_snapshot()
+            self.assertEqual(status["last_ema_without_onvif_at"], first.isoformat())
+            self.assertEqual(status["ema_window_without_onvif"], 1)
+            clock.return_value = 3606.0
+            self.assertFalse(listener.record_ema_observation(True, second, episode_id="later"))
+            expired = listener.effectiveness_snapshot()
+            self.assertEqual(expired["ema_window_observations"], 0)
+            self.assertEqual(expired["ema_qualified_observations"], 2)
+            self.assertEqual(expired["ema_onvif_matches"], 1)
+
+    def test_onvif_effectiveness_bounds_episode_history_independently_of_totals(self) -> None:
+        listener = OnvifEventListener(camera(onvif=True), Mock())
+        first = datetime.now(timezone.utc)
+        second = first + timedelta(seconds=5)
+        third = first + timedelta(seconds=10)
+        with patch("survng.app.onvif_events.EFFECTIVENESS_OBSERVATION_LIMIT", 2):
+            listener.record_ema_observation(False, first, episode_id="first")
+            listener.record_ema_observation(False, second, episode_id="second")
+            listener.record_ema_observation(True, third, episode_id="third")
+            self.assertTrue(listener.record_ema_observation(True, second, episode_id="second"))
+            status = listener.effectiveness_snapshot()
+        self.assertEqual(status["ema_qualified_observations"], 3)
+        self.assertEqual(status["ema_window_observations"], 2)
+        self.assertEqual(status["ema_window_without_onvif"], 0)
+        self.assertEqual(status["last_ema_without_onvif_at"], first.isoformat())
+        self.assertEqual(status["last_ema_onvif_match_at"], third.isoformat())
+        self.assertEqual(status["signal_effectiveness_status"], "transport_unavailable")
+
     def test_unknown_notification_samples_are_bounded_and_do_not_store_payload(self) -> None:
         listener = OnvifEventListener(camera(onvif=True), Mock())
         observed = datetime.now(timezone.utc)

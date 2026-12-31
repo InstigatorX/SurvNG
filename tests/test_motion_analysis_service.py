@@ -788,12 +788,11 @@ def test_backward_wall_clock_step_resets_runtime_without_suspending_frames() -> 
     assert service.telemetry_snapshot()["clock_discontinuity_resets"] == 1
 
 
-def test_runtime_reset_clears_both_ema_conditioners_and_route_replay_history() -> None:
+def test_runtime_reset_clears_ema_conditioner_and_route_replay_history() -> None:
     service = _service(_hooks())
     service._record_timing("qualification", 1.25)
     before = service.telemetry_snapshot()
     service.ema_v2.scene_ready = True
-    service.ema_verification.scene_ready = True
     service.recent_accepted_results.append(
         (100.0, MotionQualificationResult(True, 0.6, 0.48, "qualified", 3, {}))
     )
@@ -801,7 +800,6 @@ def test_runtime_reset_clears_both_ema_conditioners_and_route_replay_history() -
     service.reset()
 
     assert service.ema_v2.scene_ready is False
-    assert service.ema_verification.scene_ready is False
     assert list(service.recent_accepted_results) == []
     after = service.telemetry_snapshot()
     assert after["metrics_started_monotonic"] == before["metrics_started_monotonic"]
@@ -1372,7 +1370,6 @@ def test_quiet_pipeline_results_warm_visual_backup() -> None:
 
     assert run_pipeline.call_count == 5
     assert service.ema_v2.scene_ready is True
-    assert service.ema_verification.scene_ready is True
     assert service.primary_last_processed_at == 112.0
 
 
@@ -1430,17 +1427,19 @@ def test_ema_v2_qualified_edge_bypasses_legacy_fusion_gate() -> None:
 
 def test_persistent_accepted_ema_below_rescue_score_still_requests_analysis() -> None:
     service = _service(_hooks())
-    for conditioner in (service.ema_v2, service.ema_verification):
-        conditioner.scene_ready = True
-        conditioner.analysis_started_at = 90.0
-        conditioner.observation_count = 3
+    service.ema_v2.scene_ready = True
+    service.ema_v2.analysis_started_at = 90.0
+    service.ema_v2.observation_count = 3
     accepted = MotionQualificationResult(True, 0.61, 0.48, "qualified", 3, {})
     samples = [(100.0, np.zeros((90, 160, 3), dtype=np.uint8))]
 
-    for captured_at in (100.0, 100.5, 101.0, 101.5, 102.0, 102.5, 103.0):
-        service.consider_visual_backup(accepted, samples, captured_at)
+    for captured_at in (100.0, 100.5, 101.0, 101.5):
+        assert not service.consider_visual_backup(accepted, samples, captured_at)
+    assert service.consider_visual_backup(accepted, samples, 102.0)
 
     trigger = service.events.queue.get_nowait()
+    assert "route_detection_watch" not in trigger.prequalified.features
+    assert "onvif_signal_effectiveness_status" not in trigger.prequalified.features
     assert trigger.prequalified.features["security_verification"] is True
     assert (
         trigger.prequalified.features["security_verification_reason"]
@@ -1451,8 +1450,6 @@ def test_persistent_accepted_ema_below_rescue_score_still_requests_analysis() ->
 
 def test_route_watch_accelerates_below_score_ema_verification() -> None:
     service = _service(_hooks())
-    onvif_observer = Mock()
-    service.set_onvif_effectiveness_observer(onvif_observer)
     watch = SimpleNamespace(as_dict=lambda: {
         "source_camera_id": "gate",
         "target_camera_id": "back-left",
@@ -1471,7 +1468,7 @@ def test_route_watch_accelerates_below_score_ema_verification() -> None:
     assert features["security_verification_reason"] == "route_watch"
     assert features["route_detection_watch"]["source_event_id"] == 44
     assert features["security_verification_bypass_limits"] is True
-    onvif_observer.assert_not_called()
+    assert service.events.episode_controller.transitions() == ()
 
 
 def test_overlapping_route_replays_keep_their_own_durable_occurrences(tmp_path) -> None:
@@ -1554,7 +1551,14 @@ def test_route_watch_replays_recent_accepted_ema_seen_before_confirmation() -> N
         ),
     )
 
+    # Replaying older evidence must not advance or reset the current EMA window.
+    service.ema_v2.analysis_started_at = 120.0
+    service.ema_v2.scene_ready = True
+    strong = MotionQualificationResult(True, 0.9, 0.48, "qualified", 3, {})
+    service.consider_visual_backup(strong, [], 130.0)
+    before = service.visual_backup_snapshot()
     assert service.consider_route_watch(watch) is True
+    assert service.visual_backup_snapshot() == before
 
     trigger = service.events.queue.get_nowait()
     assert trigger.event_at.timestamp() == 105.0
@@ -1769,33 +1773,21 @@ def test_route_watch_gets_distinct_durable_intent_during_existing_episode(
     assert routed.event_at.timestamp() == 120.0
 
 
-def test_degraded_onvif_accelerates_below_score_ema_verification() -> None:
+def test_strong_ema_starts_as_soon_as_visual_persistence_is_met() -> None:
     service = _service(_hooks())
-    for conditioner in (service.ema_v2, service.ema_verification):
-        conditioner.scene_ready = True
-        conditioner.analysis_started_at = 90.0
-        conditioner.observation_count = 3
-    service.set_security_verification_context(
-        onvif_effectiveness=lambda: {
-            "signal_degraded": True,
-            "signal_effectiveness_status": "degraded",
-        },
-    )
-    accepted = MotionQualificationResult(True, 0.55, 0.48, "qualified", 3, {})
+    service.ema_v2.scene_ready = True
+    service.ema_v2.analysis_started_at = 90.0
+    service.ema_v2.observation_count = 3
+    accepted = MotionQualificationResult(True, 0.9, 0.48, "qualified", 3, {})
     samples = [(100.0, np.zeros((90, 160, 3), dtype=np.uint8))]
 
-    for captured_at in (100.0, 101.0, 102.0):
-        service.consider_visual_backup(accepted, samples, captured_at)
-
+    for captured_at in (100.0, 100.5):
+        assert not service.consider_visual_backup(accepted, samples, captured_at)
+    assert service.consider_visual_backup(accepted, samples, 101.0)
     trigger = service.events.queue.get_nowait()
-    assert (
-        trigger.prequalified.features["security_verification_reason"]
-        == "onvif_degraded"
-    )
-    assert (
-        trigger.prequalified.features["onvif_signal_effectiveness_status"]
-        == "degraded"
-    )
+    assert trigger.event_at.timestamp() == 101.0
+    assert "security_verification" not in trigger.prequalified.features
+    assert trigger.prequalified.features["visual_backup_grace_seconds"] == 0.0
 
 
 def test_visual_backup_audits_one_summary_for_sustained_below_gate_episode() -> None:

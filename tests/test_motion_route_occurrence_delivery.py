@@ -14,7 +14,7 @@ import pytest
 
 from survng.app.config import CameraTransitionRoute, MotionQualificationConfig
 from survng.app.detection_watch import RouteDetectionWatch
-from survng.app.ema_v2 import MotionSource
+from survng.app.ema_v2 import CameraNotice, DetectionIntent, MotionSource
 from survng.app.events import EventStore
 from survng.app.main_database import forget_startup_recovery
 from survng.app.motion import MotionQualificationResult
@@ -330,9 +330,17 @@ def test_a_camera_notice_beside_a_route_trigger_keeps_its_own_recorded_check(
             camera.route_motion(seconds + 0.1)
             camera.decide(topic, "adaptive/visual_backup")
             return
+        notice_at = camera.at(seconds).timestamp()
+        report = CameraNotice("downstairs", notice_at, seconds, topic)
+        joined = DetectionIntent(
+            intent_id="episode:request:2", episode_id="episode",
+            camera_id="downstairs", generation=1, event_at=notice_at,
+            created_monotonic=seconds, primary_source=MotionSource.EMA,
+            sources=(MotionSource.EMA, MotionSource.CAMERA), followup=True,
+            camera_notice=report, camera_notices=(report,),
+        )
         camera.events.episode_controller.intent = lambda intent_id: (
-            Mock(sources=(MotionSource.EMA, MotionSource.CAMERA), camera_notice=None)
-            if intent_id == "episode:request:2" else None
+            joined if intent_id == joined.intent_id else None
         )
         camera.motion(seconds, "adaptive/active_followup", "episode:request:2")
         camera.route_motion(seconds + 0.1)

@@ -749,3 +749,37 @@ def test_invalid_trigger_does_not_strand_a_coalesced_batch(tmp_path: Path, bad_p
     assert [t.message for t in batch] == [str(i) for i in range(3) if i != bad_position]
     events.complete_deliveries(batch)
     assert store.motion_trigger_status("gate") == {"failed": 1}
+
+
+@pytest.mark.parametrize("camera_first", [True, False])
+def test_queued_peer_observations_survive_restart_in_either_order(tmp_path, camera_first):
+    from survng.app.ema_v2 import EmaQualified
+    store = EventStore(tmp_path)
+    events = MotionEventCoordinator(queue_size=2, retry_limit=2, camera_id="gate", durable_store=store)
+    controller = events.episode_controller
+    result = MotionQualificationResult(True, .8, .5, "qualified", 3, {"motion_region_track_id": 7})
+    ema = EmaQualified("gate", 10, 100, result, .7, 3, 3, 9, 10, 12, 3)
+    camera = CameraNotice("gate", 10.1, 100.1, "RuleEngine/VehicleDetect")
+    first = (controller.observe_camera(camera, generation=0) if camera_first
+             else controller.observe_ema(ema, generation=0))
+    trigger = MotionTrigger(
+        topic=camera.topic if camera_first else "adaptive/visual_backup",
+        message="", prequalified=None if camera_first else result,
+        event_at=datetime.fromtimestamp(first.intent.event_at, timezone.utc),
+        received_at=10.1, detection_intent_id=first.intent.intent_id,
+    )
+    assert events.enqueue(trigger)
+    controller.acknowledge_admission(first.intent.intent_id, admitted=True, occurred_monotonic=100.2)
+    second = (controller.observe_ema(ema, generation=0) if camera_first
+              else controller.observe_camera(camera, generation=0))
+    third = controller.observe_camera(CameraNotice("gate", 10.2, 100.2, "motion"), generation=0)
+    events.retain_peer_evidence(third.intent)
+    events.retain_peer_evidence(second.intent)  # an earlier writer finishes last
+    restored = MotionEventCoordinator(queue_size=2, retry_limit=2, camera_id="gate", durable_store=EventStore(tmp_path))
+    recovered = restored.next_trigger(.2)
+    assert recovered.delivery_job_id == first.intent.intent_id
+    assert [n.topic for n in recovered.peer_notices] == [camera.topic, "motion"]
+    assert recovered.peer_ema.evidence_frame_sequence == 12
+    assert recovered.peer_ema.result.features["motion_region_track_id"] == 7
+    assert restored.runtime_status()["durable_delivery"] == {"running": 1}
+    restored.complete_deliveries(MotionTriggerBatch((recovered,)))

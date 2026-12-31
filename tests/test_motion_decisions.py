@@ -510,10 +510,10 @@ def test_camera_rescue_semantic_notice_skips_burst_coalescing_delay() -> None:
     ("RuleEngine/PersonDetect", INACTIVE),
     ("adaptive/motion", "ema"),
 ])
-def test_camera_rescue_generic_notice_keeps_burst_coalescing_delay(
+def test_both_peers_start_without_a_burst_delay_except_unmanaged_visual_batch(
     topic: str, message: str,
 ) -> None:
-    assert _first_quiet_seconds(topic, message) == 0.5
+    assert _first_quiet_seconds(topic, message) == (0.5 if topic == "adaptive/motion" else 0.0)
 
 
 def test_claimed_trigger_is_released_when_shutdown_arrives_after_claim() -> None:
@@ -1336,3 +1336,154 @@ def test_accepted_refinement_audit_exception_requires_expired_event() -> None:
     assert refinement_audit(context, {"event_id": 1, "object_detected": True}) is None
     assert refinement_audit(context, {"event_id": 1, "rejection_reason": "camera_disabled"}) is None
     assert refinement_audit(context, {"rejection_reason": "stale_refinement"}) is None
+
+
+def test_generic_notice_cannot_replace_a_vehicle_claim_merged_into_queued_ema() -> None:
+    from survng.app.ema_v2 import EmaQualified
+    events = MotionEventCoordinator(queue_size=4, retry_limit=2, camera_id="gate")
+    worker, _, incidents, _ = _rescue_orchestrator(events)
+    controller = events.episode_controller
+    result = MotionQualificationResult(True, .8, .5, "qualified", 3, {})
+    ema = EmaQualified("gate", 10, 100, result, .7, 3, 3, 9)
+    intent = controller.observe_ema(ema, generation=0).intent
+    controller.acknowledge_admission(intent.intent_id, admitted=True, occurred_monotonic=100.1)
+    for at, topic in ((10.2, "RuleEngine/VehicleDetect"), (10.3, "onvif/motion")):
+        controller.observe_camera(CameraNotice("gate", at, at + 90, topic, ACTIVE), generation=0)
+    trigger = MotionTrigger(
+        topic="adaptive/visual_backup", message="motion", prequalified=result,
+        event_at=datetime.fromtimestamp(10, timezone.utc), received_at=10,
+        detection_intent_id=intent.intent_id,
+    )
+    worker._process_batch(MotionTriggerBatch((trigger,)), threading.Event())
+    record = incidents.process.call_args.args[3]
+    assert record["camera_notice_admission"]["categories"] == ["vehicle"]
+    assert record["motion_evidence"]["ema"]["captured_at"] == 10
+    assert record["motion_evidence"]["camera"][0]["event_at"] == 10.2
+
+
+def test_camera_first_preserves_qualified_frame_and_uses_one_visual_result() -> None:
+    from survng.app.ema_v2 import EmaQualified
+    events = MotionEventCoordinator(queue_size=4, retry_limit=2, camera_id="gate")
+    worker, qualification, incidents, _ = _rescue_orchestrator(events)
+    controller = events.episode_controller
+    controller.start_generation(1)
+    intent = controller.observe_camera(CameraNotice("gate", 10, 100, "onvif/motion"), generation=1).intent
+    controller.acknowledge_admission(intent.intent_id, admitted=True, occurred_monotonic=100.1)
+    result = MotionQualificationResult(True, .8, .5, "qualified", 3, {})
+    ema = EmaQualified("gate", 10.7, 100.7, result, .7, 3, 3, 9.7, 10.6, 17, 2)
+    controller.observe_ema(ema, generation=1)
+    trigger = MotionTrigger(
+        topic="onvif/motion", message="", lifecycle_generation=1,
+        event_at=datetime.fromtimestamp(10, timezone.utc), received_at=10,
+        detection_intent_id=intent.intent_id,
+    )
+    worker._process_batch(MotionTriggerBatch((trigger,)), threading.Event())
+    qualification.qualify_burst.assert_not_called()
+    record = incidents.process.call_args.args[3]
+    assert record["camera_notice_admission"]["motion_validated"]
+    assert record["evidence_frame_sequence"] == 17
+    assert record["evidence_frame_at_epoch"] == 10.6
+    assert record["evidence_capture_generation"] == 2
+    assert record["evidence_lifecycle_generation"] == 1
+
+
+@pytest.mark.parametrize("camera_first", [True, False])
+@pytest.mark.parametrize("running", [True, False])
+def test_first_zone_evidence_survives_peer_arrival_after_claim(tmp_path, camera_first, running):
+    from survng.app.ema_v2 import EmaQualified
+    from survng.app.motion_pipeline.decision_handler import MotionDecisionHandler
+    from survng.app.motion_pipeline.object_detection import RecordedDetectionResult
+    from tests.test_scene_establishment import picture
+    from tests.test_scene_zone_admission import policy, zone
+
+    store = EventStore(tmp_path)
+    events = MotionEventCoordinator(queue_size=4, retry_limit=2, camera_id="gate")
+    worker, _, incidents, _ = _rescue_orchestrator(
+        events, qualify=MotionQualificationResult(True, 1, 0, "insufficient_frames", 1, {}),
+    )
+    controller = events.episode_controller
+    handler = MotionDecisionHandler(
+        camera_id="gate", events=store, snapshot_writer=lambda *_: "", object_serializer=json.dumps,
+        establishment_zone_policy=lambda: policy(zone("Drive", "incident", .5, 1)),
+        detection_provider=lambda at, *_: RecordedDetectionResult(
+            picture(), [], "", {}, frame_captured_at_epoch=at.timestamp(),
+            frame_source="live_fast_path", refinement_pending=True,
+        ),
+    )
+    result = MotionQualificationResult(True, .8, .5, "qualified", 3, {
+        "motion_region_track_id": 4, "motion_regions": [[.1, .6, .5, .9]],
+    })
+
+    def arrive(camera, at):
+        if camera:
+            notice = CameraNotice("gate", at, at + 90, "onvif/motion", ACTIVE)
+            intent = controller.observe_camera(notice, generation=0).intent
+            topic = notice.topic
+        else:
+            ema = EmaQualified("gate", at, at + 90, result, .7, 3, 3, at - 1)
+            intent = controller.observe_ema(ema, generation=0).intent
+            topic = "adaptive/active_followup" if camera_first else "adaptive/visual_backup"
+        controller.acknowledge_admission(intent.intent_id, admitted=True, occurred_monotonic=at + 90)
+        return MotionTrigger(
+            topic=topic, message=ACTIVE if camera else "qualified visual motion",
+            event_at=datetime.fromtimestamp(at, timezone.utc), received_at=at,
+            prequalified=None if camera else result, detection_intent_id=intent.intent_id,
+        )
+
+    first = arrive(camera_first, 10)
+    later = []
+
+    def process(*args, **kwargs):
+        if running and not later:
+            later.append(arrive(not camera_first, 11))
+        return handler.handle(*args, **{k: v for k, v in kwargs.items() if k.startswith("require_")})
+
+    incidents.process.side_effect = process
+    worker._process_batch(MotionTriggerBatch((first,)), threading.Event())
+    assert not store.list_scene_incidents()
+    if not running:
+        later.append(arrive(not camera_first, 11))
+    assert later[0].detection_intent_id != first.detection_intent_id
+    worker._process_batch(MotionTriggerBatch(tuple(later)), threading.Event())
+    incident, = store.list_scene_incidents()
+    assert incident["establishment"]["reason"] == "eligible_zone_motion"
+    assert incident["labels"] == []
+
+
+@pytest.mark.parametrize(("label", "eligible", "x", "recheck"), [
+    ("", False, 20, True), ("car", True, 20, True), ("person", False, 20, True),
+    ("person", True, 20, False), ("person", True, 104, True),
+])
+def test_only_a_confirmed_camera_class_covers_the_next_visual_check(label, eligible, x, recheck):
+    from survng.app.ema_v2 import EmaQualified, EpisodeDecisionReason
+    from survng.app.motion_pipeline.decision_handler import MotionDecisionOutcome
+    from tests.test_scene_establishment import detection
+    events = MotionEventCoordinator(queue_size=4, retry_limit=2, camera_id="gate")
+    worker, _, incidents, _ = _rescue_orchestrator(events)
+    controller = events.episode_controller
+    notice = CameraNotice("gate", 10, 100, "RuleEngine/PeopleDetect", ACTIVE)
+    first = controller.observe_camera(notice, generation=0).intent
+    controller.acknowledge_admission(first.intent_id, admitted=True, occurred_monotonic=100)
+    trigger = MotionTrigger(
+        topic=notice.topic, message=notice.message, event_at=datetime.fromtimestamp(10, timezone.utc),
+        received_at=10, detection_intent_id=first.intent_id,
+    )
+
+    def detect(_topic, _message, _at, qualification, **_):
+        qualification["alert_eligible"] = eligible
+        objects = (detection(x, label=label, alert_eligible=eligible, frame_source="live_fast_path",
+                             frame_geometry_trusted=True),) if label else ()
+        return MotionDecisionOutcome(42, "", bool(objects), detected_objects=objects)
+
+    incidents.process.side_effect = detect
+    worker._process_batch(MotionTriggerBatch((trigger,)), threading.Event())
+    result = MotionQualificationResult(True, .8, .5, "qualified", 3, {
+        "motion_region_track_id": 4, "motion_regions": [[.1, .2, .3, .7]],
+    })
+    followup = controller.observe_ema(EmaQualified("gate", 11, 101, result, .7, 3, 3, 10), generation=0)
+    if recheck:
+        assert followup.reason == EpisodeDecisionReason.FOLLOWUP_RESERVED
+        assert followup.intent.sources == ("ema",)
+        assert followup.intent.camera_notice is None
+    else:
+        assert followup.reason == EpisodeDecisionReason.FOLLOWUP_DUPLICATE
