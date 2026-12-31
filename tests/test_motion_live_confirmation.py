@@ -6,7 +6,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from survng.app.config import CameraConfig
+from survng.app.config import CameraConfig, DetectionZone
 from survng.app.detector import objects_to_json
 from survng.app.events import EventStore
 from survng.app.incident_lifecycle import IncidentLifecycle
@@ -14,7 +14,9 @@ from survng.app.motion_pipeline.decision_handler import MotionDecisionHandler
 from survng.app.motion_pipeline.object_detection import (
     RecordedDetectionResult, RecordedMotionObjectDetector, TimestampedLiveFrame,
 )
+from survng.app.object_activity import ObjectActivityAttributor
 from tests.test_manager_lifecycle import manager_with_mocks
+from tests.test_object_activity import observation
 from tests.test_scene_establishment import GENERIC_NOTICE, PERSON_NOTICE, VEHICLE_NOTICE, detection, picture
 from tests.test_scene_zone_admission import policy, zone
 
@@ -113,6 +115,31 @@ def test_direct_person_report_refreshes_the_event_that_already_owns_the_frame(tm
     assert [entry["event_id"] for entry in published[-1]["alert_decisions"] if entry["eligible"]] == [anchor]
 
 
+@pytest.mark.parametrize("direct", [True, False])
+def test_reused_live_frame_respects_muted_zones_even_when_motion_notifications_are_on(tmp_path, direct):
+    manager = manager_with_mocks()
+    store = EventStore(tmp_path, zone_alert_rules=manager._zone_alert_rules)
+    camera = LiveCamera(store)
+    drive = zone("Drive", "incident", .45, 1, notifications=False)
+    camera.zones = policy(drive)
+    camera.camera.zones = [DetectionZone(**drive)]
+    manager.config.cameras = [camera.camera]
+    manager.config.integration_notifications.exclude_motion = False
+    t = int(time.time()) - 5
+    owner = camera.send(PERSON_NOTICE, t, t + .1, t + .2, objects=[subject(zones=["Drive"])])
+    camera.send(GENERIC_NOTICE, t + 1, t + 1.1, t + 1.2, objects=[subject(zones=["Drive"])])
+    camera.send(PERSON_NOTICE, t + 1.2, t + (1.1 if direct else 1.3), t + 1.4,
+                objects=[subject(zones=["Drive"])] if direct else [])
+    published = []
+    assert IncidentLifecycle(EventStore(tmp_path), published.append).run_once() == 1
+    [payload] = published
+    assert payload["kind"] == "object"
+    assert not manager.incident_notification_allowed(payload)
+    assert [entry["event_id"] for entry in payload["alert_decisions"]] == [owner]
+    camera.camera.zones[0].notifications_enabled = True
+    assert manager.incident_notification_allowed(payload)
+
+
 @pytest.mark.parametrize("intervening", [GENERIC_NOTICE, VEHICLE_NOTICE])
 def test_unrelated_notices_do_not_hide_a_recent_person_claim(tmp_path, intervening):
     store = EventStore(tmp_path)
@@ -140,6 +167,54 @@ def test_a_later_merged_person_claim_cannot_borrow_the_earlier_trigger_clock(tmp
         {"topic": "RuleEngine/MyRuleDetector/VehicleDetect", "classes": ["vehicle"], "event_at": t + 2.8},
     ])
     assert not store.scene_pending_notifications()
+
+
+@pytest.mark.parametrize("ambiguous", [False, True])
+def test_generic_companion_must_leave_the_affirmative_trigger_identifiable(tmp_path, ambiguous):
+    store = EventStore(tmp_path)
+    camera = LiveCamera(store)
+    t = int(time.time()) - 6
+    camera.send(GENERIC_NOTICE, t, t + .1, t + .2, objects=[subject()])
+    topic = "RuleEngine/MyRuleDetector/PeopleDetect"
+    # A camera with a coarse event clock can send several notices in the same second.
+    companion = topic if ambiguous else "RuleEngine/CellMotionDetector/Motion"
+    camera.send(PERSON_NOTICE, t + 2.8, t + 3.65, t + 2.9, notices=[
+        {"topic": topic, "classes": ["person"], "event_at": t + 2.8},
+        {"topic": companion, "classes": [], "event_at": t + 2.8},
+    ])
+    if ambiguous:
+        assert not store.scene_pending_notifications()
+        return
+    [pending] = store.scene_pending_notifications()
+    assert pending["payload"]["establishment"]["reason"] == "semantic_camera_notice_confirmed"
+
+
+def test_parked_vehicle_cannot_confirm_or_block_a_new_vehicle_in_the_same_frame(tmp_path):
+    store = EventStore(tmp_path, zone_alert_rules=lambda _: {"Drive": True})
+    camera = LiveCamera(store)
+    camera.zones = policy(zone("Drive", "incident", .45, 1))
+    t = int(time.time()) - 5
+    attributor = ObjectActivityAttributor(camera_id="yard", memory=store.scene_context_memory("yard"))
+    camera.handler.activity_attributor = attributor
+    parked = subject(label="car", zones=["Drive"])
+    prior = observation(box=parked["box"], detection_frame_width=160, detection_frame_height=100)
+    for i in range(8):
+        attributor.admit([prior], {}, event_key=f"prior-{i}", observed_at_epoch=t - 380 + i * 50)
+    seen = camera.send(GENERIC_NOTICE, t, t + .1, t + .2,
+                       objects=[parked, subject(x=95, label="car", zones=["Drive"])])
+    camera.send(VEHICLE_NOTICE, t + 1, t + 1.1, t + 1.2)
+    [pending] = store.scene_pending_notifications()
+    payload = pending["payload"]
+    [decision] = payload["alert_decisions"]
+    assert decision["event_id"] == seen
+    assert sorted(o["eligible"] for o in decision["objects"]) == [False, True]
+    [supported] = payload["establishment"]["supporting_observation_ids"]
+    with store._connect() as conn:
+        boxes = {key: json.loads(raw)["box"]["x1"] for key, raw in conn.execute(
+            "select id,payload_json from acquired_observations")}
+    assert sorted(boxes.values()) == [20, 95]
+    assert boxes[supported] == 95
+    assert len(payload["zone_alerts"]) == 1
 
 
 def test_generic_live_sighting_then_empty_person_notice_promotes_the_existing_incident(tmp_path):
