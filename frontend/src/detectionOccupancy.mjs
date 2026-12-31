@@ -151,7 +151,7 @@ export function emaCoverageVerdict({
       title: "Visual analysis capacity",
       tone: OCCUPANCY_TONES.idle,
       headline: "No recent visual samples",
-      detail: "Visual backup is not sampling right now, so this limit is not under load.",
+      detail: "No recent EMA samples are available to measure this limit.",
       suggestion: "Leave Simultaneous EMA cameras as it is.",
       setting,
     };
@@ -345,10 +345,10 @@ const MOTION_BEHAVIOR_SETTING = Object.freeze({
   label: "Motion behavior",
 });
 
-const WAIT_FOR_NOTICE_SETTING = Object.freeze({
+const WEAK_MOTION_SETTING = Object.freeze({
   workspace: "general",
   detectionSection: "motion",
-  label: "Wait for camera notice",
+  label: "Weak motion persistence",
 });
 
 export function incidentSplitVerdict({
@@ -369,7 +369,7 @@ export function incidentSplitVerdict({
       title: "What starts an incident",
       tone: OCCUPANCY_TONES.idle,
       headline: "No incidents in the last 7 days",
-      detail: "There is not enough activity to judge camera notices versus visual backup.",
+      detail: "More activity is needed to compare ONVIF and EMA triggers.",
       suggestion: "Nothing to change.",
       setting: MOTION_BEHAVIOR_SETTING,
       cameraCount,
@@ -379,20 +379,20 @@ export function incidentSplitVerdict({
   }
   const emaShare = emaCount / total;
   const percent = Math.round(emaShare * 100);
-  const headline = `${cameraCount.toLocaleString()} from camera notices · ${emaCount.toLocaleString()} from visual backup`;
+  const headline = `${cameraCount.toLocaleString()} from ONVIF · ${emaCount.toLocaleString()} from EMA`;
   const noticesAreArriving = cameraCount > 0;
   const connectionDown = onvifHealthy === false && !noticesAreArriving;
-  const waitWindow = formatGraceSeconds(backupGraceSeconds);
+  const persistence = formatGraceSeconds(backupGraceSeconds);
   if (emaShare <= 0.35) {
     return {
       id: "incident-split",
       title: "What starts an incident",
       tone: OCCUPANCY_TONES.good,
       headline,
-      detail: "Most incidents start from the camera's own motion notice.",
+      detail: "Most incidents started with an ONVIF notice.",
       suggestion: backupEnabled
-        ? "Keep Camera + EMA backup. It is only filling gaps."
-        : "Camera notices are carrying the load.",
+        ? "Keep ONVIF + EMA to let either source start a check."
+        : "Camera notices are the active trigger.",
       setting: MOTION_BEHAVIOR_SETTING,
       cameraCount,
       emaCount,
@@ -405,8 +405,8 @@ export function incidentSplitVerdict({
       title: "What starts an incident",
       tone: OCCUPANCY_TONES.warning,
       headline,
-      detail: `${percent}% started from visual backup, and no camera notices arrived. Backup is carrying detection.`,
-      suggestion: "Keep Camera + EMA backup. Fix the camera event connection first. Do not switch to camera notices only.",
+      detail: `${percent}% of incidents started with EMA. ONVIF is currently disconnected.`,
+      suggestion: "Check the ONVIF connection. EMA can still start checks independently.",
       setting: MOTION_BEHAVIOR_SETTING,
       cameraCount,
       emaCount,
@@ -419,8 +419,8 @@ export function incidentSplitVerdict({
       title: "What starts an incident",
       tone: OCCUPANCY_TONES.idle,
       headline,
-      detail: "Backup is off now. Older visual-backup incidents can still appear in this 7-day count.",
-      suggestion: "Nothing to change unless you still want backup for missed camera notices.",
+      detail: "EMA triggers are off. Older EMA incidents can still appear in this 7-day count.",
+      suggestion: "Select ONVIF + EMA if you want either source to start a check.",
       setting: MOTION_BEHAVIOR_SETTING,
       cameraCount,
       emaCount,
@@ -429,19 +429,19 @@ export function incidentSplitVerdict({
   }
   const matched = asCount(backupMatchedNotices);
   const unmatched = asCount(backupWithoutNotices);
-  const mostlyRacing = matched > 0 && matched >= unmatched;
+  const mostlyMatched = matched > 0 && matched >= unmatched;
   return {
     id: "incident-split",
     title: "What starts an incident",
     tone: OCCUPANCY_TONES.warning,
     headline,
-    detail: mostlyRacing
-      ? `${percent}% of groups were started by visual backup. Backup waits ${waitWindow} for a camera notice, then starts detection. The group keeps that first label even if a camera notice arrives later. Camera notices are still arriving, so ONVIF is working.`
+    detail: mostlyMatched
+      ? `${percent}% of incidents started with EMA. The live counters show ${matched.toLocaleString()} EMA observations matched with ONVIF. Either source can report the same motion first.`
       : noticesAreArriving
-        ? `${percent}% of groups were started by visual backup. Camera notices are still creating incidents, so the event connection is not dead. Backup waits ${waitWindow} for ONVIF, then starts detection and keeps that first label even if the camera notice arrives later.`
-        : `${percent}% started from visual backup because the camera notice was late or missing. Backup waits ${waitWindow} for ONVIF before it starts detection.`,
-    suggestion: "Keep Camera + EMA backup. Do not switch to camera notices only. To label more groups as Camera, raise Wait for camera notice on cameras with the highest backup share.",
-    setting: WAIT_FOR_NOTICE_SETTING,
+        ? `${percent}% of incidents started with EMA. Both ONVIF and EMA have recorded activity. The first trigger label can remain even if the other source reports the same motion.`
+        : `${percent}% of incidents started with EMA. Check ONVIF delivery separately if you expected camera notices.`,
+    suggestion: `Compare the two sources in Motion Audit. In ONVIF + EMA mode, the ${persistence} setting applies only to weaker motion. Strong motion can qualify sooner.`,
+    setting: WEAK_MOTION_SETTING,
     cameraCount,
     emaCount,
     emaShare,
@@ -460,10 +460,10 @@ export function visualBackupVerdict({
   if (!attemptCount) {
     return {
       id: "visual-backup",
-      title: "Visual backup results",
+      title: "EMA check results",
       tone: OCCUPANCY_TONES.idle,
-      headline: "Backup has not needed to run",
-      detail: "Camera notices have been enough, or backup has not seen strong persistent motion.",
+      headline: "No EMA checks recorded",
+      detail: "There are no EMA check results to compare for this period.",
       suggestion: "Nothing to change.",
       setting,
     };
@@ -471,21 +471,21 @@ export function visualBackupVerdict({
   if (objectCount) {
     return {
       id: "visual-backup",
-      title: "Visual backup results",
+      title: "EMA check results",
       tone: OCCUPANCY_TONES.good,
-      headline: `${objectCount.toLocaleString()} backup run${objectCount === 1 ? "" : "s"} found a real object`,
-      detail: `${attemptCount.toLocaleString()} backup attempt${attemptCount === 1 ? "" : "s"} · ${asCount(none).toLocaleString()} found none${incomplete ? ` · ${asCount(incomplete).toLocaleString()} incomplete` : ""}.`,
-      suggestion: "Keep Camera + EMA backup. It is catching missed camera notices.",
+      headline: `${objectCount.toLocaleString()} EMA check${objectCount === 1 ? "" : "s"} detected an object`,
+      detail: `${attemptCount.toLocaleString()} EMA check${attemptCount === 1 ? "" : "s"} · ${asCount(none).toLocaleString()} found none${incomplete ? ` · ${asCount(incomplete).toLocaleString()} incomplete` : ""}.`,
+      suggestion: "Review EMA checks alongside ONVIF notices in Motion Audit.",
       setting,
     };
   }
   return {
     id: "visual-backup",
-    title: "Visual backup results",
+    title: "EMA check results",
     tone: OCCUPANCY_TONES.warning,
-    headline: `${attemptCount.toLocaleString()} backup run${attemptCount === 1 ? "" : "s"} and no objects found`,
-    detail: "Backup used the detector without creating a useful incident.",
-    suggestion: "Open Motion Audit, category Visual backup, and review those pictures before changing motion behavior.",
+    headline: `${attemptCount.toLocaleString()} EMA check${attemptCount === 1 ? "" : "s"} and no objects found`,
+    detail: "These checks have no recorded object detections.",
+    suggestion: "Review the EMA checks in Motion Audit before changing motion settings.",
     setting,
   };
 }
@@ -895,7 +895,7 @@ export function occupancyReportSummary(items = []) {
       headline: "Detection looks healthy",
       detail: names.length
         ? `${joinHealthNames(names)} ${names.length === 1 ? "is" : "are"} in a good range.`
-        : "Live detection, visual backup, and extra checks are in a good range.",
+        : "Live detection, EMA, and extra checks are in a good range.",
     };
   }
   return {

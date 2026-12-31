@@ -187,17 +187,18 @@ whether the expensive object detector should run; it does not classify subjects.
 SurvNG has three current trigger models:
 1. camera_triggered: ONVIF camera notices are the only automatic trigger. Enhanced Motion Analysis (EMA)
    may validate them. Manual and semantic ONVIF notices bypass ordinary validation.
-2. camera_triggered_with_visual_backup: ONVIF remains primary, but exceptionally strong,
-   persistent adaptive motion may start object detection when no recent camera notice arrived.
-   A backup object must overlap credible EMA motion or move across detector samples before creating
-   an incident; a stationary object elsewhere in the frame is diagnostic evidence only.
+2. In camera_triggered_with_visual_backup, ONVIF and EMA can each start a check.
+   The legacy primary and backup names describe sources. Neither waits for the other.
+   Strong EMA motion qualifies once enough samples agree. Weaker motion needs two additional
+   samples and must persist for visual_backup_grace_seconds. For EMA-only checks an object must
+   overlap credible motion or move across detector samples before creating an incident.
 3. visual_triggered: Enhanced Motion Analysis (EMA) is the only automatic trigger.
    ONVIF notices are diagnostic only and cannot start object detection.
 Selected validators fail open while unavailable or warming so real events are not silently lost.
 
-An audit category of visual_backup means the camera stayed silent and the conservative adaptive
-backup path invoked object detection. Judge both whether the visible motion was credible and whether
-the detector correctly found an incident-eligible object; do not describe it as filtered motion.
+An audit category of visual_backup identifies EMA activity. It cannot establish that the camera
+missed motion. Check whether detection ran before judging the detector. Review the visible movement
+and any incident-eligible object in the context of the available evidence.
 
 An audit category of active_followup means EMA was already handling one credible motion episode and
 then found a persistent, spatially distinct motion track. SurvNG invoked one bounded follow-up at
@@ -271,14 +272,14 @@ def motion_audit_interpretation(
             "category": "visual_backup_scene_learning",
             "label": "EMA scene still learning",
             "object_detection_miss": False,
-            "explanation": "A strong EMA candidate was held until a quiet post-startup scene baseline could be established; camera notices remained active.",
+            "explanation": "EMA was still learning the scene. ONVIF notices could still start checks during learning.",
         }
     if normalized_reason == "visual_backup_below_threshold":
         return {
             "category": "visual_backup_below_threshold",
-            "label": "Credible EMA motion · below backup threshold",
+            "label": "EMA motion · below strong threshold",
             "object_detection_miss": False,
-            "explanation": "EMA observed sustained credible motion, but its peak score did not reach the stronger threshold required to replace a missing camera notice, so object detection did not run.",
+            "explanation": "The motion fell below the strong motion threshold. Weaker motion needs more samples over time to start an object check.",
         }
     if normalized_reason == "object_not_motion_correlated":
         return {

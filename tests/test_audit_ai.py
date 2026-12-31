@@ -144,7 +144,7 @@ class AuditAiTest(unittest.TestCase):
         )
         self.assertEqual(
             interpretation["label"],
-            "Credible EMA motion · below backup threshold",
+            "EMA motion · below strong threshold",
         )
         self.assertFalse(interpretation["object_detection_miss"])
 
@@ -155,6 +155,8 @@ class AuditAiTest(unittest.TestCase):
         self.assertIn("detection was attempted but did not complete", SYSTEM_PROMPT)
         self.assertIn("operator-owned safety settings", SYSTEM_PROMPT)
         self.assertIn("audit category of visual_backup", SYSTEM_PROMPT)
+        self.assertIn("can each start a check", SYSTEM_PROMPT)
+        self.assertNotIn("camera stayed silent", SYSTEM_PROMPT)
         self.assertIn("audit category of active_followup", SYSTEM_PROMPT)
         self.assertIn("rescue candidate is not incident eligible", SYSTEM_PROMPT)
         self.assertIn("New appearance alone never proves", SYSTEM_PROMPT)

@@ -372,6 +372,9 @@ def test_setting_guide_covers_every_suggestable_setting():
 
     guide = public_setting_guide()
     assert set(guide) == set(AUTOMATIC_SETTING_SPECS)
+    persistence = guide["motion.visual_backup_grace_seconds"]
+    assert persistence["label"] == "Weak motion persistence"
+    assert "Strong motion can qualify sooner" in persistence["what"]
     for spec in guide.values():
         assert spec["label"] and spec["what"] and spec["higher"] and spec["lower"]
         assert spec["unit"] in {"percent", "seconds", "fps", "px", "count", "choice"}
@@ -403,7 +406,7 @@ def test_plain_descriptions_cover_direction_scope_and_automation():
         ],
     }, config, ["visual_backup"], True)
     assert site["direction"] == "stricter"
-    assert site["title"] == "Make cameras following the site setting less eager to raise visual backup alerts"
+    assert site["title"] == "Raise the strong motion threshold for cameras following the site setting"
     assert site["where"]["changed_count"] == 1
     assert site["where"]["unchanged_count"] == 1
     assert site["where"]["summary"] == "Changes on 1 camera, 1 keeps its own setting"
@@ -417,7 +420,7 @@ def test_plain_descriptions_cover_direction_scope_and_automation():
         "proposed": 0.70,
     }, config, [], True)
     assert looser["direction"] == "looser"
-    assert looser["title"] == "Make Front Door more willing to raise visual backup alerts"
+    assert looser["title"] == "Lower the strong motion threshold for Front Door"
     assert looser["where"]["summary"] == "Front Door only"
     assert looser["auto_status"] == "approval"
 
@@ -429,7 +432,7 @@ def test_plain_descriptions_cover_direction_scope_and_automation():
         "proposed": "inherit",
     }, config, ["restore_inherit"], True)
     assert restored["direction"] == "restore"
-    assert restored["title"] == "Put Front Door back on the site setting for Backup alert confidence"
+    assert restored["title"] == "Put Front Door back on the site setting for Strong motion threshold"
     assert restored["auto_status"] == "automatic"
 
     blocked = describe_recommendation({
@@ -471,7 +474,7 @@ def test_change_feed_names_the_phase_and_links_a_rollback():
     assert watching["origin"] == "you"
     assert watching["phase"] == "watching"
     assert watching["watch_until"] == "2026-11-11T00:00:00+00:00"
-    assert watching["changes"][0]["label"] == "Backup alert confidence"
+    assert watching["changes"][0]["label"] == "Strong motion threshold"
     assert watching["changes"][0]["camera_name"] == "Front Door"
 
     failed = describe_change_set({

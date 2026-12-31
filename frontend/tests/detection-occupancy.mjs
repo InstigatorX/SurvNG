@@ -107,32 +107,28 @@ assert.equal(doubleCheckVerdict({ checks: 80, rescues: 0 }).tone, OCCUPANCY_TONE
 
 const mostlyCamera = incidentSplitVerdict({ cameraObjects: 20, emaObjects: 4, backupEnabled: true, onvifHealthy: true });
 assert.equal(mostlyCamera.tone, OCCUPANCY_TONES.good);
-assert.match(mostlyCamera.suggestion, /Keep Camera \+ EMA backup/);
+assert.match(mostlyCamera.suggestion, /ONVIF \+ EMA/);
 
 const halfEma = incidentSplitVerdict({ cameraObjects: 10, emaObjects: 10, backupEnabled: true, onvifHealthy: true });
 assert.equal(halfEma.tone, OCCUPANCY_TONES.warning);
-assert.match(halfEma.suggestion, /Keep Camera \+ EMA backup/);
-assert.match(halfEma.suggestion, /Do not switch to camera notices only/);
-assert.match(halfEma.suggestion, /Wait for camera notice/);
-assert.match(halfEma.detail, /1\.5 seconds/);
-assert.doesNotMatch(halfEma.detail, /unhealthy/);
-assert.equal(halfEma.setting.label, "Wait for camera notice");
+assert.match(halfEma.detail, /both ONVIF and EMA/i);
+assert.match(halfEma.suggestion, /1\.5 seconds.*weaker motion/);
+assert.doesNotMatch(halfEma.detail, /unhealthy|late or missing|waits for/i);
+assert.equal(halfEma.setting.label, "Weak motion persistence");
 
-const noticesProveOnvif = incidentSplitVerdict({
+const recordedNotices = incidentSplitVerdict({
   cameraObjects: 392,
   emaObjects: 2175,
   backupEnabled: true,
   onvifHealthy: false,
-  backupGraceSeconds: 1.5,
+  backupGraceSeconds: 1,
 });
-assert.equal(noticesProveOnvif.tone, OCCUPANCY_TONES.warning);
-assert.doesNotMatch(noticesProveOnvif.detail, /unhealthy/);
-assert.doesNotMatch(noticesProveOnvif.suggestion, /Fix the camera event connection/);
-assert.match(noticesProveOnvif.detail, /event connection is not dead|ONVIF is working/);
-assert.match(noticesProveOnvif.detail, /1\.5 seconds/);
-assert.match(noticesProveOnvif.suggestion, /Wait for camera notice/);
+assert.equal(recordedNotices.tone, OCCUPANCY_TONES.warning);
+assert.doesNotMatch(recordedNotices.detail, /unhealthy|ONVIF is working/i);
+assert.match(recordedNotices.detail, /recorded/i);
+assert.match(recordedNotices.suggestion, /1 second .*weaker motion/);
 
-const racingEma = incidentSplitVerdict({
+const matchedEma = incidentSplitVerdict({
   cameraObjects: 12,
   emaObjects: 20,
   backupEnabled: true,
@@ -141,14 +137,14 @@ const racingEma = incidentSplitVerdict({
   backupWithoutNotices: 8,
   backupGraceSeconds: 1.5,
 });
-assert.match(racingEma.detail, /waits 1\.5 seconds/);
-assert.match(racingEma.detail, /ONVIF is working/);
-assert.match(racingEma.suggestion, /Wait for camera notice/);
+assert.match(matchedEma.detail, /40.*matched/);
+assert.doesNotMatch(matchedEma.detail, /waits|missed/i);
+assert.match(matchedEma.suggestion, /1\.5 seconds.*weaker motion/);
 
 const brokenOnvif = incidentSplitVerdict({ cameraObjects: 0, emaObjects: 18, backupEnabled: true, onvifHealthy: false });
 assert.equal(brokenOnvif.tone, OCCUPANCY_TONES.warning);
-assert.match(brokenOnvif.suggestion, /Fix the camera event connection/);
-assert.match(brokenOnvif.detail, /no camera notices arrived/);
+assert.match(brokenOnvif.suggestion, /Check the ONVIF connection/);
+assert.match(brokenOnvif.detail, /disconnected/);
 
 assert.equal(cameraOnvifHealthy({ onvif: { enabled: false, connected: false } }), null);
 assert.equal(cameraOnvifHealthy({ onvif: { enabled: true, connected: false } }), false);
@@ -420,9 +416,9 @@ assert.equal(highEmaHealthyEngine.tone, OCCUPANCY_TONES.warning);
 assert.equal(highEmaHealthyEngine.summary.headline, "Detection needs a look");
 assert.equal(highEmaHealthyEngine.pillars.find((row) => row.id === "engine").tone, OCCUPANCY_TONES.good);
 assert.equal(highEmaHealthyEngine.pillars.find((row) => row.id === "admission").tone, OCCUPANCY_TONES.warning);
-assert.match(highEmaHealthyEngine.summary.detail, /visual backup/i);
+assert.match(highEmaHealthyEngine.summary.detail, /EMA/);
 assert.doesNotMatch(highEmaHealthyEngine.pillars.find((row) => row.id === "admission").detail, /unhealthy/);
-assert.match(highEmaHealthyEngine.pillars.find((row) => row.id === "admission").suggestion, /Wait for camera notice/);
+assert.match(highEmaHealthyEngine.pillars.find((row) => row.id === "admission").suggestion, /1\.5 seconds.*weaker motion/);
 
 const onvifWorkingHighEma = buildOccupancyReport({
   coverage: { coveragePercent: 99, deferred: 0, staleSkipped: 0 },
@@ -445,9 +441,8 @@ const onvifWorkingHighEma = buildOccupancyReport({
 const onvifWorkingAdmission = onvifWorkingHighEma.pillars.find((row) => row.id === "admission");
 assert.equal(onvifWorkingAdmission.tone, OCCUPANCY_TONES.warning);
 assert.doesNotMatch(onvifWorkingAdmission.detail, /unhealthy/);
-assert.doesNotMatch(onvifWorkingAdmission.suggestion, /Fix the camera event connection/);
-assert.match(onvifWorkingAdmission.detail, /1\.5 seconds/);
-assert.match(onvifWorkingAdmission.suggestion, /Wait for camera notice/);
+assert.match(onvifWorkingAdmission.detail, /both ONVIF and EMA/i);
+assert.match(onvifWorkingAdmission.suggestion, /1\.5 seconds.*weaker motion/);
 
 const wastedChecks = buildOccupancyReport({
   coverage: { coveragePercent: 99, deferred: 0, staleSkipped: 0 },
