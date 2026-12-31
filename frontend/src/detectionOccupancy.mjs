@@ -327,8 +327,8 @@ export function siteOnvifHealthy(cameras = []) {
 
 export function backupCorrelation(cameras = []) {
   return (cameras || []).reduce((total, camera) => ({
-    matches: total.matches + asCount(camera?.onvif?.ema_onvif_matches || camera?.motion?.visual_backup_onvif_matches),
-    without: total.without + asCount(camera?.onvif?.ema_without_onvif),
+    matches: total.matches + asCount(camera?.onvif?.ema_window_onvif_matches ?? camera?.onvif?.ema_onvif_matches ?? camera?.motion?.visual_backup_onvif_matches),
+    without: total.without + asCount(camera?.onvif?.ema_window_without_onvif ?? camera?.onvif?.ema_without_onvif),
   }), { matches: 0, without: 0 });
 }
 
@@ -363,85 +363,44 @@ export function incidentSplitVerdict({
   const cameraCount = asCount(cameraObjects);
   const emaCount = asCount(emaObjects);
   const total = cameraCount + emaCount;
-  if (!total) {
-    return {
-      id: "incident-split",
-      title: "What starts an incident",
-      tone: OCCUPANCY_TONES.idle,
-      headline: "No incidents in the last 7 days",
-      detail: "More activity is needed to compare ONVIF and EMA triggers.",
-      suggestion: "Nothing to change.",
-      setting: MOTION_BEHAVIOR_SETTING,
-      cameraCount,
-      emaCount,
-      emaShare: null,
-    };
-  }
-  const emaShare = emaCount / total;
-  const percent = Math.round(emaShare * 100);
-  const headline = `${cameraCount.toLocaleString()} from ONVIF · ${emaCount.toLocaleString()} from EMA`;
-  const noticesAreArriving = cameraCount > 0;
-  const connectionDown = onvifHealthy === false && !noticesAreArriving;
-  const persistence = formatGraceSeconds(backupGraceSeconds);
-  if (emaShare <= 0.35) {
-    return {
-      id: "incident-split",
-      title: "What starts an incident",
-      tone: OCCUPANCY_TONES.good,
-      headline,
-      detail: "Most incidents started with an ONVIF notice.",
-      suggestion: backupEnabled
-        ? "Keep ONVIF + EMA to let either source start a check."
-        : "Camera notices are the active trigger.",
-      setting: MOTION_BEHAVIOR_SETTING,
-      cameraCount,
-      emaCount,
-      emaShare,
-    };
-  }
-  if (connectionDown) {
-    return {
-      id: "incident-split",
-      title: "What starts an incident",
-      tone: OCCUPANCY_TONES.warning,
-      headline,
-      detail: `${percent}% of incidents started with EMA. ONVIF is currently disconnected.`,
-      suggestion: "Check the ONVIF connection. EMA can still start checks independently.",
-      setting: MOTION_BEHAVIOR_SETTING,
-      cameraCount,
-      emaCount,
-      emaShare,
-    };
-  }
-  if (!backupEnabled) {
-    return {
-      id: "incident-split",
-      title: "What starts an incident",
-      tone: OCCUPANCY_TONES.idle,
-      headline,
-      detail: "EMA triggers are off. Older EMA incidents can still appear in this 7-day count.",
-      suggestion: "Select ONVIF + EMA if you want either source to start a check.",
-      setting: MOTION_BEHAVIOR_SETTING,
-      cameraCount,
-      emaCount,
-      emaShare,
-    };
-  }
   const matched = asCount(backupMatchedNotices);
-  const unmatched = asCount(backupWithoutNotices);
-  const mostlyMatched = matched > 0 && matched >= unmatched;
+  const observed = matched + asCount(backupWithoutNotices);
+  const emaShare = total ? emaCount / total : null;
+  const headline = total
+    ? `${cameraCount.toLocaleString()} from ONVIF · ${emaCount.toLocaleString()} from EMA`
+    : "No incidents in the last 7 days";
+  const agreement = observed && backupEnabled
+    ? `ONVIF matched ${matched.toLocaleString()} of ${observed.toLocaleString()} qualified EMA episodes in the live counters.`
+    : "";
+  // The first trigger and the other source's agreement are independent.
+  // Historical incidents also cannot establish current connectivity.
+  let tone = total ? OCCUPANCY_TONES.good : OCCUPANCY_TONES.idle;
+  let detail = total
+    ? `${Math.round(emaShare * 100)}% of incidents started with EMA. Either source can report the same motion first.`
+    : "More activity is needed to compare ONVIF and EMA triggers.";
+  let suggestion = `In ONVIF + EMA mode, the ${formatGraceSeconds(backupGraceSeconds)} setting applies only to weaker motion. Strong motion can qualify sooner.`;
+  let setting = WEAK_MOTION_SETTING;
+  if (onvifHealthy === false) {
+    tone = OCCUPANCY_TONES.warning;
+    detail = "ONVIF is currently disconnected.";
+    suggestion = backupEnabled
+      ? "Check the ONVIF connection. EMA can still start checks independently."
+      : "Check the ONVIF connection. EMA triggers are off.";
+    setting = MOTION_BEHAVIOR_SETTING;
+  } else if (!backupEnabled) {
+    tone = OCCUPANCY_TONES.idle;
+    detail = "EMA triggers are off. Older EMA incidents can still appear in this 7-day count.";
+    suggestion = "Select ONVIF + EMA if you want either source to start a check.";
+    setting = MOTION_BEHAVIOR_SETTING;
+  }
   return {
     id: "incident-split",
     title: "What starts an incident",
-    tone: OCCUPANCY_TONES.warning,
+    tone,
     headline,
-    detail: mostlyMatched
-      ? `${percent}% of incidents started with EMA. The live counters show ${matched.toLocaleString()} EMA observations matched with ONVIF. Either source can report the same motion first.`
-      : noticesAreArriving
-        ? `${percent}% of incidents started with EMA. Both ONVIF and EMA have recorded activity. The first trigger label can remain even if the other source reports the same motion.`
-        : `${percent}% of incidents started with EMA. Check ONVIF delivery separately if you expected camera notices.`,
-    suggestion: `Compare the two sources in Motion Audit. In ONVIF + EMA mode, the ${persistence} setting applies only to weaker motion. Strong motion can qualify sooner.`,
-    setting: WEAK_MOTION_SETTING,
+    detail: [detail, agreement].filter(Boolean).join(" "),
+    suggestion,
+    setting,
     cameraCount,
     emaCount,
     emaShare,
