@@ -567,6 +567,43 @@ class RecordedBatchPolicyTest(unittest.TestCase):
         self.assertTrue(result.frame_timestamp_exact)
         self.assertIn(result.frame_captured_at_epoch, (999.5, 1000, 1000.5))
 
+    def test_adaptive_route_defers_the_tail_until_confirmation_needs_it(self):
+        qualification = {
+            "features": {
+                "security_verification_reason": "route_watch",
+                "route_detection_watch": {
+                    "target_camera_id": "gate", "source_event_id": 44,
+                    "eligible_at": 999, "expires_at": 1010, "route_path": ["garage", "gate"],
+                },
+            },
+            "route_requested_window": [1000, 1000],
+        }
+        # A subject enters as the first stage ends, at the end of the
+        # bridge, or only in the final pair. A gap must reopen the tail.
+        cases = (
+            ({1, 1.5}, 6, 6, 3),
+            ({3, 3.5}, 10, 10, 4),
+            ({1, 2.5, 3}, 9, 8, 4),
+            ({12, 12.5}, 22, 22, 7),
+            (set(), 22, 22, 7),
+        )
+        for visible, decoded, inferred, processes in cases:
+            with self.subTest(visible=visible):
+                backend = self.backend(stages=RECORDED_EVENT_FRAME_STAGES, rows=[
+                    {"path": "main.mp4", "start_epoch": 995, "end_epoch": 1015},
+                ])
+                backend._detect_objects.side_effect = lambda frame, **kw: (
+                    [detected("person", .95, (20, 20, 75, 75))]
+                    if int(frame[0, 0, 0]) / 10 - 5 in visible else []
+                )
+                result = backend.detect(self.event, qualification)
+                self.assertEqual(any(obj.get("temporal_consensus") for obj in result.objects), bool(visible))
+                self.assertEqual(bool(result.sampled_look), not visible)
+                calls = backend._read_recorded_frames.call_args_list
+                self.assertEqual(sum(len(c.args[1]) for c in calls), decoded)
+                self.assertEqual(backend._detect_objects.call_count, inferred)
+                self.assertEqual(len(calls), processes)
+
     def test_a_complete_positive_stage_can_refine_once_without_proving_absence(self):
         for condition in ("confirmed", "adaptive_core", "cover", "missing_cover", "missing_core",
                           "damaged", "inexact", "ignored", "missing"):

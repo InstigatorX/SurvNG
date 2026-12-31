@@ -50,6 +50,7 @@ from .recorded_evidence import (
     _box,
     _confidence,
     _image_quality,
+    _is_confirming_detection,
     _refinement_early_exit_ready,
     _representative_needs_refinement,
     _temporal_consensus,
@@ -1456,6 +1457,7 @@ class RecordedMotionObjectDetector:
         try:
             return self._detect_with_budget(
                 stages=stages,
+                route_dense=route_dense,
                 single_pass=single_pass,
                 settle_seconds=settle_seconds,
                 retry_interval_seconds=retry_interval_seconds,
@@ -1530,6 +1532,7 @@ class RecordedMotionObjectDetector:
         *,
         stages: tuple[tuple[float, ...], ...],
         single_pass: bool = False,
+        route_dense: bool = False,
         allow_representative_refinement: bool,
         refinement_pending: bool,
         workflow_started: float,
@@ -1707,6 +1710,10 @@ class RecordedMotionObjectDetector:
             may_follow_cut=lambda: failure is None,
         )
 
+        progressive_route = (
+            route_dense and not single_pass and self.detector.config.recorded_adaptive_sampling
+        )
+        requires_pair = default_required >= 2 and 1 not in class_confirmations.values()
         for stage_index, stage_offsets in enumerate(stages):
             if stage_index < start_stage:
                 continue
@@ -1840,7 +1847,27 @@ class RecordedMotionObjectDetector:
                 sampler.request_index_refresh = True
                 timing["recording_open_segment_lookups"] = float(sampler.open_segment_lookups)
                 timing["recording_index_hole_lookups"] = float(sampler.index_hole_lookups)
-                for path, pending in list(pending_by_path.items()):
+                batches = list(pending_by_path.items())
+                if (
+                    progressive_route and stage_index > start_stage
+                    and not representative_refinement_requested
+                    and minimum_last_offset_seconds is None and len(batches) == 1
+                ):
+                    # A subject first seen at the previous stage's edge can
+                    # confirm on the very next frame. Keep the rest queued in
+                    # order until the normal consensus check decides otherwise.
+                    path, pending = batches[0]
+                    previous = samples_by_offset.get(stages[stage_index - 1][-1])
+                    if (
+                        len(pending) >= 3 and not pending[0][2].get("open")
+                        and pending[0][0] == stage_offsets[0]
+                        and previous is not None
+                        and any(_is_confirming_detection(obj) for obj in previous.objects)
+                        # A lingering unconfirmed subject must not split every batch.
+                        and not any(sample.objects for sample in samples if sample is not previous)
+                    ):
+                        batches = [(path, pending[:1]), (path, pending[1:])]
+                for path, pending in batches:
                     if stage_consensus:
                         timing["refinement_early_exit_skipped"] += float(len(pending))
                         continue
@@ -1857,14 +1884,20 @@ class RecordedMotionObjectDetector:
                     decode_started = time.monotonic()
                     prefetch: tuple[float, ...] = ()
                     if adaptive_stage and not single_pass and not open_segment and adaptive_limit < len(ordered_stage_offsets):
-                        # Limit lookahead to the already indexed core in this
-                        # file. Keep priority order even across a file boundary.
+                        # Keep the initial read to the core. Once it is empty,
+                        # both outer samples need a look for a two-frame track.
+                        # Decode them together only on the same settled cut.
+                        need_edges = (
+                            (abs(pending[0][0]) == 1.0 and not had_raw_observations and requires_pair)
+                            or (minimum_last_offset_seconds is not None and minimum_last_offset_seconds >= 1.0)
+                        )
+                        radius = 1.0 if progressive_route and need_edges else 0.5
                         row = pending[0][2]
                         ready_through = time.time() - settle_seconds
                         prefetch = tuple(
                             _recording_file_offset(row, event_epoch + offset)
                             for offset in ordered_stage_offsets[adaptive_limit:]
-                            if abs(offset) <= 0.5 and event_epoch + offset <= ready_through
+                            if abs(offset) <= radius and event_epoch + offset <= ready_through
                             and sampler.recording_at(event_epoch + offset, indexed_only=True) is row
                         )
                     frames, batch_processes, fallback_count = sampler.frames_at(
