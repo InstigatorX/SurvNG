@@ -111,7 +111,8 @@ assert.match(mostlyCamera.suggestion, /ONVIF \+ EMA/);
 
 const halfEma = incidentSplitVerdict({ cameraObjects: 10, emaObjects: 10, backupEnabled: true, onvifHealthy: true });
 assert.equal(halfEma.tone, OCCUPANCY_TONES.good);
-assert.match(halfEma.detail, /50%.*either source/i);
+assert.match(halfEma.detail, /50%.*object events/i);
+assert.doesNotMatch(halfEma.headline, /from ONVIF/);
 assert.match(halfEma.suggestion, /1\.5 seconds.*weaker motion/);
 assert.doesNotMatch(halfEma.detail, /unhealthy|late or missing|waits for/i);
 assert.equal(halfEma.setting.label, "Weak motion persistence");
@@ -150,6 +151,13 @@ assert.match(brokenOnvif.suggestion, /Check the ONVIF connection/);
 assert.match(brokenOnvif.detail, /disconnected/);
 
 assert.equal(cameraOnvifHealthy({ onvif: { enabled: false, connected: false } }), null);
+const emaOnlyCamera = { onvif: { enabled: true, connected: false } };
+assert.equal(cameraOnvifHealthy(emaOnlyCamera, "adaptive"), null);
+const emaOnly = incidentSplitVerdict({
+  onvifHealthy: siteOnvifHealthy([emaOnlyCamera], () => "adaptive"), emaObjects: 6,
+});
+assert.equal(emaOnly.tone, OCCUPANCY_TONES.good);
+assert.doesNotMatch(emaOnly.suggestion, /ONVIF/);
 assert.equal(cameraOnvifHealthy({ onvif: { enabled: true, connected: false } }), false);
 assert.equal(cameraOnvifHealthy({ onvif: { enabled: true, connected: true } }), true);
 assert.equal(siteOnvifHealthy([

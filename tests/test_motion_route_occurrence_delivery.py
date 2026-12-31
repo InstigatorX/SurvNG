@@ -1120,6 +1120,9 @@ def test_confirmed_parked_car_does_not_retry_or_hide_a_later_person(tmp_path, mo
             winner, = conn.execute("select objects_json from events join route_incident_admissions "
                                    "on events.id=route_incident_admissions.event_id")
             assert {"car", "person"} <= {item.get("label") for item in json.loads(winner[0])}
+            saved = next(item["motion_qualification"] for item in json.loads(winner[0])
+                         if item.get("status") == "motion_qualification")
+            assert "route_siblings_pending" not in saved
         assert conn.execute("select count(*) from route_occurrence_results").fetchone()[0] == len(calls)
     assert all("sampled_window" not in job["refined_outcome"] for job in camera.jobs().values())
 

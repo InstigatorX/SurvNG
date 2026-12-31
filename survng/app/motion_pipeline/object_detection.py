@@ -1921,7 +1921,11 @@ class RecordedMotionObjectDetector:
                         len(pending) >= 3 and not pending[0][2].get("open")
                         and pending[0][0] == stage_offsets[0]
                         and previous is not None
-                        and any(_is_confirming_detection(obj) for obj in previous.objects)
+                        and any(
+                            _is_confirming_detection(obj)
+                            and class_confirmations.get(str(obj["label"]).strip().lower(), default_required) == 2
+                            for obj in previous.objects
+                        )
                         # A lingering unconfirmed subject must not split every batch.
                         and not any(sample.objects for sample in samples if sample is not previous)
                     ):

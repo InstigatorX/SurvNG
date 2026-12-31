@@ -311,17 +311,17 @@ export function doubleCheckVerdict({ checks = 0, rescues = 0 } = {}) {
   };
 }
 
-export function cameraOnvifHealthy(camera) {
-  if (!camera?.onvif || camera.onvif.enabled === false) return null;
+export function cameraOnvifHealthy(camera, mode) {
+  if (mode === "adaptive" || !camera?.onvif || camera.onvif.enabled === false) return null;
   if (camera.onvif.connected === false) return false;
   return true;
 }
 
-export function siteOnvifHealthy(cameras = []) {
+export function siteOnvifHealthy(cameras = [], modeFor = () => null) {
   const relevant = (cameras || [])
-    .map((camera) => cameraOnvifHealthy(camera))
+    .map((camera) => cameraOnvifHealthy(camera, modeFor(camera)))
     .filter((value) => value !== null);
-  if (!relevant.length) return true;
+  if (!relevant.length) return null;
   return relevant.some(Boolean);
 }
 
@@ -367,8 +367,8 @@ export function incidentSplitVerdict({
   const observed = matched + asCount(backupWithoutNotices);
   const emaShare = total ? emaCount / total : null;
   const headline = total
-    ? `${cameraCount.toLocaleString()} from ONVIF · ${emaCount.toLocaleString()} from EMA`
-    : "No incidents in the last 7 days";
+    ? `${emaCount.toLocaleString()} EMA object events · ${cameraCount.toLocaleString()} camera or other`
+    : "No object events in these groups in the last 7 days";
   const agreement = observed && backupEnabled
     ? `ONVIF matched ${matched.toLocaleString()} of ${observed.toLocaleString()} qualified EMA episodes in the live counters.`
     : "";
@@ -376,8 +376,8 @@ export function incidentSplitVerdict({
   // Historical incidents also cannot establish current connectivity.
   let tone = total ? OCCUPANCY_TONES.good : OCCUPANCY_TONES.idle;
   let detail = total
-    ? `${Math.round(emaShare * 100)}% of incidents started with EMA. Either source can report the same motion first.`
-    : "More activity is needed to compare ONVIF and EMA triggers.";
+    ? `EMA triggered ${Math.round(emaShare * 100)}% of these object events. One incident can include several events.`
+    : "Waiting for object events to compare trigger sources.";
   let suggestion = `In ONVIF + EMA mode, the ${formatGraceSeconds(backupGraceSeconds)} setting applies only to weaker motion. Strong motion can qualify sooner.`;
   let setting = WEAK_MOTION_SETTING;
   if (onvifHealthy === false) {
@@ -389,13 +389,16 @@ export function incidentSplitVerdict({
     setting = MOTION_BEHAVIOR_SETTING;
   } else if (!backupEnabled) {
     tone = OCCUPANCY_TONES.idle;
-    detail = "EMA triggers are off. Older EMA incidents can still appear in this 7-day count.";
+    detail = "EMA triggers are off. Older EMA events can still appear in this 7-day count.";
     suggestion = "Select ONVIF + EMA if you want either source to start a check.";
+    setting = MOTION_BEHAVIOR_SETTING;
+  } else if (onvifHealthy === null) {
+    suggestion = "Review EMA checks in Motion Audit.";
     setting = MOTION_BEHAVIOR_SETTING;
   }
   return {
     id: "incident-split",
-    title: "What starts an incident",
+    title: "Object events by trigger",
     tone,
     headline,
     detail: [detail, agreement].filter(Boolean).join(" "),

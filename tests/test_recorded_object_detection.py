@@ -638,17 +638,20 @@ class RecordedBatchPolicyTest(unittest.TestCase):
         # A subject enters as the first stage ends, at the end of the
         # bridge, or only in the final pair. A gap must reopen the tail.
         cases = (
-            ({1, 1.5}, 6, 6, 3),
-            ({3, 3.5}, 10, 10, 4),
-            ({1, 2.5, 3}, 9, 8, 4),
-            ({12, 12.5}, 22, 22, 7),
-            (set(), 22, 22, 7),
+            ({1, 1.5}, 2, 6, 6, 3),
+            ({1, 1.5, 2}, 3, 9, 7, 3),
+            ({3, 3.5}, 2, 10, 10, 4),
+            ({1, 2.5, 3}, 2, 9, 8, 4),
+            ({12, 12.5}, 2, 22, 22, 7),
+            (set(), 2, 22, 22, 7),
         )
-        for visible, decoded, inferred, processes in cases:
+        for visible, required, decoded, inferred, processes in cases:
             with self.subTest(visible=visible):
-                backend = self.backend(stages=RECORDED_EVENT_FRAME_STAGES, rows=[
-                    {"path": "main.mp4", "start_epoch": 995, "end_epoch": 1015},
-                ])
+                backend = self.backend(
+                    stages=RECORDED_EVENT_FRAME_STAGES,
+                    rows=[{"path": "main.mp4", "start_epoch": 995, "end_epoch": 1015}],
+                    event_class_confirmation_frames={"person": required},
+                )
                 backend._detect_objects.side_effect = lambda frame, **kw: (
                     [detected("person", .95, (20, 20, 75, 75))]
                     if int(frame[0, 0, 0]) / 10 - 5 in visible else []
