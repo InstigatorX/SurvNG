@@ -16,6 +16,7 @@ from .scenes import (
     _display_confidence, _epoch, _evidence_epoch, _json, _objects, timed_scene_phase,
 )
 from .scene_acquisition import SampleBatch, insert_rows, packed_rows
+from ..camera_semantics import semantic_label_compatible
 from ..incident_utils import DEFAULT_INCIDENT_GAP_SECONDS
 from ..scene_identity import analysis_observation_ids, observation_identity
 from ..scene_zone_admission import (
@@ -145,6 +146,15 @@ def _live_look(conn, row, objects):
     trigger = q.get("trigger_source")
     kind = policy.get("trigger_class")
     if trigger == "camera" and kind == "semantic_camera" and not q.get("scene_evidence_present"):
+        # A combined admission can carry a later peer's classes but only the
+        # original trigger's receipt clock. Use independent corroboration
+        # only when both clocks belong to the affirmative notice itself.
+        notices = (q.get("motion_evidence") or {}).get("camera", ())
+        if q.get("trigger_count", 1) != 1 or (notices and (
+            len(notices) != 1 or notices[0]["topic"] != row["topic"]
+            or abs(notices[0]["event_at"] - _epoch(row["created_at"])) > 1e-6
+        )):
+            return None
         source = "event_notice"
     elif q.get("alert_eligible") and (
         (trigger == "camera" and kind == "generic_camera")
@@ -585,10 +595,11 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
             "and not exists (select 1 from scene_decision_samples used "
             "join scene_activity_decisions d on d.id=used.decision_id where used.sample_id=s.id "
             "and d.verdict='supported' and d.reason='semantic_camera_notice_confirmed') "
-            "order by abs(s.captured_epoch-?),s.id limit 4",
+            "order by abs(s.captured_epoch-?),s.id",
             (row["camera_id"], current.epoch - _LIVE_NOTICE_SECONDS, current.epoch + _LIVE_NOTICE_SECONDS,
              source, current.epoch),
-        ).fetchall()
+        )
+        assessments = 0
         for peer in peers:
             other = _live_look(conn, peer, _objects(peer["objects_json"]))
             if other is None or other.sample_id != peer["sample_id"] or other.capture_session != current.capture_session:
@@ -598,19 +609,26 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
             if (abs(sighting.epoch - received) > _LIVE_NOTICE_SECONDS
                     or report.qualification["establishment_zone_policy"] != sighting.qualification["establishment_zone_policy"]):
                 continue
+            # Acquisition precedes final attribution and EMA correlation.
+            # Count only compatible, eligible observations toward the limit.
+            labels = report.qualification["camera_notice_admission"].get("compatible_labels") or ()
+            eligible = set()
+            for item in sighting.objects:
+                if (item.get("alert_eligible") is True and item.get("frame_geometry_trusted") is True
+                        and item.get("frame_source") == "live_fast_path"
+                        and semantic_label_compatible(item.get("label"), labels)):
+                    eligible.update(_presentation_sources(row["camera_id"], sighting.epoch, item))
+            if not eligible:
+                continue
+            if assessments >= 4:
+                break
+            assessments += 1
             samples = self._sample_payloads(conn, [report.sample_id, sighting.sample_id])
             assessment, samples, _ = self._assess_scene_samples(
                 conn, report.row, report.objects, report.qualification, samples,
             )
             if assessment["status"] != "supported" or assessment["reason"] != "semantic_camera_notice_confirmed":
                 continue
-            # Acquisition precedes final attribution and EMA correlation.
-            # A raw box must never override a later veto on that observation.
-            eligible = set()
-            for item in sighting.objects:
-                if (item.get("label") and item.get("alert_eligible") is True
-                        and item.get("frame_geometry_trusted") is True and item.get("frame_source") == "live_fast_path"):
-                    eligible.update(_presentation_sources(row["camera_id"], sighting.epoch, item))
             supporting = set(assessment["supporting_observation_ids"])
             if not supporting or not supporting <= eligible:
                 continue
@@ -866,17 +884,6 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
         )
         alerts_pending = force_revision
         episode = conn.execute("select p.* from scene_episodes p join scene_event_membership m on m.episode_id=p.id where m.event_id=?", (row["id"],)).fetchone()
-        if live_confirmation is not None:
-            # An earlier context projection may already own the observation.
-            # Its alert entries now carry the new decision under that event.
-            owners = conn.execute(
-                "select distinct event_id from scene_observations indexed by scene_observation_source "
-                "where source_observation_id in "
-                "(select value from json_each(?)) and episode_id=? and event_id!=?",
-                (_json(assessment["supporting_observation_ids"]), episode["id"], row["id"]),
-            ).fetchall()
-            for owner in owners:
-                self._scene_refresh_alerts(conn, owner["event_id"])
         conn.execute("insert into scene_event_establishment values(?,?) on conflict(event_id) do update set decision_id=excluded.decision_id", (row["id"], decision_id))
         priority_changed = False
         if supported:

@@ -150,15 +150,16 @@ class _ProjectedObservations:
                          for source in dict.fromkeys(look[4] for look in looks)}
         self._rows = {}
         if looks:
-            for observation_id, owner, snapshot, subject, locked, label in packed_rows(
-                conn, "id,episode_id,snapshot_path,object_id,association_locked,label_override",
-                "(select o.id,o.episode_id,o.snapshot_path,o.object_id,s.association_locked,s.label_override "
+            for observation_id, owner, event_id, snapshot, subject, locked, label in packed_rows(
+                conn, "id,episode_id,event_id,snapshot_path,object_id,association_locked,label_override",
+                "(select o.id,o.episode_id,o.event_id,o.snapshot_path,o.object_id,s.association_locked,s.label_override "
                 "from scene_observations o join scene_objects s on s.id=o.object_id "
                 "where o.id in (select value from json_each(?)))",
                 (_json([*self._derived, *self._derived.values()]),),
             ):
                 self._rows[observation_id] = {
-                    "id": observation_id, "episode_id": owner, "snapshot_path": snapshot, "object_id": subject,
+                    "id": observation_id, "episode_id": owner, "event_id": event_id,
+                    "snapshot_path": snapshot, "object_id": subject,
                     "association_locked": locked, "label_override": label,
                 }
                 self._subjects[subject] = (locked, label)
@@ -1589,7 +1590,16 @@ class EventStoreSceneMixin:
         if conn.execute("insert or ignore into scene_event_decision_backfill values(?)", (event_id,)).rowcount:
             for observed in conn.execute("select id,payload_json from scene_observations where event_id=?", (event_id,)):
                 backfill.append(self._scene_decision_row(observed["id"], json.loads(observed["payload_json"])))
-        changed = self._scene_record_decisions(conn, decisions) or changed
+        if self._scene_record_decisions(conn, decisions):
+            changed = True
+            # A frame reused by another trigger stays with its original event.
+            # Refresh that event's alert summary in the same transaction.
+            owners = {
+                prior["event_id"] for decision in decisions
+                if decision and (prior := known.get(decision[1])) and "event_id" in prior
+            }
+            for owner in owners - {event_id}:
+                self._scene_refresh_alerts(conn, owner)
         self._scene_record_decisions(conn, backfill)
         # A deferring caller already forced this revision and refreshes alerts
         # once after its context projection, which recomputes them anyway.
