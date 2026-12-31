@@ -1521,6 +1521,7 @@ class CameraWorkerTest(unittest.TestCase):
 
     def test_visual_backup_requires_persistent_strong_motion_without_onvif(self) -> None:
         camera = CameraConfig(id="gate", name="Gate", stream_url="rtsp://example.invalid/main")
+        camera.onvif.enabled = True  # Configured, but disconnected.
         config = MotionQualificationConfig(
             mode="camera_rescue",
             camera_mode_background_fps=2,
@@ -1551,8 +1552,27 @@ class CameraWorkerTest(unittest.TestCase):
         self.assertEqual(effectiveness["ema_onvif_matches"], 0)
         self.assertEqual(effectiveness["ema_without_onvif"], 1)
 
+    def test_single_trigger_modes_do_not_contribute_onvif_misses(self) -> None:
+        camera = CameraConfig(id="entry", name="Entry", stream_url="rtsp://example.invalid/main")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            worker = make_worker(camera, Path(tmpdir), motion_config=MotionQualificationConfig(mode="camera_rescue"))
+            controller = worker.motion_events.episode_controller
+            controller.on_agreement("disabled", 100, False)
+            camera.onvif.enabled = True
+            worker.reconfigure_motion_policy(MotionQualificationConfig(mode="adaptive"), camera)
+            controller.on_agreement("adaptive", 110, False)
+            self.assertEqual(worker.onvif.effectiveness_snapshot()["ema_qualified_observations"], 0)
+            worker.reconfigure_motion_policy(MotionQualificationConfig(
+                mode="camera_rescue", visual_backup_max_triggers_5m=1, visual_backup_cooldown_seconds=60,
+            ), camera)
+            controller.on_agreement("disconnected", 120, False)
+            self.assertEqual(worker.onvif.effectiveness_snapshot()["ema_without_onvif"], 1)
+            self.assertEqual(controller.maximum_ema_requests_5m, 1)
+            self.assertEqual(controller.cooldown_seconds, 60)
+
     def test_visual_backup_merges_with_admitted_request_without_duplicate(self) -> None:
         camera = CameraConfig(id="gate", name="Gate", stream_url="rtsp://example.invalid/main")
+        camera.onvif.enabled = True
         config = MotionQualificationConfig(
             mode="camera_rescue",
             visual_backup_warmup_seconds=0,
