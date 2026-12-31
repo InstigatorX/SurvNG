@@ -38,6 +38,8 @@ MAX_ENRICHMENT_SOURCES = 16
 # and a short incident drain. Bound both the frame references and their age.
 MAX_OPTIONAL_OBJECT_WAITERS = 16
 OPTIONAL_OBJECT_WAIT_SECONDS = 0.65
+# Give a fresh detection a chance to use the last worker during confirmation.
+CONFIRMATION_YIELD_SECONDS = 0.15
 # Ignore peer notifications during the first cancellation interval.
 PRODUCER_HOLD_SECONDS = 0.05
 
@@ -356,6 +358,9 @@ class InferenceSupervisor:
             if security:
                 self._security_waiting += 1
                 initial = workload is InferenceWorkload.INCIDENT_INITIAL
+                budget = None if initial else admission_budget()
+                if budget is not None:
+                    yield_until = min(deadline, started + min(CONFIRMATION_YIELD_SECONDS, budget.remaining))
                 if initial:
                     self._initial_waiting += 1
                 try:
@@ -381,7 +386,17 @@ class InferenceSupervisor:
                             or blocked_by_initial
                             or blocked_by_refinement_cap
                         ):
-                            break
+                            # Only opt-in refinements yield. At either limit,
+                            # resume normal admission without losing this frame.
+                            if budget is None or self._refinement_active < max(1, len(self._object_workers) - 1):
+                                break
+                            before = time.monotonic()
+                            if before >= yield_until:
+                                break
+                            self._device_condition.wait(evidence_wait_timeout(yield_until - before))
+                            spent = time.monotonic() - before
+                            budget.remaining = max(0.0, budget.remaining - spent)
+                            continue
                         remaining = deadline - time.monotonic()
                         if remaining <= 0:
                             self._device_workload_stats[workload]["timed_out"] += 1

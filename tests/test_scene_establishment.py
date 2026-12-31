@@ -913,3 +913,150 @@ def test_scene_polling_only_shortens_wait_for_fresh_candidates(tmp_path, monkeyp
     assert service._recovery_wait_seconds(None) == 1
     store.enqueue_detection_job(job_id="retry", camera_id="gate", dedupe_key="retry", payload={}, available_at=now+.25)
     assert service._recovery_wait_seconds(None) == .25
+
+
+@pytest.mark.parametrize("now", [1008, 1016])
+def test_first_confirmation_runs_alongside_ordinary_jobs(tmp_path, monkeypatch, now):
+    import threading
+    from survng.app.evidence_work import admission_budget, check_evidence_cancellation, optional_evidence_work_active
+    from survng.app.motion_pipeline.decision_handler import MotionDecisionOutcome
+    from tests.test_motion_incidents import _service
+
+    store = EventStore(tmp_path)
+    monkeypatch.setattr("time.time", lambda: 1000)
+    service, decision = _service(acquire(store, tmp_path), refinement_store=store)
+    monkeypatch.setattr("time.time", lambda: now)
+    service.scene_evidence_ready = lambda *_: True
+    service._refinement_stop = threading.Event()
+    verify = processor(store, confirmation_result(), tmp_path)
+    started, processed, finished = (threading.Event() for _ in range(3))
+    turns = []
+
+    def refine(topic, *args, **kwargs):
+        if topic == "scene/confirmation":
+            started.set()
+            assert processed.wait(3)
+            assert not optional_evidence_work_active() and admission_budget() is not None
+            check_evidence_cancellation()
+            return verify.refine(topic, *args, **kwargs)
+        turns.append(topic)
+        assert started.wait(3)
+        assert admission_budget() is None
+        service._security_work_pending.set()
+        if len(turns) == 2:
+            processed.set()
+            assert finished.wait(3)
+        return MotionDecisionOutcome(None, "", False)
+
+    def record(stage, *args):
+        if stage == "verification":
+            finished.set()
+        if stage == "complete" and len(turns) == 2:
+            service._refinement_stop.set()
+
+    service._record_worker_stage = record
+    decision.refine.side_effect = refine
+    for key in ("one", "two"):
+        store.enqueue_detection_job(job_id=key, camera_id="gate", dedupe_key=key, payload={
+            "topic": "motion", "event_at": datetime.fromtimestamp(now, timezone.utc).isoformat(),
+        })
+    service._run_refinements_until_error()
+    assert turns == ["motion", "motion"]
+    assert decision.refine.call_count == 3
+    assert finished.is_set() and service._confirmation is None
+    assert len(store.list_scene_incidents()) == 1
+
+
+def test_contention_retry_is_bounded_and_reverts_to_optional_work(tmp_path, monkeypatch):
+    from survng.app.evidence_work import EvidenceWorkPreempted, optional_evidence_work_active
+    from tests.test_motion_incidents import _service
+
+    store = EventStore(tmp_path)
+    now = 1000
+    monkeypatch.setattr("time.time", lambda: now)
+    service, decision = _service(acquire(store, tmp_path), refinement_store=store)
+    priorities = []
+
+    def busy(*args, **kwargs):
+        priorities.append(optional_evidence_work_active())
+        raise EvidenceWorkPreempted()
+
+    decision.refine.side_effect = busy
+    now = 1015
+    assert service._run_scene_candidate()
+    assert not service._run_scene_candidate()
+    now = 1030
+    assert service._run_scene_candidate()
+    assert priorities == [False, False]
+    now = 1031
+    assert not service._run_scene_candidate()
+    now = 1045
+    assert not service._run_scene_candidate(priority_only=True)
+    assert service._run_scene_candidate()
+    assert priorities == [False, False, True]
+
+
+def test_reserved_confirmation_still_cancels_on_stop(tmp_path, monkeypatch):
+    import threading
+    from survng.app.evidence_work import check_evidence_cancellation
+    from tests.test_motion_incidents import _service
+
+    store = EventStore(tmp_path)
+    now = 1000
+    monkeypatch.setattr("time.time", lambda: now)
+    service, decision = _service(acquire(store, tmp_path), refinement_store=store)
+    service._refinement_stop = threading.Event()
+
+    def shutdown(*args, **kwargs):
+        service._refinement_stop.set()
+        check_evidence_cancellation()
+        pytest.fail("verification continued past shutdown")
+
+    decision.refine.side_effect = shutdown
+    now = 1015
+    assert service._run_scene_candidate(priority_only=True)
+    decision.refine.assert_called_once()
+    with store._connect() as conn:
+        row = conn.execute("select state, reason, lease_owner from scene_candidate_jobs").fetchone()
+        assert tuple(row) == ("pending", "verification_preempted", "")
+
+
+@pytest.mark.parametrize("failure,now", [("claim", 1016), ("launch", 1016), ("launch", 1008)])
+def test_confirmation_failure_cannot_strand_claimed_ordinary_job(tmp_path, monkeypatch, failure, now):
+    import threading
+    from survng.app.motion_pipeline.decision_handler import MotionDecisionOutcome
+    from tests.test_motion_incidents import _service
+
+    store = EventStore(tmp_path)
+    monkeypatch.setattr("time.time", lambda: 1000)
+    service, decision = _service(acquire(store, tmp_path), refinement_store=store)
+    monkeypatch.setattr("time.time", lambda: now)
+    service._refinement_stop = threading.Event()
+    service.scene_evidence_ready = lambda *_: True
+    store.enqueue_detection_job(job_id="ordinary", camera_id="gate", dedupe_key="ordinary", payload={
+        "topic": "motion", "event_at": datetime.fromtimestamp(now, timezone.utc).isoformat(),
+    })
+
+    def fail(*args, **kwargs):
+        raise RuntimeError(failure)
+
+    def record(stage, *args):
+        if stage == "complete":
+            service._refinement_stop.set()
+
+    service._record_worker_stage = record
+    decision.refine.return_value = MotionDecisionOutcome(None, "", False)
+    with monkeypatch.context() as patch:
+        if failure == "claim":
+            patch.setattr(store, "claim_scene_candidate", fail)
+        else:
+            patch.setattr(threading.Thread, "start", fail)
+        service._run_refinements_until_error()
+    assert service._refinement_failures == 1
+    assert service._refinements_completed == 1
+    assert not store.pending_detection_job_ids("gate")
+    with store._connect() as conn:
+        row = conn.execute("select state,lease_owner,available_at_epoch from scene_candidate_jobs").fetchone()
+        assert tuple(row)[:2] == ("pending", "")
+        if failure == "launch":
+            assert row[2] == max(1015, now + 1)

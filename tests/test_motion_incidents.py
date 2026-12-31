@@ -1833,3 +1833,36 @@ def test_waiting_route_does_not_displace_an_earlier_event_deadline(recovery_stor
     route_clock(42)
     assert recovery_store.complete_detection_job("linked", 1, lease_owner="worker")
     assert claim(42)["id"] == "waiting"
+
+
+def test_parallel_confirmation_is_bounded_and_joined_on_worker_exit(monkeypatch):
+    first, _ = _service(MotionDecisionOutcome(None, "", False))
+    other, _ = _service(MotionDecisionOutcome(None, "", False))
+    started, release, finished = threading.Event(), threading.Event(), threading.Event()
+
+    def verify(job, *, priority_only):
+        started.set()
+        if priority_only and release.wait(3):
+            finished.set()
+
+    monkeypatch.setattr(first, "_claim_scene_candidate", lambda **kwargs: {"id": "one"})
+    monkeypatch.setattr(first, "_verify_scene_candidate", verify)
+    claim_other = Mock(return_value=None)
+    monkeypatch.setattr(other, "_claim_scene_candidate", claim_other)
+
+    def loop():
+        first._start_confirmation()
+        try:
+            assert started.wait(3)
+            other._start_confirmation()
+            claim_other.assert_not_called()
+        finally:
+            release.set()
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(first, "_refinement_loop", loop)
+    with pytest.raises(sqlite3.OperationalError, match="locked"):
+        first._run_refinements_until_error()
+    assert finished.is_set() and first._confirmation is None
+    other._start_confirmation()
+    claim_other.assert_called_once_with(priority_only=True)

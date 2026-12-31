@@ -732,6 +732,71 @@ class InferenceSupervisorTest(unittest.TestCase):
             InferenceWorkload.INCIDENT_REFINEMENT, shed_optional=False, source="", route=None
         )
 
+    def test_confirmation_yields_to_initial_before_using_last_worker(self) -> None:
+        from survng.app.evidence_work import cancellable_evidence_work
+        supervisor = InferenceSupervisor(DetectorConfig(object_worker_count=2))
+        self.addCleanup(supervisor.stop)
+        refinement = InferenceWorkload.INCIDENT_REFINEMENT
+        initial = InferenceWorkload.INCIDENT_INITIAL
+        self.assertTrue(supervisor._enter_device_workload(refinement))
+        waiting = threading.Event()
+        wait = supervisor._device_condition.wait
+
+        def signal_wait(timeout):
+            waiting.set()
+            return wait(timeout)
+
+        def confirm():
+            with cancellable_evidence_work(lambda: False, optional=False, admission_wait=.65):
+                return supervisor._enter_device_workload(refinement)
+
+        with patch.object(supervisor._device_condition, "wait", side_effect=signal_wait), ThreadPoolExecutor(1) as pool:
+            pending = pool.submit(confirm)
+            self.assertTrue(waiting.wait(1))
+            self.assertTrue(supervisor._enter_device_workload(initial, timeout=0))
+            supervisor._leave_device_workload(refinement)
+            self.assertFalse(pending.done())
+            supervisor._leave_device_workload(initial)
+            self.assertTrue(pending.result(timeout=1))
+        supervisor._leave_device_workload(refinement)
+
+    def test_confirmation_wait_is_bounded_per_frame_and_per_job(self) -> None:
+        from survng.app.evidence_work import cancellable_evidence_work
+        supervisor = self.supervisor
+        refinement = InferenceWorkload.INCIDENT_REFINEMENT
+        self.assertTrue(supervisor._enter_device_workload(refinement))
+        now = 0.
+
+        def wait(timeout):
+            nonlocal now
+            now += timeout
+
+        with patch("survng.app.inference_runtime.supervisor.time.monotonic", lambda: now), \
+             patch.object(supervisor._device_condition, "wait", side_effect=wait):
+            with cancellable_evidence_work(lambda: False, optional=False, admission_wait=.65):
+                for frame in range(1, 9):
+                    self.assertTrue(supervisor._enter_device_workload(refinement))
+                    supervisor._leave_device_workload(refinement)
+                    self.assertAlmostEqual(now, min(.15 * frame, .65))
+            self.assertTrue(supervisor._enter_device_workload(refinement))
+            self.assertAlmostEqual(now, .65)
+            supervisor._leave_device_workload(refinement)
+        supervisor._leave_device_workload(refinement)
+
+    def test_cancelled_confirmation_releases_admission_waiter(self) -> None:
+        from survng.app.evidence_work import EvidenceWorkPreempted, cancellable_evidence_work
+        supervisor = self.supervisor
+        refinement = InferenceWorkload.INCIDENT_REFINEMENT
+        self.assertTrue(supervisor._enter_device_workload(refinement))
+        stop = threading.Event()
+        with patch.object(supervisor._device_condition, "wait", side_effect=lambda _: stop.set()):
+            with self.assertRaises(EvidenceWorkPreempted):
+                with cancellable_evidence_work(stop.is_set, optional=False, admission_wait=.65):
+                    supervisor._enter_device_workload(refinement)
+        supervisor._leave_device_workload(refinement)
+        self.assertEqual(supervisor.workload_status()["security_waiting"], 0)
+        self.assertEqual(supervisor.workload_status()["security_active"], 0)
+
     def test_enrichment_admissions_are_attributed_to_their_job(self) -> None:
         from survng.app.evidence_work import cancellable_evidence_work
         worker = self.supervisor._object_workers[0]

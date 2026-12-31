@@ -231,3 +231,29 @@ def test_early_claim_rechecks_generation_without_holding_database_writer(tmp_pat
         job = ledger.claim_scene_candidate("gate", lease_owner="test")
         assert job["attempts"] == 1 and job["lease_generation"] == 2
         assert job["seed_sample_ids"] == ["a", "b"] and job["end_epoch"] == 118
+
+
+def test_protected_claim_skips_repeated_failure_even_when_new_job_is_early(tmp_path):
+    ledger = Ledger(tmp_path)
+    with patch("time.time", return_value=120) as clock:
+        sample(ledger, "old")
+        old = enqueue(ledger, "old")
+        for _ in range(2):
+            retry = ledger.claim_scene_candidate("gate", lease_owner="worker")
+            assert ledger.defer_scene_candidate(
+                retry["id"], lease_owner="worker", lease_token=retry["lease_token"],
+                reason="source_evidence_unavailable", retry_delay_seconds=0,
+            )
+        clock.return_value = 160
+        ledger.acquire_scene_sample(sample_id="new", camera_id="gate", captured_epoch=150,
+                                    source="discovery", status="complete", observations=[])
+        fresh = ledger.enqueue_scene_candidate("gate", seed_sample_id="new", start_epoch=140,
+                                               end_epoch=155, deadline_epoch=250, available_at_epoch=165)
+        assert ledger.claim_scene_candidate(
+            "gate", lease_owner="worker", priority_only=True, early_ready=lambda *_: False,
+        ) is None
+        reserved = ledger.claim_scene_candidate(
+            "gate", lease_owner="worker", priority_only=True, early_ready=lambda *_: True,
+        )
+        assert reserved["id"] == fresh["id"] and reserved["early"]
+        assert ledger.claim_scene_candidate("gate", lease_owner="worker")["id"] == old["id"]
