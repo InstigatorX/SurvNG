@@ -26,6 +26,7 @@ from .camera_semantics import (
     CAMERA_NOTICE_ADMISSION_VERSION,
     camera_notice_admission,
     camera_semantic_reports,
+    semantic_label_compatible,
 )
 from .motion_events import (
     MotionEventCoordinator,
@@ -456,8 +457,11 @@ class MotionDecisionOrchestrator:
                     "illumination_verification_probe",
                 }
             )
-            if batch.camera_notice_policy["motion_validated"] and representative.detection_intent_id:
-                self._events.episode_controller.mark_measured(representative.detection_intent_id)
+            if (
+                batch.camera_notice_policy["motion_validated"]
+                and result.features.get("motion_regions") and representative.detection_intent_id
+            ):
+                self._events.episode_controller.mark_camera_covered(representative.detection_intent_id)
             # A late background verdict can classify the scene as persistent
             # after the subject that triggered the notice has moved on. Verify
             # the object without treating the motion as validated.
@@ -1020,7 +1024,7 @@ class MotionDecisionOrchestrator:
         durable_incident = False
         episode_sequence = int(qualification["motion_episode_sequence"])
         try:
-            outcome = self._incidents.process(
+            decision = self._incidents.process(
                 representative.topic,
                 representative.message,
                 event_at,
@@ -1068,7 +1072,8 @@ class MotionDecisionOrchestrator:
                         qualification.get("motion_episode_managed")
                     ),
                 },
-            ).as_dict()
+            )
+            outcome = decision.as_dict()
             event_id = outcome.get("event_id")
             if event_id is not None:
                 durable_incident = True
@@ -1080,6 +1085,14 @@ class MotionDecisionOrchestrator:
                         int(event_id),
                         expected_sequence=episode_sequence,
                     )
+                    # Persisted activities include unconfirmed observations.
+                    # Only an eligible match covers this semantic claim.
+                    labels = qualification["camera_notice_admission"].get("compatible_labels")
+                    if labels and qualification.get("alert_eligible") and any(
+                        item.get("alert_eligible") and semantic_label_compatible(item.get("label"), labels)
+                        for item in decision.detected_objects
+                    ):
+                        self._events.episode_controller.mark_camera_covered(representative.detection_intent_id)
             object_outcome = outcome.get("object_detected")
             if object_outcome is False and (
                 outcome.get("refinement_pending") or outcome.get("rejection_reason") == "route_target_already_admitted"

@@ -135,6 +135,15 @@ def test_one_borderline_dropout_does_not_erase_persistent_motion() -> None:
     assert decisions[-1].window_samples == 4
 
 
+def test_isolated_weak_pulses_do_not_add_up_to_persistent_motion() -> None:
+    signal = EmaSignalConditioner("gate")
+    policy = _policy(warmup_seconds=0, grace_seconds=5)
+    for i in range(17):
+        pulse = i in (6, 11, 16)
+        result = _result(.54) if pulse else _result(0, accepted=False, reason="no_motion_blobs")
+        assert signal.evaluate(result, i / 2, i / 2, policy, detection_enabled=True).qualified is None
+
+
 def test_strong_ema_qualifies_without_waiting_for_camera_grace() -> None:
     conditioner = EmaSignalConditioner("gate")
     policy = _policy(warmup_seconds=0.0, grace_seconds=5.0)
@@ -1015,3 +1024,40 @@ def test_clear_while_busy_separates_the_next_visual_arrival(running) -> None:
     assert arrival.intent.intent_id != first.intent_id
     assert arrival.intent.sources == ("ema",)
     assert controller.intent(first.intent_id).camera_notice.categories == ("person",)
+    assert not controller.link_incident(99, expected_sequence=controller.current_sequence(first.intent_id))
+    controller.complete(first.intent_id, occurred_monotonic=1013.2)
+    assert controller.active_incident_event_id() is None
+
+
+@pytest.mark.parametrize(("capture", "arrival", "joined"), [(13.3, 1010.3, False), (10.3, 1013, True)])
+def test_queued_camera_joins_by_normalized_evidence_time(capture, arrival, joined) -> None:
+    controller = MotionEpisodeController("gate")
+    notice = CameraNotice("gate", 10, 1010, "RuleEngine/PeopleDetect")
+    first = controller.observe_camera(notice, generation=0).intent
+    controller.acknowledge_admission(first.intent_id, admitted=True, occurred_monotonic=1010.1)
+    ema = _qualified_region(track_id=4, region=(.1, .1, .4, .4), started_at=capture - 1)
+    decision = controller.observe_ema(replace(ema, observed_monotonic=arrival), generation=0)
+    assert (decision.intent.intent_id == first.intent_id) is joined
+    assert (decision.intent.camera_notice == notice) is joined
+    assert (controller.intent(first.intent_id).ema is not None) is joined
+
+
+@pytest.mark.parametrize("budget", ["episode", "camera"])
+def test_first_visual_region_after_camera_check_respects_work_limits(budget) -> None:
+    controller = MotionEpisodeController(
+        "gate", maximum_ema_requests_5m=1 if budget == "camera" else 3,
+        maximum_followups=1 if budget == "episode" else 2,
+    )
+    for track, at in enumerate((10, 15), 1):
+        first = controller.observe_camera(CameraNotice("gate", at, 1000 + at, "motion"), generation=0)
+        _admit_and_complete(controller, first, 1000.1 + at)
+        ema = _qualified_region(track_id=track, region=(.1 * track, .2, .2 * track, .4), started_at=at)
+        later = controller.observe_ema(ema, generation=0)
+        if track == 1:
+            assert later.reason == EpisodeDecisionReason.FOLLOWUP_RESERVED
+            _admit_and_complete(controller, later, 1001.1 + at)
+    assert later.reason == (
+        EpisodeDecisionReason.EMA_RATE_LIMITED if budget == "camera"
+        else EpisodeDecisionReason.FOLLOWUP_LIMIT_REACHED
+    )
+    assert controller.snapshot()["followup_count"] == 1
