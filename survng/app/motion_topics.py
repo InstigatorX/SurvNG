@@ -71,6 +71,11 @@ def motion_trigger_kind(topic: str) -> MotionTriggerKind:
     return MotionTriggerKind.CAMERA
 
 
+def is_ema_trigger_source(source: str) -> bool:
+    """Handle both stored qualification source names and original trigger topics."""
+    return source in {"ema", "adaptive", "visual_backup", "active_followup"} or motion_trigger_kind(source).is_ema
+
+
 def is_speech_topic(topic: str) -> bool:
     return motion_trigger_kind(topic) is MotionTriggerKind.SPEECH
 

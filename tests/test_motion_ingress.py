@@ -242,6 +242,21 @@ def test_adaptive_mode_retains_camera_evidence_without_queuing_detection() -> No
     owned.publish_event.assert_not_called()
 
 
+def test_adaptive_mode_camera_clear_preserves_visual_only_activity() -> None:
+    from tests.test_ema_v2 import _qualified_region
+    service, owned = _service(mode="adaptive")
+    controller = owned.events.episode_controller
+    first = controller.observe_ema(
+        _qualified_region(track_id=1, region=(.1, .1, .5, .5), started_at=10), generation=1,
+    ).intent
+    controller.acknowledge_admission(first.intent_id, admitted=True, occurred_monotonic=1011.1)
+    service.handle("onvif/motion", "clear", active=False)
+    later = controller.observe_ema(
+        _qualified_region(track_id=2, region=(.1, .1, .5, .5), started_at=10.6), generation=1,
+    )
+    assert later.intent.intent_id == first.intent_id
+
+
 def test_manual_topic_matching_is_case_insensitive() -> None:
     service, owned = _service(mode="adaptive")
 

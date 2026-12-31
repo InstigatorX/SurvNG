@@ -1753,23 +1753,26 @@ class EventStoreSceneMixin:
         } for a in alerts]
 
     @staticmethod
-    def _scene_incident_kinds(conn, incident_ids):
+    def _scene_incident_kinds(conn, incident_ids, *, semantic_members=None):
         """object / doorbell / speech / motion per incident, from its supported
         establishment decisions. Incidents none of whose decisions say (evidence
         from before establishment or zone policies) are absent; callers fall
-        back to whether the incident has labels."""
+        back to whether the incident has labels. When building an alert payload,
+        collect the event IDs established by semantic confirmation in this pass."""
         ids = list(incident_ids)
         kinds = {}
         for start in range(0, len(ids), 500):
             chunk = ids[start:start + 500]
             placeholders = ",".join("?" * len(chunk))
             for row in conn.execute(
-                "select p.incident_id," + _DECISION_KIND_SQL + " kind from scene_activity_decisions d "
+                "select p.incident_id,x.event_id,d.reason," + _DECISION_KIND_SQL + " kind from scene_activity_decisions d "
                 "join scene_event_establishment x on x.decision_id=d.id "
                 "join scene_event_membership m on m.event_id=x.event_id "
                 "join scene_episodes p on p.id=m.episode_id "
                 f"where p.incident_id in ({placeholders}) and d.verdict='supported'", chunk,
             ):
+                if semantic_members is not None and row["reason"] == "semantic_camera_notice_confirmed":
+                    semantic_members.add(row["event_id"])
                 if row["kind"]:
                     kinds.setdefault(row["incident_id"], set()).add(row["kind"])
         return {incident_id: combined_incident_kind(values) for incident_id, values in kinds.items()}
@@ -1894,17 +1897,27 @@ class EventStoreSceneMixin:
         coverage = {"state":"historical" if incident["historical"] else ("incomplete" if any(p["coverage"]["state"]!="sampled" for p in episode_payloads) else "sampled"),
                     "analyzed_through":max((p["coverage"].get("analyzed_through") or "" for p in episode_payloads),default="") or None,
                     "gaps":[g for p in episode_payloads for g in p["coverage"].get("gaps",[])]}
-        alerts = [json.loads(r[0]) for r in conn.execute("select a.payload_json from scene_alert_decisions a join scene_event_membership m on m.event_id=a.event_id "
-                                                      "join scene_episodes p on p.id=m.episode_id where p.incident_id=?",(incident_id,))]
+        semantic_members = set()
+        kinds = self._scene_incident_kinds(conn, [incident_id], semantic_members=semantic_members)
+        alerts = []
         current_subjects = {o["id"]:o["object_id"] for o in observations}
-        for event_decision in alerts:
-            for decision in event_decision.get("objects",[]):
-                if decision.get("observation_id") in current_subjects:
-                    decision["object_id"] = current_subjects[decision["observation_id"]]
+        for raw, in conn.execute(
+            "select a.payload_json from scene_alert_decisions a join scene_event_membership m on m.event_id=a.event_id "
+            "join scene_episodes p on p.id=m.episode_id where p.incident_id=?", (incident_id,),
+        ):
+            entry = json.loads(raw)
+            entry["objects"] = [item for item in entry.get("objects", [])
+                                if item.get("observation_id") in current_subjects]
+            for item in entry["objects"]:
+                item["object_id"] = current_subjects[item["observation_id"]]
+            # A confirmed notice can reuse a frame owned by another member.
+            # Its empty summary must not give a muted subject a motion alert.
+            if entry["objects"] or entry["event_id"] not in semantic_members:
+                alerts.append(entry)
         identities=[identity for r in conn.execute("select s.payload_json from scene_identities s join scene_event_membership m on m.event_id=s.event_id "
                                                   "join scene_episodes p on p.id=m.episode_id where p.incident_id=?",(incident_id,)) for identity in json.loads(r[0])]
         payload["establishment"] = self._scene_establishment(conn, incident_id)
-        payload["kind"] = self._scene_incident_kinds(conn, [incident_id]).get(incident_id) or ("object" if labels else "motion")
+        payload["kind"] = kinds.get(incident_id) or ("object" if labels else "motion")
         payload.update(id=incident_id,incident_id=incident_id,revision=incident["revision"],schema_version=3,state=incident["state"],historical=bool(incident["historical"]),
                        start_at=_iso(incident["start_epoch"]),end_at=_iso(incident["end_epoch"]),start_epoch=incident["start_epoch"],last_epoch=incident["end_epoch"],
                        duration_seconds=incident["end_epoch"]-incident["start_epoch"],event_ids=[r["id"] for r in rows],
@@ -1958,10 +1971,6 @@ class EventStoreSceneMixin:
             event["objects"] = [item for item in event.get("objects", []) if _display_confidence(item)]
             if "labels" in event and event is not payload:
                 event["labels"] = sorted({item["label"] for item in event["objects"] if item.get("label")})
-        visible_ids = {row["id"] for row in observations}
-        for decision in payload.get("alert_decisions", []):
-            decision["objects"] = [item for item in decision.get("objects", [])
-                                   if item.get("observation_id") in visible_ids]
         if include_gallery:
             payload["evidence_images"] = self._scene_gallery_payload(conn, incident_id)
         return payload

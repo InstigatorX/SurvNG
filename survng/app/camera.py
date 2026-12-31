@@ -533,7 +533,10 @@ class CameraWorker:
         )
 
         def observe_agreement(episode_id: str, captured_at: float, matched: bool) -> None:
-            if self.onvif.record_ema_observation(matched, captured_at, episode_id=episode_id):
+            listener = self.onvif
+            if not listener.camera.onvif.enabled or self.motion_qualification.settings()[0] != "camera_rescue":
+                return
+            if listener.record_ema_observation(matched, captured_at, episode_id=episode_id):
                 self.motion_state.increment_stat("visual_backup_onvif_matches", 1)
 
         self.motion_events.episode_controller.on_agreement = observe_agreement
@@ -1025,6 +1028,9 @@ class CameraWorker:
             next_camera = camera.model_copy(deep=True)
             next_camera.motion_qualification = next_override
             self.motion_qualification.reconfigure_policy(next_global, next_camera)
+            self.motion_events.episode_controller.configure_rescue_policy(
+                self.motion_qualification.visual_backup_policy()
+            )
             self.motion_analysis.config = next_global
             self.motion_decisions.config = next_global
             # Do not carry scene-readiness or persistence accumulated under a

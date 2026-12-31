@@ -436,10 +436,10 @@ export function visualBackupVerdict({
   if (!attemptCount) {
     return {
       id: "visual-backup",
-      title: "EMA check results",
+      title: "Initial EMA checks",
       tone: OCCUPANCY_TONES.idle,
-      headline: "No EMA checks recorded",
-      detail: "There are no EMA check results to compare for this period.",
+      headline: "No initial EMA checks recorded",
+      detail: "Follow-up checks are counted separately in Motion Audit.",
       suggestion: "Nothing to change.",
       setting,
     };
@@ -447,9 +447,9 @@ export function visualBackupVerdict({
   if (objectCount) {
     return {
       id: "visual-backup",
-      title: "EMA check results",
+      title: "Initial EMA checks",
       tone: OCCUPANCY_TONES.good,
-      headline: `${objectCount.toLocaleString()} EMA check${objectCount === 1 ? "" : "s"} detected an object`,
+      headline: `${objectCount.toLocaleString()} initial EMA check${objectCount === 1 ? "" : "s"} detected an object`,
       detail: `${attemptCount.toLocaleString()} EMA check${attemptCount === 1 ? "" : "s"} · ${asCount(none).toLocaleString()} found none${incomplete ? ` · ${asCount(incomplete).toLocaleString()} incomplete` : ""}.`,
       suggestion: "Review EMA checks alongside ONVIF notices in Motion Audit.",
       setting,
@@ -457,9 +457,9 @@ export function visualBackupVerdict({
   }
   return {
     id: "visual-backup",
-    title: "EMA check results",
+    title: "Initial EMA checks",
     tone: OCCUPANCY_TONES.warning,
-    headline: `${attemptCount.toLocaleString()} EMA check${attemptCount === 1 ? "" : "s"} and no objects found`,
+    headline: `${attemptCount.toLocaleString()} initial EMA check${attemptCount === 1 ? "" : "s"} and no objects found`,
     detail: "These checks have no recorded object detections.",
     suggestion: "Review the EMA checks in Motion Audit before changing motion settings.",
     setting,

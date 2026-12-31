@@ -150,11 +150,14 @@ def _live_look(conn, row, objects):
         # original trigger's receipt clock. Use independent corroboration
         # only when both clocks belong to the affirmative notice itself.
         notices = (q.get("motion_evidence") or {}).get("camera", ())
-        if q.get("trigger_count", 1) != 1 or (notices and (
-            len(notices) != 1 or notices[0]["topic"] != row["topic"]
-            or abs(notices[0]["event_at"] - _epoch(row["created_at"])) > 1e-6
-        )):
+        if q.get("trigger_count", 1) != 1:
             return None
+        if notices:
+            event_at = _epoch(row["created_at"])
+            claims = [n for n in notices if n.get("classes")]
+            matching = [n for n in notices if n["topic"] == row["topic"] and abs(n["event_at"] - event_at) <= 1e-6]
+            if len(claims) != 1 or matching != claims:
+                return None
         source = "event_notice"
     elif q.get("alert_eligible") and (
         (trigger == "camera" and kind == "generic_camera")
@@ -624,8 +627,19 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
                 break
             assessments += 1
             samples = self._sample_payloads(conn, [report.sample_id, sighting.sample_id])
-            assessment, samples, _ = self._assess_scene_samples(
-                conn, report.row, report.objects, report.qualification, samples,
+            # The live decision can veto one subject without vetoing another.
+            # Keep all boxes as context and apply that veto only to assessment
+            # copies. The complete acquisition still goes to the episode.
+            candidates = [
+                {**sample, "observations": [
+                    dict(item) if item["id"] in eligible else
+                    {**item, "incident_eligible": False, "incident_ineligible_reasons": ["object_not_incident_eligible"]}
+                    for item in sample["observations"]
+                ]}
+                for sample in samples
+            ]
+            assessment, _, _ = self._assess_scene_samples(
+                conn, report.row, report.objects, report.qualification, candidates,
             )
             if assessment["status"] != "supported" or assessment["reason"] != "semantic_camera_notice_confirmed":
                 continue

@@ -240,17 +240,19 @@ class MotionEventIngressService:
                 event_timing = self.event_clock.resolve(event_at, received_at)
                 normalized_event_at = event_timing.sampling_at
 
+            visual_only = self.qualification.settings()[0] == "adaptive" and not manual
             if not active:
-                self.events.episode_controller.note_motion_inactive(
-                    observed_monotonic=time.monotonic(),
-                    generation=generation,
-                )
+                if not visual_only:
+                    self.events.episode_controller.note_motion_inactive(
+                        observed_monotonic=time.monotonic(),
+                        generation=generation,
+                    )
                 return
 
             self.qualification.observe_event(
                 topic, message, normalized_event_at, received_at
             )
-            if self.qualification.settings()[0] == "adaptive" and not manual:
+            if visual_only:
                 # Camera notices remain diagnostic evidence in visual-trigger mode,
                 # but cannot create object-detection jobs.
                 return

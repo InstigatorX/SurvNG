@@ -1307,30 +1307,45 @@ def route_clock(monkeypatch):
     return at
 
 
-def test_successive_route_checks_cannot_keep_a_burst_alive(recovery_store, route_clock) -> None:
-    checks = []
-    for index in range(19):
-        route_clock(index * 9.8 / 18)
-        job = _recovery_job("route:gate:garage:1")
-        job.qualification["route_occurrence_id"] = str(index)
-        checks.append(_enqueue_recovery(recovery_store, job))
+@pytest.mark.parametrize(("delay", "notice_at", "notice_turn"), [(0, 80, 8), (1.5, 69, 7)])
+def test_successive_route_checks_leave_a_turn_for_an_independent_notice(
+    recovery_store, route_clock, delay, notice_at, notice_turn,
+) -> None:
+    checks = [f"r{i:02}" for i in range(19)]
+    for index, name in enumerate(checks):
+        ready = route_clock(index * 9.8 / 18) + delay
+        recovery_store.enqueue_detection_job(
+            job_id=name, camera_id="gate", dedupe_key=name, available_at=ready,
+            payload={"evidence_ready_epoch": ready, "qualification": {
+                "detection_intent_id": "route:gate:garage:1", "route_occurrence_id": name,
+            }},
+        )
 
-    # The worker becomes free at 10s. Each check takes 9s. The ninth has
-    # only a couple of seconds left when a fresh notice competes for its turn.
-    route_clock(10)
+    def claim():
+        return recovery_store.claim_detection_job("gate", lease_owner="worker", event_maximum_age_seconds=60)
+
+    # Each check takes 9s. When the notice arrives at 69s, giving the
+    # extended burst both remaining turns would lose it at 92.5s.
+    order = []
     for index in range(9):
-        claim = recovery_store.claim_detection_job("gate", lease_owner="worker", event_maximum_age_seconds=60)
-        assert claim["id"] == checks[index]
-        if index == 7:
-            route_clock(80)
-            notice = _enqueue_recovery(recovery_store, _recovery_job("notice"))
-        route_clock(10 + (index + 1) * 9)
-        assert recovery_store.complete_detection_job(claim["id"], None, lease_owner="worker")
+        start = 10 + delay + index * 9
+        route_clock(start)
+        job = claim()
+        order.append(job["id"])
+        if start <= notice_at < start + 9:
+            route_clock(notice_at)
+            recovery_store.enqueue_detection_job(job_id="notice", camera_id="gate", dedupe_key="notice", payload={})
+        route_clock(start + 9)
+        assert recovery_store.complete_detection_job(job["id"], None, lease_owner="worker")
 
-    # At 91s every original check is over 80s old, even the last arrival.
-    claim = recovery_store.claim_detection_job("gate", lease_owner="worker", event_maximum_age_seconds=60)
-    assert claim["id"] == notice
-    for job_id in checks[9:]:
+    # All remaining checks are now over 80s past their own readiness.
+    assert claim() is None
+    notice = _recovery_row(recovery_store, "notice")
+    assert (notice["state"], notice["attempts"]) == ("completed", 1)
+    expected = checks[:8]
+    expected.insert(notice_turn, "notice")
+    assert order == expected
+    for job_id in checks[8:]:
         row = _recovery_row(recovery_store, job_id)
         assert (row["state"], row["last_error"], row["attempts"]) == ("failed", "stale_refinement", 0)
 

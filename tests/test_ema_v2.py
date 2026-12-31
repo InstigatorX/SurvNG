@@ -166,16 +166,16 @@ def test_strong_ema_qualifies_without_waiting_for_camera_grace() -> None:
     assert decisions[-1].qualified.candidate_started_at == 10.0
 
 
-@pytest.mark.parametrize(("interval", "count"), [(0.5, 11), (0.43, 13)])
+@pytest.mark.parametrize(("interval", "count", "fps"), [(0.5, 11, 5), (0.43, 13, 5), (13 / 30, 13, 2)])
 def test_weaker_motion_retains_enough_samples_for_long_persistence(
-    interval: float, count: int,
+    interval: float, count: int, fps: float,
 ) -> None:
     conditioner = EmaSignalConditioner("gate")
     policy = _policy(
         warmup_seconds=0.0,
         grace_seconds=5.0,
         minimum_consecutive=3,
-        sample_fps=5.0,
+        sample_fps=fps,
     )
     for at in (1.0, 1.5, 2.0):
         conditioner.evaluate(
@@ -1061,3 +1061,97 @@ def test_first_visual_region_after_camera_check_respects_work_limits(budget) -> 
         else EpisodeDecisionReason.FOLLOWUP_LIMIT_REACHED
     )
     assert controller.snapshot()["followup_count"] == 1
+
+
+def test_intervening_camera_notice_cannot_hide_a_return_to_the_same_door() -> None:
+    controller = MotionEpisodeController("gate")
+    region = (.1, .2, .4, .6)
+    first = controller.observe_ema(_qualified_region(track_id=1, region=region, started_at=10), generation=0)
+    _admit_and_complete(controller, first, 1011.1)
+    notice = controller.observe_camera(CameraNotice("gate", 15, 1015, "motion"), generation=0)
+    _admit_and_complete(controller, notice, 1015.1)
+    later = controller.observe_ema(_qualified_region(track_id=2, region=region, started_at=15), generation=0)
+    assert later.reason == EpisodeDecisionReason.FOLLOWUP_RESERVED
+    assert later.intent.sources == ("camera", "ema")
+
+
+@pytest.mark.parametrize("queued", [True, False])
+def test_clear_separates_old_evidence_but_allows_new_visual_notice_pair(queued) -> None:
+    controller = MotionEpisodeController("gate")
+    first = controller.observe_ema(
+        _qualified_region(track_id=1, region=(.1, .1, .5, .5), started_at=10), generation=0,
+    )
+    _admit_and_complete(controller, first, 1011.1)
+    controller.note_motion_inactive(observed_monotonic=1012, generation=0)
+    second = controller.observe_ema(
+        _qualified_region(track_id=2, region=(.1, .1, .5, .5), started_at=15), generation=0,
+    ).intent
+    controller.acknowledge_admission(second.intent_id, admitted=True, occurred_monotonic=1016.1)
+    if not queued:
+        controller.complete(second.intent_id, occurred_monotonic=1016.2)
+    joined = controller.observe_camera(CameraNotice("gate", 16.3, 1016.3, "motion"), generation=0)
+    assert joined.intent.ema == second.ema
+    assert joined.intent.sources == ("camera", "ema")
+
+
+@pytest.mark.parametrize("clear", [False, True])
+@pytest.mark.parametrize("queued", [False, True])
+def test_late_generic_uses_last_qualified_position_and_respects_clears(clear, queued) -> None:
+    controller = MotionEpisodeController("gate")
+    matches = []
+    controller.on_agreement = lambda _, at, matched: matches.append(matched)
+    old = _qualified_region(track_id=1, region=(.1, .1, .5, .3), started_at=9)
+    new = _qualified_region(track_id=1, region=(.1, .6, .5, .9), started_at=11)
+    first = controller.observe_ema(old, generation=0)
+    if queued:
+        controller.acknowledge_admission(first.intent.intent_id, admitted=True, occurred_monotonic=1010.1)
+    else:
+        _admit_and_complete(controller, first, 1010.1)
+    update = controller.observe_ema(new, generation=0)
+    assert update.reason == (
+        EpisodeDecisionReason.MERGED_WITH_REQUEST if queued else EpisodeDecisionReason.FOLLOWUP_DUPLICATE
+    )
+    assert first.intent.ema == old
+    if clear:
+        controller.note_motion_inactive(observed_monotonic=1012.1, generation=0)
+    later = controller.observe_camera(CameraNotice("gate", 12.3, 1012.3, "motion"), generation=0)
+    assert later.intent.ema == (None if clear else new)
+    if queued:
+        assert controller.intent(first.intent.intent_id).ema == old
+    _admit_and_complete(controller, later, 1012.4)
+    assert matches == ([False] if clear else [False, True])
+
+
+def test_distinct_queued_visual_tracks_keep_their_own_qualified_frames() -> None:
+    controller = MotionEpisodeController("gate")
+    camera = controller.observe_camera(CameraNotice("gate", 10.3, 1010.3, "motion"), generation=0)
+    controller.acknowledge_admission(camera.intent.intent_id, admitted=True, occurred_monotonic=1010.4)
+    first = _qualified_region(track_id=1, region=(.1, .1, .5, .3), started_at=10)
+    second = _qualified_region(track_id=2, region=(.6, .6, .9, .9), started_at=11.6)
+    assert controller.observe_ema(first, generation=0).reason == EpisodeDecisionReason.MERGED_WITH_REQUEST
+    later = controller.observe_ema(second, generation=0)
+    assert later.reason == EpisodeDecisionReason.FOLLOWUP_RESERVED
+    assert later.intent.ema == second
+    assert later.intent.sources == ("ema",)
+    assert controller.intent(camera.intent.intent_id).ema == first
+
+
+@pytest.mark.parametrize("separate", [True, False])
+def test_a_measured_camera_region_only_covers_its_own_activity(separate) -> None:
+    controller = MotionEpisodeController("gate")
+    first = controller.observe_camera(CameraNotice("gate", 10, 1010, "motion"), generation=0)
+    upper = (.1, .1, .4, .3)
+    controller.mark_camera_covered(first.intent.intent_id, [upper], 1)
+    _admit_and_complete(controller, first, 1010.1)
+    controller.link_incident(42)
+    lower = (.1, .6, .5, .9)
+    seen = _qualified_region(track_id=2 if separate else 1, region=lower if separate else upper, started_at=10.9)
+    decision = controller.observe_ema(seen, generation=0)
+    if separate:
+        assert decision.reason == EpisodeDecisionReason.FOLLOWUP_RESERVED
+        assert decision.intent.sources == ("camera", "ema")
+    else:
+        assert decision.reason == EpisodeDecisionReason.FOLLOWUP_DUPLICATE
+        controller.note_motion_inactive(observed_monotonic=1012, generation=0)
+        same = replace(seen, captured_at=13.5, observed_monotonic=1013.5)
+        assert controller.observe_ema(same, generation=0).reason == EpisodeDecisionReason.FOLLOWUP_DUPLICATE

@@ -25,8 +25,12 @@ from typing import Callable, Iterable
 
 from .camera_semantics import camera_notice_admission
 from .motion import MotionQualificationResult
+from .motion_correlation import intersects_motion_region
 
 LOGGER = logging.getLogger(__name__)
+
+# Frame and background admission allow for camera cadence jitter.
+MIN_SAMPLE_INTERVAL_RATIO = 0.85
 
 VISUAL_BACKUP_EXCLUDED_REASONS = frozenset({
     "global_illumination_change",
@@ -198,7 +202,7 @@ class EmaSignalConditioner:
         minimum = policy.minimum_consecutive
         # Live windows can arrive ahead of the nominal background cadence.
         # Keep enough history for the elapsed interval, bounded by sampling FPS.
-        maximum_samples = math.ceil(policy.grace_seconds * policy.sample_fps) + 2
+        maximum_samples = math.ceil(policy.grace_seconds * policy.sample_fps / MIN_SAMPLE_INTERVAL_RATIO) + 2
         while len(self._samples) > minimum + 1 and (
             len(self._samples) > maximum_samples
             or self._samples[1].captured_at <= captured_at - policy.grace_seconds
@@ -405,7 +409,11 @@ class _Episode:
     ema_at: float | None = None
     camera_at: float | None = None
     agreement: bool | None = None
-    camera_covered: bool = False
+    # Keep the latest qualified position apart from the immutable frame in
+    # the worker's request. A later ONVIF report needs the current position.
+    latest_ema: EmaQualified | None = None
+    camera_regions: tuple[tuple[float, float, float, float], ...] = ()
+    camera_track: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -562,8 +570,8 @@ class MotionEpisodeController:
             peer_time = intent.event_at if intent else event_at
             if intent and ema and intent.camera_notice:
                 peer_time = intent.camera_notice.event_at
-            elif intent and camera_notice and intent.ema:
-                peer_time = intent.ema.captured_at
+            elif intent and camera_notice and intent.ema and episode.latest_ema:
+                peer_time = episode.latest_ema.captured_at
             nearby = abs(event_at - peer_time) <= self.evidence_window_seconds
             # A second visitor can pass the same camera before the first
             # delivery is claimed. Never attach that person's claim to old
@@ -573,39 +581,47 @@ class MotionEpisodeController:
             if intent and (queued or running):
                 if camera_notice or (ema and intent.camera_notice and not intent.ema):
                     separate = episode.camera_ended or (queued and not nearby)
-                elif ema:
-                    separate = (queued or episode.camera_ended) and self._new_track(episode, ema)
+                elif ema and episode.camera_ended:
+                    separate = self._new_track(episode, ema)
             if separate:
                 self._processing[intent.intent_id] = episode
                 self._episode = None
                 episode = self._episode_for(observed_monotonic)
-                pending = running = False
+                pending = running = queued = False
                 intent = None
             episode.sources.add(source)
             episode.failed_admission_sources.discard(source)
             episode.updated_monotonic = max(episode.updated_monotonic, observed_monotonic)
+            if ema and not episode.camera_ended and self._same_visual_track(episode, ema):
+                self._update_position(episode, ema)
             # A claimed request is immutable. The first usable visual region
             # and generic notice can still establish zone motion in either order.
             # A semantic claim cannot confer authority on a different check.
-            late_peer = intent and not pending and nearby and not episode.camera_ended
+            peer = intent and nearby and not episode.camera_ended
             first_region = bool(
-                late_peer and ema and not intent.ema and intent.camera_notice and not intent.camera_notice.manual
+                peer and not pending and ema and not intent.ema and intent.camera_notice and not intent.camera_notice.manual
             )
+            # A qualified track can move between zones while the worker is
+            # busy. Leave its queued frame intact and pair the new position.
             first_generic = bool(
-                late_peer and camera_notice and not camera_notice.categories and not camera_notice.manual
-                and intent.ema and not intent.camera_notice
+                peer and camera_notice and not camera_notice.categories and not camera_notice.manual
+                and intent.ema and episode.latest_ema and not intent.camera_notice
+                and (not pending or (queued and episode.latest_ema.captured_at > intent.ema.captured_at))
             )
-            if first_region and episode.camera_covered and episode.status is not DetectionRequestStatus.FAILED:
+            if first_region and episode.status is not DetectionRequestStatus.FAILED and self._camera_covers(episode, ema):
                 self._record_agreement(episode, ema, None)
                 self._remember_ema(episode, ema)
                 return self._decision(
                     EpisodeDecisionReason.FOLLOWUP_DUPLICATE, source, observed_monotonic, episode, intent,
                 )
-            covered_running = (
-                running and not first_region and not first_generic
+            # One queue item holds exactly one EMA frame. A distinct track
+            # must pass the same follow-up checks before and after claim.
+            occupied = bool(queued and ema and intent and intent.ema)
+            covered = (
+                (running or occupied) and not first_region and not first_generic
                 and not self._needs_new_check(episode, intent, camera_notice, ema, event_at)
             )
-            if intent and (pending or covered_running):
+            if intent and ((pending and not occupied and not first_generic) or covered):
                 notices = intent.camera_notices
                 if camera_notice is not None:
                     notices = self._merge_notices(notices, camera_notice)
@@ -625,7 +641,7 @@ class MotionEpisodeController:
                     )
                 if episode.admission_acknowledged:
                     episode.admitted_sources.add(source)
-                    if ema is not None and not running:
+                    if ema is not None and not running and not occupied:
                         self._remember_ema(episode, ema)
                     self._record_agreement(episode, ema, camera_notice)
                 if camera_notice is not None:
@@ -641,7 +657,7 @@ class MotionEpisodeController:
                 retained = MotionSource.EMA
             elif first_region and not intent.camera_notice.categories:
                 retained = MotionSource.CAMERA
-            episode.ema = intent.ema if retained is MotionSource.EMA else ema
+            episode.ema = episode.latest_ema if retained is MotionSource.EMA else ema
             episode.camera_notice = intent.camera_notice if retained is MotionSource.CAMERA else camera_notice
             episode.speech_notice = speech_notice
             bypass_ema_limits = bool(
@@ -649,7 +665,7 @@ class MotionEpisodeController:
                 and ema.result.features.get("security_verification_bypass_limits")
             )
             live_probe_allowed = False
-            distinct_track = bool(running and ema and self._new_track(episode, ema))
+            distinct_track = bool((running or occupied) and ema and self._new_track(episode, ema))
             if (
                 camera_notice and intent and not episode.camera_ended
                 and not camera_notice.manual and episode.status is DetectionRequestStatus.COMPLETED
@@ -719,8 +735,6 @@ class MotionEpisodeController:
                         observed_monotonic=observed_monotonic,
                         generation=generation,
                     )
-                if ema is not None:
-                    self._remember_ema(episode, ema)
                 return self._decision(
                     EpisodeDecisionReason.EMA_RATE_LIMITED,
                     source,
@@ -758,21 +772,44 @@ class MotionEpisodeController:
             return notices
         return (*notices, incoming)
 
-    def mark_camera_covered(self, intent_id: str) -> None:
-        """This claim has a measured motion region or matching eligible object."""
+    def mark_camera_covered(self, intent_id: str, regions: object, track: object = None) -> None:
+        """Retain only the area checked by this specific camera claim."""
         with self._lock:
             episode = self._processing.get(intent_id, self._episode)
             if episode and episode.intent and episode.intent.intent_id == intent_id:
-                episode.camera_covered = True
+                episode.camera_regions = tuple(self._regions(regions))
+                episode.camera_track = self._track_id(track)
+
+    def _camera_covers(self, episode: _Episode, ema: EmaQualified) -> bool:
+        track = self._track_id(ema.result.features.get("motion_region_track_id"))
+        if track and episode.camera_track and track != episode.camera_track:
+            return False
+        regions = self._regions(ema.result.features.get("motion_regions"))
+        if episode.intent and episode.intent.camera_notice and episode.intent.camera_notice.categories:
+            # A person can occupy only a small part of a motion region.
+            # Use the detector's live box-to-motion test for object coverage.
+            return any(intersects_motion_region(box, regions[-1:]) for box in episode.camera_regions)
+        return bool(regions and self._region_covered(episode.camera_regions, regions[-1]))
+
+    def _same_visual_track(self, episode: _Episode, ema: EmaQualified) -> bool:
+        track = self._track_id(ema.result.features.get("motion_region_track_id"))
+        return bool(track and episode.latest_ema and track == self._track_id(
+            episode.latest_ema.result.features.get("motion_region_track_id")
+        ))
+
+    @staticmethod
+    def _update_position(episode: _Episode, ema: EmaQualified) -> None:
+        if episode.latest_ema is None or ema.captured_at >= episode.latest_ema.captured_at:
+            episode.latest_ema = ema
+            episode.ema_at = ema.captured_at
 
     def _new_track(self, episode: _Episode, ema: EmaQualified) -> bool:
         track = self._track_id(ema.result.features.get("motion_region_track_id"))
+        gap = (ema.captured_at - episode.latest_ema.captured_at if episode.latest_ema
+               else ema.observed_monotonic - episode.last_request_monotonic)
         return bool(
             track is not None and track not in episode.known_track_ids
-            and (
-                episode.camera_ended
-                or ema.observed_monotonic - episode.last_request_monotonic > self.evidence_window_seconds
-            )
+            and (episode.camera_ended or gap > self.evidence_window_seconds)
         )
 
     def _needs_new_check(
@@ -899,7 +936,7 @@ class MotionEpisodeController:
         sources: Iterable[MotionSource] | None = None,
         live_probe: bool = False,
     ) -> EpisodeDecision:
-        if episode.status is DetectionRequestStatus.RUNNING and episode.intent:
+        if episode.status in {DetectionRequestStatus.RUNNING, DetectionRequestStatus.ADMITTED} and episode.intent:
             # A late claim or distinct track uses the usual durable queue.
             # Completing the first job must not settle the queued successor.
             self._processing[episode.intent.intent_id] = replace(episode)
@@ -910,7 +947,7 @@ class MotionEpisodeController:
         camera = episode.camera_notice if pending_sources.intersection(
             {MotionSource.CAMERA, MotionSource.MANUAL}
         ) else None
-        if source is MotionSource.CAMERA:
+        if source is MotionSource.CAMERA or (source is MotionSource.EMA and not live_probe):
             episode.camera_ended = False
         intent = DetectionIntent(
             intent_id=f"{episode.episode_id}:request:{episode.intent_sequence}",
@@ -931,7 +968,8 @@ class MotionEpisodeController:
         episode.intent = intent
         episode.status = DetectionRequestStatus.RESERVED
         episode.admission_acknowledged = False
-        episode.camera_covered = False
+        episode.camera_regions = ()
+        episode.camera_track = None
         episode.pending_sources = pending_sources
         episode.last_request_monotonic = observed_monotonic
         if live_probe:
@@ -1281,7 +1319,9 @@ class MotionEpisodeController:
                 return
             episode.camera_ended = True
             episode.camera_at = None
-            if MotionSource.EMA not in episode.admitted_sources and episode.status in {
+            episode.ema_at = None
+            episode.latest_ema = None
+            if not episode.known_track_ids and MotionSource.EMA not in episode.admitted_sources and episode.status in {
                 DetectionRequestStatus.COMPLETED,
                 DetectionRequestStatus.FAILED,
                 DetectionRequestStatus.ABORTED,
@@ -1374,7 +1414,6 @@ class MotionEpisodeController:
         first_region: bool = False,
     ) -> EpisodeDecisionReason:
         if episode.followup_count >= self.maximum_followups:
-            self._remember_ema(episode, ema)
             return EpisodeDecisionReason.FOLLOWUP_LIMIT_REACHED
         if (
             observed_monotonic - episode.last_request_monotonic
@@ -1386,29 +1425,25 @@ class MotionEpisodeController:
         track_id = self._track_id(ema.result.features.get("motion_region_track_id"))
         regions = self._regions(ema.result.features.get("motion_regions"))
         if track_id is not None and track_id in episode.known_track_ids:
-            self._remember_ema(episode, ema)
             return EpisodeDecisionReason.FOLLOWUP_DUPLICATE
         if not regions:
             return EpisodeDecisionReason.FOLLOWUP_DUPLICATE
-        candidate = regions[-1]
-        overlap = max(
-            (self._intersection_over_union(candidate, known) for known in episode.covered_regions),
-            default=0.0,
-        )
-        center_distance = min(
-            (self._center_distance(candidate, known) for known in episode.covered_regions),
-            default=1.0,
-        )
-        if episode.covered_regions and not self._new_track(episode, ema) and (
-            overlap > self.followup_maximum_overlap
-            or center_distance < self.followup_minimum_center_distance
-        ):
-            self._remember_ema(episode, ema)
+        if not self._new_track(episode, ema) and self._region_covered(episode.covered_regions, regions[-1]):
             return EpisodeDecisionReason.FOLLOWUP_DUPLICATE
         return EpisodeDecisionReason.FOLLOWUP_RESERVED
 
+    def _region_covered(
+        self, regions: Iterable[tuple[float, float, float, float]], candidate: tuple[float, float, float, float],
+    ) -> bool:
+        return any(
+            self._intersection_over_union(candidate, known) > self.followup_maximum_overlap
+            or self._center_distance(candidate, known) < self.followup_minimum_center_distance
+            for known in regions
+        )
+
     @classmethod
     def _remember_ema(cls, episode: _Episode, ema: EmaQualified) -> None:
+        cls._update_position(episode, ema)
         track_id = cls._track_id(ema.result.features.get("motion_region_track_id"))
         if track_id is not None:
             episode.known_track_ids.add(track_id)

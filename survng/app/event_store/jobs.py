@@ -55,8 +55,8 @@ _WATCH_RELEASE_SQL = (
 
 # A slow check or a crashed worker can occupy a watch for one full lease.
 # Bound the shared delay by one event window from this check's own evidence,
-# then allow its normal claim window. Only new frames can move that bound.
-_EVIDENCE_READY_SQL = (
+# then allow its normal claim window. This cap only determines expiry.
+_EXPIRY_READY_SQL = (
     f"max({_PREDICTED_READY_SQL}, case when route_watch_id is null then 0 else "
     f"min(max({_CREATED_EPOCH_SQL}, {_PREDICTED_READY_SQL}) + {DETECTION_EVENT_JOB_MAXIMUM_AGE_SECONDS}, "
     f"coalesce({_WATCH_RELEASE_SQL}, 0)) end)"
@@ -975,7 +975,7 @@ class EventStoreJobsMixin:
         self, conn: sqlite3.Connection, camera_id: str, now: float,
         maximum_age_seconds: float, event_maximum_age_seconds: float | None,
     ) -> sqlite3.Row | None:
-        """Choose among due jobs on the same clock used to expire them.
+        """Choose among due jobs by how long each job or watch has waited.
 
         Either a probe or a linked event can establish an incident. Once a
         linked event has one probe window left, compare their claim deadlines.
@@ -987,12 +987,15 @@ class EventStoreJobsMixin:
         last_route, last_watch = self._last_probe_turn.get(camera_id, (None, None))
         probe_age = max(0.0, maximum_age_seconds)
         event_age = event_maximum_age_seconds or 0.0
-        # Sort job keys only, using the same evidence anchor as expiry.
+        # Rank the watch from its actual release. Applying the expiry cap
+        # here would give each old sibling priority over waiting notices.
         return conn.execute(
             f"""
             with due as (
                 select id, created_at, route_watch_id, attempts, redelivery_deadline,
-                       max({_CREATED_EPOCH_SQL}, {_EVIDENCE_READY_SQL}) as ready,
+                       max({_CREATED_EPOCH_SQL}, {_PREDICTED_READY_SQL},
+                           case when route_watch_id is null then 0
+                                else coalesce({_WATCH_RELEASE_SQL}, 0) end) as ready,
                        case
                            when json_type(payload_json, '$.refined_outcome') = 'object' then 3
                            when json_extract(payload_json, '$.qualification.scene_discovery') = 1 then 2
@@ -1109,8 +1112,8 @@ class EventStoreJobsMixin:
             "when redelivery_deadline <= ? then 1 "
             "when json_extract(payload_json, '$.existing_event_id') is not null "
             "or json_extract(payload_json, '$.qualification.scene_discovery') = 1 "
-            f"then created_at <= ? and {_EVIDENCE_READY_SQL} <= ? "
-            f"else created_at <= ? and {_EVIDENCE_READY_SQL} <= ? end) and (state = 'queued' "
+            f"then created_at <= ? and {_EXPIRY_READY_SQL} <= ? "
+            f"else created_at <= ? and {_EXPIRY_READY_SQL} <= ? end) and (state = 'queued' "
             "or (state = 'running' and lease_expires_at <= ?))",
             (
                 now_iso, camera_id, completion_cutoff, now,

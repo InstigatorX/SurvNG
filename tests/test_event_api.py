@@ -1283,6 +1283,18 @@ class EventApiSerializationTest(unittest.TestCase):
         self.assertEqual(payload["trigger_source"], "ema")
         self.assertEqual(payload["events"][0]["trigger_source"], "camera")
 
+    def test_ema_followup_can_open_an_incident_after_a_camera_miss(self) -> None:
+        for source in ("active_followup", "adaptive/active_followup"):
+            event = _event_row({
+                "id": 7, "camera_id": "drive", "kind": "motion",
+                "objects_json": json.dumps([{
+                    "status": "motion_qualification", "motion_qualification": {"trigger_source": source},
+                }, {"label": "person", "confidence": 0.8}]),
+                "created_at": "2026-07-30T14:00:00+00:00",
+            })
+            self.assertEqual(event["trigger_source"], "ema")
+            self.assertEqual(_incident_row("drive", [event])["trigger_source"], "ema")
+
     def test_incident_detail_hydrates_only_requested_incident(self) -> None:
         rows = [{
             "id": 7,

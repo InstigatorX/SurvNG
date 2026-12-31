@@ -13,6 +13,7 @@ from pydantic import TypeAdapter, ValidationError
 from typing_extensions import TypedDict
 
 from ..incident_utils import portable_media_path
+from ..motion_topics import is_ema_trigger_source
 from . import motion_history
 
 
@@ -99,7 +100,7 @@ def _event_contribution(row: sqlite3.Row) -> _Contribution | None:
     counts = {"allowed_events": 1, "object_events" if detected else "no_object_events": 1}
     if detected:
         trigger = str(qualification.get("trigger_source") or "camera").lower()
-        if trigger in {"adaptive", "visual_backup", "adaptive/visual_backup", "ema"}:
+        if is_ema_trigger_source(trigger):
             counts["ema_object_events"] = 1
         elif trigger == "speech":
             counts["speech_object_events"] = 1
