@@ -506,6 +506,7 @@ def create_recording_router(deps: RecordingRouteDependencies) -> RecordingRouteB
         end_epoch: float,
         source: str = "main",
         include_identities: bool = True,
+        compact: bool = False,
     ) -> dict:
         active_manager = _require_recording_camera(deps, camera_id)
         _validate_recording_range(start_epoch, end_epoch, 90000, "invalid recording day range")
@@ -525,18 +526,20 @@ def create_recording_router(deps: RecordingRouteDependencies) -> RecordingRouteB
             candidate for candidate in ("main", "live")
             if int(source_availability[candidate]["segment_count"]) > 0
         ]
-        events = active_manager.events.for_camera_range(
-            camera_id,
-            datetime.fromtimestamp(start_epoch, timezone.utc).isoformat(),
-            datetime.fromtimestamp(end_epoch, timezone.utc).isoformat(),
-            limit=5000,
-        )
-        public_events = [_event_row(event) for event in events]
-        timeline_incidents = _identity_hydrated_recording_incidents(
-            active_manager,
-            public_events,
-            include_identities=include_identities,
-        )
+        start_at = datetime.fromtimestamp(start_epoch, timezone.utc).isoformat()
+        end_at = datetime.fromtimestamp(end_epoch, timezone.utc).isoformat()
+        if compact and not include_identities:
+            public_events = []
+            incidents = active_manager.events.timeline_incidents(start_at, end_at, camera_id)
+            incidents.sort(key=lambda item: item["start_epoch"], reverse=True)
+        else:
+            events = active_manager.events.for_camera_range(camera_id, start_at, end_at, limit=5000)
+            public_events = [_event_row(event) for event in events]
+            incidents = [
+                _incident_list_payload(item) for item in _identity_hydrated_recording_incidents(
+                    active_manager, public_events, include_identities=include_identities,
+                )
+            ]
         return {
             "camera_id": camera_id,
             "source": selected_source,
@@ -550,10 +553,7 @@ def create_recording_router(deps: RecordingRouteDependencies) -> RecordingRouteB
             "availability": availability["ranges"],
             "recording_count": availability["segment_count"],
             "events": public_events,
-            "incidents": [
-                _incident_list_payload(incident)
-                for incident in timeline_incidents
-            ],
+            "incidents": incidents,
             "available_sources": available_sources,
         }
 
@@ -565,6 +565,7 @@ def create_recording_router(deps: RecordingRouteDependencies) -> RecordingRouteB
         end_epoch: float,
         source: str = "live",
         include_identities: bool = True,
+        compact: bool = False,
     ) -> dict:
         """Return local-index history for the synchronized all-camera recording view."""
         _validate_recording_range(
@@ -585,7 +586,14 @@ def create_recording_router(deps: RecordingRouteDependencies) -> RecordingRouteB
         cameras = list(active_config.cameras)
         camera_ids = {camera.id for camera in cameras}
         events_by_camera: dict[str, list[dict]] = {camera_id: [] for camera_id in camera_ids}
-        if hasattr(active_manager.events, "between_compact"):
+        markers_only = compact and not include_identities
+        if markers_only:
+            aggregate_incidents = [
+                _recording_grid_incident_payload(item)
+                for item in active_manager.events.timeline_incidents(start_at, end_at)
+                if item["camera_id"] in camera_ids
+            ]
+        elif hasattr(active_manager.events, "between_compact"):
             for event in active_manager.events.between_compact(start_at, end_at):
                 camera_id = str(event.get("camera_id") or "")
                 if camera_id in events_by_camera:
@@ -625,25 +633,26 @@ def create_recording_router(deps: RecordingRouteDependencies) -> RecordingRouteB
                     item["camera_id"] = camera.id
                     item["source"] = candidate
                     aggregate_ranges.append(item)
-            event_rows = events_by_camera[camera.id]
-            if not hasattr(active_manager.events, "between_compact"):
-                event_rows = active_manager.events.for_camera_range(
-                    camera.id,
-                    start_at,
-                    end_at,
-                    limit=5000,
+            if not markers_only:
+                event_rows = events_by_camera[camera.id]
+                if not hasattr(active_manager.events, "between_compact"):
+                    event_rows = active_manager.events.for_camera_range(
+                        camera.id,
+                        start_at,
+                        end_at,
+                        limit=5000,
+                    )
+                public_events = [_event_row(event) for event in event_rows]
+                hydrated_incidents = _identity_hydrated_recording_incidents(
+                    active_manager,
+                    public_events,
+                    include_identities=include_identities,
                 )
-            public_events = [_event_row(event) for event in event_rows]
-            hydrated_incidents = _identity_hydrated_recording_incidents(
-                active_manager,
-                public_events,
-                include_identities=include_identities,
-            )
-            incidents = [
-                _recording_grid_incident_payload(incident)
-                for incident in hydrated_incidents
-            ]
-            aggregate_incidents.extend(incidents)
+                incidents = [
+                    _recording_grid_incident_payload(incident)
+                    for incident in hydrated_incidents
+                ]
+                aggregate_incidents.extend(incidents)
             camera_payloads.append({
                 "camera_id": camera.id,
                 "camera_name": camera.name,

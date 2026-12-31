@@ -1379,14 +1379,23 @@ class EventStoreObjectClassMixin:
             after = self._object_classes(conn, objects)
             changes = []
             touched: dict[str, bool] = {}
+            hints_changed = bool(removed) or any(
+                row["class_key"] != existing.get((str(row["observation_id"]), int(row["classifier_id"])), "")
+                for row in rows
+            )
             for object_id in objects:
-                if before.get(object_id, {}) == after.get(object_id, {}):
+                unchanged = before.get(object_id, {}) == after.get(object_id, {})
+                if unchanged and not hints_changed:
                     continue
                 place = conn.execute(
-                    "select p.incident_id, o.camera_id, o.event_id, i.historical, i.end_epoch, i.state from scene_observations o "
+                    "select p.incident_id, o.camera_id, o.event_id, i.historical, i.start_epoch, i.end_epoch, i.state from scene_observations o "
                     "join scene_episodes p on p.id=o.episode_id join scene_incidents i on i.id=p.incident_id "
                     "where o.object_id=? order by o.captured_epoch desc limit 1", (object_id,)).fetchone()
                 if place is None:
+                    continue
+                if unchanged:
+                    # Crop hints can change even when a manual tag wins.
+                    self._invalidate_scene_facets(place)
                     continue
                 # An unconfirmed incident was never published: nothing to update.
                 live = (not silent and not place["historical"] and place["state"] != "unconfirmed"
@@ -1534,15 +1543,24 @@ class EventStoreObjectClassMixin:
             # Match on rowid within this statement so both observation lookups
             # use covering indexes. Reading id by episode from the table would
             # fetch the large observation rows twice for the entire window.
+            # Try recent crops first, then manual tags. The reverse index
+            # walks usually find today's matches early. LIMIT -1 preserves
+            # that order through the join without excluding older evidence.
             sql = (scope + """
                 select distinct k.key||':'||c.key
                 from object_classifier_classes c join object_classifiers k on k.id=c.classifier_id
                 where k.enabled=1 and c.archived=0 and c.key!='' and exists(select 1 from episodes)
                 and exists (
                     select 1 from (
-                        select observation_id from object_crop_classes where classifier_id=k.id and class_key=c.key
+                        select observation_id from (
+                            select observation_id from object_crop_classes
+                            where classifier_id=k.id and class_key=c.key order by rowid desc limit -1
+                        )
                         union all
-                        select observation_id from object_classifier_samples where classifier_id=k.id and class_key=c.key
+                        select observation_id from (
+                            select observation_id from object_classifier_samples
+                            where classifier_id=k.id and class_key=c.key order by created_at desc limit -1
+                        )
                     ) x cross join scene_observations o on o.id=x.observation_id
                     where o.rowid in (
                         select w.rowid from episodes p cross join scene_observations w on w.episode_id=p.id

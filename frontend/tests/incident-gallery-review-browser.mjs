@@ -125,6 +125,47 @@ try {
     "a mark saved during the second read must not skip the next unreviewed tile");
   await markingPage.close();
 
+  // A burst of revisions shares one small read. A
+  // changed tile below that range must still update, even after a reconnect.
+  const live = world(130);
+  const livePage = await browser.newPage();
+  livePage.setDefaultTimeout(6000);
+  await livePage.addInitScript(mockStream);
+  await livePage.route("**/api/**", live.route);
+  const prefetched = livePage.waitForResponse("**/incidents/search?**offset=60");
+  await livePage.goto(`${origin}/survng/incidents`);
+  await prefetched;
+  const liveRows = livePage.locator("#incident-results .live-activity-item");
+  await liveRows.nth(59).waitFor();
+  live.searches.length = 0;
+  live.incidents[5].priority = "high";
+  await livePage.evaluate(() => {
+    for (const id of [0, 5, 2]) {
+      window.stream.dispatchEvent(new MessageEvent("incident", { data: JSON.stringify({ incident_id: "incident-" + id }) }));
+    }
+  });
+  const high = (index) => liveRows.nth(index).getByRole("button", { name: "Explain high priority" });
+  await high(5).waitFor();
+  assert.deepEqual(live.searches, [{ limit: 16, offset: 0, review: "unreviewed" }]);
+  live.incidents[32].priority = "high";
+  await livePage.evaluate(() => window.stream.dispatchEvent(new MessageEvent("object_class_update", { data: JSON.stringify({ event_id: 1032 }) })));
+  await high(32).waitFor();
+  assert.ok(live.searches.at(-1).limit < INCIDENT_GALLERY_CHUNK);
+  // Newer incidents can push the changed card beyond the expected prefix.
+  live.incidents[32].priority = "low";
+  live.incidents.unshift(...[98, 99].map((n) => ({ ...live.incidents[n], id: "new-" + n, incident_id: "new-" + n })));
+  await livePage.evaluate(() => window.stream.dispatchEvent(new MessageEvent("incident", { data: JSON.stringify({ incident_id: "incident-32" }) })));
+  await liveRows.nth(34).getByRole("button", { name: "Explain low priority" }).waitFor();
+  live.incidents[4].review_verdict = "reviewed";
+  await livePage.evaluate(() => window.stream.dispatchEvent(new MessageEvent("incident", { data: JSON.stringify({ incident_id: "incident-2" }) })));
+  await high(6).waitFor();
+  assert.equal(await liveRows.count(), 60);
+  // The first connected event we see may already be a reconnect.
+  live.incidents[56].priority = "high";
+  await livePage.evaluate(() => window.stream.dispatchEvent(new MessageEvent("connected")));
+  await high(55).waitFor();
+  await livePage.close();
+
   // A correction to an older tile queues a full read behind the background
   // head refresh. Growing the list interrupts that request, not the correction.
   const growing = world(180);

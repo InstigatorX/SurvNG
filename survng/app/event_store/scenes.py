@@ -595,6 +595,7 @@ def _scene_visible_intervals(evidence):
 class EventStoreSceneMixin:
 
     def _init_scene_db(self):
+        self._scene_facet_cache = {}
         with self._lock, self._connect() as conn:
             conn.executescript("""
                 create table if not exists scene_incidents (
@@ -1631,11 +1632,22 @@ class EventStoreSceneMixin:
         return incident_id
 
 
-    def _scene_changed(self,conn,incident_id,*,notify=True):
+    def _invalidate_scene_facets(self, incident):
+        # Match _scene_query_where's overlap predicate, including one-sided
+        # windows and the narrowed zone variants. Replace even an empty cache
+        # so that readers already in flight cannot publish stale results.
+        self._scene_facet_cache = {
+            key: value for key, value in self._scene_facet_cache.copy().items()
+            if (key[0] is not None and incident["end_epoch"] < key[0])
+            or (key[1] is not None and incident["start_epoch"] >= key[1])
+        }
+
+    def _scene_changed(self,conn,incident_id,*,notify=True,facets_changed=True):
         incident_id=self._scene_resolve(conn,incident_id)
         conn.execute("update scene_incidents set revision=revision+1 where id=?",(incident_id,))
         incident = conn.execute("select * from scene_incidents where id=?",(incident_id,)).fetchone()
-        self._scene_facet_cache = {}
+        if facets_changed:
+            self._invalidate_scene_facets(incident)
         if notify and incident["state"] != "unconfirmed":
             # One pending marker per incident. Publication builds the newest
             # snapshot outside this commit, so superseded revisions coalesce.
@@ -2230,15 +2242,19 @@ class EventStoreSceneMixin:
         return {name: list(values) for name, values in result.items()}
 
     def _cached_scene_facet(self, key, query):
-        cache = getattr(self, "_scene_facet_cache", None)
-        if not isinstance(cache, dict):
-            cache = {}
-            self._scene_facet_cache = cache
-        if key not in cache:
-            if len(cache) > 32:
+        cache = self._scene_facet_cache
+        value = cache.get(key)
+        if value is None:
+            # A writer invalidates before commit. A concurrent WAL reader
+            # can still see the old rows, so skip caching in that case.
+            # Never wait for a writer or hold its lock across a query.
+            if not self._database_write_lock.acquire(False):
+                return query()
+            self._database_write_lock.release()
+            value = query()
+            if len(cache) >= 32:
                 cache.clear()
-            cache[key] = query()
-        value = cache[key]
+            cache[key] = value
         return {name: list(values) for name, values in value.items()} if isinstance(value, dict) else list(value)
 
     def _query_scene_incident_facets(self, *, start_epoch=None, end_epoch=None):
@@ -2926,7 +2942,7 @@ class EventStoreSceneMixin:
                                  (incident_id,_json({"operation":"identity_connection","source_incident_id":source,"event_id":event_id}),time.time()))
                     self._scene_recalculate(conn,incident_id)
             if identity_changed or connected:
-                self._scene_changed(conn,incident_id)
+                self._scene_changed(conn,incident_id,facets_changed=connected)
 
     def scene_pending_notifications(self,limit=100):
         """Newest snapshot for each incident with an unpublished change.
@@ -3003,7 +3019,7 @@ class EventStoreSceneMixin:
             for row in ids:
                 conn.execute("update scene_incidents set state='complete' where id=?",(row[0],))
                 historical=conn.execute("select historical from scene_incidents where id=?",(row[0],)).fetchone()[0]
-                self._scene_changed(conn,row[0],notify=not historical)
+                self._scene_changed(conn,row[0],notify=not historical,facets_changed=False)
 
     def correct_scene_incident(self,incident_id,expected_revision,correction):
         """Optimistic, atomic corrections. Raw model evidence is never rewritten."""
@@ -3117,7 +3133,9 @@ class EventStoreSceneMixin:
         self.mark_deleted_recordings([payload])
         return payload
 
-    @staticmethod
-    def _scene_recalculate(conn,incident_id):
+    def _scene_recalculate(self,conn,incident_id):
+        # Splits and merges can remove an incident from its former window.
+        # The new bounds alone cannot tell us which days are affected.
+        self._scene_facet_cache = {}
         conn.execute("update scene_incidents set start_epoch=(select min(start_epoch) from scene_episodes where incident_id=?),"
                      "end_epoch=(select max(end_epoch) from scene_episodes where incident_id=?) where id=?",(incident_id,incident_id,incident_id))

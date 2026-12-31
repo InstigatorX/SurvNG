@@ -475,6 +475,17 @@ class SceneIncidentTest(unittest.TestCase):
         self.assertNotIn("/observations/", incident.get("snapshot_url") or "")
         self.assertIsNone(self.store.list_scene_incident_cards()[0]["snapshot_observation_id"])
 
+        # Older event rows have no dimensions for the promoted picture.
+        # A recorded observation with no saved image still establishes its size.
+        with self.store._connect() as conn:
+            conn.execute("update events set objects_json=? where id=?", (json.dumps([person()]), event["id"]))
+            conn.execute("update scene_observations set snapshot_path='' "
+                         "where json_extract(payload_json,'$.frame_source')='recorded_main'")
+        current = self.store.scene_incident(event_id=event["id"])
+        self.assertNotIn("snapshot_observation_id", current)
+        marker, = self.store.timeline_incidents("2026-01-01", "2027-01-01")
+        self.assertNotIn("snapshot_observation_id", marker)
+
     def _cover_files(self, event_id):
         """The file the incident page and the incident card each show."""
         files = []

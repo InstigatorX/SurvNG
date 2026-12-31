@@ -598,14 +598,16 @@ class RecordingIndexMixin:
             # ORDER BY start_epoch normally walks all earlier segments.
             # Probe the end-time index in the same snapshot instead of
             # assuming that the last segment is near the current clock.
-            # Only the probe is capped: a long clip may overlap any window.
+            # Count the tail *after* the requested window. A day can
+            # contain thousands of matches on its own, even at the very
+            # end of the index. Both plans still include long overlaps.
             if not connection.in_transaction:
                 connection.execute("BEGIN")
             try:
                 large_tail = connection.execute(
                     f"SELECT 1 FROM recordings INDEXED BY {RETENTION_TOTALS_INDEX} "
                     "WHERE camera_id = ? AND source = ? AND end_epoch > ? LIMIT 1 OFFSET 512",
-                    (camera_id, source, start_epoch),
+                    (camera_id, source, end_epoch),
                 ).fetchone()
             except sqlite3.OperationalError as error:
                 if str(error) != f"no such index: {RETENTION_TOTALS_INDEX}":
@@ -1069,7 +1071,7 @@ class RecordingIndexMixin:
         # reading weeks of segments for every near-live update. Seek on end
         # instead and sort the matches. Keep both overlap predicates intact
         # so even unusually long segments spanning the window are included.
-        recent = start_epoch >= time.time() - GRID_RECENT_SECONDS
+        recent = end_epoch >= time.time() - GRID_RECENT_SECONDS
         hint = f"INDEXED BY {RETENTION_TOTALS_INDEX}" if recent else ""
         query = """
             SELECT name, camera_id, source, start_epoch, end_epoch,
