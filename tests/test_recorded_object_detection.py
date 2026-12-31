@@ -845,6 +845,47 @@ class RecordedBatchPolicyTest(unittest.TestCase):
         backend.detect(self.event, {"evidence_sampling": {"timeout_seconds": 0}})
         backend._read_recorded_frames.assert_not_called()
 
+    def test_decoder_budget_includes_time_waiting_for_a_process(self):
+        from survng.app.motion_pipeline.recorded_evidence import SamplingFailure
+
+        frame = np.zeros((16, 16, 3), np.uint8)
+        for batch in (True, False):
+            for wait in (1.75, 2.0):
+                with self.subTest(batch=batch, wait=wait):
+                    backend = self.backend(real_batch=True)
+                    del backend._read_recorded_frame
+                    backend.recorder.hardware_acceleration = "none"
+                    backend.recorder.ffmpeg_path = "ffmpeg"
+                    backend.decode_budget = Mock()
+                    lease = Mock()
+                    now = 100.0
+
+                    def acquire(**kwargs):
+                        nonlocal now
+                        now += wait
+                        return lease
+
+                    backend.decode_budget.acquire_process.side_effect = acquire
+                    result = SimpleNamespace(
+                        ok=True,
+                        output=[frame] if batch else cv2.imencode(".bmp", frame)[1].tobytes(),
+                        stderr=b"[showinfo@event_sample] n: 0 pts_time:0.5\n",
+                    )
+                    failures = []
+                    with (
+                        patch("survng.app.motion_pipeline.object_detection.time.monotonic", lambda: now),
+                        patch("survng.app.motion_pipeline.object_detection.run_decoder", return_value=result) as decode,
+                    ):
+                        read = backend._read_recorded_frames if batch else backend._read_recorded_frame
+                        read(Path(__file__), [.5] if batch else .5, deadline=102., failed=failures.append)
+                    lease.release.assert_called_once()
+                    if wait == 2.0:
+                        decode.assert_not_called()
+                        self.assertEqual(failures, [SamplingFailure.BUDGET])
+                    else:
+                        self.assertEqual(decode.call_args.kwargs["timeout"], .25)
+                        self.assertFalse(failures)
+
     def test_mutating_detector_stage_lists_cannot_modify_the_defaults(self):
         from survng.app.config import DetectorConfig
         mutated = DetectorConfig()

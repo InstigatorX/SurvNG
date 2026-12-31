@@ -8,10 +8,11 @@ import re
 import threading
 import time
 from collections import deque
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Protocol
+from typing import Any, Callable, Iterator, Protocol
 
 import cv2
 import numpy as np
@@ -2635,33 +2636,43 @@ class RecordedMotionObjectDetector:
                 timing["depth_inference_ms"] = float(metadata["inference_ms"])
         return merged
 
-    def _acquire_decode_process(
+    @contextmanager
+    def _decode_process_timeout(
         self,
         *,
         incident_epoch: float | None,
         deadline: float | None,
         budget_wait_sink: dict[str, float] | None,
-    ):
+    ) -> Iterator[float | None]:
+        """Charge the process permit wait against the same stage deadline."""
+        lease = None
         budget = self.decode_budget
-        if budget is None:
-            return None
-        wait_started = time.monotonic()
-        report_evidence_stage("decode_process_wait")
-        lease = budget.acquire_process(
-            incident_epoch=(
-                float(incident_epoch)
-                if incident_epoch is not None
-                else time.time()
-            ),
-            deadline=deadline,
-            cancelled=self.stop_requested,
-        )
-        if budget_wait_sink is not None:
-            budget_wait_sink["decode_budget_wait_ms"] = (
-                float(budget_wait_sink.get("decode_budget_wait_ms") or 0.0)
-                + (time.monotonic() - wait_started) * 1000.0
-            )
-        return lease
+        try:
+            if budget is not None:
+                wait_started = time.monotonic()
+                report_evidence_stage("decode_process_wait")
+                lease = budget.acquire_process(
+                    incident_epoch=float(incident_epoch) if incident_epoch is not None else time.time(),
+                    deadline=deadline,
+                    cancelled=self.stop_requested,
+                )
+                if budget_wait_sink is not None:
+                    budget_wait_sink["decode_budget_wait_ms"] = (
+                        float(budget_wait_sink.get("decode_budget_wait_ms") or 0.0)
+                        + (time.monotonic() - wait_started) * 1000.0
+                    )
+                if lease is None:
+                    yield None
+                    return
+            # A permit can become available at the deadline. Never launch
+            # FFmpeg with the time that was left before waiting for it.
+            timeout = RECORDED_DECODE_TIMEOUT_SECONDS
+            if deadline is not None:
+                timeout = min(timeout, deadline - time.monotonic())
+            yield timeout if timeout > 0 else None
+        finally:
+            if lease is not None:
+                lease.release()
 
     def _read_recorded_frame(
         self,
@@ -2689,13 +2700,9 @@ class RecordedMotionObjectDetector:
             seek = recording_decode_seek(path, sample_at, sample_at)
             for plan in decode_plans:
                 backend = plan.backend
-                timeout = RECORDED_DECODE_TIMEOUT_SECONDS
-                if deadline is not None:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        last_error = "recorded-frame deadline expired"
-                        break
-                    timeout = min(timeout, remaining)
+                if deadline is not None and time.monotonic() >= deadline:
+                    last_error = "recorded-frame deadline expired"
+                    break
                 command = build_decode_command(
                     self.recorder.ffmpeg_path,
                     path,
@@ -2710,20 +2717,16 @@ class RecordedMotionObjectDetector:
                     ) if part),
                     frames=1,
                 )
-                process_lease = self._acquire_decode_process(
+                with self._decode_process_timeout(
                     incident_epoch=incident_epoch,
                     deadline=deadline,
                     budget_wait_sink=budget_wait_sink,
-                )
-                if self.decode_budget is not None and process_lease is None:
-                    if failed:
-                        failed(SamplingFailure.BUDGET)
-                    return None
-                try:
+                ) as timeout:
+                    if timeout is None:
+                        if failed:
+                            failed(SamplingFailure.BUDGET)
+                        return None
                     result = run_decoder(command, backend=backend, timeout=timeout)
-                finally:
-                    if process_lease is not None:
-                        process_lease.release()
                 self._record_decoder_errors(
                     stderr=result.stderr,
                     path=path,
@@ -2803,12 +2806,8 @@ class RecordedMotionObjectDetector:
         process_count = 0
         for plan in recorded_decode_plans(self.recorder.hardware_acceleration):
             backend = plan.backend
-            timeout = RECORDED_DECODE_TIMEOUT_SECONDS
-            if deadline is not None:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                timeout = min(timeout, remaining)
+            if deadline is not None and time.monotonic() >= deadline:
+                break
             # Download only the selected surfaces from the hardware decoder.
             download_filter = f"{plan.download_filter}," if plan.download_filter else ""
             command = build_decode_command(
@@ -2825,16 +2824,15 @@ class RecordedMotionObjectDetector:
                 passthrough_timestamps=True,
                 frames=len(offsets),
             )
-            process_lease = self._acquire_decode_process(
+            with self._decode_process_timeout(
                 incident_epoch=incident_epoch,
                 deadline=deadline,
                 budget_wait_sink=budget_wait_sink,
-            )
-            if self.decode_budget is not None and process_lease is None:
-                if failed:
-                    failed(SamplingFailure.BUDGET)
-                return {}, process_count
-            try:
+            ) as timeout:
+                if timeout is None:
+                    if failed:
+                        failed(SamplingFailure.BUDGET)
+                    return {}, process_count
                 process_count += 1
                 result = run_decoder(
                     command,
@@ -2842,9 +2840,6 @@ class RecordedMotionObjectDetector:
                     timeout=timeout,
                     stdout_reader=read_bmp_frames,
                 )
-            finally:
-                if process_lease is not None:
-                    process_lease.release()
             stderr = result.stderr
             decoded_frames: list[Frame] = result.output or []
             self._record_decoder_errors(stderr=stderr, path=path, backend=backend)
