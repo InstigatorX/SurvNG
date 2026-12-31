@@ -678,7 +678,7 @@ class EventStoreSceneAcquisitionMixin:
                                (candidate_id,generation)).fetchone()
             return dict(row) if row else None
 
-    def claim_scene_candidate(self, camera_id, *, lease_owner, lease_seconds=60):
+    def claim_scene_candidate(self, camera_id, *, lease_owner, lease_seconds=60, early_ready=None):
         if not lease_owner:
             raise ValueError("lease owner required")
         now=time.time()
@@ -687,10 +687,24 @@ class EventStoreSceneAcquisitionMixin:
             due=conn.execute("select 1 from scene_candidate_jobs where camera_id=? and state in ('pending','running') "
                              "and (lease_expires_at_epoch is null or lease_expires_at_epoch<=?) "
                              "and (available_at_epoch<=? or deadline_epoch<=?) limit 1",(camera_id,now,now,now)).fetchone()
-        if due is None:
+            early = None
+            if due is None and early_ready is not None:
+                early = conn.execute(
+                    "select j.id,j.generation,j.start_epoch,j.end_epoch,s.captured_epoch "
+                    "from scene_candidate_jobs j join acquired_samples s "
+                    "on s.id=json_extract(j.seed_sample_ids_json,'$[0]') "
+                    "where j.camera_id=? and j.state='pending' and j.attempts=0 and j.generation=1 "
+                    "and j.available_at_epoch>? and j.end_epoch<=? and j.deadline_epoch>? "
+                    "order by j.available_at_epoch limit 1", (camera_id,now,now,now),
+                ).fetchone()
+        # Recording I/O must not hold a transaction or the events lock.
+        if due is None and (early is None or not early_ready(
+            early["captured_epoch"], early["start_epoch"], early["end_epoch"],
+        )):
             return None
         with self._lock,self._connect() as conn:
             conn.execute("begin immediate")
+            now = time.time()
             expired=conn.execute("select * from scene_candidate_jobs where camera_id=? "
                                  "and state in ('pending','running') and deadline_epoch<=? "
                                  "and (lease_expires_at_epoch is null or lease_expires_at_epoch<=?)",(camera_id,now,now)).fetchall()
@@ -706,12 +720,22 @@ class EventStoreSceneAcquisitionMixin:
                              "and available_at_epoch<=? and deadline_epoch>? "
                              "and (lease_expires_at_epoch is null or lease_expires_at_epoch<=?) "
                              "order by available_at_epoch,created_at limit 1",(camera_id,now,now,now)).fetchone()
+            # Due jobs always win. A merge or another worker invalidates the probe.
+            if row is None and early is not None:
+                row = conn.execute(
+                    "select * from scene_candidate_jobs where id=? and generation=? "
+                    "and state='pending' and attempts=0 and deadline_epoch>?",
+                    (early["id"], early["generation"], now),
+                ).fetchone()
             if row is None:
                 return None
             conn.execute("update scene_candidate_jobs set state='running',attempts=attempts+1,lease_owner=?,"
                          "lease_token=lease_token+1,lease_generation=generation,lease_expires_at_epoch=?,updated_at=? where id=?",
                          (lease_owner,min(row["deadline_epoch"],now+max(1,float(lease_seconds))),now,row["id"]))
-            return self._candidate_payload(conn.execute("select * from scene_candidate_jobs where id=?",(row["id"],)).fetchone())
+            job = self._candidate_payload(conn.execute("select * from scene_candidate_jobs where id=?",(row["id"],)).fetchone())
+            if row["available_at_epoch"] > now:
+                job["early"] = True
+            return job
 
     def renew_scene_candidate(self, candidate_id, *, lease_owner, lease_token, lease_seconds=60):
         """Keep a claim that is still being worked on, never past its deadline."""

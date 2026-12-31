@@ -4510,6 +4510,29 @@ class RecordedEvidenceReadinessTest(unittest.TestCase):
                         self.assertIsNone(result.sampling_failure)
                         self.assertEqual(result.sampled_window is not None, route)
 
+    def test_scene_readiness_requires_all_offsets_and_a_completed_fragment(self):
+        first = dict(path="first.mp4", start_epoch=990, end_epoch=1000)
+        last = dict(path="last.mp4", start_epoch=1000, end_epoch=1005.25, open=True)
+        backend = self.backend([first])
+        recorder = backend.recorder
+        recorder.open_recording = Mock(return_value=last)
+        recorder.recording_time_uncertain = Mock(return_value=False)
+        recorder.recording_at = Mock(side_effect=AssertionError("unexpected discovery"))
+        self.assertTrue(backend.scene_evidence_ready(1000, 990, 1005))
+        self.assertFalse(recorder.recording_rows_between.call_args.kwargs["discover_missing"])
+        recorder.open_recording.assert_called_once()
+        last["end_epoch"] = 1005.24
+        self.assertFalse(backend.scene_evidence_ready(1000, 990, 1005))
+        last.update(open=False, end_epoch=1005)
+        self.assertFalse(backend.scene_evidence_ready(1000, 990, 1005))
+        last["end_epoch"] = 1006
+        self.assertTrue(backend.scene_evidence_ready(1000, 990, 1005))
+        first["end_epoch"] = 999.5  # Only the near-trigger sample at -0.5 is missing.
+        self.assertFalse(backend.scene_evidence_ready(1000, 990, 1005))
+        first["end_epoch"] = 1000
+        recorder.recording_time_uncertain.return_value = True
+        self.assertFalse(backend.scene_evidence_ready(1000, 990, 1005))
+
     def test_scene_work_has_no_recorded_readiness(self) -> None:
         backend = self.backend([{"start_epoch": 988.0, "end_epoch": 998.0}])
         event_at = datetime.fromtimestamp(1000.0, timezone.utc)

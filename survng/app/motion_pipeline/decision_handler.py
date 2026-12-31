@@ -812,6 +812,18 @@ class MotionDecisionHandler:
         }
 
         detection_completed = frame is not None and not detection_failure(objects)
+        # A partial window can already support one object. Admitting it would
+        # make a retry replay that decision and miss objects in the failed slots.
+        if qualification.pop("early_scene_confirmation", False) and (
+            failure or not detection_completed or getattr(provider_result, "recording_gap", False)
+            or not any(item.get("samples") for item in objects if item.get("status") == "scene_observations")
+        ):
+            release_gallery_reservation()
+            return MotionDecisionOutcome(
+                event_id=None, snapshot_path="", object_detected=None,
+                rejection_reason=str(failure or SamplingFailure.INCOMPLETE),
+                processing_timing=processing_timing, retry_recording=True,
+            )
         route_probe = recorded_check and existing_event_id is None and _route_origin(qualification) is not None
         gap_exhausted = (
             route_probe and failure in (SamplingFailure.NOT_READY, SamplingFailure.INCOMPLETE)

@@ -914,6 +914,37 @@ class RecordedMotionObjectDetector:
         with self._scene_frames_lock:
             self._scene_frames.append(retained)
 
+    def scene_evidence_ready(self, captured: float, start: float, end: float) -> bool:
+        """Check coverage of the actual confirmation plan without decoding or discovery."""
+        stages, *_ = resolve_recorded_refinement_plan(
+            self.detector.config, camera_id=self.camera.id,
+            event_at=datetime.fromtimestamp(captured, timezone.utc),
+            qualification={"scene_confirmation": True,
+                           "scene_confirmation_window": {"start_epoch": start, "end_epoch": end}},
+        )
+        offsets = _flatten_refinement_stages(stages)
+        sampler = _EventRecordedSampler(
+            camera_id=self.camera.id, recorder=self.recorder, frame_reader=self._read_recorded_frame,
+            rows=self._prefetch_recording_rows(event_epoch=captured, planned_offsets=offsets),
+        )
+        for offset in offsets:
+            target = captured + offset
+            row = sampler.recording_at(target, indexed_only=True)
+            if row is not None:
+                if not row.get("path") or row.get("open"):
+                    return False
+                continue
+            if sampler.time_rejected:
+                return False
+            row = sampler._open_recording(target)
+            if not row or not row.get("path") or row.get("timing_uncertain") or sampler.time_uncertain(row["path"]):
+                return False
+            if not float(row["start_epoch"]) <= target < float(row["end_epoch"]):
+                return False
+            if row.get("open", True) and target + RECORDED_OPEN_SEGMENT_TAIL_SECONDS > float(row["end_epoch"]):
+                return False
+        return True
+
     def recorded_evidence_ready_at(
         self,
         event_at: datetime,

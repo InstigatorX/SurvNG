@@ -210,3 +210,24 @@ def test_confirmation_includes_prior_empty_discovery_for_arrival_evidence(tmp_pa
         job=ledger.enqueue_scene_candidate('gate',seed_sample_id='person-now',start_epoch=95,end_epoch=105,deadline_epoch=200)
     assert job['start_epoch']==90
     assert job['end_epoch']==105
+
+
+def test_early_claim_rechecks_generation_without_holding_database_writer(tmp_path):
+    ledger = Ledger(tmp_path)
+    with patch("time.time", return_value=110) as clock:
+        for key in ("b", "a"):
+            sample(ledger, key)
+        ledger.enqueue_scene_candidate("gate", seed_sample_id="b", start_epoch=95, end_epoch=105,
+                                       deadline_epoch=200, available_at_epoch=115)
+
+        def merge(captured, start, end):
+            assert (captured, start, end) == (100, 95, 105)
+            ledger.enqueue_scene_candidate("gate", seed_sample_id="a", start_epoch=90, end_epoch=118,
+                                           deadline_epoch=200, available_at_epoch=125)
+            return True
+
+        assert ledger.claim_scene_candidate("gate", lease_owner="test", early_ready=merge) is None
+        clock.return_value = 115
+        job = ledger.claim_scene_candidate("gate", lease_owner="test")
+        assert job["attempts"] == 1 and job["lease_generation"] == 2
+        assert job["seed_sample_ids"] == ["a", "b"] and job["end_epoch"] == 118

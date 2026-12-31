@@ -271,6 +271,7 @@ class MotionIncidentService:
         decision_processor: MotionDecisionProcessor,
         refinement_store: DetectionJobStore,
         evidence_ready_at: Callable[[datetime, dict[str, Any]], float | None] | None = None,
+        scene_evidence_ready: Callable[[float, float, float], bool] | None = None,
         sampled_look_current: Callable[[datetime, dict[str, Any], object], bool] | None = None,
         best_cover_pass: Callable[[Callable[[], bool]], bool] | None = None,
     ) -> None:
@@ -278,6 +279,8 @@ class MotionIncidentService:
         self.camera_id = camera_id
         self.decision_processor = decision_processor
         self.evidence_ready_at = evidence_ready_at
+        self.scene_evidence_ready = scene_evidence_ready
+        self._next_scene_probe = 0.0
         self.sampled_look_current = sampled_look_current
         self.refinement_store = refinement_store
         self._status_lock = threading.Lock()
@@ -792,12 +795,48 @@ class MotionIncidentService:
 
         return beat
 
+    def _priority_check(self, beat: Callable[[], None] | None = None) -> Callable[[], bool]:
+        next_priority_check = 0.0
+
+        def preempted() -> bool:
+            nonlocal next_priority_check
+            if beat is not None:
+                beat()
+            if self._security_work_pending.is_set() or bool(self._refinement_stop and self._refinement_stop.is_set()):
+                return True
+            # A durable retry can become due without a new in-memory enqueue.
+            # Bound the read frequency while decoding/awaiting capacity.
+            now = time.monotonic()
+            if now >= next_priority_check:
+                next_priority_check = now + 0.25
+                due = getattr(self.refinement_store, "has_due_detection_job", None)
+                if callable(due) and due(self.camera_id):
+                    self._security_work_pending.set()
+                    return True
+            return False
+
+        return preempted
+
+    def _scene_ready(self, captured: float, start: float, end: float) -> bool:
+        self._next_scene_probe = time.monotonic() + 1.0
+        try:
+            if self.scene_evidence_ready is None or self.scene_evidence_ready(captured, start, end) is not True:
+                return False
+            preempted = self._priority_check()
+            return not preempted()
+        except Exception:
+            LOGGER.debug("scene readiness unavailable for %s", self.camera_id, exc_info=True)
+            return False
+
     def _run_scene_candidate(self) -> bool:
         """Verify a retained acquisition without inventing an event to own work."""
         claim = getattr(self.refinement_store, "claim_scene_candidate", None)
         if not callable(claim) or self._security_work_pending.is_set():
             return False
-        job = claim(self.camera_id, lease_owner=self._lease_owner)
+        if self.scene_evidence_ready is not None and self._drain_deadline is None and time.monotonic() >= self._next_scene_probe:
+            job = claim(self.camera_id, lease_owner=self._lease_owner, early_ready=self._scene_ready)
+        else:
+            job = claim(self.camera_id, lease_owner=self._lease_owner)
         if job is None:
             return False
         owner = {"lease_owner": self._lease_owner, "lease_token": job["lease_token"]}
@@ -806,6 +845,11 @@ class MotionIncidentService:
         def stopped() -> bool:
             beat()
             return bool(self._refinement_stop and self._refinement_stop.is_set())
+
+        def defer(reason: str) -> None:
+            # A speculative miss must not restart the original 15-second hold.
+            retry = {"retry_delay_seconds": max(0.0, job["available_at_epoch"] - time.time())} if job.get("early") else {}
+            self.refinement_store.defer_scene_candidate(job["id"], reason=reason, **owner, **retry)
 
         try:
             seed = self.refinement_store.scene_sample(job["seed_sample_ids"][0])
@@ -819,6 +863,8 @@ class MotionIncidentService:
                 "scene_confirmation_window": {"start_epoch": job["start_epoch"], "end_epoch": job["end_epoch"]},
                 "detection_intent_id": "scene-confirmation:" + job["id"] + ":" + str(job["lease_generation"]),
             }
+            if job.get("early"):
+                qualification["early_scene_confirmation"] = True
             event_at = datetime.fromtimestamp(seed["captured_epoch"], timezone.utc)
             admitted = self.refinement_store.scene_candidate_admission(job["id"], job["lease_generation"])
             if admitted:
@@ -830,7 +876,7 @@ class MotionIncidentService:
                 )
             else:
                 with cancellable_evidence_work(
-                    stopped, source="scene_confirmation",
+                    self._priority_check(beat) if job.get("early") else stopped, source="scene_confirmation",
                 ):
                     outcome = self.decision_processor.refine(
                         "scene/confirmation", "Verification of observed activity", event_at,
@@ -838,22 +884,25 @@ class MotionIncidentService:
                         require_eligible_object=False, require_motion_correlation=False,
                     )
             decision_id = outcome.scene_activity_decision_id
+            if not decision_id and job.get("early") and outcome.retry_recording:
+                defer(outcome.rejection_reason or "verification_incomplete")
+                return True
             if not decision_id:
                 raise RuntimeError("verification did not persist an activity decision")
             decision = self.refinement_store.scene_activity_decision(decision_id)
             if decision["verdict"] in {"pending", "incomplete"}:
-                self.refinement_store.defer_scene_candidate(job["id"], reason=decision["reason"], **owner)
+                defer(decision["reason"])
             else:
                 self.refinement_store.finish_scene_candidate(job["id"], decision_id=decision_id, **owner)
             self._record_timing(outcome, kind="refine")
         except EvidenceWorkPreempted:
-            self.refinement_store.defer_scene_candidate(job["id"], reason="verification_preempted", **owner)
+            defer("verification_preempted")
         except SceneCandidateLeaseLost:
             # The claim that replaced this one, or the deadline, settles the job.
             LOGGER.info("scene verification for %s candidate %s ended after its deadline or a newer claim",
                         self.camera_id, job["id"])
         except Exception as error:
-            self.refinement_store.defer_scene_candidate(job["id"], reason="verification_failed:" + type(error).__name__, **owner)
+            defer("verification_failed:" + type(error).__name__)
             LOGGER.exception("scene verification failed for %s candidate %s", self.camera_id, job["id"])
         return True
 
@@ -868,26 +917,10 @@ class MotionIncidentService:
             return False
         event_id = int(requirement["event_id"])
         reason = "cover_attempt_failed"
-        next_priority_check = 0.0
         beat = self._lease_heartbeat(
             getattr(self.refinement_store, "renew_cover_requirement", None), event_id, lease_owner=self._lease_owner)
 
-        def preempted() -> bool:
-            nonlocal next_priority_check
-            beat()
-            if self._security_work_pending.is_set() or bool(self._refinement_stop and self._refinement_stop.is_set()):
-                return True
-            # A durable retry can become due without a new in-memory enqueue.
-            # Bound the read frequency while decoding/awaiting capacity.
-            now = time.monotonic()
-            if now >= next_priority_check:
-                next_priority_check = now + 0.25
-                due = getattr(self.refinement_store, "has_due_detection_job", None)
-                if callable(due) and due(self.camera_id):
-                    self._security_work_pending.set()
-                    return True
-            return False
-
+        preempted = self._priority_check(beat)
         try:
             payload = requirement["payload"]
             qualification = copy.deepcopy(payload.get("qualification") or {})
@@ -926,21 +959,7 @@ class MotionIncidentService:
         run = self.best_cover_pass
         if run is None or self._security_work_pending.is_set():
             return False
-        next_priority_check = 0.0
-
-        def preempted() -> bool:
-            nonlocal next_priority_check
-            if self._security_work_pending.is_set() or bool(self._refinement_stop and self._refinement_stop.is_set()):
-                return True
-            now = time.monotonic()
-            if now >= next_priority_check:
-                next_priority_check = now + 0.25
-                due = getattr(self.refinement_store, "has_due_detection_job", None)
-                if callable(due) and due(self.camera_id):
-                    self._security_work_pending.set()
-                    return True
-            return False
-
+        preempted = self._priority_check()
         try:
             with cancellable_evidence_work(preempted, source="best_cover"):
                 return bool(run(preempted))

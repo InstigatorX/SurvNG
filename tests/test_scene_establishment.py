@@ -741,3 +741,111 @@ def test_association_preserves_overlap_owner_and_rechecks_bounds_for_each_sample
     assert store.associate_scene_samples(["first", "second"]) == []
     for update in updates:
         assert store.scene_incident(event_id=update["event_id"])["revision"] == update["revision"]
+
+
+def test_early_scene_verification_respects_custom_class_and_security_priority(tmp_path, monkeypatch):
+    from tests.test_motion_incidents import _service
+    from tests.test_scene_zone_admission import policy, zone
+
+    store = EventStore(tmp_path)
+    now = 1000
+    monkeypatch.setattr("time.time", lambda: now)
+    monkeypatch.setattr("time.monotonic", lambda: now)
+    label = "delivery_cart"
+    zones = policy(zone("Yard", "incident", 0, 1, classes=[label]))
+    seed = detection(label=label, confidence=.9, frame_geometry_trusted=False)
+    live = RecordedDetectionResult(picture(), [seed], "", {}, frame_captured_at_epoch=now, frame_source="live_discovery")
+    outcome = processor(store, live, tmp_path).refine(
+        "scene/discovery", "", datetime.fromtimestamp(now, timezone.utc),
+        {"scene_discovery": True, "establishment_zone_policy": zones}, existing_event_id=None,
+    )
+    service, _ = _service(outcome, refinement_store=store)
+    service.decision_processor = processor(store, confirmation_result(label), tmp_path)
+    service.decision_processor.establishment_zone_policy = lambda: zones
+
+    def competing_work(*args):
+        service._security_work_pending.set()
+        return True
+
+    now = 1007
+    service.scene_evidence_ready = competing_work
+    assert not service._run_scene_candidate()
+    assert service._security_work_pending.is_set()
+    service._security_work_pending.clear()
+    service.scene_evidence_ready = lambda *args: args == (1000, 990, 1005)
+    now = 1010
+    assert service._run_scene_candidate()
+    assert len(store.list_scene_incidents()) == 1
+    now = 1015
+    assert not service._run_scene_candidate()
+
+
+def test_early_scene_failure_keeps_original_due_time_then_normal_retry(tmp_path, monkeypatch):
+    from tests.test_motion_incidents import _service
+
+    store = EventStore(tmp_path)
+    now = 1000
+    monkeypatch.setattr("time.time", lambda: now)
+    service, decision = _service(acquire(store, tmp_path), refinement_store=store)
+    service.scene_evidence_ready = lambda *_: True
+    decision.refine.side_effect = OSError("recording no longer readable")
+    now = 1008
+    assert service._run_scene_candidate()
+    now = 1014
+    assert not service._run_scene_candidate()
+    now = 1015
+    assert service._run_scene_candidate()
+    now = 1029
+    assert not service._run_scene_candidate()
+    now = 1030
+    assert service._run_scene_candidate()
+
+
+def test_partial_early_window_cannot_finalize_even_with_supported_motion(tmp_path, monkeypatch):
+    from tests.test_motion_incidents import _service
+
+    now = 1000
+    monkeypatch.setattr("time.time", lambda: now)
+    store = EventStore(tmp_path)
+    service, _ = _service(acquire(store, tmp_path), refinement_store=store)
+    service.scene_evidence_ready = lambda *_: True
+    partial = confirmation_result()
+    partial.objects[-1]["samples"].extend(_scene_sample_records([], [], 1000, "gate", (5,)))
+    service.decision_processor = processor(store, partial, tmp_path)
+    now = 1008
+    assert service._run_scene_candidate()
+    assert not store.list_scene_incidents()
+    with store._connect() as conn:
+        assert conn.execute("select count(*) from scene_candidate_admissions").fetchone()[0] == 0
+    now = 1015
+    service.decision_processor = processor(store, confirmation_result(), tmp_path)
+    assert service._run_scene_candidate()
+    assert len(store.list_scene_incidents()) == 1
+
+
+def test_durable_retry_preempts_running_early_verification(tmp_path, monkeypatch):
+    from survng.app.evidence_work import check_evidence_cancellation
+    from tests.test_motion_incidents import _service
+
+    now = 1000
+    monkeypatch.setattr("time.time", lambda: now)
+    monkeypatch.setattr("time.monotonic", lambda: now)
+    store = EventStore(tmp_path)
+    service, decision = _service(acquire(store, tmp_path), refinement_store=store)
+    service.scene_evidence_ready = lambda *_: True
+    store.enqueue_detection_job(job_id="retry", camera_id="gate", dedupe_key="retry", payload={}, available_at=1009)
+
+    def refine(*args, **kwargs):
+        nonlocal now
+        check_evidence_cancellation()
+        now = 1009
+        check_evidence_cancellation()
+        pytest.fail("verification continued past a due detection")
+
+    decision.refine.side_effect = refine
+    now = 1008
+    assert service._run_scene_candidate()
+    assert service._security_work_pending.is_set()
+    with store._connect() as conn:
+        row = conn.execute("select state, reason, available_at_epoch from scene_candidate_jobs").fetchone()
+        assert tuple(row) == ("pending", "verification_preempted", 1015)
