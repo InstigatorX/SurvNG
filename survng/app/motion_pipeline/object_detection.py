@@ -622,32 +622,52 @@ class _EventRecordedSampler:
             return self._frames.get(key)
         return self._frames[key]
 
-    def _measured_end(self, row: dict[str, Any], target: float, next_start: float) -> float | None:
+    def _measured_end(
+        self, row: dict[str, Any], target: float, next_start: float, *, indexed_successor: bool,
+    ) -> float | None:
         duration = row.get("playback_duration_seconds")
         if isinstance(duration, (int, float)) and math.isfinite(duration) and duration > 0:
             return float(row["start_epoch"]) + duration
 
-        # An index-hole lookup can measure the file on demand. It extends
-        # the returned row to the video end without updating the index.
-        # A clean EOF can also fall just inside a capped row, where the
-        # target needed no lookup. Probe the start of the hole once per cut.
-        cutoff = float(row["end_epoch"])
-        known = self._hole_rows.get(round(max(target, cutoff), 3))
-        if known is None and target < cutoff and next_start - cutoff > 1e-6:
-            hole = self._read_index_hole(cutoff)
+        if indexed_successor:
+            # A clean EOF may be just inside a capped row. Probe the
+            # index hole at its cutoff at most once, even for several seeks.
+            cutoff = float(row["end_epoch"])
+            known = self._hole_rows.get(round(max(target, cutoff), 3))
+            if known is None and target < cutoff and next_start - cutoff > 1e-6:
+                measured = self._read_index_hole(cutoff)
+            else:
+                measured = known[1] if known else None
         else:
-            hole = known[1] if known else None
-        if (hole and hole.get("path") == row["path"] and hole.get("start_epoch") == row["start_epoch"]
-                and not hole.get("open") and not hole.get("timing_uncertain")):
-            end = hole.get("end_epoch")
+            # Before indexing, the recorder measures the last closed file
+            # directly. Its nominal length alone cannot prove continuity.
+            measured = row if row is self._recently_closed else self._open_recording(target)
+            if not measured or measured.get("open") is not False:
+                return None
+        if (measured and measured.get("path") == row["path"] and measured.get("start_epoch") == row["start_epoch"]
+                and not measured.get("open") and not measured.get("timing_uncertain")):
+            end = measured.get("end_epoch")
             if isinstance(end, (int, float)) and math.isfinite(end) and target < end:
                 return end
+        return None
+
+    def _readable_successor(self, target: float) -> dict[str, Any] | None:
+        """Consult the recorder for one exact seek without extending indexed prefetch."""
+        row = self._open_recording(target + RECORDED_OPEN_SEGMENT_TAIL_SECONDS)
+        if not row or not isinstance(row.get("open"), bool):
+            return None
+        if row["open"] and not row.get("unindexed"):
+            return None
+        end = row.get("end_epoch")
+        if (isinstance(end, (int, float)) and math.isfinite(end)
+                and float(row["start_epoch"]) + RECORDED_OPEN_SEGMENT_TAIL_SECONDS <= end):
+            return row
         return None
 
     def _next_at_eof(
         self, path: Path, offset: float, deadline: float | None,
     ) -> tuple[_DecodedRecordedFrame | None, int]:
-        """Read the first exact picture across an already indexed cut.
+        """Read the first exact picture across a verified cut.
 
         A row can extend one frame period beyond its last presentation
         timestamp. Prefer the first PTS at or after the request to nudging
@@ -657,18 +677,29 @@ class _EventRecordedSampler:
             return None, 0
         if deadline is not None and time.monotonic() >= deadline:
             return None, 0
-        for before, after in zip(self._rows, self._rows[1:]):
-            if str(before.get("path")) != str(path) or before.get("end_epoch") is None:
+        for index, before in enumerate((*self._rows, self._recently_closed)):
+            if not before or str(before.get("path")) != str(path) or before.get("end_epoch") is None:
                 continue
             origin = float(before["start_epoch"])
             end = float(before["end_epoch"])
             target = origin + offset - recording_video_lead(before)
+            indexed = index + 1 < len(self._rows)
+            if indexed:
+                after = self._rows[index + 1]
+                if after.get("open"):
+                    return None, 0
+            else:
+                if not GENERATED_SUFFIX.search(path.name):
+                    return None, 0
+                after = self._readable_successor(target)
+                if after is None:
+                    return None, 0
             start = float(after["start_epoch"])
             if not target <= start <= target + RECORDED_OPEN_SEGMENT_TAIL_SECONDS:
                 return None, 0
             following = Path(str(after["path"]))
             if (before.get("open") or before.get("timing_uncertain")
-                    or after.get("open") or after.get("timing_uncertain") or following == path
+                    or after.get("timing_uncertain") or following == path
                     or self.time_uncertain(path) or self.time_uncertain(following)):
                 return None, 0
             left, right = GENERATED_SUFFIX.search(path.name), GENERATED_SUFFIX.search(following.name)
@@ -677,14 +708,16 @@ class _EventRecordedSampler:
                     return None, 0
                 # Use the same continuity rule before and after validation
                 # replaces the nominal index end with the measured video end.
-                measured = self._measured_end(before, target, start)
+                measured = self._measured_end(before, target, start, indexed_successor=indexed)
                 if measured is not None:
                     if measured < start or max(end, measured) >= start + .001:
                         return None, 0
                     end = start
-                elif start - end > 1e-6:
+                elif not indexed or start - end > 1e-6:
                     return None, 0
             if not target <= end <= start or not self.may_follow_cut():
+                return None, 0
+            if deadline is not None and time.monotonic() >= deadline:
                 return None, 0
             lead = recording_video_lead(after)
             frames, processes, _ = self.frames_at(

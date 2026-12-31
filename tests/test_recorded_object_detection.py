@@ -379,6 +379,85 @@ class RecordedBatchPolicyTest(unittest.TestCase):
                     self.assertIsNotNone(result.sampling_failure)
                     self.assertFalse(result.sampled_offsets)
 
+    def test_live_clip_boundary_uses_the_same_exact_frame_before_and_after_indexing(self):
+        generation = "d" * 32
+        first = dict(path=f"19700101-001638.007736+0000-{generation}-000000004.mp4",
+                     start_epoch=998.007736, end_epoch=1008.007736, playback_duration_seconds=10.022489)
+        closed = dict(path=first["path"], start_epoch=first["start_epoch"], end_epoch=1008.030225,
+                      duration_seconds=10.022489, open=False, unindexed=True)
+        second = dict(path=f"19700101-001648.030147+0000-{generation}-000000005.mp4",
+                      start_epoch=1008.030147, end_epoch=1010.0346, open=True, unindexed=True)
+        for phase in ("open", "neither_indexed", "duration_pending", "recently_closed", "indexed"):
+            with self.subTest(phase=phase):
+                rows = [first]
+                if phase == "neither_indexed":
+                    rows = []
+                if phase == "duration_pending":
+                    rows = [dict(first, playback_duration_seconds=None)]
+                if phase == "indexed":
+                    rows.append(dict(second, open=False, unindexed=False))
+                backend = self.backend(stages=[[-.5, 0, .5], [4, 4.5], [8, 8.5]], rows=rows,
+                                       event_refinement_retry_seconds=1)
+                backend.recorder.recording_clocks_current = Mock(return_value=True)
+
+                def edge(camera, epoch):
+                    if epoch >= second["start_epoch"]:
+                        return dict(second, open=phase != "recently_closed")
+                    return closed if phase != "recently_closed" else None
+
+                def decode(path, offsets, **kwargs):
+                    if str(path) == first["path"]:
+                        # The last PTS is 9.989078. The request at 9.992264
+                        # reaches a clean EOF even though the clip spans it.
+                        offsets = [t for t in offsets if t <= 9.989078]
+                    return self.decode(path, offsets)
+
+                backend.recorder.open_recording = edge
+                backend._read_recorded_frame.return_value = np.zeros((100, 100, 3), np.uint8)
+                backend._read_recorded_frames.side_effect = decode
+                backend._detect_objects.side_effect = lambda *a, **kw: []
+                result = backend.detect(self.event)
+                backend._read_recorded_frame.assert_not_called()
+                self.assertIsNone(result.sampling_failure)
+                self.assertEqual(len(result.sampled_offsets), 7)
+                self.assertAlmostEqual(result.sampled_offsets[-2], 8.030147)
+                self.assertEqual(backend._detect_objects.call_count, 7)
+                self.assertEqual(backend.recorder.recording_clocks_current.call_args.args[1],
+                                 {r["path"]: r["start_epoch"] for r in (first, second)})
+
+    def test_last_requested_frame_can_follow_a_live_cut_only_with_completed_video(self):
+        generation = "d" * 32
+        first_path = f"19700101-001630.010000+0000-{generation}-000000004.mp4"
+        next_path = f"19700101-001640.030000+0000-{generation}-000000005.mp4"
+        for phase in ("ready", "first_fragment_pending", "no_measurement", "gap"):
+            with self.subTest(phase=phase):
+                first = dict(path=first_path, start_epoch=990.010, end_epoch=1000.010,
+                             playback_duration_seconds=10.0201)
+                second = dict(path=next_path, start_epoch=1000.030, end_epoch=1001.032,
+                              open=True, unindexed=True)
+                if phase == "first_fragment_pending":
+                    second["end_epoch"] = second["start_epoch"]
+                elif phase == "no_measurement":
+                    first.update(playback_duration_seconds=None, end_epoch=second["start_epoch"])
+                elif phase == "gap":
+                    first["playback_duration_seconds"] = 10.0
+                backend = self.backend(stages=[[0]], rows=[first], event_refinement_retry_seconds=0)
+                backend.recorder.open_recording = lambda camera, t: second if t >= second["start_epoch"] else None
+                backend.recorder.recording_clocks_current = Mock(return_value=True)
+                backend._read_recorded_frames.side_effect = lambda path, offsets, **kw: (
+                    ({}, 1) if str(path) == first_path else self.decode(path, offsets)
+                )
+                result = backend.detect(self.event)
+                if phase == "ready":
+                    self.assertEqual(result.recording_path, next_path)
+                    self.assertTrue(result.frame_timestamp_exact)
+                    self.assertAlmostEqual(result.frame_captured_at_epoch, 1000.030)
+                    backend._read_recorded_frame.assert_not_called()
+                else:
+                    self.assertEqual(backend._read_recorded_frames.call_count, 1)
+                    backend._detect_objects.assert_not_called()
+                    self.assertIsNotNone(result.sampling_failure)
+
     def test_unpaired_or_damaged_batch_is_not_a_clean_end_of_cut(self):
         from survng.app.recorded_decoder import DecodeResult
         from survng.app.motion_pipeline.recorded_evidence import SamplingFailure
