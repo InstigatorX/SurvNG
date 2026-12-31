@@ -152,10 +152,9 @@ def test_empty_notice_then_live_detection_without_prior_membership(tmp_path):
     # A normal later confirmation can improve the evidence for the same incident.
     confirmed = subject(label="car", zones=["Drive"], temporal_consensus=True,
                         frame_source="recorded_main", captured_at_epoch=t + 2)
-    camera.handler.detection_provider.return_value = RecordedDetectionResult(
+    camera.handler.detection_provider = Mock(return_value=RecordedDetectionResult(
         picture(), [confirmed], "", {}, frame_captured_at_epoch=t + 2, frame_source="recorded_main",
-    )
-    camera.handler.detection_provider.side_effect = None
+    ))
     refined = camera.handler.refine(
         "RuleEngine/MyRuleDetector/VehicleDetect", "", datetime.fromtimestamp(t, timezone.utc),
         {"trigger_source": "camera", "camera_notice_admission": VEHICLE_NOTICE}, existing_event_id=report,
@@ -168,7 +167,9 @@ def test_empty_notice_then_live_detection_without_prior_membership(tmp_path):
     assert len(lifecycle.snapshot()) == 1
 
 
-@pytest.mark.parametrize("case", ["different_class", "ignore_zone", "uncorrelated_ema", "reconnect", "later_motion"])
+@pytest.mark.parametrize("case", [
+    "different_class", "ignore_zone", "uncorrelated_ema", "startup", "reconnect", "later_motion",
+])
 def test_a_nearby_notice_keeps_existing_admission_limits(tmp_path, case):
     store = EventStore(tmp_path)
     camera = LiveCamera(store)
@@ -182,7 +183,7 @@ def test_a_nearby_notice_keeps_existing_admission_limits(tmp_path, case):
                     objects=[subject()], source="active_followup", correlate=True, regions=[[.8, .8, .95, .95]])
     else:
         at = t + (5 if case == "later_motion" else 1)
-        camera.send(GENERIC_NOTICE, at, at + .1, at + .2, objects=[subject()],
+        camera.send(GENERIC_NOTICE, at, at + .1, at + .2, objects=[subject()], trusted=case != "startup",
                     generation=2 if case == "reconnect" else 1, regions=[[.6, .5, .8, .8]])
     assert camera.detect.call_count == 2
     assert all(p["payload"]["kind"] == "motion" for p in store.scene_pending_notifications())
@@ -190,3 +191,55 @@ def test_a_nearby_notice_keeps_existing_admission_limits(tmp_path, case):
         assert not conn.execute(
             "select 1 from scene_activity_decisions where reason='semantic_camera_notice_confirmed'"
         ).fetchone()
+
+
+@pytest.mark.parametrize("report_first", [True, False])
+def test_unused_context_in_open_motion_incident_can_still_confirm(tmp_path, report_first):
+    store = EventStore(tmp_path)
+    camera = LiveCamera(store)
+    manager = manager_with_mocks()
+    manager.config.cameras = [camera.camera]
+    manager.config.integration_notifications.exclude_motion = True
+    published = []
+    lifecycle = IncidentLifecycle(store, published.append)
+    t = int(time.time()) - 5
+    camera.send(GENERIC_NOTICE, t, t + .1, t + .2, regions=[[.1, .5, .3, .8]])
+    assert lifecycle.run_once() == 1
+    assert published[0]["kind"] == "motion"
+    for first in (True, False):
+        at = t + (1 if first else 2)
+        if first == report_first:
+            camera.send(PERSON_NOTICE, at, at + .1, at + .2)
+        else:
+            camera.send(GENERIC_NOTICE, at, at + .1, at + .2, objects=[subject()])
+        lifecycle.run_once()
+    assert published[-1]["kind"] == "object"
+    assert published[-1]["incident_id"] == published[0]["incident_id"]
+    assert manager.incident_notification_allowed(published[-1])
+
+
+def test_motion_only_refinement_preserves_live_confirmation_on_earlier_frame(tmp_path):
+    store = EventStore(tmp_path)
+    camera = LiveCamera(store)
+    t = int(time.time()) - 5
+    first = camera.send(GENERIC_NOTICE, t, t - .12, t + .08, objects=[subject()],
+                        regions=[[.1, .5, .3, .8]])
+    camera.send(PERSON_NOTICE, t + .45, t + .66, t + .78)
+    assert store.scene_incident(event_id=first)["kind"] == "object"
+    row = store.get(first)
+    qualification = next(o["motion_qualification"] for o in json.loads(row["objects_json"])
+                         if o.get("motion_qualification"))
+    camera.handler.detection_provider = Mock(return_value=RecordedDetectionResult(
+        picture(), [], "", {}, frame_captured_at_epoch=t + 1.5, frame_source="recorded_main",
+    ))
+    camera.handler.refine(row["topic"], "", datetime.fromtimestamp(t, timezone.utc), qualification,
+                          existing_event_id=first)
+    # A busy notification worker may see only the latest, coalesced revision.
+    published = []
+    restarted = IncidentLifecycle(EventStore(tmp_path), published.append)
+    assert restarted.run_once() == 1
+    assert published[0]["kind"] == "object"
+    manager = manager_with_mocks()
+    manager.config.cameras = [camera.camera]
+    manager.config.integration_notifications.exclude_motion = True
+    assert manager.incident_notification_allowed(published[0])

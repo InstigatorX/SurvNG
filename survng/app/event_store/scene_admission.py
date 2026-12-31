@@ -125,7 +125,7 @@ class _LiveLook:
     row: dict
     objects: list
     qualification: dict
-    capture_id: str
+    capture_session: str
     sample_id: str
     source: str
     epoch: float
@@ -133,8 +133,8 @@ class _LiveLook:
 
 def _live_look(conn, row, objects):
     """Only independent, unfinished live looks can corroborate each other."""
-    capture_id = next((o.get("live_capture_id") for o in objects if o.get("status") == "scene_observations"), None)
-    if not capture_id or row["evidence_revision"] != 1:
+    capture_session = next((o.get("live_capture_session") for o in objects if o.get("status") == "scene_observations"), None)
+    if not capture_session or row["evidence_revision"] != 1:
         return None
     q = next((o["motion_qualification"] for o in objects if o.get("motion_qualification")), {})
     policy = q.get("camera_notice_admission") or {}
@@ -164,7 +164,7 @@ def _live_look(conn, row, objects):
     ).fetchone()
     if not sample or (sample["verdict"] == "supported" and incident_kind(sample["reason"]) != "motion"):
         return None
-    return _LiveLook(dict(row), objects, q, capture_id, sample["id"], source, sample["captured_epoch"])
+    return _LiveLook(dict(row), objects, q, capture_session, sample["id"], source, sample["captured_epoch"])
 
 
 class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
@@ -574,22 +574,24 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
             return
         is_notice = current.source == "event_notice"
         source = "live_fast_path" if is_notice else "event_notice"
-        # Begin with the indexed camera/time range, including triggers that
-        # finished out of order. A previously paired notice is already linked
-        # to its supporting event.
+        # Context links also attach an unused look to an open episode. Only
+        # establishment decisions identify its owner and prior confirmation.
         peers = conn.execute(
             "select e.*,s.id as sample_id from acquired_samples s "
-            "cross join acquired_sample_events a on a.sample_id=s.id "
-            "cross join events e on e.id=a.event_id and e.camera_id=s.camera_id "
+            "cross join scene_decision_samples link on link.sample_id=s.id "
+            "cross join scene_event_establishment x on x.decision_id=link.decision_id "
+            "cross join events e on e.id=x.event_id and e.camera_id=s.camera_id "
             "where s.camera_id=? and s.captured_epoch between ? and ? and s.source=? and e.evidence_revision=1 "
-            "and not exists (select 1 from acquired_sample_events p where p.sample_id=s.id and p.event_id!=e.id) "
+            "and not exists (select 1 from scene_decision_samples used "
+            "join scene_activity_decisions d on d.id=used.decision_id where used.sample_id=s.id "
+            "and d.verdict='supported' and d.reason='semantic_camera_notice_confirmed') "
             "order by abs(s.captured_epoch-?),s.id limit 4",
             (row["camera_id"], current.epoch - _LIVE_NOTICE_SECONDS, current.epoch + _LIVE_NOTICE_SECONDS,
              source, current.epoch),
         ).fetchall()
         for peer in peers:
             other = _live_look(conn, peer, _objects(peer["objects_json"]))
-            if other is None or other.sample_id != peer["sample_id"] or other.capture_id != current.capture_id:
+            if other is None or other.sample_id != peer["sample_id"] or other.capture_session != current.capture_session:
                 continue
             report, sighting = (current, other) if is_notice else (other, current)
             received = _epoch(report.qualification.get("trigger_received_at_epoch"))
@@ -726,7 +728,14 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
             and incident_kind(str(assessment.get("reason") or ""), assessment) == "object"
             and incident_kind(str(decision.get("reason") or ""), decision.get("evidence")) == "motion"
         )
-        newer_activity = assessment["status"] == "supported" and (
+        # The same motion trigger can be slightly later than the frame it
+        # captured. Replaying its motion placement cannot undo independent
+        # camera confirmation of that frame. Keep both original clocks.
+        repeated_motion = (
+            assessment.get("incident_kind") == "motion" and decision is not None
+            and decision["evidence"].get("camera_notice_event_id") is not None
+        )
+        newer_activity = assessment["status"] == "supported" and not repeated_motion and (
             decision is None or decision["verdict"] != "supported" or kind_upgrade
             or (assessment.get("activity_epoch") or 0) > (decision.get("activity_epoch") or 0))
         # A neighboring incident may arrive after this refinement. Preserve both
@@ -857,6 +866,17 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
         )
         alerts_pending = force_revision
         episode = conn.execute("select p.* from scene_episodes p join scene_event_membership m on m.episode_id=p.id where m.event_id=?", (row["id"],)).fetchone()
+        if live_confirmation is not None:
+            # An earlier context projection may already own the observation.
+            # Its alert entries now carry the new decision under that event.
+            owners = conn.execute(
+                "select distinct event_id from scene_observations indexed by scene_observation_source "
+                "where source_observation_id in "
+                "(select value from json_each(?)) and episode_id=? and event_id!=?",
+                (_json(assessment["supporting_observation_ids"]), episode["id"], row["id"]),
+            ).fetchall()
+            for owner in owners:
+                self._scene_refresh_alerts(conn, owner["event_id"])
         conn.execute("insert into scene_event_establishment values(?,?) on conflict(event_id) do update set decision_id=excluded.decision_id", (row["id"], decision_id))
         priority_changed = False
         if supported:
@@ -930,7 +950,7 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
                     "delete from scene_zone_alerts where published=0 and episode_id in "
                     "(select id from scene_episodes where incident_id=?)", (incident_id,))
         revision = conn.execute("select revision from scene_incidents where id=?", (incident_id,)).fetchone()[0]
-        if (live_confirmation and kind_upgrade) or priority_changed or zone_alerts_added or revision != previous_revision:
+        if (live_confirmation is not None and kind_upgrade) or priority_changed or zone_alerts_added or revision != previous_revision:
             self._scene_changed(conn, incident_id, notify=notify and supported)
         if supported and activity and not historical:
             if prior is None or held is not None:

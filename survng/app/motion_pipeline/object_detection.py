@@ -1387,7 +1387,7 @@ class RecordedMotionObjectDetector:
             frame_captured_at_epoch=float(captured_at),
             frame_source="live_fast_path",
             # An empty but successful look has no boxes to carry its provenance.
-            live_capture_id=(
+            live_capture_session=(
                 f"{self._live_session}:{generation}:{capture_generation}"
                 if sample.geometry_trusted and not detection_failure(objects) else ""
             ),
@@ -2513,7 +2513,7 @@ class RecordedMotionObjectDetector:
         frame_captured_at_epoch: float | None = None,
         frame_source: str = "",
         frame_timestamp_exact: bool = False,
-        live_capture_id: str = "",
+        live_capture_session: str = "",
         scene_observations: list[dict[str, Any]] | None = None,
         scene_samples: list[dict[str, Any]] | None = None,
         review_image: dict[str, Any] | None = None,
@@ -2538,7 +2538,7 @@ class RecordedMotionObjectDetector:
         if frame is not None or scene_observations or scene_samples:
             objects = [*objects, {
                 "status": "scene_observations", "observations": scene_observations,
-                **({"live_capture_id": live_capture_id} if live_capture_id else {}),
+                **({"live_capture_session": live_capture_session} if live_capture_session else {}),
                 **({"samples":scene_samples} if scene_samples is not None else {}),
                 **({"review_image":review_image} if review_image is not None else {}),
                 "coverage": {"sampled_frames": int(timing.get("recording_samples_decoded", 0))
