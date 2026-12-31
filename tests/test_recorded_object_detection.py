@@ -567,6 +567,63 @@ class RecordedBatchPolicyTest(unittest.TestCase):
         self.assertTrue(result.frame_timestamp_exact)
         self.assertIn(result.frame_captured_at_epoch, (999.5, 1000, 1000.5))
 
+    def test_route_siblings_share_raw_inference_but_keep_distinct_evidence(self):
+        backend = self.backend()
+        del backend._detect_objects
+        backend.detector.detect = Mock(side_effect=lambda *a, **kw: [
+            detected("person", .95, (20, 20, 75, 75)),
+        ])
+
+        def probe(epoch, watch="route:1"):
+            return backend.detect(datetime.fromtimestamp(epoch, timezone.utc), {
+                "route_requested_window": [epoch, epoch],
+                "route_refinement_attempt": 1,
+                "detection_intent_id": watch,
+                "route_occurrence_id": str(epoch),
+                "route_siblings_pending": epoch == 1000,
+            })
+
+        first = probe(1000)
+        self.assertTrue(first.objects)
+        calls = backend.detector.detect.call_count
+        first.objects[0]["label"] = "other"
+        second = probe(1000.5)
+        self.assertEqual(second.objects[0]["label"], "person")
+        self.assertGreater(second.frame_captured_at_epoch, first.frame_captured_at_epoch)
+        self.assertEqual(backend.detector.detect.call_count, calls + 1)
+        self.assertEqual(second.timings_ms["route_inference_reused"], calls - 1)
+        probe(1000)
+        backend.detector.config = SimpleNamespace(**vars(backend.detector.config))
+        self.assertNotIn("route_fingerprint_ms", probe(1000.5).timings_ms)
+        probe(1000)
+        self.assertNotIn("route_fingerprint_ms", probe(1000.5, "route:2").timings_ms)
+
+    def test_route_sibling_rechecks_changed_pixels_and_unavailable_inference(self):
+        backend = self.backend()
+        del backend._detect_objects
+        backend.detector.detect = Mock(return_value=[])
+        qualification = {
+            "route_requested_window": [1000, 1000], "route_refinement_attempt": 1,
+            "detection_intent_id": "route:1", "route_siblings_pending": True,
+        }
+        backend.detect(self.event, qualification)
+        count = backend.detector.detect.call_count
+        self.assertGreater(count, 0)
+        backend.detect(self.event, qualification)
+        self.assertEqual(backend.detector.detect.call_count, count)
+
+        def changed(*args, **kwargs):
+            frames, processes = self.decode(*args, **kwargs)
+            for decoded in frames.values():
+                decoded.frame[0, 0, 0] += 1
+            return frames, processes
+
+        backend._read_recorded_frames.side_effect = changed
+        backend.detector.detect.side_effect = lambda *a, **kw: [{"status": "detector_unavailable"}]
+        self.assertFalse(backend.detect(self.event, qualification).timings_ms.get("route_inference_reused"))
+        backend.detector.detect.side_effect = lambda *a, **kw: [detected("person", .95, (20, 20, 75, 75))]
+        self.assertEqual(backend.detect(self.event, qualification).objects[0]["label"], "person")
+
     def test_adaptive_route_defers_the_tail_until_confirmation_needs_it(self):
         qualification = {
             "features": {

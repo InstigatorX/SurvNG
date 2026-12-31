@@ -1444,8 +1444,10 @@ def test_route_job_completion_never_rewrites_sibling_payloads(tmp_path: Path) ->
     with camera.store._connect_jobs() as conn:
         conn.execute("create trigger unchanged after update of payload_json on detection_jobs "
                      "begin select raise(abort,'rewrote evidence payload'); end")
-    for _ in range(5):
+    for index in range(5):
         job = camera.store.claim_detection_job("downstairs", lease_owner="test")
+        assert job["route_siblings_pending"] is (index < 4)
+        assert "route_siblings_pending" not in job["payload"]["qualification"]
         assert camera.store.complete_detection_job(job["id"], None, lease_owner="test")
 
 

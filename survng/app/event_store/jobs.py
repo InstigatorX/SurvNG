@@ -922,6 +922,13 @@ class EventStoreJobsMixin:
                 result["attempts"] = int(row["attempts"]) + 1
                 result["payload"] = json.loads(str(row["payload_json"]))
                 watch = row["route_watch_id"]
+                if watch is not None:
+                    # Only pay to fingerprint frames when a sibling can reuse them.
+                    # This hint belongs to the lease, never to the durable evidence.
+                    result["route_siblings_pending"] = conn.execute(
+                        "select 1 from detection_jobs where camera_id=? and route_watch_id=? "
+                        "and state='queued' limit 1", (camera_id, watch),
+                    ).fetchone() is not None
                 if (
                     row["requested_from"] is not None and not result["payload"].get("refined_outcome")
                     and row["route_policy"] and row["route_policy"] == route_policy(result["payload"])

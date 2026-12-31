@@ -9,6 +9,7 @@ import threading
 import time
 from collections import deque
 from contextlib import contextmanager
+from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -312,6 +313,48 @@ class _DecodedRecordedFrame:
     exact_timestamp: bool
     damaged: bool = False
     source_row: dict[str, Any] | None = None
+
+
+class _RouteAnalysis:
+    """One camera's current watch. Only successful raw predictions are shared."""
+
+    def __init__(self, watch: str, policy: str, config: DetectorConfig) -> None:
+        self.watch = watch
+        self.policy = policy
+        self.config = config
+        self._predictions: dict[tuple, list[dict[str, Any]]] = {}
+        self._lock = threading.Lock()
+
+    def infer(
+        self,
+        source: tuple,
+        frame: Frame,
+        infer: Callable[[], list[dict[str, Any]]],
+        timing: dict[str, float] | None,
+    ) -> list[dict[str, Any]]:
+        # Even an exact presentation time can decode differently on retry.
+        # Retain no pixels and never reuse a decision, zone or temporal vote.
+        started = time.monotonic()
+        key = (source, frame.shape, hashlib.sha256(frame).digest())
+        if timing is not None:
+            timing["route_fingerprint_ms"] = (
+                timing.get("route_fingerprint_ms", 0.0) + (time.monotonic() - started) * 1000
+            )
+        with self._lock:
+            prior = self._predictions.get(key)
+        if prior is not None:
+            if timing is not None:
+                timing["route_inference_reused"] = timing.get("route_inference_reused", 0.0) + 1
+            return deepcopy(prior)
+        objects = infer()
+        check_evidence_cancellation()
+        if all(isinstance(obj, dict) and obj.get("label") and not obj.get("status") for obj in objects):
+            with self._lock:
+                # Enough for two dense 22-frame checks, even on a long watch.
+                if len(self._predictions) >= 48:
+                    self._predictions.pop(next(iter(self._predictions)))
+                self._predictions[key] = deepcopy(objects)
+        return objects
 
 
 class MotionObjectDetectorBackend(Protocol):
@@ -714,6 +757,7 @@ class RecordedMotionObjectDetector:
         # A failed route lookup can share its discovery wait, never a
         # detection result. The hint is local to this camera and worker.
         self._route_gaps: dict[tuple[str, int], float] = {}
+        self._route_analysis: _RouteAnalysis | None = None
 
     def stop_requested(self) -> bool:
         return self._camera_stop_requested() or evidence_cancelled()
@@ -1039,6 +1083,16 @@ class RecordedMotionObjectDetector:
                     sampling_failure=SamplingFailure.NOT_READY,
                     recording_gap=True,
                 )
+        analysis = None
+        if route_probe and policy and qualification:
+            pending_siblings = qualification.get("route_siblings_pending")
+            analysis = self._route_analysis
+            if (
+                analysis is None or analysis.watch != watch or analysis.policy != policy
+                or analysis.config is not self.detector.config
+            ):
+                analysis = _RouteAnalysis(watch, policy, self.detector.config) if pending_siblings else None
+            self._route_analysis = analysis if pending_siblings else None
         result = self._detect(
             event_at,
             stages=stages,
@@ -1058,6 +1112,7 @@ class RecordedMotionObjectDetector:
             skip_missing_samples=bool(isinstance(sampling, dict) and sampling.get("second_look")),
             gallery_request=(qualification or {}).get("evidence_gallery"),
             route_probe=route_probe,
+            route_analysis=analysis,
         )
         if route_probe and result.frame is None and (
             result.sampling_failure == SamplingFailure.NOT_READY
@@ -1352,6 +1407,7 @@ class RecordedMotionObjectDetector:
         split_allowed: bool = False,
         skip_missing_samples: bool = False,
         route_probe: bool = False,
+        route_analysis: _RouteAnalysis | None = None,
         gallery_request: dict | None = None,
     ) -> RecordedDetectionResult:
         workflow_started = time.monotonic()
@@ -1478,6 +1534,7 @@ class RecordedMotionObjectDetector:
                 split_allowed=split_allowed,
                 skip_missing_samples=skip_missing_samples,
                 route_probe=route_probe,
+                route_analysis=route_analysis,
                 gallery_request=gallery_request,
             )
         finally:
@@ -1552,6 +1609,7 @@ class RecordedMotionObjectDetector:
         split_allowed: bool = False,
         skip_missing_samples: bool = False,
         route_probe: bool = False,
+        route_analysis: _RouteAnalysis | None = None,
         gallery_request: dict | None = None,
     ) -> RecordedDetectionResult:
         refinement_deadline: float | None = None
@@ -1968,6 +2026,10 @@ class RecordedMotionObjectDetector:
                                 decoded.frame,
                                 timing=timing,
                                 workload="refinement",
+                                route_analysis=route_analysis if (
+                                    decoded.exact_timestamp and not decoded.damaged and not row.get("open")
+                                ) else None,
+                                source=(source_path, file_epoch, decoded.actual_offset),
                             )
                             had_raw_observations |= bool(objects)
                             if sampler.time_uncertain(source_path):
@@ -2489,6 +2551,8 @@ class RecordedMotionObjectDetector:
         *,
         timing: dict[str, float] | None = None,
         workload: str = "refinement",
+        route_analysis: _RouteAnalysis | None = None,
+        source: tuple = (),
     ) -> list[dict[str, Any]]:
         check_evidence_cancellation()
         report_evidence_stage("inference")
@@ -2498,18 +2562,28 @@ class RecordedMotionObjectDetector:
         # Alert confidence and zones may change without changing what the
         # scene acquisition model observes.
         candidate_threshold = float(self.detector.config.event_candidate_confidence_threshold)
-        detector_started = time.monotonic()
+        detector_ms = 0.0
         detector_method = getattr(
             self.detector,
             "detect_initial" if workload == "initial" else "detect_refinement",
             self.detector.detect,
         )
-        objects = detector_method(
-            frame,
-            confidence_threshold=candidate_threshold,
-        )
+
+        def infer() -> list[dict[str, Any]]:
+            nonlocal detector_ms
+            started = time.monotonic()
+            result = detector_method(frame, confidence_threshold=candidate_threshold)
+            detector_ms = (time.monotonic() - started) * 1000.0
+            return result
+
+        if (
+            route_analysis is not None and route_analysis.config is self.detector.config
+            and frame.dtype == np.uint8 and frame.flags.c_contiguous
+        ):
+            objects = route_analysis.infer(source, frame, infer, timing)
+        else:
+            objects = infer()
         check_evidence_cancellation()
-        detector_ms = (time.monotonic() - detector_started) * 1000.0
         if timing is not None:
             timing["detector_request_ms"] += detector_ms
         frame_height, frame_width = frame.shape[:2]
