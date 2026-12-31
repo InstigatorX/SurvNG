@@ -589,15 +589,20 @@ class MotionEpisodeController:
             episode.sources.add(source)
             episode.failed_admission_sources.discard(source)
             episode.updated_monotonic = max(episode.updated_monotonic, observed_monotonic)
-            if ema and not episode.camera_ended and self._same_visual_track(episode, ema):
+            if ema and not episode.camera_ended and self._same_visual_track(episode.latest_ema, ema):
                 self._update_position(episode, ema)
-            # A claimed request is immutable. The first usable visual region
-            # and generic notice can still establish zone motion in either order.
-            # A semantic claim cannot confer authority on a different check.
+            # A generic notice stays paired with its track inside the evidence
+            # window. Judge the area covered regardless of arrival order.
             peer = intent and nearby and not episode.camera_ended
-            first_region = bool(
-                peer and not pending and ema and not intent.ema and intent.camera_notice and not intent.camera_notice.manual
-            )
+            region_notice = None
+            if peer and ema and intent.camera_notice and not intent.camera_notice.manual:
+                if intent.ema is None and not pending:
+                    region_notice = intent.camera_notice
+                elif (
+                    (queued or not pending) and not intent.camera_notice.categories
+                    and self._same_visual_track(intent.ema, ema)
+                ):
+                    region_notice = intent.camera_notice
             # A qualified track can move between zones while the worker is
             # busy. Leave its queued frame intact and pair the new position.
             first_generic = bool(
@@ -605,9 +610,11 @@ class MotionEpisodeController:
                 and intent.ema and episode.latest_ema and not intent.camera_notice
                 and (not pending or (queued and episode.latest_ema.captured_at > intent.ema.captured_at))
             )
-            if first_region and episode.status is not DetectionRequestStatus.FAILED and self._camera_covers(episode, ema):
+            if region_notice and episode.status is not DetectionRequestStatus.FAILED and self._camera_covers(episode, ema):
                 self._record_agreement(episode, ema, None)
-                self._remember_ema(episode, ema)
+                # A duplicate can update track position, but does not extend
+                # the area actually examined by the worker.
+                self._remember_track(episode, ema)
                 return self._decision(
                     EpisodeDecisionReason.FOLLOWUP_DUPLICATE, source, observed_monotonic, episode, intent,
                 )
@@ -619,10 +626,10 @@ class MotionEpisodeController:
             followup = None
             if ema and (busy or finished):
                 followup = self._followup_reason(
-                    episode, ema, observed_monotonic, first_region=first_region,
+                    episode, ema, observed_monotonic, region_notice=region_notice,
                 )
             covered = (
-                busy and not first_region and not first_generic
+                busy and not region_notice and not first_generic
                 and not self._needs_new_check(episode, intent, camera_notice, followup, event_at)
             )
             if intent and ((pending and not occupied and not first_generic) or covered):
@@ -643,7 +650,7 @@ class MotionEpisodeController:
                 if episode.admission_acknowledged:
                     episode.admitted_sources.add(source)
                     if ema is not None and not busy:
-                        self._remember_ema(episode, ema)
+                        self._remember_admitted_frame(episode, ema)
                     self._record_agreement(episode, ema, camera_notice)
                 if camera_notice is not None:
                     episode.camera_ended = False
@@ -665,7 +672,7 @@ class MotionEpisodeController:
             if ema:
                 blocked = self._ema_rejection(ema, followup)
                 if blocked is not None:
-                    if not ((finished or first_region) and self._live_probe_allowed(episode, observed_monotonic)):
+                    if not ((finished or region_notice) and self._live_probe_allowed(episode, observed_monotonic)):
                         return self._decision(
                             blocked, source, observed_monotonic, episode,
                             intent if blocked is followup else None,
@@ -678,9 +685,9 @@ class MotionEpisodeController:
             if first_generic:
                 retained = MotionSource.EMA
                 ema = episode.latest_ema
-            elif first_region and not live_probe and not intent.camera_notice.categories:
+            elif region_notice and not live_probe and not region_notice.categories:
                 retained = MotionSource.CAMERA
-                camera_notice = intent.camera_notice
+                camera_notice = region_notice
             decision = self._reserve_intent(
                 episode,
                 source=source,
@@ -735,10 +742,10 @@ class MotionEpisodeController:
             return any(intersects_motion_region(box, regions[-1:]) for box in episode.camera_regions)
         return bool(regions and self._region_covered(episode.camera_regions, regions[-1]))
 
-    def _same_visual_track(self, episode: _Episode, ema: EmaQualified) -> bool:
+    def _same_visual_track(self, previous: EmaQualified | None, ema: EmaQualified) -> bool:
         track = self._track_id(ema.result.features.get("motion_region_track_id"))
-        return bool(track and episode.latest_ema and track == self._track_id(
-            episode.latest_ema.result.features.get("motion_region_track_id")
+        return bool(track and previous and track == self._track_id(
+            previous.result.features.get("motion_region_track_id")
         ))
 
     @staticmethod
@@ -841,7 +848,7 @@ class MotionEpisodeController:
                     if source is MotionSource.EMA and not intent.live_probe:
                         self._record_ema_admission(occurred_monotonic)
                     if intent.ema is not None:
-                        self._remember_ema(episode, intent.ema)
+                        self._remember_admitted_frame(episode, intent.ema)
                 else:
                     return EpisodeDecision(
                         EpisodeDecisionReason.REQUEST_ADMITTED,
@@ -1339,14 +1346,14 @@ class MotionEpisodeController:
         ema: EmaQualified,
         observed_monotonic: float,
         *,
-        first_region: bool = False,
+        region_notice: CameraNotice | None = None,
     ) -> EpisodeDecisionReason:
         if episode.followup_count >= self.maximum_followups:
             return EpisodeDecisionReason.FOLLOWUP_LIMIT_REACHED
         if (
             observed_monotonic - episode.last_request_monotonic
             < self.minimum_followup_interval_seconds
-            and not first_region
+            and not region_notice
             and not self._new_track(episode, ema)
         ):
             return EpisodeDecisionReason.FOLLOWUP_RATE_LIMITED
@@ -1354,7 +1361,7 @@ class MotionEpisodeController:
         regions = self._regions(ema.result.features.get("motion_regions"))
         # A generic camera check covers an area. Its track can leave that
         # area and enter a different zone before the motion notice clears.
-        generic_region = first_region and not episode.intent.camera_notice.categories
+        generic_region = region_notice and not region_notice.categories
         if track_id in episode.known_track_ids and not generic_region:
             return EpisodeDecisionReason.FOLLOWUP_DUPLICATE
         if not regions:
@@ -1373,11 +1380,15 @@ class MotionEpisodeController:
         )
 
     @classmethod
-    def _remember_ema(cls, episode: _Episode, ema: EmaQualified) -> None:
+    def _remember_track(cls, episode: _Episode, ema: EmaQualified) -> None:
         cls._update_position(episode, ema)
         track_id = cls._track_id(ema.result.features.get("motion_region_track_id"))
         if track_id is not None:
             episode.known_track_ids.add(track_id)
+
+    @classmethod
+    def _remember_admitted_frame(cls, episode: _Episode, ema: EmaQualified) -> None:
+        cls._remember_track(episode, ema)
         episode.covered_regions.extend(
             cls._regions(ema.result.features.get("motion_regions"))
         )
