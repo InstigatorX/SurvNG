@@ -30,12 +30,31 @@ notifications off for a zone does not stop it creating incidents. Each
 decision stores the zone settings it used, so later zone edits do not rewrite
 past incidents.
 
-An incident ends after 45 seconds without activity on a camera. Unchanged
-stationary objects do not keep it open, and neither do recording padding or
-background observations. A confirmed sequence that began within those 45
-seconds joins the earlier incident even if its confirmation arrives later: the
-earlier link stays valid and the newer one redirects to it. Manual splits stay
-in place.
+An incident closes after 45 seconds without activity on a camera. Unchanged
+stationary objects, recording padding and background observations do not keep
+it open. A new incident can start on the same camera during those 45 seconds.
+
+- Within 10 seconds of confirmed activity, a new event can continue the
+  sequence even when the class or zone changes. This keeps an arrival and
+  a passenger stepping out together. Empty frames before the activity do
+  not establish this short interval.
+- After a longer pause, SurvNG looks for the same detected class in a shared
+  incident zone, using the zones recorded for each supporting detection.
+  A matching class and zone suggest continuity but cannot prove identity.
+  Full-frame detections without named zones can match by class.
+- When only one incident is a candidate, motion without a qualifying object
+  can continue activity in the same named zone. For example, more movement
+  on the road can extend a vehicle incident. After a quiet period, a person
+  crossing the lawn starts a separate incident.
+- When several incidents are nearby, matching evidence takes precedence
+  over a short handoff. If no evidence matches and more than one incident
+  qualifies for a handoff, the new event stays separate.
+
+Late confirmation can still join two incidents when the recorded activity
+matches within the 45-second window. Timing alone cannot merge existing
+incidents. The earlier link stays valid and the newer one redirects to it.
+Manual splits stay in place. Older camera notices that predate zone policies
+retain their original grouping behavior with one another.
 
 ## Things that don't move
 

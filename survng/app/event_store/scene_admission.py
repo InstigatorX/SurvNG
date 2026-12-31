@@ -16,6 +16,7 @@ from .scenes import (
     _display_confidence, _epoch, _evidence_epoch, _json, _objects, timed_scene_phase,
 )
 from .scene_acquisition import SampleBatch, insert_rows, packed_rows
+from .scene_continuity import continues_activity
 from ..camera_semantics import semantic_label_compatible
 from ..incident_utils import DEFAULT_INCIDENT_GAP_SECONDS
 from ..scene_identity import analysis_observation_ids, observation_identity
@@ -88,7 +89,7 @@ def _overlapping_activity(conn, episode, decision):
         limit 2
     """, {"camera": episode["camera_id"], "current": episode["incident_id"], "decision": decision["id"],
           "earliest": start - gap - MAX_SCENE_EPISODE_SECONDS, "latest": end + gap, "minimum": start - gap}).fetchall()
-    if len(rows) != 1:
+    if len(rows) != 1 or not continues_activity(conn, decision, rows[0]["incident_id"]):
         return None
     # Refinement can extend the older incident past the newer one's last activity.
     # Use the incident start across all its episodes, with a stable tie-break.
@@ -925,7 +926,7 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
             conn, row, historical=historical, notify=False, activity=supported and activity,
             activity_epoch=decision.get("activity_epoch") if supported and activity else None,
             force_revision=force_revision, defer_alerts=force_revision, objects=objects,
-            evidence_notify=notify,
+            evidence_notify=notify, decision=decision if supported and activity and not historical else None,
         )
         alerts_pending = force_revision
         episode = conn.execute("select p.* from scene_episodes p join scene_event_membership m on m.episode_id=p.id where m.event_id=?", (row["id"],)).fetchone()

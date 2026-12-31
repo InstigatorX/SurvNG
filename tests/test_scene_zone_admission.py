@@ -1256,3 +1256,83 @@ def test_semantic_priority_filters_before_limit(tmp_path, window_days):
         "expected_revisions": {gate["id"]: gate["revision"]}})
     assert search(priority="high") == [events["low"]] * 60
     assert search(priority="low") == []
+
+
+@pytest.mark.parametrize("order", ["forward", "reverse", "refinement"])
+def test_road_motion_and_later_grass_activity_stay_separate(tmp_path, order):
+    """Back Middle had a 44.896 s gap, including a motion-only Road tail."""
+    store = EventStore(tmp_path, zone_alert_rules=lambda _: {"Road": True, "Grass": True})
+    zones = policy(zone("Road", "incident", 0, .5), zone("Grass", "incident", .5, 1))
+    crossing = [[("delivery_cart", box(x, 40))] for x in (20, 50)]
+    walking = [[("visitor", box(x, 80))] for x in (20, 50)]
+
+    def road():
+        car, _ = commit(store, "gate", 990, crossing, zones, confidence=.9, alert=True, named=["Road"])
+        qualification = {"trigger_source": "camera", "establishment_zone_policy": zones,
+                         "features": {"motion_regions": [[.3, .1, .5, .4]]}}
+        tail = store.add_event("gate", "motion", created_at=datetime.fromtimestamp(1000, timezone.utc).isoformat(),
+                               objects_json=json.dumps([{"status": "motion_qualification", "motion_qualification": qualification}]))
+        assert store.scene_incident(event_id=tail["id"])["incident_id"] == store.scene_incident(event_id=car["id"])["incident_id"]
+        return car
+
+    if order != "reverse":
+        first = road()
+    second, _ = commit(store, "gate", 1045.391 if order == "refinement" else 1044.896,
+                       walking, zones, confidence=.9, alert=True, named=["Grass"])
+    if order == "reverse":
+        first = road()
+    if order == "refinement":
+        later_looks(store, second, recorded_frames("gate", 1044.896, walking + [[("visitor", box(80, 80))]]), zones)
+    first_id, second_id = [store.scene_incident(event_id=event["id"])["incident_id"] for event in (first, second)]
+    assert first_id != second_id
+    assert store.scene_incident_version(second_id)["id"] == second_id
+    alerts = [(entry["incident_id"], alert["zone"], alert["label"])
+              for entry in store.scene_pending_notifications() for alert in entry["payload"].get("zone_alerts", [])]
+    assert sorted(alerts) == sorted([(first_id, "Road", "delivery_cart"), (second_id, "Grass", "visitor")])
+
+
+@pytest.mark.parametrize("gap,label,y,joined", [
+    (2, "courier", 80, True),  # Immediate handoff between classes and zones.
+    (10, "courier", 80, True),
+    (10.001, "courier", 80, False),
+    (20, "courier", 40, False),
+    (20, "forklift", 80, False),
+    (40, "forklift", 40, True),
+])
+def test_activity_continuity_uses_dynamic_label_and_zone(tmp_path, gap, label, y, joined):
+    store = EventStore(tmp_path)
+    zones = policy(zone("Lane", "incident", 0, .5), zone("Dock", "incident", .5, 1))
+    first, _ = commit(store, "gate", 1000, [[("forklift", box(x, 40))] for x in (20, 50)], zones)
+    # The same stationary object in the first zone is background, not a link.
+    second, _ = commit(store, "gate", 1000 + gap,
+                       [[(label, box(x, y)), ("forklift", box(110, 40))] for x in (20, 50)], zones)
+    ids = [store.scene_incident(event_id=event["id"])["incident_id"] for event in (first, second)]
+    assert (ids[0] == ids[1]) is joined
+
+
+def test_returning_subject_does_not_merge_distinct_nearby_incidents(tmp_path):
+    store = EventStore(tmp_path)
+    zones = policy(zone("Lane", "incident", 0, .5), zone("Dock", "incident", .5, 1))
+
+    def move(at, label, y):
+        event, _ = commit(store, "gate", at, [[(label, box(x, y))] for x in (20, 50)], zones)
+        return store.scene_incident(event_id=event["id"])["incident_id"]
+
+    lane = move(1000, "forklift", 40)
+    dock = move(1020, "courier", 80)
+    assert lane != dock
+    assert move(1022, "forklift", 40) == lane
+    assert store.scene_incident_version(dock)["id"] == dock
+    assert move(1024, "courier", 80) == dock
+
+
+def test_empty_lead_in_cannot_turn_quiet_time_into_a_handoff(tmp_path):
+    store = EventStore(tmp_path)
+    zones = policy(zone("Lane", "incident", 0, .5), zone("Dock", "incident", .5, 1))
+    first, _ = commit(store, "gate", 1000, [[("forklift", box(x, 40))] for x in (20, 50)], zones)
+    second, _ = commit(store, "gate", 1020, [[("courier", box(x, 80))] for x in (20, 50)], zones)
+    ids = [store.scene_incident(event_id=event["id"])["incident_id"] for event in (first, second)]
+    assert ids[0] != ids[1]
+    samples = recorded_frames("gate", 1009, [[]] * 10 + [[("courier", box(x, 80))] for x in (20, 50, 80)])
+    later_looks(store, second, samples, zones)
+    assert store.scene_incident_version(ids[1])["id"] == ids[1]

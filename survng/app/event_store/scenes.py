@@ -26,6 +26,7 @@ from .live_links import (
 )
 from .object_classes import reconcile_object_ignores, remember_ignored_observations
 from .scene_acquisition import insert_rows, packed_rows
+from .scene_continuity import select_episode
 from ..scene_zone_admission import (
     DOORBELL_INCIDENT_REASONS,
     MOTION_INCIDENT_REASONS,
@@ -61,7 +62,7 @@ MAX_SCENE_EPISODE_SECONDS = 900.0
 # exist after projection updates the bounds of an existing episode.
 CONTEXT_SPAN_SECONDS = 900
 LONG_CONTEXT_EPISODE = f"last_activity_epoch - start_epoch > {CONTEXT_SPAN_SECONDS}"
-# The latest open episode a new event can join. Usually there is none, so an
+# Open episodes, newest first. Usually there is none, so an
 # unbounded "start_epoch<=?" read every past episode of the camera under the
 # shared writer. An episode that started before :earliest can still be open
 # only if it is in the long-episode index.
@@ -74,7 +75,7 @@ OPEN_EPISODE_SQL = f"""
         select rowid from scene_episodes
         where camera_id=:camera and start_epoch<:earliest and {LONG_CONTEXT_EPISODE}
     ) and i.state!='unconfirmed' and p.boundary_locked=0 and p.last_activity_epoch>=:active_after
-    order by p.start_epoch desc,p.end_epoch desc,p.rowid desc limit 1
+    order by p.start_epoch desc,p.end_epoch desc,p.rowid desc
 """
 SCENE_NOTIFICATION_CACHE_MAX_BYTES = 16 * 1024 * 1024
 _NOTIFICATION_READ_BATCH = 4
@@ -1239,7 +1240,7 @@ class EventStoreSceneMixin:
         )
 
     @timed_scene_phase("scene_project_ms", "scene_project_sql_ms")
-    def _scene_project(self, conn, row, *, historical=False, notify=True, activity=True, force_revision=False, activity_epoch=None, target_episode_id=None, context_only=False, defer_alerts=False, objects=None, evidence_notify=True):
+    def _scene_project(self, conn, row, *, historical=False, notify=True, activity=True, force_revision=False, activity_epoch=None, target_episode_id=None, context_only=False, defer_alerts=False, objects=None, evidence_notify=True, decision=None):
         row = dict(row)
         at = _epoch(row["created_at"])
         event_id, camera_id = int(row["id"]), str(row["camera_id"])
@@ -1255,11 +1256,12 @@ class EventStoreSceneMixin:
         if new_event:
             continued_incident = None
             if episode is None:
-                episode = conn.execute(OPEN_EPISODE_SQL, {
+                candidates = conn.execute(OPEN_EPISODE_SQL, {
                     "camera": camera_id, "latest": at+45, "active_after": at-45,
                     # Rounded outward. The activity bound above stays exact.
                     "earliest": at-45-CONTEXT_SPAN_SECONDS-1,
-                }).fetchone()
+                })
+                episode = select_episode(conn, candidates, decision)
                 if episode is not None and at - float(episode["start_epoch"]) >= MAX_SCENE_EPISODE_SECONDS:
                     conn.execute("update scene_episodes set boundary_locked=1 where id=?", (episode["id"],))
                     continued_incident, episode = episode["incident_id"], None
