@@ -319,3 +319,41 @@ def test_zone_alert_keeps_original_mute_and_id_when_reconfirmed(tmp_path):
     refined = zone_alert_detection(1002, "Driveway", frame_source="recorded_main")
     store.refine_event_evidence(event["id"], snapshot_path="", recording_path="", objects_json=zone_alert_objects(refined))
     assert store.scene_pending_notifications()[0]["payload"]["zone_alerts"] == [alert]
+
+
+@pytest.mark.parametrize("mismatch", [None, "track", "zone", "label", "unconfirmed", "veto", "rounded_veto"])
+def test_zone_alert_uses_activity_witness_from_confirmed_track(tmp_path, mismatch):
+    from survng.app.scene_identity import observation_identity
+
+    store = EventStore(tmp_path, zone_alert_rules=lambda _: {"Driveway": True, "Road": True})
+    cover = dict(zone_alert_detection(1001, "Driveway", frame_source="recorded_main"),
+                 incident_eligible=True, temporal_consensus=True, frame_timestamp_exact=True)
+    first = dict(cover, scene_track_key="recorded:car")
+    del first["alert_eligible"]
+    witness = dict(first, captured_at_epoch=1002, snapshot_visible=False, zones=["Driveway", "Road"])
+    if mismatch == "track":
+        witness["scene_track_key"] = "recorded:other"
+    elif mismatch == "zone":
+        witness["zones"] = ["Road"]
+    elif mismatch == "label":
+        witness["label"] = "person"
+    elif mismatch == "unconfirmed":
+        cover["temporal_consensus"] = False
+    elif mismatch in ("veto", "rounded_veto"):
+        cover["alert_eligible"] = False
+        if mismatch == "rounded_veto":
+            cover["captured_at_epoch"] += 0.0000003
+    row = {"camera_id": "drive", "created_at": datetime.fromtimestamp(1001, timezone.utc).isoformat()}
+    seed = zone_alert_detection(1001, "Driveway", eligible=False)
+    store.add_event("drive", "motion", created_at=row["created_at"], objects_json=zone_alert_objects(seed))
+    objects = [cover, {"status": "scene_observations", "observations": [first, witness]}]
+    support = first if mismatch == "rounded_veto" else witness
+    source = observation_identity("drive", support["captured_at_epoch"], support)
+    evidence = {"supporting_observation_ids": [source]}
+    with store._connect() as conn:
+        episode = conn.execute("select id from scene_episodes").fetchone()[0]
+        assert store._record_scene_zone_alerts(conn, row, episode, objects, evidence) is (mismatch is None)
+        if mismatch is None:
+            assert not store._record_scene_zone_alerts(conn, row, episode, objects, evidence)
+            [alert] = conn.execute("select zone,label,observed_epoch from scene_zone_alerts")
+            assert tuple(alert) == ("Driveway", "car", 1002)

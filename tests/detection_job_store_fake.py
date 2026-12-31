@@ -140,6 +140,13 @@ class MemoryDetectionJobStore:
                 releases = self._watch_releases(camera_id)
                 epoch_offset = now - time.time()
 
+                probe_due = any(
+                    job["payload"].get("existing_event_id") is None
+                    and not (job["payload"].get("qualification") or {}).get("scene_discovery")
+                    and not isinstance(job["payload"].get("refined_outcome"), dict)
+                    for job in queued
+                )
+
                 def claim_rank(candidate):
                     if isinstance(candidate["payload"].get("refined_outcome"), dict):
                         return 3, 0
@@ -147,11 +154,19 @@ class MemoryDetectionJobStore:
                     if isinstance(qualification, dict) and qualification.get("scene_discovery") is True:
                         return 2, 0
                     if candidate["payload"].get("existing_event_id") is not None:
-                        return 1, 0
+                        if not candidate["attempts"] and (event_maximum_age_seconds or 0) > maximum_age_seconds:
+                            deadline = self._evidence_ready(candidate, epoch_offset) + event_maximum_age_seconds
+                            if probe_due or deadline <= now + maximum_age_seconds:
+                                return 0, deadline, 1
+                        return 1, -candidate["created_at_monotonic"]
                     if (event_maximum_age_seconds or 0) <= maximum_age_seconds:
                         return 0, 0
-                    release = releases.get(route_watch_of_check(candidate["payload"]), 0)
-                    return 0, max(self._evidence_ready(candidate, epoch_offset), release)
+                    watch = route_watch_of_check(candidate["payload"])
+                    own_ready = self._evidence_ready(candidate, epoch_offset)
+                    ready = max(own_ready, releases.get(watch, 0))
+                    if watch and not candidate["attempts"] and ready + maximum_age_seconds <= now:
+                        return 0, own_ready + event_maximum_age_seconds, 0
+                    return 0, ready + maximum_age_seconds, 0
 
                 job = min(queued, key=claim_rank, default=None)
                 if job is None:
@@ -175,6 +190,11 @@ class MemoryDetectionJobStore:
             payload = job["payload"]
             requested = (payload.get("qualification") or {}).get("route_requested_window")
             watch = route_watch_of_check(payload)
+            if watch:
+                claimed["route_siblings_pending"] = any(
+                    other["camera_id"] == camera_id and other["state"] == "queued"
+                    and route_watch_of_check(other["payload"]) for other in self._jobs.values()
+                )
             if requested and watch and not payload.get("refined_outcome"):
                 for prior in self._jobs.values():
                     window = (prior["payload"].get("refined_outcome") or {}).get("sampled_window")
@@ -219,6 +239,11 @@ class MemoryDetectionJobStore:
         event_cutoff = now - event_maximum_age
         epoch_offset = now - time.time()
         watch_releases = self._watch_releases(camera_id)
+        recent_route = any(
+            job["camera_id"] == camera_id and job["state"] == "completed"
+            and route_watch_of_check(job["payload"]) and job["released_at_monotonic"] > probe_cutoff
+            for job in self._jobs.values()
+        )
         expired = 0
         for job in self._jobs.values():
             checkpointed = isinstance(job["payload"].get("refined_outcome"), dict)
@@ -234,9 +259,13 @@ class MemoryDetectionJobStore:
             reference = job["created_at_monotonic"]
             if not checkpointed:
                 reference = self._evidence_ready(job, epoch_offset)
-                release = watch_releases.get(route_watch_of_check(job["payload"]))
+                watch = route_watch_of_check(job["payload"])
+                release = watch_releases.get(watch)
+                own_ready = reference
                 if release is not None:
                     reference = max(reference, min(release, reference + DETECTION_EVENT_JOB_MAXIMUM_AGE_SECONDS))
+                if recent_route and watch and not job["attempts"] and not discovery:
+                    reference = max(reference, own_ready + event_maximum_age - maximum_age_seconds)
             if job["camera_id"] != camera_id or reference > cutoff:
                 continue
             lease_expires_at = job.get("lease_expires_at")

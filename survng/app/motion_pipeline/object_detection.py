@@ -336,11 +336,10 @@ class _BatchTail:
 
 
 class _RouteAnalysis:
-    """One watch's successful raw predictions, independent of its turn in the queue."""
+    """Successful raw predictions for overlapping route checks on one camera."""
 
     # Cover overlapping dense lookbacks across a burst without retaining
     # images. Cap both the number of frames and the cost of crowded scenes.
-    MAX_WATCHES = 4
     MAX_FRAMES = 256
     MAX_OBJECTS = 512
 
@@ -887,24 +886,22 @@ class RecordedMotionObjectDetector:
         # A failed route lookup can share its discovery wait, never a
         # detection result. The hint is local to this camera and worker.
         self._route_gaps: dict[tuple[str, int], float] = {}
-        self._route_analyses: dict[str, _RouteAnalysis] = {}
-        self._route_analyses_lock = threading.Lock()
+        self._route_analysis: _RouteAnalysis | None = None
+        self._route_analysis_lock = threading.Lock()
 
     def stop_requested(self) -> bool:
         return self._camera_stop_requested() or evidence_cancelled()
 
-    def _watch_analysis(self, watch: str, policy: str, pending: bool) -> _RouteAnalysis | None:
-        # Scheduling alternates watches for fairness. Retire only the watch
-        # whose last sibling was claimed, and bound abandoned sessions.
-        with self._route_analyses_lock:
-            analysis = self._route_analyses.pop(watch, None)
+    def _route_predictions(self, policy: str, pending: bool) -> _RouteAnalysis | None:
+        # The last queued check can still consume the cache. Keep neither
+        # pixels nor watch-specific admission decisions across checks.
+        with self._route_analysis_lock:
+            analysis = self._route_analysis
             if analysis and (analysis.policy != policy or analysis.config is not self.detector.config):
                 analysis = None
-            if pending:
-                analysis = analysis or _RouteAnalysis(policy, self.detector.config)
-                if len(self._route_analyses) >= _RouteAnalysis.MAX_WATCHES:
-                    self._route_analyses.pop(next(iter(self._route_analyses)))
-                self._route_analyses[watch] = analysis
+            if pending and analysis is None:
+                analysis = _RouteAnalysis(policy, self.detector.config)
+            self._route_analysis = analysis if pending else None
             return analysis
 
     def remember_scene_frame(self, sample: TimestampedLiveFrame) -> None:
@@ -1230,7 +1227,7 @@ class RecordedMotionObjectDetector:
                 )
         analysis = None
         if route_probe and policy and qualification:
-            analysis = self._watch_analysis(watch, policy, bool(qualification.get("route_siblings_pending")))
+            analysis = self._route_predictions(policy, bool(qualification.get("route_siblings_pending")))
         result = self._detect(
             event_at,
             stages=stages,

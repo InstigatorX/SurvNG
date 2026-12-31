@@ -501,17 +501,48 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
         _, candidates, presentation = self._scene_candidates(row, objects)
         at = _evidence_epoch(row)
         eligible = {}
-        for index, item in (*candidates, *presentation):
-            explicit = "alert_eligible" in item
-            if not explicit and (index is None or "incident_eligible" not in item):
-                continue
+        confirmed_sources = {}
+        for _, item in presentation:
+            sources = _presentation_sources(camera_id, at, item)
+            direct = sources & supporting
+            if direct:
+                # Acquisition rounds to microseconds. Keep an explicit veto
+                # authoritative even when the original timestamp was finer.
+                for source in direct:
+                    if "alert_eligible" in item or "incident_eligible" in item:
+                        eligible[source] = (item, _event_observation_epoch(item, at))
+            elif (item.get("alert_eligible") is True and item.get("incident_eligible") is True
+                  and item.get("temporal_consensus") is True and _display_confidence(item)):
+                for source in sources:
+                    confirmed_sources[source] = item.get("zones") or []
+
+        # The detector can choose a different representative from the
+        # frames that established activity. Join it to its own raw track
+        # by source identity, never by time proximity or label alone.
+        confirmed_zones = {}
+        witnesses = []
+        for index, item in candidates:
             captured = _event_observation_epoch(item, at)
-            source_id = observation_identity(camera_id, captured, item)
-            if source_id not in supporting:
+            source = observation_identity(camera_id, captured, item)
+            track = item.get("scene_track_key")
+            if track and source in confirmed_sources:
+                confirmed_zones[track, item["label"]] = confirmed_sources[source]
+            if source not in supporting:
                 continue
-            previous = eligible.get(source_id)
-            if previous is None or explicit:
-                eligible[source_id] = (item, captured)
+            previous = eligible.get(source)
+            if previous and "alert_eligible" in previous[0]:
+                continue
+            if "alert_eligible" in item or (index is not None and "incident_eligible" in item):
+                eligible[source] = (item, captured)
+            elif (track and item.get("incident_eligible") is True
+                  and item.get("frame_timestamp_exact") is True and not item.get("decoder_damage")):
+                witnesses.append((source, item, captured))
+
+        for source, item, captured in witnesses:
+            allowed = confirmed_zones.get((item["scene_track_key"], item["label"]), ())
+            zones = [zone for zone in item.get("zones") or [] if zone in allowed]
+            if zones:
+                eligible.setdefault(source, ({**item, "zones": zones}, captured))
 
         confirmed = time.time()
         changed = False
