@@ -997,3 +997,21 @@ def test_distinct_later_visitor_in_same_doorway_bypasses_repeat_cooldown() -> No
     second = arrive(2, 18)
     assert second.reason is EpisodeDecisionReason.FOLLOWUP_RESERVED
     assert not second.intent.live_probe
+
+
+@pytest.mark.parametrize("running", [False, True])
+def test_clear_while_busy_separates_the_next_visual_arrival(running) -> None:
+    controller = MotionEpisodeController("gate")
+    first = controller.observe_camera(
+        CameraNotice("gate", 11, 1011, "RuleEngine/PeopleDetect"), generation=0,
+    ).intent
+    controller.acknowledge_admission(first.intent_id, admitted=True, occurred_monotonic=1011.1)
+    if running:
+        controller.mark_running(first.intent_id, occurred_monotonic=1011.2)
+    controller.note_motion_inactive(observed_monotonic=1011.5, generation=0)
+    arrival = controller.observe_ema(
+        _qualified_region(track_id=8, region=(.1, .1, .4, .4), started_at=12), generation=0,
+    )
+    assert arrival.intent.intent_id != first.intent_id
+    assert arrival.intent.sources == ("ema",)
+    assert controller.intent(first.intent_id).camera_notice.categories == ("person",)

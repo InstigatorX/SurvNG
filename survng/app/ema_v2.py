@@ -784,7 +784,10 @@ class MotionEpisodeController:
             )
         if ema is None:
             return False
-        if intent.ema is None and abs(event_at - intent.event_at) <= self.evidence_window_seconds:
+        if (
+            intent.ema is None and not episode.camera_ended
+            and abs(event_at - intent.event_at) <= self.evidence_window_seconds
+        ):
             return False
         return self._followup_reason(
             episode, ema, ema.observed_monotonic,
@@ -1274,6 +1277,7 @@ class MotionEpisodeController:
             if episode is None:
                 return
             episode.camera_ended = True
+            episode.camera_at = None
             if MotionSource.EMA not in episode.admitted_sources and episode.status in {
                 DetectionRequestStatus.COMPLETED,
                 DetectionRequestStatus.FAILED,
