@@ -1294,6 +1294,74 @@ def test_a_check_that_waited_for_a_long_one_is_still_fresh(recovery_store, ends)
     assert _recovery_row(recovery_store, other_watch)["last_error"] == "stale_refinement"
 
 
+@pytest.fixture
+def route_clock(monkeypatch):
+    clock = Mock()
+    monkeypatch.setattr("survng.app.event_store.jobs.time", clock)
+    monkeypatch.setattr("tests.detection_job_store_fake.time", clock)
+
+    def at(seconds):
+        clock.time.return_value = clock.monotonic.return_value = 1_800_000_000 + seconds
+        return clock.time.return_value
+
+    return at
+
+
+def test_successive_route_checks_cannot_keep_a_burst_alive(recovery_store, route_clock) -> None:
+    checks = []
+    for index in range(19):
+        route_clock(index * 9.8 / 18)
+        job = _recovery_job("route:gate:garage:1")
+        job.qualification["route_occurrence_id"] = str(index)
+        checks.append(_enqueue_recovery(recovery_store, job))
+
+    # The worker becomes free at 10s. Each check takes 9s. The ninth has
+    # only a couple of seconds left when a fresh notice competes for its turn.
+    route_clock(10)
+    for index in range(9):
+        claim = recovery_store.claim_detection_job("gate", lease_owner="worker", event_maximum_age_seconds=60)
+        assert claim["id"] == checks[index]
+        if index == 7:
+            route_clock(80)
+            notice = _enqueue_recovery(recovery_store, _recovery_job("notice"))
+        route_clock(10 + (index + 1) * 9)
+        assert recovery_store.complete_detection_job(claim["id"], None, lease_owner="worker")
+
+    # At 91s every original check is over 80s old, even the last arrival.
+    claim = recovery_store.claim_detection_job("gate", lease_owner="worker", event_maximum_age_seconds=60)
+    assert claim["id"] == notice
+    for job_id in checks[9:]:
+        row = _recovery_row(recovery_store, job_id)
+        assert (row["state"], row["last_error"], row["attempts"]) == ("failed", "stale_refinement", 0)
+
+
+def test_route_lease_grace_counts_from_new_evidence_but_not_retry_delay(recovery_store, route_clock) -> None:
+    start = route_clock(0)
+
+    def claim(occurrence):
+        job = _recovery_job("route:gate:garage:1")
+        job.qualification["route_occurrence_id"] = occurrence
+        job_id = _enqueue_recovery(recovery_store, job)
+        found = recovery_store.claim_detection_job("gate", lease_owner="worker", lease_seconds=120)
+        assert found["id"] == job_id
+        return job_id, job
+
+    retry, _ = claim("retry")
+    assert recovery_store.retry_detection_job(retry, "locked", retry_delay_seconds=70, lease_owner="worker")
+    later, job = claim("later_frames")
+    resumed = replace(job, evidence_ready_epoch=start + 40)
+    assert recovery_store.reschedule_detection_job(
+        later, resumed.payload(), available_at=start + 40, lease_owner="worker",
+    )
+    running, _ = claim("long_lease")
+
+    route_clock(80)
+    assert recovery_store.expire_stale_detection_jobs("gate", maximum_age_seconds=20) == 1
+    assert _recovery_row(recovery_store, retry)["last_error"] == "stale_refinement"
+    assert recovery_store.complete_detection_job(running, None, lease_owner="worker")
+    assert recovery_store.claim_detection_job("gate", lease_owner="worker")["id"] == later
+
+
 @pytest.mark.parametrize("second_look", [True, False])
 def test_a_second_look_that_failed_slowly_is_retried_before_it_expires(recovery_store, second_look) -> None:
     job = _recovery_job("route:gate:garage:1")

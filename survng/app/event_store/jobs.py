@@ -41,13 +41,25 @@ _REOPEN_ROUTE_CHECK_SQL = (
     "payload_json=json_set(json_remove(payload_json,'$.route_skip_invalidated'),'$.refined_outcome',null) "
 )
 
-# Use the same anchor as expiry. A retry can change available_at without
-# buying more time. A route release or new evidence can move the anchor.
+# Parse the ledger's UTC timestamps without SQLite's millisecond rounding,
+# which can move a tie or the start of the final claim window.
+_CREATED_EPOCH_SQL = (
+    "unixepoch(substr(created_at, 1, 19)) + case when substr(created_at, 20, 1) = '.' "
+    "then cast(substr(created_at, 20, 7) as real) else 0 end"
+)
+_PREDICTED_READY_SQL = "coalesce(json_extract(payload_json, '$.evidence_ready_epoch'), 0)"
+_WATCH_RELEASE_SQL = (
+    "(select max(coalesce(w.lease_expires_at,w.released_at)) from detection_jobs w "
+    "where w.camera_id=detection_jobs.camera_id and w.route_watch_id=detection_jobs.route_watch_id)"
+)
+
+# A slow check or a crashed worker can occupy a watch for one full lease.
+# Bound the shared delay by one event window from this check's own evidence,
+# then allow its normal claim window. Only new frames can move that bound.
 _EVIDENCE_READY_SQL = (
-    "max(coalesce(json_extract(payload_json, '$.evidence_ready_epoch'), 0), "
-    "case when route_watch_id is null then 0 else coalesce(("
-    "select max(coalesce(w.lease_expires_at,w.released_at)) from detection_jobs w "
-    "where w.camera_id=detection_jobs.camera_id and w.route_watch_id=detection_jobs.route_watch_id),0) end)"
+    f"max({_PREDICTED_READY_SQL}, case when route_watch_id is null then 0 else "
+    f"min(max({_CREATED_EPOCH_SQL}, {_PREDICTED_READY_SQL}) + {DETECTION_EVENT_JOB_MAXIMUM_AGE_SECONDS}, "
+    f"coalesce({_WATCH_RELEASE_SQL}, 0)) end)"
 )
 
 _STALE_EVENT_SQL = (
@@ -975,17 +987,12 @@ class EventStoreJobsMixin:
         last_route, last_watch = self._last_probe_turn.get(camera_id, (None, None))
         probe_age = max(0.0, maximum_age_seconds)
         event_age = event_maximum_age_seconds or 0.0
-        # Sort job keys only. The ledger writes created_at in UTC ISO format.
-        # Parse whole seconds and the fraction separately so SQLite's millisecond
-        # rounding cannot move a tie or the start of the final window.
+        # Sort job keys only, using the same evidence anchor as expiry.
         return conn.execute(
             f"""
             with due as (
                 select id, created_at, route_watch_id, attempts, redelivery_deadline,
-                       max(unixepoch(substr(created_at, 1, 19)) +
-                           case when substr(created_at, 20, 1) = '.'
-                                then cast(substr(created_at, 20, 7) as real) else 0 end,
-                           {_EVIDENCE_READY_SQL}) as ready,
+                       max({_CREATED_EPOCH_SQL}, {_EVIDENCE_READY_SQL}) as ready,
                        case
                            when json_type(payload_json, '$.refined_outcome') = 'object' then 3
                            when json_extract(payload_json, '$.qualification.scene_discovery') = 1 then 2
