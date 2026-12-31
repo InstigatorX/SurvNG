@@ -388,9 +388,6 @@ class _Episode:
     admitted_sources: set[MotionSource] = field(default_factory=set)
     failed_admission_sources: set[MotionSource] = field(default_factory=set)
     pending_sources: set[MotionSource] = field(default_factory=set)
-    ema: EmaQualified | None = None
-    camera_notice: CameraNotice | None = None
-    speech_notice: CameraNotice | None = None
     intent: DetectionIntent | None = None
     status: DetectionRequestStatus | None = None
     admission_acknowledged: bool = False
@@ -617,31 +614,35 @@ class MotionEpisodeController:
             # One queue item holds exactly one EMA frame. A distinct track
             # must pass the same follow-up checks before and after claim.
             occupied = bool(queued and ema and intent and intent.ema)
+            busy = running or occupied
+            finished = episode.status in {DetectionRequestStatus.COMPLETED, DetectionRequestStatus.FAILED}
+            followup = None
+            if ema and (busy or finished):
+                followup = self._followup_reason(
+                    episode, ema, observed_monotonic, first_region=first_region,
+                )
             covered = (
-                (running or occupied) and not first_region and not first_generic
-                and not self._needs_new_check(episode, intent, camera_notice, ema, event_at)
+                busy and not first_region and not first_generic
+                and not self._needs_new_check(episode, intent, camera_notice, followup, event_at)
             )
             if intent and ((pending and not occupied and not first_generic) or covered):
-                notices = intent.camera_notices
-                if camera_notice is not None:
-                    notices = self._merge_notices(notices, camera_notice)
-                if not running:
+                if not busy:
+                    notices = intent.camera_notices
+                    if camera_notice is not None:
+                        notices = self._merge_notices(notices, camera_notice)
                     episode.pending_sources.add(source)
-                    episode.ema = episode.ema or ema
-                    episode.camera_notice = notices[0] if notices else None
-                    episode.speech_notice = episode.speech_notice or speech_notice
                     episode.intent = replace(
                         intent,
                         event_at=min(intent.event_at, event_at),
                         sources=tuple(sorted(set(intent.sources) | {source}, key=str)),
-                        ema=episode.ema,
-                        camera_notice=episode.camera_notice,
+                        ema=intent.ema or ema,
+                        camera_notice=notices[0] if notices else None,
                         camera_notices=notices,
-                        speech_notice=episode.speech_notice,
+                        speech_notice=intent.speech_notice or speech_notice,
                     )
                 if episode.admission_acknowledged:
                     episode.admitted_sources.add(source)
-                    if ema is not None and not running and not occupied:
+                    if ema is not None and not busy:
                         self._remember_ema(episode, ema)
                     self._record_agreement(episode, ema, camera_notice)
                 if camera_notice is not None:
@@ -650,22 +651,6 @@ class MotionEpisodeController:
                     EpisodeDecisionReason.MERGED_WITH_REQUEST, source,
                     observed_monotonic, episode, episode.intent,
                 )
-            # The next decision has its own evidence. Episode-wide history
-            # is only for track coverage, diagnostics and budget accounting.
-            retained = None
-            if first_generic:
-                retained = MotionSource.EMA
-            elif first_region and not intent.camera_notice.categories:
-                retained = MotionSource.CAMERA
-            episode.ema = episode.latest_ema if retained is MotionSource.EMA else ema
-            episode.camera_notice = intent.camera_notice if retained is MotionSource.CAMERA else camera_notice
-            episode.speech_notice = speech_notice
-            bypass_ema_limits = bool(
-                ema is not None
-                and ema.result.features.get("security_verification_bypass_limits")
-            )
-            live_probe_allowed = False
-            distinct_track = bool((running or occupied) and ema and self._new_track(episode, ema))
             if (
                 camera_notice and intent and not episode.camera_ended
                 and not camera_notice.manual and episode.status is DetectionRequestStatus.COMPLETED
@@ -676,71 +661,26 @@ class MotionEpisodeController:
                 return self._decision(
                     EpisodeDecisionReason.FOLLOWUP_DUPLICATE, source, observed_monotonic, episode, intent,
                 )
-            if ema and (first_region or episode.status in {
-                DetectionRequestStatus.COMPLETED,
-                DetectionRequestStatus.FAILED,
-            }):
-                live_probe_allowed = self._live_probe_allowed(
-                    episode, observed_monotonic
-                )
-                followup_reason = self._followup_reason(
-                    episode, ema, observed_monotonic, first_region=first_region,
-                )
-                if followup_reason is not EpisodeDecisionReason.FOLLOWUP_RESERVED:
-                    if live_probe_allowed:
-                        return self._reserve_live_probe(
-                            episode,
-                            event_at=event_at,
-                            observed_monotonic=observed_monotonic,
-                            generation=generation,
+            live_probe = False
+            if ema:
+                blocked = self._ema_rejection(ema, followup)
+                if blocked is not None:
+                    if not ((finished or first_region) and self._live_probe_allowed(episode, observed_monotonic)):
+                        return self._decision(
+                            blocked, source, observed_monotonic, episode,
+                            intent if blocked is followup else None,
                         )
-                    return self._decision(
-                        followup_reason,
-                        source,
-                        observed_monotonic,
-                        episode,
-                        episode.intent,
-                    )
-                distinct_track = True
-            if (
-                source is MotionSource.EMA
-                and not bypass_ema_limits
-                and not distinct_track
-                and self._last_completed_monotonic is not None
-                and observed_monotonic - self._last_completed_monotonic
-                < self.cooldown_seconds
-            ):
-                if live_probe_allowed:
-                    return self._reserve_live_probe(
-                        episode,
-                        event_at=event_at,
-                        observed_monotonic=observed_monotonic,
-                        generation=generation,
-                    )
-                return self._decision(
-                    EpisodeDecisionReason.COOLDOWN_ACTIVE,
-                    source,
-                    observed_monotonic,
-                    episode,
-                )
-            if (
-                source is MotionSource.EMA
-                and not bypass_ema_limits
-                and self._ema_limit_reached(observed_monotonic)
-            ):
-                if live_probe_allowed:
-                    return self._reserve_live_probe(
-                        episode,
-                        event_at=event_at,
-                        observed_monotonic=observed_monotonic,
-                        generation=generation,
-                    )
-                return self._decision(
-                    EpisodeDecisionReason.EMA_RATE_LIMITED,
-                    source,
-                    observed_monotonic,
-                    episode,
-                )
+                    live_probe = True
+
+            # Each request owns its evidence. A rejected observation must
+            # never replace a queued frame or a producer's retry payload.
+            retained = None
+            if first_generic:
+                retained = MotionSource.EMA
+                ema = episode.latest_ema
+            elif first_region and not live_probe and not intent.camera_notice.categories:
+                retained = MotionSource.CAMERA
+                camera_notice = intent.camera_notice
             decision = self._reserve_intent(
                 episode,
                 source=source,
@@ -748,6 +688,10 @@ class MotionEpisodeController:
                 observed_monotonic=observed_monotonic,
                 generation=generation,
                 sources=(retained,) if retained else (),
+                ema=ema,
+                camera_notices=(camera_notice,) if camera_notice else (),
+                speech_notice=speech_notice,
+                live_probe=live_probe,
             )
             if retained:
                 # The retained peer already delivered. Only the current
@@ -814,7 +758,7 @@ class MotionEpisodeController:
 
     def _needs_new_check(
         self, episode: _Episode, intent: DetectionIntent, notice: CameraNotice | None,
-        ema: EmaQualified | None, event_at: float,
+        followup: EpisodeDecisionReason | None, event_at: float,
     ) -> bool:
         if notice is not None:
             seen = {key for item in intent.camera_notices for key in item.categories}
@@ -822,16 +766,30 @@ class MotionEpisodeController:
                 notice.manual or episode.camera_ended or not seen.issuperset(notice.categories)
                 or abs(event_at - intent.event_at) >= self.minimum_followup_interval_seconds
             )
-        if ema is None:
-            return False
         if (
             intent.ema is None and not episode.camera_ended
             and abs(event_at - intent.event_at) <= self.evidence_window_seconds
         ):
             return False
-        return self._followup_reason(
-            episode, ema, ema.observed_monotonic,
-        ) == EpisodeDecisionReason.FOLLOWUP_RESERVED
+        return followup is EpisodeDecisionReason.FOLLOWUP_RESERVED
+
+    def _ema_rejection(
+        self, ema: EmaQualified, followup: EpisodeDecisionReason | None,
+    ) -> EpisodeDecisionReason | None:
+        # The same evidence warrants a follow-up regardless of whether the
+        # worker is waiting, processing, or finished with the previous frame.
+        if followup is not None and followup is not EpisodeDecisionReason.FOLLOWUP_RESERVED:
+            return followup
+        if ema.result.features.get("security_verification_bypass_limits"):
+            return None
+        if (
+            followup is None and self._last_completed_monotonic is not None
+            and ema.observed_monotonic - self._last_completed_monotonic < self.cooldown_seconds
+        ):
+            return EpisodeDecisionReason.COOLDOWN_ACTIVE
+        if self._ema_limit_reached(ema.observed_monotonic):
+            return EpisodeDecisionReason.EMA_RATE_LIMITED
+        return None
 
     def _record_agreement(
         self, episode: _Episode, ema: EmaQualified | None, camera: CameraNotice | None,
@@ -915,6 +873,7 @@ class MotionEpisodeController:
                     episode,
                     occurred_monotonic=occurred_monotonic,
                     sources=fallback_sources,
+                    failed=intent,
                 )
                 return fallback or aborted
             return self._decision(
@@ -933,7 +892,10 @@ class MotionEpisodeController:
         event_at: float,
         observed_monotonic: float,
         generation: int,
-        sources: Iterable[MotionSource] | None = None,
+        sources: Iterable[MotionSource] = (),
+        ema: EmaQualified | None = None,
+        camera_notices: tuple[CameraNotice, ...] = (),
+        speech_notice: CameraNotice | None = None,
         live_probe: bool = False,
     ) -> EpisodeDecision:
         if episode.status in {DetectionRequestStatus.RUNNING, DetectionRequestStatus.ADMITTED} and episode.intent:
@@ -943,10 +905,7 @@ class MotionEpisodeController:
         episode.request_count += 1
         episode.intent_sequence += 1
         followup = live_probe or episode.request_count > 1
-        pending_sources = set(sources or ()) | {source}
-        camera = episode.camera_notice if pending_sources.intersection(
-            {MotionSource.CAMERA, MotionSource.MANUAL}
-        ) else None
+        pending_sources = set(sources) | {source}
         if source is MotionSource.CAMERA or (source is MotionSource.EMA and not live_probe):
             episode.camera_ended = False
         intent = DetectionIntent(
@@ -959,10 +918,10 @@ class MotionEpisodeController:
             primary_source=source,
             sources=tuple(sorted(pending_sources, key=str)),
             followup=followup,
-            ema=episode.ema if MotionSource.EMA in pending_sources else None,
-            camera_notice=camera,
-            camera_notices=(camera,) if camera else (),
-            speech_notice=episode.speech_notice if MotionSource.SPEECH in pending_sources else None,
+            ema=ema,
+            camera_notice=camera_notices[0] if camera_notices else None,
+            camera_notices=camera_notices,
+            speech_notice=speech_notice,
             live_probe=live_probe,
         )
         episode.intent = intent
@@ -998,71 +957,40 @@ class MotionEpisodeController:
             >= self.live_probe_interval_seconds
         )
 
-    def _reserve_live_probe(
-        self,
-        episode: _Episode,
-        *,
-        event_at: float,
-        observed_monotonic: float,
-        generation: int,
-    ) -> EpisodeDecision:
-        return self._reserve_intent(
-            episode,
-            source=MotionSource.EMA,
-            event_at=event_at,
-            observed_monotonic=observed_monotonic,
-            generation=generation,
-            live_probe=True,
-        )
-
     def _fallback_reservation(
         self,
         episode: _Episode,
         *,
         occurred_monotonic: float,
         sources: set[MotionSource],
+        failed: DetectionIntent,
     ) -> EpisodeDecision | None:
-        if (
-            episode.ema is not None
-            and MotionSource.EMA in sources
-        ):
-            return self._reserve_intent(
-                episode,
-                source=MotionSource.EMA,
-                event_at=episode.ema.captured_at,
-                observed_monotonic=occurred_monotonic,
-                generation=episode.generation,
-                sources=sources,
-            )
-        notice = episode.camera_notice
-        camera_source = (
-            MotionSource.MANUAL
-            if notice is not None and notice.manual
-            else MotionSource.CAMERA
+        ema = failed.ema if MotionSource.EMA in sources else None
+        notices = tuple(
+            notice for notice in failed.camera_notices
+            if (MotionSource.MANUAL if notice.manual else MotionSource.CAMERA) in sources
         )
-        if (
-            notice is not None
-            and camera_source in sources
-        ):
-            return self._reserve_intent(
-                episode,
-                source=camera_source,
-                event_at=notice.event_at,
-                observed_monotonic=occurred_monotonic,
-                generation=episode.generation,
-                sources=sources,
-            )
-        speech = episode.speech_notice
-        if speech is not None and MotionSource.SPEECH in sources:
-            return self._reserve_intent(
-                episode,
-                source=MotionSource.SPEECH,
-                event_at=speech.event_at,
-                observed_monotonic=occurred_monotonic,
-                generation=episode.generation,
-                sources=sources,
-            )
-        return None
+        speech = failed.speech_notice if MotionSource.SPEECH in sources else None
+        if ema:
+            source, event_at = MotionSource.EMA, ema.captured_at
+        elif notices:
+            source = MotionSource.MANUAL if notices[0].manual else MotionSource.CAMERA
+            event_at = notices[0].event_at
+        elif speech:
+            source, event_at = MotionSource.SPEECH, speech.event_at
+        else:
+            return None
+        return self._reserve_intent(
+            episode,
+            source=source,
+            event_at=event_at,
+            observed_monotonic=occurred_monotonic,
+            generation=episode.generation,
+            sources=sources,
+            ema=ema,
+            camera_notices=notices,
+            speech_notice=speech,
+        )
 
     def _settled_admission(self, intent_id: str) -> EpisodeDecision | None:
         if intent_id in self._processing:
@@ -1424,7 +1352,10 @@ class MotionEpisodeController:
             return EpisodeDecisionReason.FOLLOWUP_RATE_LIMITED
         track_id = self._track_id(ema.result.features.get("motion_region_track_id"))
         regions = self._regions(ema.result.features.get("motion_regions"))
-        if track_id is not None and track_id in episode.known_track_ids:
+        # A generic camera check covers an area. Its track can leave that
+        # area and enter a different zone before the motion notice clears.
+        generic_region = first_region and not episode.intent.camera_notice.categories
+        if track_id in episode.known_track_ids and not generic_region:
             return EpisodeDecisionReason.FOLLOWUP_DUPLICATE
         if not regions:
             return EpisodeDecisionReason.FOLLOWUP_DUPLICATE
