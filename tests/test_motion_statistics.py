@@ -31,7 +31,13 @@ class MotionStatisticsTest(unittest.TestCase):
             np.array([0, 0.125, 0.2, 255], dtype=np.float32),
             np.array([0, 0.125, 255], dtype=np.float32),
         ]
-        cases.extend([cases[1].T, cases[1][::3, ::2]])
+        # Separate the two middle ranks by many bins, put values very
+        # close to a bin boundary, and cover odd dimensions and exact ties.
+        split = np.full((256, 256), 3.125, dtype=np.float32)
+        split[128:] = 245.1875
+        boundary = rng.uniform(7.81249, 7.81251, (257, 257)).astype(np.float32)
+        cases.extend([cases[1].T, cases[1][::3, ::2], split, boundary])
+
         for delta in cases:
             with self.subTest(shape=delta.shape):
                 expected = numpy_statistics(delta)[:2]
@@ -39,6 +45,11 @@ class MotionStatisticsTest(unittest.TestCase):
                 delta.flags.writeable = False
                 self.assertEqual(_background_statistics(delta), expected)
                 np.testing.assert_array_equal(delta, before)
+
+    def test_background_statistics_fall_back_for_invalid_luminance(self) -> None:
+        delta = np.zeros((256, 256), dtype=np.float32)
+        delta[0, 0] = np.nan
+        np.testing.assert_array_equal(_background_statistics(delta), (np.nan, np.nan))
 
     def test_byte_path_does_not_partition_a_float_frame(self) -> None:
         difference = np.arange(256, dtype=np.uint8).reshape(16, 16)

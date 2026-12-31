@@ -455,12 +455,39 @@ class AdaptiveEmaBackgroundStage:
         return context
 
 
-def _background_statistics(delta: np.ndarray) -> tuple[float, float]:
-    """Reuse one scratch array for exact float-background median and MAD.
+def _background_median(values: np.ndarray) -> float:
+    """Select the exact float median, restricting partition to its rank bins."""
+    # Power-of-two bins have exact boundaries. They only locate the ranks,
+    # without rounding the original samples used for the median.
+    bins_per_level = 64
+    counts = cv2.calcHist([values], [0], None, [256 * bins_per_level], [0, 256])
+    cumulative = counts.cumsum()
+    ranks = np.array([(values.size - 1) // 2, values.size // 2])
+    lower, upper = cumulative.searchsorted(ranks, side="right").tolist()
+    # Keep both middle values even when their bins are far apart.
+    candidates = values[
+        (values >= lower / bins_per_level) & (values < (upper + 1) / bins_per_level)
+    ]
+    if lower:
+        ranks -= int(cumulative[lower - 1])
+    candidates.partition(ranks)
+    return float(np.mean(candidates[ranks]))
 
-    The original delta is still needed for masks and background learning. Only
-    this owned scratch buffer may be partitioned or overwritten.
-    """
+
+def _background_statistics(delta: np.ndarray) -> tuple[float, float]:
+    """Compute median and MAD without changing the input used for learning."""
+    # Small frames cost less to partition directly. OpenCV histogram counts
+    # are exact up to 2**24 pixels. Check the range once for both medians.
+    if (
+        delta.dtype == np.float32
+        and delta.ndim == 2
+        and 65_536 <= delta.size <= 2**24
+        and cv2.checkRange(delta, minVal=0, maxVal=256)[0]
+    ):
+        if 2 * cv2.countNonZero(delta) < delta.size:
+            return 0.0, 0.0
+        median = _background_median(delta)
+        return median, _background_median(cv2.absdiff(delta, median))
     scratch = delta.copy()
     median = float(np.median(scratch, overwrite_input=True))
     np.subtract(delta, median, out=scratch)
@@ -1610,26 +1637,26 @@ class IlluminationChangeFilterStage:
         ):
             return None
         active = mask > 0
-        if int(np.count_nonzero(active)) < max(64, round(active.size * 0.001)):
+        active_count = int(np.count_nonzero(active))
+        if active_count < max(64, round(active.size * 0.001)):
             return None
-
-        previous_lab = cv2.cvtColor(previous, cv2.COLOR_BGR2LAB).astype(
-            np.float32,
-            copy=False,
-        )
-        current_lab = cv2.cvtColor(current, cv2.COLOR_BGR2LAB).astype(
-            np.float32,
-            copy=False,
-        )
-        delta = current_lab - previous_lab
-        luminance_delta = delta[..., 0]
-        luminance_abs = np.abs(luminance_delta[active])
-        luminance_change = float(np.mean(luminance_abs))
+        active_ratio = active_count / active.size
+        # Lab is pointwise, so limit it to the active rectangle. Keep Sobel
+        # and magnitude on the original image for the same border and rounding.
+        x, y, w, h = cv2.boundingRect(active.view(np.uint8))
+        region = np.s_[y:y + h, x:x + w]
+        local = active[region]
+        previous_lab = cv2.cvtColor(previous[region], cv2.COLOR_BGR2LAB)
+        current_lab = cv2.cvtColor(current[region], cv2.COLOR_BGR2LAB)
+        delta = cv2.subtract(current_lab, previous_lab, dtype=cv2.CV_32F)
+        luminance_delta = delta[..., 0][local]
+        luminance_change = float(np.mean(np.abs(luminance_delta)))
         if luminance_change < 4.0:
             return None
 
-        chroma_delta = np.linalg.norm(delta[..., 1:3], axis=2)
-        chroma_change = float(np.mean(chroma_delta[active]))
+        a, b = delta[..., 1], delta[..., 2]
+        chroma_delta = np.sqrt(a * a + b * b)
+        chroma_change = float(np.mean(chroma_delta[local]))
         chroma_ratio = chroma_change / max(1e-6, luminance_change + chroma_change)
         brightness_only = cls._unit(1.0 - chroma_ratio / 0.35)
 
@@ -1637,7 +1664,7 @@ class IlluminationChangeFilterStage:
         # A physical object crossing a region tends to create both leading and
         # trailing changes, reducing this signed-to-absolute ratio.
         polarity = cls._unit(
-            abs(float(np.mean(luminance_delta[active])))
+            abs(float(np.mean(luminance_delta)))
             / max(1e-6, luminance_change)
         )
         polarity_score = cls._unit((polarity - 0.55) / 0.35)
@@ -1656,14 +1683,10 @@ class IlluminationChangeFilterStage:
         else:
             dot = previous_x * current_x + previous_y * current_y
             denominator = previous_magnitude * current_magnitude
-            cosine = np.divide(
-                dot,
-                denominator,
-                out=np.zeros_like(dot),
-                where=denominator > 1e-6,
-            )
+            # Both magnitudes in the textured set exceed 12.
+            cosine = dot[textured] / denominator[textured]
             structure_preservation = cls._unit(
-                float(np.median(np.clip(cosine[textured], 0.0, 1.0)))
+                float(np.median(np.clip(cosine, 0.0, 1.0)))
             )
         structure_score = cls._unit((structure_preservation - 0.55) / 0.35)
         illumination_score = (
@@ -1679,7 +1702,7 @@ class IlluminationChangeFilterStage:
             "brightness_only": brightness_only,
             "polarity": polarity,
             "structure_preservation": structure_preservation,
-            "active_ratio": float(np.count_nonzero(active)) / max(1, active.size),
+            "active_ratio": active_ratio,
         }
 
     def process(self, context: MotionContext) -> MotionContext:
@@ -1730,11 +1753,15 @@ class IlluminationChangeFilterStage:
                 state.last_processed_at is None
                 or context.captured_at > state.last_processed_at
             )
-            color_background = (
-                None
-                if state.color_background is None
-                else np.clip(state.color_background, 0, 255).astype(np.uint8)
-            )
+            color_background = None
+            if (
+                evaluate
+                and current_color is not None
+                and masks
+                and state.color_background is not None
+                and state.color_background.shape == current_color.shape
+            ):
+                color_background = np.clip(state.color_background, 0, 255).astype(np.uint8)
             if (
                 evaluate
                 and current_color is not None
@@ -1760,13 +1787,7 @@ class IlluminationChangeFilterStage:
             ):
                 state.anchor_frame = current_color.copy()
                 state.anchor_at = context.captured_at
-        if (
-            evaluate
-            and current_color is not None
-            and masks
-            and color_background is not None
-            and color_background.shape == current_color.shape
-        ):
+        if color_background is not None and current_color is not None:
             background_evidence = self._pair_evidence(
                 color_background,
                 current_color,
