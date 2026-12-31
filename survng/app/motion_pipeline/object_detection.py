@@ -611,6 +611,22 @@ class _EventRecordedSampler:
             return self._frames.get(key)
         return self._frames[key]
 
+    def _measured_end(self, row: dict[str, Any], target: float) -> float | None:
+        duration = row.get("playback_duration_seconds")
+        if isinstance(duration, (int, float)) and math.isfinite(duration) and duration > 0:
+            return float(row["start_epoch"]) + duration
+
+        # An index-hole lookup can measure the file on demand. It extends
+        # the returned row to the video end without updating the index.
+        known = self._hole_rows.get(round(target, 3))
+        hole = known[1] if known else None
+        if (hole and hole.get("path") == row["path"] and hole.get("start_epoch") == row["start_epoch"]
+                and not hole.get("open") and not hole.get("timing_uncertain")):
+            end = hole.get("end_epoch")
+            if isinstance(end, (int, float)) and math.isfinite(end) and target < end:
+                return end
+        return None
+
     def _next_at_eof(
         self, path: Path, offset: float, deadline: float | None,
     ) -> tuple[_DecodedRecordedFrame | None, int]:
@@ -640,14 +656,14 @@ class _EventRecordedSampler:
             if left or right:
                 if not (left and right and left[1] == right[1] and int(right[2]) == int(left[2]) + 1):
                     return None, 0
-                # The index can cap a cut at its nominal duration. Only use
-                # the measured video tail if it reaches the next cut without
-                # a gap or an overlap of a millisecond or more.
-                duration = before.get("playback_duration_seconds")
-                if (end < start and isinstance(duration, (int, float))
-                        and start <= origin + duration < start + .001):
+                # Use the same continuity rule before and after validation
+                # replaces the nominal index end with the measured video end.
+                measured = self._measured_end(before, target)
+                if measured is not None:
+                    if measured < start or max(end, measured) >= start + .001:
+                        return None, 0
                     end = start
-                if start - end > 1e-6:
+                elif start - end > 1e-6:
                     return None, 0
             if not target <= end <= start:
                 return None, 0

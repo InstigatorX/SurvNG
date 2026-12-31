@@ -298,21 +298,30 @@ class RecordedBatchPolicyTest(unittest.TestCase):
 
     def test_measured_video_can_reach_the_next_cut_past_the_indexed_end(self):
         generation = "d" * 32
-        for end, duration, continuous in (
-            (999.993440, 10.022489, True),  # The request falls in the index hole.
-            (1000.001440, 10.022489, True),  # The request just fits in the index.
-            (999.993440, 10.010000, False),  # Video ends before the next cut.
-            (999.993440, 10.050000, False),  # Measured video overlaps the next cut.
+        for end, duration, timing, continuous in (
+            (999.993440, 10.022489, "capped", True),  # The request falls in the index hole.
+            (1000.001440, 10.022489, "capped", True),  # The request just fits in the index.
+            (999.993440, 10.022489, "measured_on_lookup", True),
+            (999.993440, 10.022489, "validated", True),
+            (999.993440, 10.010000, "capped", False),  # Video ends before the next cut.
+            (999.993440, 10.010000, "measured_on_lookup", False),
+            (999.993440, 10.050000, "capped", False),  # Measured video overlaps the next cut.
+            (999.993440, 10.050000, "validated", False),
         ):
-            with self.subTest(end=end, duration=duration):
+            with self.subTest(end=end, duration=duration, timing=timing):
                 first = dict(path=f"19700101-001629.993440+0000-{generation}-000000004.mp4",
                              start_epoch=end - 10, end_epoch=end, playback_duration_seconds=duration)
+                measured_end = first["start_epoch"] + duration
+                if timing == "validated":
+                    first["end_epoch"] = measured_end
+                elif timing == "measured_on_lookup":
+                    first["playback_duration_seconds"] = None
                 second = dict(path=f"19700101-001640.015828+0000-{generation}-000000005.mp4",
                               start_epoch=end + .022388, end_epoch=end + 10)
                 backend = self.backend(stages=[[-.5, 0, .5]], rows=[first, second],
                                        event_refinement_retry_seconds=0)
                 backend.recorder.recording_for_index_hole = Mock(return_value=dict(
-                    first, end_epoch=first["start_epoch"] + duration,
+                    first, end_epoch=measured_end, duration_seconds=duration,
                 ))
                 backend._detect_objects.side_effect = lambda *a, **kw: []
 
@@ -325,6 +334,8 @@ class RecordedBatchPolicyTest(unittest.TestCase):
                 backend._read_recorded_frames.side_effect = decode
                 backend._read_recorded_frame.return_value = np.zeros((100, 100, 3), np.uint8)
                 result = backend.detect(self.event)
+                if timing == "measured_on_lookup":
+                    backend.recorder.recording_for_index_hole.assert_called_once_with("gate", 1000)
                 if continuous:
                     backend._read_recorded_frame.assert_not_called()
                     self.assertIsNone(result.sampling_failure)
