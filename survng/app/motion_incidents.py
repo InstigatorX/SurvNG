@@ -1093,6 +1093,7 @@ class MotionIncidentService:
                 refinement_qualification["detection_intent_id"] = job_id
             else:
                 refinement_qualification["route_refinement_attempt"] = int(claimed["attempts"])
+                refinement_qualification["route_siblings_pending"] = bool(claimed.get("route_siblings_pending"))
                 # A crash can leave our own committed acquisition without
                 # a jobs checkpoint. Prefer it to a sibling's empty interval.
                 if claimed.get("sampled_by"):

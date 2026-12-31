@@ -401,6 +401,47 @@ class RecordedDecodeBudgetTest(unittest.TestCase):
         assert lease is not None
         lease.release()
 
+    def test_backlogged_camera_cannot_jump_a_waiting_camera_at_admission(self) -> None:
+        # With one slot the workflow limit binds. With three slots only the
+        # memory limit binds. Each camera has one worker requesting a turn.
+        for slots in (1, 3):
+            with self.subTest(slots=slots):
+                budget = RecordedDecodeBudget(
+                    max_processes=slots, memory_budget_bytes=1024, estimated_frame_bytes=1024,
+                )
+                holder = budget.reserve_workflow(
+                    camera_id="first", maximum_frames=1, incident_epoch=1.0,
+                )
+                assert holder is not None
+                order: list[str] = []
+
+                def reserve(camera: str, epoch: float) -> None:
+                    lease = budget.reserve_workflow(
+                        camera_id=camera, maximum_frames=1, incident_epoch=epoch,
+                        deadline=time.monotonic() + 3.0,
+                    )
+                    if lease is not None:
+                        with lease:
+                            order.append(camera)
+
+                workers = []
+                try:
+                    for camera, epoch in (("waiting", 160.0), ("backlogged", 2.0)):
+                        worker = threading.Thread(target=reserve, args=(camera, epoch))
+                        workers.append(worker)
+                        worker.start()
+                        deadline = time.monotonic() + 1.0
+                        while budget.status()["waiting"] < len(workers) and time.monotonic() < deadline:
+                            time.sleep(0.005)
+                        self.assertEqual(budget.status()["waiting"], len(workers))
+                finally:
+                    holder.release()
+                    for worker in workers:
+                        worker.join(timeout=3.0)
+                self.assertEqual(order, ["waiting", "backlogged"])
+                self.assertEqual(budget.status()["reserved_bytes"], 0)
+                self.assertEqual(budget.status()["active_workflows"], 0)
+
     def test_older_incident_wins_process_wait_queue(self) -> None:
         budget = RecordedDecodeBudget(max_processes=1, memory_budget_bytes=64 << 20)
         holder = budget.acquire_process(incident_epoch=1.0)

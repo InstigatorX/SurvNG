@@ -186,6 +186,30 @@ def test_card_cover_choice_is_reused_until_an_event_changes(tmp_path):
         assert present.call_count == 2 * presented_once
 
 
+@pytest.mark.parametrize("topic, source, expected", [
+    ("adaptive/active_followup", "active_followup", "ema"),
+    ("adaptive/visual_backup", "camera", "camera"),
+])
+def test_card_and_detail_agree_on_the_opener_and_later_motion_sources(tmp_path, topic, source, expected):
+    store = EventStore(tmp_path)
+    events = []
+    for at, event_topic, trigger in [(1000, topic, source), (1008, "adaptive/motion", None)]:
+        objects = [observation(at, temporal_observations=2)]
+        if trigger:
+            objects.append({"status": "motion_qualification", "motion_qualification": {"trigger_source": trigger}})
+        events.append(store.add_event(
+            "drive", "motion", topic=event_topic, created_at=datetime.fromtimestamp(at, timezone.utc).isoformat(),
+            objects_json=json.dumps(objects),
+        ))
+    detail = store.scene_incident(event_id=events[0]["id"])
+    sources = {events[0]["id"]: expected, events[1]["id"]: "ema"}
+    [card] = store.list_scene_incident_cards()
+    [cached] = store.list_scene_incident_cards()
+    for view in (detail, card, cached):
+        assert view["trigger_source"] == expected
+        assert {e["id"]: e["trigger_source"] for e in view["events"]} == sources
+
+
 def test_compact_search_leaves_out_the_per_event_list(tmp_path):
     store = EventStore(tmp_path)
     for step in range(6):                                   # one incident, six events

@@ -5,6 +5,7 @@ import {
   OCCUPANCY_TONES,
   backupCorrelation,
   buildOccupancyReport,
+  cameraDetectionActive,
   cameraEffectiveness,
   cameraOnvifHealthy,
   coverageFromCameraMotion,
@@ -131,12 +132,12 @@ export function DetectionOccupancyCard({
   const { configured: configuredWorkerCount, running: runningWorkerCount } = detectorHealth;
   const workerCount = runningWorkerCount || configuredWorkerCount;
   const backend = detectorHealth.backend || config?.detector?.backend || "openvino";
-  const backupEnabled = (config?.motion_qualification?.mode || "camera_rescue") === "camera_rescue"
-    || (config?.motion_qualification?.mode || "") === "adaptive";
-  const selectedConfigCamera = selected
-    ? configCameras.find((camera) => camera.id === selected.id)
-    : null;
-  const correlation = backupCorrelation(selected ? [selected] : cameras);
+  const configured = new Map(configCameras.map((camera) => [camera.id, camera]));
+  const modeFor = (camera) => cameraMode(config, configured.get(camera?.id));
+  const active = cameras.filter(cameraDetectionActive);
+  const usesEma = (camera) => ["camera_rescue", "adaptive"].includes(modeFor(camera));
+  const selectedConfigCamera = configured.get(selected?.id);
+  const correlation = backupCorrelation(selected ? [selected] : active, modeFor);
   const graceSeconds = backupGraceSeconds(config, selectedConfigCamera);
 
   const siteReport = buildOccupancyReport({
@@ -152,10 +153,11 @@ export function DetectionOccupancyCard({
     requireZone: selected
       ? cameraRequiresZone(config, selectedConfigCamera || selected)
       : config?.detector?.require_incident_zone !== false,
-    backupEnabled: selected
-      ? ["camera_rescue", "adaptive"].includes(cameraMode(config, selectedConfigCamera))
-      : backupEnabled,
-    onvifHealthy: selected ? cameraOnvifHealthy(selected) !== false : siteOnvifHealthy(cameras),
+    detectionActive: selected ? cameraDetectionActive(selected) : active.length > 0,
+    backupEnabled: selected ? usesEma(selected) : active.some(usesEma),
+    onvifHealthy: selected
+      ? cameraOnvifHealthy(selected, modeFor(selected))
+      : siteOnvifHealthy(cameras, modeFor),
     backupMatchedNotices: correlation.matches,
     backupWithoutNotices: correlation.without,
     backupGraceSeconds: graceSeconds,
@@ -163,8 +165,9 @@ export function DetectionOccupancyCard({
     includeDetectorHealth: true,
   });
 
-  const attentionCameras = selected ? [] : cameras.map((camera) => {
-    const configCamera = configCameras.find((item) => item.id === camera.id);
+  const attentionCameras = selected ? [] : active.map((camera) => {
+    const configCamera = configured.get(camera.id);
+    const agreement = backupCorrelation([camera], modeFor);
     const report = buildOccupancyReport({
       coverage: coverageFromCameraMotion(camera),
       effectiveness: cameraEffectiveness(byCamera, camera.id, cameraMode(config, configCamera)),
@@ -174,10 +177,10 @@ export function DetectionOccupancyCard({
       runningWorkerCount,
       backend,
       requireZone: cameraRequiresZone(config, configCamera || camera),
-      backupEnabled: ["camera_rescue", "adaptive"].includes(cameraMode(config, configCamera)),
-      onvifHealthy: cameraOnvifHealthy(camera) !== false,
-      backupMatchedNotices: backupCorrelation([camera]).matches,
-      backupWithoutNotices: backupCorrelation([camera]).without,
+      backupEnabled: usesEma(camera),
+      onvifHealthy: cameraOnvifHealthy(camera, cameraMode(config, configCamera)),
+      backupMatchedNotices: agreement.matches,
+      backupWithoutNotices: agreement.without,
       backupGraceSeconds: backupGraceSeconds(config, configCamera),
       includeDetectorHealth: false,
     });
@@ -192,8 +195,8 @@ export function DetectionOccupancyCard({
         primary
         title="Detection at a glance"
         subtitle={selected
-          ? `${selected.name || selected.id} · last 7 days of incidents plus live detector health`
-          : "Last 7 days of incidents plus live detector health"}
+          ? `${selected.name || selected.id} · last 7 days of events plus live detector health`
+          : "Last 7 days of events plus live detector health"}
         report={siteReport}
         onOpenSetting={onOpenSetting}
       />

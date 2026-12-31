@@ -686,6 +686,8 @@ class MotionDecisionHandler:
             if evidence_provider is not None
             else provider(event_at, provider_qualification)
         )
+        # Route backlog is a transient sampling hint, not event evidence.
+        qualification.pop("route_siblings_pending", None)
         try:
             check_evidence_cancellation()
         except BaseException:

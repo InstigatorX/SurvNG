@@ -26,7 +26,6 @@ from .live_links import (
 )
 from .object_classes import reconcile_object_ignores, remember_ignored_observations
 from .scene_acquisition import insert_rows, packed_rows
-from ..motion_topics import DOORBELL_TOPIC, SPEECH_TOPIC
 from ..scene_zone_admission import (
     DOORBELL_INCIDENT_REASONS,
     MOTION_INCIDENT_REASONS,
@@ -150,15 +149,16 @@ class _ProjectedObservations:
                          for source in dict.fromkeys(look[4] for look in looks)}
         self._rows = {}
         if looks:
-            for observation_id, owner, snapshot, subject, locked, label in packed_rows(
-                conn, "id,episode_id,snapshot_path,object_id,association_locked,label_override",
-                "(select o.id,o.episode_id,o.snapshot_path,o.object_id,s.association_locked,s.label_override "
+            for observation_id, owner, event_id, snapshot, subject, locked, label in packed_rows(
+                conn, "id,episode_id,event_id,snapshot_path,object_id,association_locked,label_override",
+                "(select o.id,o.episode_id,o.event_id,o.snapshot_path,o.object_id,s.association_locked,s.label_override "
                 "from scene_observations o join scene_objects s on s.id=o.object_id "
                 "where o.id in (select value from json_each(?)))",
                 (_json([*self._derived, *self._derived.values()]),),
             ):
                 self._rows[observation_id] = {
-                    "id": observation_id, "episode_id": owner, "snapshot_path": snapshot, "object_id": subject,
+                    "id": observation_id, "episode_id": owner, "event_id": event_id,
+                    "snapshot_path": snapshot, "object_id": subject,
                     "association_locked": locked, "label_override": label,
                 }
                 self._subjects[subject] = (locked, label)
@@ -1561,6 +1561,15 @@ class EventStoreSceneMixin:
         insert_rows(conn, "insert or ignore into scene_facet_zones(value)", [(zone,) for zone in facet_zones])
         for index, cover in presentation:
             supporting_id = cover_observations.get(index)
+            if (supporting_id is None and cover.get("frame_source") == "live_fast_path"
+                    and "alert_eligible" in cover and cover.get("frame_captured_at_epoch") is not None):
+                # Live decisions keep the capture clock even when the trigger
+                # and frame are seconds apart. Match the exact raw observation
+                # without changing which image, if any, represents the event.
+                source_id = observation_identity(camera_id, _epoch(cover["frame_captured_at_epoch"]), cover)
+                projected = known.get(known.identity(source_id))
+                if projected is not None:
+                    supporting_id = projected["id"]
             if supporting_id is None:
                 absolute = cover.get("captured_at_epoch", cover.get("snapshot_captured_at"))
                 captured = (_epoch(absolute, evidence_at) if absolute is not None else
@@ -1580,7 +1589,16 @@ class EventStoreSceneMixin:
         if conn.execute("insert or ignore into scene_event_decision_backfill values(?)", (event_id,)).rowcount:
             for observed in conn.execute("select id,payload_json from scene_observations where event_id=?", (event_id,)):
                 backfill.append(self._scene_decision_row(observed["id"], json.loads(observed["payload_json"])))
-        changed = self._scene_record_decisions(conn, decisions) or changed
+        if self._scene_record_decisions(conn, decisions):
+            changed = True
+            # A frame reused by another trigger stays with its original event.
+            # Refresh that event's alert summary in the same transaction.
+            owners = {
+                prior["event_id"] for decision in decisions
+                if decision and (prior := known.get(decision[1])) and "event_id" in prior
+            }
+            for owner in owners - {event_id}:
+                self._scene_refresh_alerts(conn, owner)
         self._scene_record_decisions(conn, backfill)
         # A deferring caller already forced this revision and refreshes alerts
         # once after its context projection, which recomputes them anyway.
@@ -1734,23 +1752,26 @@ class EventStoreSceneMixin:
         } for a in alerts]
 
     @staticmethod
-    def _scene_incident_kinds(conn, incident_ids):
+    def _scene_incident_kinds(conn, incident_ids, *, semantic_members=None):
         """object / doorbell / speech / motion per incident, from its supported
         establishment decisions. Incidents none of whose decisions say (evidence
         from before establishment or zone policies) are absent; callers fall
-        back to whether the incident has labels."""
+        back to whether the incident has labels. When building an alert payload,
+        collect the event IDs established by semantic confirmation in this pass."""
         ids = list(incident_ids)
         kinds = {}
         for start in range(0, len(ids), 500):
             chunk = ids[start:start + 500]
             placeholders = ",".join("?" * len(chunk))
             for row in conn.execute(
-                "select p.incident_id," + _DECISION_KIND_SQL + " kind from scene_activity_decisions d "
+                "select p.incident_id,x.event_id,d.reason," + _DECISION_KIND_SQL + " kind from scene_activity_decisions d "
                 "join scene_event_establishment x on x.decision_id=d.id "
                 "join scene_event_membership m on m.event_id=x.event_id "
                 "join scene_episodes p on p.id=m.episode_id "
                 f"where p.incident_id in ({placeholders}) and d.verdict='supported'", chunk,
             ):
+                if semantic_members is not None and row["reason"] == "semantic_camera_notice_confirmed":
+                    semantic_members.add(row["event_id"])
                 if row["kind"]:
                     kinds.setdefault(row["incident_id"], set()).add(row["kind"])
         return {incident_id: combined_incident_kind(values) for incident_id, values in kinds.items()}
@@ -1875,17 +1896,27 @@ class EventStoreSceneMixin:
         coverage = {"state":"historical" if incident["historical"] else ("incomplete" if any(p["coverage"]["state"]!="sampled" for p in episode_payloads) else "sampled"),
                     "analyzed_through":max((p["coverage"].get("analyzed_through") or "" for p in episode_payloads),default="") or None,
                     "gaps":[g for p in episode_payloads for g in p["coverage"].get("gaps",[])]}
-        alerts = [json.loads(r[0]) for r in conn.execute("select a.payload_json from scene_alert_decisions a join scene_event_membership m on m.event_id=a.event_id "
-                                                      "join scene_episodes p on p.id=m.episode_id where p.incident_id=?",(incident_id,))]
+        semantic_members = set()
+        kinds = self._scene_incident_kinds(conn, [incident_id], semantic_members=semantic_members)
+        alerts = []
         current_subjects = {o["id"]:o["object_id"] for o in observations}
-        for event_decision in alerts:
-            for decision in event_decision.get("objects",[]):
-                if decision.get("observation_id") in current_subjects:
-                    decision["object_id"] = current_subjects[decision["observation_id"]]
+        for raw, in conn.execute(
+            "select a.payload_json from scene_alert_decisions a join scene_event_membership m on m.event_id=a.event_id "
+            "join scene_episodes p on p.id=m.episode_id where p.incident_id=?", (incident_id,),
+        ):
+            entry = json.loads(raw)
+            entry["objects"] = [item for item in entry.get("objects", [])
+                                if item.get("observation_id") in current_subjects]
+            for item in entry["objects"]:
+                item["object_id"] = current_subjects[item["observation_id"]]
+            # A confirmed notice can reuse a frame owned by another member.
+            # Its empty summary must not give a muted subject a motion alert.
+            if entry["objects"] or entry["event_id"] not in semantic_members:
+                alerts.append(entry)
         identities=[identity for r in conn.execute("select s.payload_json from scene_identities s join scene_event_membership m on m.event_id=s.event_id "
                                                   "join scene_episodes p on p.id=m.episode_id where p.incident_id=?",(incident_id,)) for identity in json.loads(r[0])]
         payload["establishment"] = self._scene_establishment(conn, incident_id)
-        payload["kind"] = self._scene_incident_kinds(conn, [incident_id]).get(incident_id) or ("object" if labels else "motion")
+        payload["kind"] = kinds.get(incident_id) or ("object" if labels else "motion")
         payload.update(id=incident_id,incident_id=incident_id,revision=incident["revision"],schema_version=3,state=incident["state"],historical=bool(incident["historical"]),
                        start_at=_iso(incident["start_epoch"]),end_at=_iso(incident["end_epoch"]),start_epoch=incident["start_epoch"],last_epoch=incident["end_epoch"],
                        duration_seconds=incident["end_epoch"]-incident["start_epoch"],event_ids=[r["id"] for r in rows],
@@ -1939,10 +1970,6 @@ class EventStoreSceneMixin:
             event["objects"] = [item for item in event.get("objects", []) if _display_confidence(item)]
             if "labels" in event and event is not payload:
                 event["labels"] = sorted({item["label"] for item in event["objects"] if item.get("label")})
-        visible_ids = {row["id"] for row in observations}
-        for decision in payload.get("alert_decisions", []):
-            decision["objects"] = [item for item in decision.get("objects", [])
-                                   if item.get("observation_id") in visible_ids]
         if include_gallery:
             payload["evidence_images"] = self._scene_gallery_payload(conn, incident_id)
         return payload
@@ -2508,7 +2535,7 @@ class EventStoreSceneMixin:
         return incidents
 
     def _card_cover_choice(self, members, present, choose, cover_priorities):
-        """Which event represents an incident on its card, and each event's capture time.
+        """Cache the cover and each presented event's capture time and trigger.
 
         Deciding it reads and scores every event of the incident, which is most
         of the work of listing busy incidents, and the gallery lists the same
@@ -2516,7 +2543,7 @@ class EventStoreSceneMixin:
         depends on the stored event rows and the ranks of their current images.
         """
         if not members:
-            return None, {}
+            return None, {}, {}
         # A digest, not the rows: objects_json can run to kilobytes per event.
         digest = hashlib.blake2b(digest_size=16)
         digest.update(repr(sorted(cover_priorities.items())).encode())
@@ -2530,12 +2557,17 @@ class EventStoreSceneMixin:
         found = cache.get(key)
         if found is None:
             presented = [present(dict(event)) for event in members]
-            found = (choose(presented, cover_priorities=cover_priorities)["id"],
-                     {event["id"]: event["snapshot_captured_at"] for event in presented if event.get("snapshot_captured_at")})
+            # A joined motion request's effective source can differ from its
+            # topic. Reuse the detail presenter's decision for every member.
+            found = (
+                choose(presented, cover_priorities=cover_priorities)["id"],
+                {event["id"]: event["snapshot_captured_at"] for event in presented if event.get("snapshot_captured_at")},
+                {event["id"]: event["trigger_source"] for event in presented},
+            )
             if len(cache) >= _CARD_COVER_CACHE_ENTRIES:
                 cache.clear()
             cache[key] = found
-        return found[0], dict(found[1])
+        return found[0], dict(found[1]), dict(found[2])
 
     def list_scene_incident_cards(self,*,start_epoch=None,end_epoch=None,start_at=None,end_at=None,camera_id="",limit=200,offset=0,
                                   event_type="all",object_label="",zone="",min_confidence=0.0,review="",object_class="",priority="",
@@ -2670,14 +2702,15 @@ class EventStoreSceneMixin:
             labels=sorted(labels_by.get(incident_id, ()))
             classifications = classes_by.get(incident_id, [])
             cover_priorities = _event_cover_priorities(members, images_by.get(incident_id, []))
-            best_id,captured_by=self._card_cover_choice(members,_event_row,_best_incident_event,cover_priorities)
+            best_id, captured_by, trigger_by = self._card_cover_choice(
+                members, _event_row, _best_incident_event, cover_priorities,
+            )
             representative=next(
                 (event for event in members if event["id"] == best_id),
                 members[-1] if members else None,
             )
             opener=members[0] if members else None
-            raw_trigger=str((opener["topic"] if opener else None) or "camera").lower()
-            trigger="ema" if raw_trigger in {"ema","adaptive","visual_backup","adaptive/visual_backup"} else "speech" if raw_trigger==SPEECH_TOPIC else "doorbell" if raw_trigger==DOORBELL_TOPIC else "camera"
+            trigger = trigger_by[opener["id"]] if opener else "camera"
             snapshot_observation_id=None
             snapshot_url=None
             selected = _scene_observation_cover(
@@ -2755,7 +2788,7 @@ class EventStoreSceneMixin:
                     "evidence_revision":int(event["evidence_revision"] or 0),
                     "has_objects":bool(labels),
                     "labels":labels,
-                    "trigger_source":trigger if event is opener else "camera",
+                    "trigger_source":trigger_by[event["id"]],
                     **({"objects":cover_objects} if cover_event_id is not None and int(event["id"]) == cover_event_id else {}),
                 } for event in members],
             })

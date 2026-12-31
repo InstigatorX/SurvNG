@@ -380,7 +380,12 @@ class RecordedDecodeBudget:
             )
             waiters = self._waiters[kind]
             waiters.append(waiter)
-            waiters.sort()
+            # Each camera drains its own backlog. Admit workflows and their
+            # memory in arrival order so a camera replaying old evidence
+            # cannot repeatedly jump a waiting peer. Once admitted, give
+            # the oldest incident first access to a decoder as before.
+            if kind == "process":
+                waiters.sort()
             try:
                 while True:
                     if cancelled is not None and cancelled():

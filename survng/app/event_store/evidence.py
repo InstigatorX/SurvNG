@@ -104,6 +104,8 @@ class EventStoreEvidenceMixin:
         row = conn.execute("select * from events where id=?", (event_id,)).fetchone()
         objects = _objects(row["objects_json"])
         incident = self._scene_ingest(conn, row, objects=objects, zone_alert_objects=objects)
+        if not route:
+            self._confirm_live_notice(conn, row, objects)
         if route and incident is None:
             # The acquisition remains available to scene context and search.
             # It did not establish an incident or a cover obligation.

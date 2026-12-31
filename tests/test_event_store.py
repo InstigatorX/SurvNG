@@ -3203,6 +3203,26 @@ class EventStoreTest(unittest.TestCase):
             self.assertEqual(summary["camera_object_events"], 1)
             self.assertEqual(summary["ema_object_events"], 1)
 
+    def test_motion_effectiveness_counts_ema_followups_when_history_is_cached(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = EventStore(Path(tmpdir))
+            for source in ("active_followup", "adaptive/active_followup", "camera"):
+                store.add_event(
+                    "drive", "motion", created_at="2099-07-27T12:00:00+00:00",
+                    objects_json=json.dumps([
+                        {"status": "motion_qualification", "motion_qualification": {
+                            "mode": "camera_rescue", "trigger_source": source,
+                        }},
+                        {"label": "person", "incident_eligible": True},
+                    ]),
+                )
+            for cached in (False, True):
+                if cached:
+                    store.prepare_motion_history()
+                row = store.motion_effectiveness()["by_camera"]["drive"]["camera_rescue"]
+                self.assertEqual((row["ema_object_events"], row["camera_object_events"]), (2, 1))
+                self.assertEqual(row["visual_backup_attempts"], 0)
+
     def test_motion_effectiveness_summarizes_depth_shadow_attribution(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             store = EventStore(Path(tmpdir))

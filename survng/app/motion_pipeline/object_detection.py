@@ -7,11 +7,14 @@ import math
 import re
 import threading
 import time
-from collections import deque
+import uuid
+from collections import OrderedDict, deque
+from contextlib import contextmanager
+from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Protocol
+from typing import Any, Callable, Iterator, Protocol
 
 import cv2
 import numpy as np
@@ -50,6 +53,7 @@ from .recorded_evidence import (
     _box,
     _confidence,
     _image_quality,
+    _is_confirming_detection,
     _refinement_early_exit_ready,
     _representative_needs_refinement,
     _temporal_consensus,
@@ -310,6 +314,57 @@ class _DecodedRecordedFrame:
     exact_timestamp: bool
     damaged: bool = False
     source_row: dict[str, Any] | None = None
+
+
+class _RouteAnalysis:
+    """One watch's successful raw predictions, independent of its turn in the queue."""
+
+    # Cover overlapping dense lookbacks across a burst without retaining
+    # images. Cap both the number of frames and the cost of crowded scenes.
+    MAX_WATCHES = 4
+    MAX_FRAMES = 256
+    MAX_OBJECTS = 512
+
+    def __init__(self, policy: str, config: DetectorConfig) -> None:
+        self.policy = policy
+        self.config = config
+        self._predictions: OrderedDict[tuple, list[dict[str, Any]]] = OrderedDict()
+        self._object_count = 0
+        self._lock = threading.Lock()
+
+    def infer(
+        self,
+        source: tuple,
+        frame: Frame,
+        infer: Callable[[], list[dict[str, Any]]],
+        timing: dict[str, float] | None,
+    ) -> list[dict[str, Any]]:
+        # Even an exact presentation time can decode differently on retry.
+        # Retain no pixels and never reuse a decision, zone or temporal vote.
+        started = time.monotonic()
+        key = (source, frame.shape, hashlib.sha256(frame).digest())
+        if timing is not None:
+            timing["route_fingerprint_ms"] = (
+                timing.get("route_fingerprint_ms", 0.0) + (time.monotonic() - started) * 1000
+            )
+        with self._lock:
+            prior = self._predictions.get(key)
+            if prior is not None:
+                self._predictions.move_to_end(key)
+        if prior is not None:
+            if timing is not None:
+                timing["route_inference_reused"] = timing.get("route_inference_reused", 0.0) + 1
+            return deepcopy(prior)
+        objects = infer()
+        check_evidence_cancellation()
+        if all(isinstance(obj, dict) and obj.get("label") and not obj.get("status") for obj in objects):
+            with self._lock:
+                if key not in self._predictions and len(objects) <= self.MAX_OBJECTS:
+                    self._predictions[key] = deepcopy(objects)
+                    self._object_count += len(objects)
+                    while len(self._predictions) > self.MAX_FRAMES or self._object_count > self.MAX_OBJECTS:
+                        self._object_count -= len(self._predictions.popitem(last=False)[1])
+        return objects
 
 
 class MotionObjectDetectorBackend(Protocol):
@@ -701,6 +756,8 @@ class RecordedMotionObjectDetector:
         # event timing and must never enter the recorded fallback.
         self.timestamped_live_frame_provider = timestamped_live_frame_provider
         self.timestamped_evidence_frame_provider = timestamped_evidence_frame_provider
+        # Camera and capture generations can start over on worker replacement.
+        self._live_session = uuid.uuid4().hex
         self._camera_stop_requested = stop_requested
         self.decode_budget = decode_budget
         self._scene_frames: deque[TimestampedLiveFrame] = deque(maxlen=4)
@@ -712,9 +769,25 @@ class RecordedMotionObjectDetector:
         # A failed route lookup can share its discovery wait, never a
         # detection result. The hint is local to this camera and worker.
         self._route_gaps: dict[tuple[str, int], float] = {}
+        self._route_analyses: dict[str, _RouteAnalysis] = {}
+        self._route_analyses_lock = threading.Lock()
 
     def stop_requested(self) -> bool:
         return self._camera_stop_requested() or evidence_cancelled()
+
+    def _watch_analysis(self, watch: str, policy: str, pending: bool) -> _RouteAnalysis | None:
+        # Scheduling alternates watches for fairness. Retire only the watch
+        # whose last sibling was claimed, and bound abandoned sessions.
+        with self._route_analyses_lock:
+            analysis = self._route_analyses.pop(watch, None)
+            if analysis and (analysis.policy != policy or analysis.config is not self.detector.config):
+                analysis = None
+            if pending:
+                analysis = analysis or _RouteAnalysis(policy, self.detector.config)
+                if len(self._route_analyses) >= _RouteAnalysis.MAX_WATCHES:
+                    self._route_analyses.pop(next(iter(self._route_analyses)))
+                self._route_analyses[watch] = analysis
+            return analysis
 
     def remember_scene_frame(self, sample: TimestampedLiveFrame) -> None:
         """Keep only scheduled discovery frames while their durable jobs wait.
@@ -1037,6 +1110,9 @@ class RecordedMotionObjectDetector:
                     sampling_failure=SamplingFailure.NOT_READY,
                     recording_gap=True,
                 )
+        analysis = None
+        if route_probe and policy and qualification:
+            analysis = self._watch_analysis(watch, policy, bool(qualification.get("route_siblings_pending")))
         result = self._detect(
             event_at,
             stages=stages,
@@ -1056,6 +1132,7 @@ class RecordedMotionObjectDetector:
             skip_missing_samples=bool(isinstance(sampling, dict) and sampling.get("second_look")),
             gallery_request=(qualification or {}).get("evidence_gallery"),
             route_probe=route_probe,
+            route_analysis=analysis,
         )
         if route_probe and result.frame is None and (
             result.sampling_failure == SamplingFailure.NOT_READY
@@ -1326,6 +1403,11 @@ class RecordedMotionObjectDetector:
             refinement_pending=True,
             frame_captured_at_epoch=float(captured_at),
             frame_source="live_fast_path",
+            # An empty but successful look has no boxes to carry its provenance.
+            live_capture_session=(
+                f"{self._live_session}:{generation}:{capture_generation}"
+                if sample.geometry_trusted and not detection_failure(objects) else ""
+            ),
             # When the video arrived here, not a time from the camera.
             frame_timestamp_exact=False,
         )
@@ -1350,6 +1432,7 @@ class RecordedMotionObjectDetector:
         split_allowed: bool = False,
         skip_missing_samples: bool = False,
         route_probe: bool = False,
+        route_analysis: _RouteAnalysis | None = None,
         gallery_request: dict | None = None,
     ) -> RecordedDetectionResult:
         workflow_started = time.monotonic()
@@ -1456,6 +1539,7 @@ class RecordedMotionObjectDetector:
         try:
             return self._detect_with_budget(
                 stages=stages,
+                route_dense=route_dense,
                 single_pass=single_pass,
                 settle_seconds=settle_seconds,
                 retry_interval_seconds=retry_interval_seconds,
@@ -1475,6 +1559,7 @@ class RecordedMotionObjectDetector:
                 split_allowed=split_allowed,
                 skip_missing_samples=skip_missing_samples,
                 route_probe=route_probe,
+                route_analysis=route_analysis,
                 gallery_request=gallery_request,
             )
         finally:
@@ -1530,6 +1615,7 @@ class RecordedMotionObjectDetector:
         *,
         stages: tuple[tuple[float, ...], ...],
         single_pass: bool = False,
+        route_dense: bool = False,
         allow_representative_refinement: bool,
         refinement_pending: bool,
         workflow_started: float,
@@ -1548,6 +1634,7 @@ class RecordedMotionObjectDetector:
         split_allowed: bool = False,
         skip_missing_samples: bool = False,
         route_probe: bool = False,
+        route_analysis: _RouteAnalysis | None = None,
         gallery_request: dict | None = None,
     ) -> RecordedDetectionResult:
         refinement_deadline: float | None = None
@@ -1707,6 +1794,10 @@ class RecordedMotionObjectDetector:
             may_follow_cut=lambda: failure is None,
         )
 
+        progressive_route = (
+            route_dense and not single_pass and self.detector.config.recorded_adaptive_sampling
+        )
+        requires_pair = default_required >= 2 and 1 not in class_confirmations.values()
         for stage_index, stage_offsets in enumerate(stages):
             if stage_index < start_stage:
                 continue
@@ -1840,7 +1931,31 @@ class RecordedMotionObjectDetector:
                 sampler.request_index_refresh = True
                 timing["recording_open_segment_lookups"] = float(sampler.open_segment_lookups)
                 timing["recording_index_hole_lookups"] = float(sampler.index_hole_lookups)
-                for path, pending in list(pending_by_path.items()):
+                batches = list(pending_by_path.items())
+                if (
+                    progressive_route and stage_index > start_stage
+                    and not representative_refinement_requested
+                    and minimum_last_offset_seconds is None and len(batches) == 1
+                ):
+                    # A subject first seen at the previous stage's edge can
+                    # confirm on the very next frame. Keep the rest queued in
+                    # order until the normal consensus check decides otherwise.
+                    path, pending = batches[0]
+                    previous = samples_by_offset.get(stages[stage_index - 1][-1])
+                    if (
+                        len(pending) >= 3 and not pending[0][2].get("open")
+                        and pending[0][0] == stage_offsets[0]
+                        and previous is not None
+                        and any(
+                            _is_confirming_detection(obj)
+                            and class_confirmations.get(str(obj["label"]).strip().lower(), default_required) == 2
+                            for obj in previous.objects
+                        )
+                        # A lingering unconfirmed subject must not split every batch.
+                        and not any(sample.objects for sample in samples if sample is not previous)
+                    ):
+                        batches = [(path, pending[:1]), (path, pending[1:])]
+                for path, pending in batches:
                     if stage_consensus:
                         timing["refinement_early_exit_skipped"] += float(len(pending))
                         continue
@@ -1857,14 +1972,20 @@ class RecordedMotionObjectDetector:
                     decode_started = time.monotonic()
                     prefetch: tuple[float, ...] = ()
                     if adaptive_stage and not single_pass and not open_segment and adaptive_limit < len(ordered_stage_offsets):
-                        # Limit lookahead to the already indexed core in this
-                        # file. Keep priority order even across a file boundary.
+                        # Keep the initial read to the core. Once it is empty,
+                        # both outer samples need a look for a two-frame track.
+                        # Decode them together only on the same settled cut.
+                        need_edges = (
+                            (abs(pending[0][0]) == 1.0 and not had_raw_observations and requires_pair)
+                            or (minimum_last_offset_seconds is not None and minimum_last_offset_seconds >= 1.0)
+                        )
+                        radius = 1.0 if progressive_route and need_edges else 0.5
                         row = pending[0][2]
                         ready_through = time.time() - settle_seconds
                         prefetch = tuple(
                             _recording_file_offset(row, event_epoch + offset)
                             for offset in ordered_stage_offsets[adaptive_limit:]
-                            if abs(offset) <= 0.5 and event_epoch + offset <= ready_through
+                            if abs(offset) <= radius and event_epoch + offset <= ready_through
                             and sampler.recording_at(event_epoch + offset, indexed_only=True) is row
                         )
                     frames, batch_processes, fallback_count = sampler.frames_at(
@@ -1934,6 +2055,10 @@ class RecordedMotionObjectDetector:
                                 decoded.frame,
                                 timing=timing,
                                 workload="refinement",
+                                route_analysis=route_analysis if (
+                                    decoded.exact_timestamp and not decoded.damaged and not row.get("open")
+                                ) else None,
+                                source=(source_path, file_epoch, decoded.actual_offset),
                             )
                             had_raw_observations |= bool(objects)
                             if sampler.time_uncertain(source_path):
@@ -2405,6 +2530,7 @@ class RecordedMotionObjectDetector:
         frame_captured_at_epoch: float | None = None,
         frame_source: str = "",
         frame_timestamp_exact: bool = False,
+        live_capture_session: str = "",
         scene_observations: list[dict[str, Any]] | None = None,
         scene_samples: list[dict[str, Any]] | None = None,
         review_image: dict[str, Any] | None = None,
@@ -2429,6 +2555,7 @@ class RecordedMotionObjectDetector:
         if frame is not None or scene_observations or scene_samples:
             objects = [*objects, {
                 "status": "scene_observations", "observations": scene_observations,
+                **({"live_capture_session": live_capture_session} if live_capture_session else {}),
                 **({"samples":scene_samples} if scene_samples is not None else {}),
                 **({"review_image":review_image} if review_image is not None else {}),
                 "coverage": {"sampled_frames": int(timing.get("recording_samples_decoded", 0))
@@ -2455,6 +2582,8 @@ class RecordedMotionObjectDetector:
         *,
         timing: dict[str, float] | None = None,
         workload: str = "refinement",
+        route_analysis: _RouteAnalysis | None = None,
+        source: tuple = (),
     ) -> list[dict[str, Any]]:
         check_evidence_cancellation()
         report_evidence_stage("inference")
@@ -2464,18 +2593,28 @@ class RecordedMotionObjectDetector:
         # Alert confidence and zones may change without changing what the
         # scene acquisition model observes.
         candidate_threshold = float(self.detector.config.event_candidate_confidence_threshold)
-        detector_started = time.monotonic()
+        detector_ms = 0.0
         detector_method = getattr(
             self.detector,
             "detect_initial" if workload == "initial" else "detect_refinement",
             self.detector.detect,
         )
-        objects = detector_method(
-            frame,
-            confidence_threshold=candidate_threshold,
-        )
+
+        def infer() -> list[dict[str, Any]]:
+            nonlocal detector_ms
+            started = time.monotonic()
+            result = detector_method(frame, confidence_threshold=candidate_threshold)
+            detector_ms = (time.monotonic() - started) * 1000.0
+            return result
+
+        if (
+            route_analysis is not None and route_analysis.config is self.detector.config
+            and frame.dtype == np.uint8 and frame.flags.c_contiguous
+        ):
+            objects = route_analysis.infer(source, frame, infer, timing)
+        else:
+            objects = infer()
         check_evidence_cancellation()
-        detector_ms = (time.monotonic() - detector_started) * 1000.0
         if timing is not None:
             timing["detector_request_ms"] += detector_ms
         frame_height, frame_width = frame.shape[:2]
@@ -2602,33 +2741,43 @@ class RecordedMotionObjectDetector:
                 timing["depth_inference_ms"] = float(metadata["inference_ms"])
         return merged
 
-    def _acquire_decode_process(
+    @contextmanager
+    def _decode_process_timeout(
         self,
         *,
         incident_epoch: float | None,
         deadline: float | None,
         budget_wait_sink: dict[str, float] | None,
-    ):
+    ) -> Iterator[float | None]:
+        """Charge the process permit wait against the same stage deadline."""
+        lease = None
         budget = self.decode_budget
-        if budget is None:
-            return None
-        wait_started = time.monotonic()
-        report_evidence_stage("decode_process_wait")
-        lease = budget.acquire_process(
-            incident_epoch=(
-                float(incident_epoch)
-                if incident_epoch is not None
-                else time.time()
-            ),
-            deadline=deadline,
-            cancelled=self.stop_requested,
-        )
-        if budget_wait_sink is not None:
-            budget_wait_sink["decode_budget_wait_ms"] = (
-                float(budget_wait_sink.get("decode_budget_wait_ms") or 0.0)
-                + (time.monotonic() - wait_started) * 1000.0
-            )
-        return lease
+        try:
+            if budget is not None:
+                wait_started = time.monotonic()
+                report_evidence_stage("decode_process_wait")
+                lease = budget.acquire_process(
+                    incident_epoch=float(incident_epoch) if incident_epoch is not None else time.time(),
+                    deadline=deadline,
+                    cancelled=self.stop_requested,
+                )
+                if budget_wait_sink is not None:
+                    budget_wait_sink["decode_budget_wait_ms"] = (
+                        float(budget_wait_sink.get("decode_budget_wait_ms") or 0.0)
+                        + (time.monotonic() - wait_started) * 1000.0
+                    )
+                if lease is None:
+                    yield None
+                    return
+            # A permit can become available at the deadline. Never launch
+            # FFmpeg with the time that was left before waiting for it.
+            timeout = RECORDED_DECODE_TIMEOUT_SECONDS
+            if deadline is not None:
+                timeout = min(timeout, deadline - time.monotonic())
+            yield timeout if timeout > 0 else None
+        finally:
+            if lease is not None:
+                lease.release()
 
     def _read_recorded_frame(
         self,
@@ -2656,13 +2805,9 @@ class RecordedMotionObjectDetector:
             seek = recording_decode_seek(path, sample_at, sample_at)
             for plan in decode_plans:
                 backend = plan.backend
-                timeout = RECORDED_DECODE_TIMEOUT_SECONDS
-                if deadline is not None:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        last_error = "recorded-frame deadline expired"
-                        break
-                    timeout = min(timeout, remaining)
+                if deadline is not None and time.monotonic() >= deadline:
+                    last_error = "recorded-frame deadline expired"
+                    break
                 command = build_decode_command(
                     self.recorder.ffmpeg_path,
                     path,
@@ -2677,20 +2822,16 @@ class RecordedMotionObjectDetector:
                     ) if part),
                     frames=1,
                 )
-                process_lease = self._acquire_decode_process(
+                with self._decode_process_timeout(
                     incident_epoch=incident_epoch,
                     deadline=deadline,
                     budget_wait_sink=budget_wait_sink,
-                )
-                if self.decode_budget is not None and process_lease is None:
-                    if failed:
-                        failed(SamplingFailure.BUDGET)
-                    return None
-                try:
+                ) as timeout:
+                    if timeout is None:
+                        if failed:
+                            failed(SamplingFailure.BUDGET)
+                        return None
                     result = run_decoder(command, backend=backend, timeout=timeout)
-                finally:
-                    if process_lease is not None:
-                        process_lease.release()
                 self._record_decoder_errors(
                     stderr=result.stderr,
                     path=path,
@@ -2770,12 +2911,8 @@ class RecordedMotionObjectDetector:
         process_count = 0
         for plan in recorded_decode_plans(self.recorder.hardware_acceleration):
             backend = plan.backend
-            timeout = RECORDED_DECODE_TIMEOUT_SECONDS
-            if deadline is not None:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                timeout = min(timeout, remaining)
+            if deadline is not None and time.monotonic() >= deadline:
+                break
             # Download only the selected surfaces from the hardware decoder.
             download_filter = f"{plan.download_filter}," if plan.download_filter else ""
             command = build_decode_command(
@@ -2792,16 +2929,15 @@ class RecordedMotionObjectDetector:
                 passthrough_timestamps=True,
                 frames=len(offsets),
             )
-            process_lease = self._acquire_decode_process(
+            with self._decode_process_timeout(
                 incident_epoch=incident_epoch,
                 deadline=deadline,
                 budget_wait_sink=budget_wait_sink,
-            )
-            if self.decode_budget is not None and process_lease is None:
-                if failed:
-                    failed(SamplingFailure.BUDGET)
-                return {}, process_count
-            try:
+            ) as timeout:
+                if timeout is None:
+                    if failed:
+                        failed(SamplingFailure.BUDGET)
+                    return {}, process_count
                 process_count += 1
                 result = run_decoder(
                     command,
@@ -2809,9 +2945,6 @@ class RecordedMotionObjectDetector:
                     timeout=timeout,
                     stdout_reader=read_bmp_frames,
                 )
-            finally:
-                if process_lease is not None:
-                    process_lease.release()
             stderr = result.stderr
             decoded_frames: list[Frame] = result.output or []
             self._record_decoder_errors(stderr=stderr, path=path, backend=backend)

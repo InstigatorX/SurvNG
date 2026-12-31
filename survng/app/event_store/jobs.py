@@ -41,13 +41,25 @@ _REOPEN_ROUTE_CHECK_SQL = (
     "payload_json=json_set(json_remove(payload_json,'$.route_skip_invalidated'),'$.refined_outcome',null) "
 )
 
-# Use the same anchor as expiry. A retry can change available_at without
-# buying more time. A route release or new evidence can move the anchor.
-_EVIDENCE_READY_SQL = (
-    "max(coalesce(json_extract(payload_json, '$.evidence_ready_epoch'), 0), "
-    "case when route_watch_id is null then 0 else coalesce(("
-    "select max(coalesce(w.lease_expires_at,w.released_at)) from detection_jobs w "
-    "where w.camera_id=detection_jobs.camera_id and w.route_watch_id=detection_jobs.route_watch_id),0) end)"
+# Parse the ledger's UTC timestamps without SQLite's millisecond rounding,
+# which can move a tie or the start of the final claim window.
+_CREATED_EPOCH_SQL = (
+    "unixepoch(substr(created_at, 1, 19)) + case when substr(created_at, 20, 1) = '.' "
+    "then cast(substr(created_at, 20, 7) as real) else 0 end"
+)
+_PREDICTED_READY_SQL = "coalesce(json_extract(payload_json, '$.evidence_ready_epoch'), 0)"
+_WATCH_RELEASE_SQL = (
+    "(select max(coalesce(w.lease_expires_at,w.released_at)) from detection_jobs w "
+    "where w.camera_id=detection_jobs.camera_id and w.route_watch_id=detection_jobs.route_watch_id)"
+)
+
+# A slow check or a crashed worker can occupy a watch for one full lease.
+# Bound the shared delay by one event window from this check's own evidence,
+# then allow its normal claim window. This cap only determines expiry.
+_EXPIRY_READY_SQL = (
+    f"max({_PREDICTED_READY_SQL}, case when route_watch_id is null then 0 else "
+    f"min(max({_CREATED_EPOCH_SQL}, {_PREDICTED_READY_SQL}) + {DETECTION_EVENT_JOB_MAXIMUM_AGE_SECONDS}, "
+    f"coalesce({_WATCH_RELEASE_SQL}, 0)) end)"
 )
 
 _STALE_EVENT_SQL = (
@@ -922,6 +934,13 @@ class EventStoreJobsMixin:
                 result["attempts"] = int(row["attempts"]) + 1
                 result["payload"] = json.loads(str(row["payload_json"]))
                 watch = row["route_watch_id"]
+                if watch is not None:
+                    # Only pay to fingerprint frames when a sibling can reuse them.
+                    # This hint belongs to the lease, never to the durable evidence.
+                    result["route_siblings_pending"] = conn.execute(
+                        "select 1 from detection_jobs where camera_id=? and route_watch_id=? "
+                        "and state='queued' limit 1", (camera_id, watch),
+                    ).fetchone() is not None
                 if (
                     row["requested_from"] is not None and not result["payload"].get("refined_outcome")
                     and row["route_policy"] and row["route_policy"] == route_policy(result["payload"])
@@ -956,7 +975,7 @@ class EventStoreJobsMixin:
         self, conn: sqlite3.Connection, camera_id: str, now: float,
         maximum_age_seconds: float, event_maximum_age_seconds: float | None,
     ) -> sqlite3.Row | None:
-        """Choose among due jobs on the same clock used to expire them.
+        """Choose among due jobs by how long each job or watch has waited.
 
         Either a probe or a linked event can establish an incident. Once a
         linked event has one probe window left, compare their claim deadlines.
@@ -968,17 +987,15 @@ class EventStoreJobsMixin:
         last_route, last_watch = self._last_probe_turn.get(camera_id, (None, None))
         probe_age = max(0.0, maximum_age_seconds)
         event_age = event_maximum_age_seconds or 0.0
-        # Sort job keys only. The ledger writes created_at in UTC ISO format.
-        # Parse whole seconds and the fraction separately so SQLite's millisecond
-        # rounding cannot move a tie or the start of the final window.
+        # Rank the watch from its actual release. Applying the expiry cap
+        # here would give each old sibling priority over waiting notices.
         return conn.execute(
             f"""
             with due as (
                 select id, created_at, route_watch_id, attempts, redelivery_deadline,
-                       max(unixepoch(substr(created_at, 1, 19)) +
-                           case when substr(created_at, 20, 1) = '.'
-                                then cast(substr(created_at, 20, 7) as real) else 0 end,
-                           {_EVIDENCE_READY_SQL}) as ready,
+                       max({_CREATED_EPOCH_SQL}, {_PREDICTED_READY_SQL},
+                           case when route_watch_id is null then 0
+                                else coalesce({_WATCH_RELEASE_SQL}, 0) end) as ready,
                        case
                            when json_type(payload_json, '$.refined_outcome') = 'object' then 3
                            when json_extract(payload_json, '$.qualification.scene_discovery') = 1 then 2
@@ -1095,8 +1112,8 @@ class EventStoreJobsMixin:
             "when redelivery_deadline <= ? then 1 "
             "when json_extract(payload_json, '$.existing_event_id') is not null "
             "or json_extract(payload_json, '$.qualification.scene_discovery') = 1 "
-            f"then created_at <= ? and {_EVIDENCE_READY_SQL} <= ? "
-            f"else created_at <= ? and {_EVIDENCE_READY_SQL} <= ? end) and (state = 'queued' "
+            f"then created_at <= ? and {_EXPIRY_READY_SQL} <= ? "
+            f"else created_at <= ? and {_EXPIRY_READY_SQL} <= ? end) and (state = 'queued' "
             "or (state = 'running' and lease_expires_at <= ?))",
             (
                 now_iso, camera_id, completion_cutoff, now,

@@ -231,6 +231,29 @@ def test_continuous_analysis_restarts_window_on_frame_size_change(
         qualification.qualification_pipeline.close()
 
 
+def test_sparse_illumination_evidence_matches_full_image_lab() -> None:
+    from survng.app.motion_pipeline.adaptive_stages import IlluminationChangeFilterStage
+
+    rng = np.random.default_rng(120)
+    previous = rng.integers(20, 160, (180, 320, 3), dtype=np.uint8)
+    current = previous + np.array([23, 30, 57], np.uint8)
+    mask = np.zeros(previous.shape[:2], dtype=np.uint8)
+    mask[:33, 241:270] = 255
+    mask[15:24, 248:257] = 0
+    mask[45:55, 301:] = 255
+    pair = IlluminationChangeFilterStage._pair_evidence(previous, current, mask)
+    assert pair is not None
+
+    active = mask > 0
+    delta = (
+        cv2.cvtColor(current, cv2.COLOR_BGR2LAB).astype(np.float32)
+        - cv2.cvtColor(previous, cv2.COLOR_BGR2LAB).astype(np.float32)
+    )
+    assert pair["active_ratio"] == np.count_nonzero(active) / active.size
+    assert pair["luminance_change"] == float(np.mean(np.abs(delta[..., 0][active])))
+    assert pair["chroma_change"] == float(np.mean(np.linalg.norm(delta[..., 1:], axis=2)[active]))
+
+
 def test_illumination_pair_mask_is_frozen_at_first_analysis() -> None:
     """A later call with a different mask for the same frame keeps the first."""
     from types import SimpleNamespace

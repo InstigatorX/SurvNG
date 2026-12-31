@@ -23,7 +23,7 @@ _Source = tuple[str, Callable[[sqlite3.Row], Any]]
 EVENTS = "events"
 AUDITS = "motion_audits"
 # Never reinterpret rows written by another version of the counter rules.
-_VERSION = 2
+_VERSION = 3  # Attribute active visual follow-ups to EMA in cached motion reports.
 _LOG = logging.getLogger(__name__)
 _BATCH = 256
 _READ_SECONDS = 0.1

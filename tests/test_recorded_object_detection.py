@@ -567,6 +567,125 @@ class RecordedBatchPolicyTest(unittest.TestCase):
         self.assertTrue(result.frame_timestamp_exact)
         self.assertIn(result.frame_captured_at_epoch, (999.5, 1000, 1000.5))
 
+    def test_route_siblings_share_raw_inference_but_keep_distinct_evidence(self):
+        backend = self.backend()
+        del backend._detect_objects
+        backend.detector.detect = Mock(side_effect=lambda *a, **kw: [
+            detected("person", .95, (20, 20, 75, 75)),
+        ])
+
+        def probe(epoch, watch="route:1"):
+            return backend.detect(datetime.fromtimestamp(epoch, timezone.utc), {
+                "route_requested_window": [epoch, epoch],
+                "route_refinement_attempt": 1,
+                "detection_intent_id": watch,
+                "route_occurrence_id": str(epoch),
+                "route_siblings_pending": epoch == 1000,
+            })
+
+        first = probe(1000)
+        self.assertTrue(first.objects)
+        calls = backend.detector.detect.call_count
+        first.objects[0]["label"] = "other"
+        second = probe(1000.5)
+        self.assertEqual(second.objects[0]["label"], "person")
+        self.assertGreater(second.frame_captured_at_epoch, first.frame_captured_at_epoch)
+        self.assertEqual(backend.detector.detect.call_count, calls + 1)
+        self.assertEqual(second.timings_ms["route_inference_reused"], calls - 1)
+        probe(1000)
+        backend.detector.config = SimpleNamespace(**vars(backend.detector.config))
+        self.assertNotIn("route_fingerprint_ms", probe(1000.5).timings_ms)
+        probe(1000)
+        self.assertNotIn("route_fingerprint_ms", probe(1000.5, "route:2").timings_ms)
+
+    def test_interleaved_watches_reuse_only_their_own_exact_predictions(self):
+        backend = self.backend()
+        del backend._detect_objects
+        backend.detector.detect = Mock(side_effect=lambda *a, **kw: [
+            detected(label, .95, (20, 20, 75, 75)),
+        ])
+        first_calls = 0
+        for epoch in (1000, 1000.5):
+            for label in ("person", "car"):
+                result = backend.detect(datetime.fromtimestamp(epoch, timezone.utc), {
+                    "route_requested_window": [epoch, epoch], "route_refinement_attempt": 1,
+                    "detection_intent_id": f"route:{label}", "route_occurrence_id": str(epoch),
+                    "route_siblings_pending": epoch == 1000,
+                })
+                self.assertEqual(result.objects[0]["label"], label)
+                if epoch == 1000:
+                    self.assertNotIn("route_inference_reused", result.timings_ms)
+                    first_calls = backend.detector.detect.call_count
+                else:
+                    self.assertGreater(result.timings_ms.get("route_inference_reused", 0), 0)
+        self.assertEqual(backend.detector.detect.call_count, first_calls + 2)
+
+    def test_route_sibling_rechecks_changed_pixels_and_unavailable_inference(self):
+        backend = self.backend()
+        del backend._detect_objects
+        backend.detector.detect = Mock(return_value=[])
+        qualification = {
+            "route_requested_window": [1000, 1000], "route_refinement_attempt": 1,
+            "detection_intent_id": "route:1", "route_siblings_pending": True,
+        }
+        backend.detect(self.event, qualification)
+        count = backend.detector.detect.call_count
+        self.assertGreater(count, 0)
+        backend.detect(self.event, qualification)
+        self.assertEqual(backend.detector.detect.call_count, count)
+
+        def changed(*args, **kwargs):
+            frames, processes = self.decode(*args, **kwargs)
+            for decoded in frames.values():
+                decoded.frame[0, 0, 0] += 1
+            return frames, processes
+
+        backend._read_recorded_frames.side_effect = changed
+        backend.detector.detect.side_effect = lambda *a, **kw: [{"status": "detector_unavailable"}]
+        self.assertFalse(backend.detect(self.event, qualification).timings_ms.get("route_inference_reused"))
+        backend.detector.detect.side_effect = lambda *a, **kw: [detected("person", .95, (20, 20, 75, 75))]
+        self.assertEqual(backend.detect(self.event, qualification).objects[0]["label"], "person")
+
+    def test_adaptive_route_defers_the_tail_until_confirmation_needs_it(self):
+        qualification = {
+            "features": {
+                "security_verification_reason": "route_watch",
+                "route_detection_watch": {
+                    "target_camera_id": "gate", "source_event_id": 44,
+                    "eligible_at": 999, "expires_at": 1010, "route_path": ["garage", "gate"],
+                },
+            },
+            "route_requested_window": [1000, 1000],
+        }
+        # A subject enters as the first stage ends, at the end of the
+        # bridge, or only in the final pair. A gap must reopen the tail.
+        cases = (
+            ({1, 1.5}, 2, 6, 6, 3),
+            ({1, 1.5, 2}, 3, 9, 7, 3),
+            ({3, 3.5}, 2, 10, 10, 4),
+            ({1, 2.5, 3}, 2, 9, 8, 4),
+            ({12, 12.5}, 2, 22, 22, 7),
+            (set(), 2, 22, 22, 7),
+        )
+        for visible, required, decoded, inferred, processes in cases:
+            with self.subTest(visible=visible):
+                backend = self.backend(
+                    stages=RECORDED_EVENT_FRAME_STAGES,
+                    rows=[{"path": "main.mp4", "start_epoch": 995, "end_epoch": 1015}],
+                    event_class_confirmation_frames={"person": required},
+                )
+                backend._detect_objects.side_effect = lambda frame, **kw: (
+                    [detected("person", .95, (20, 20, 75, 75))]
+                    if int(frame[0, 0, 0]) / 10 - 5 in visible else []
+                )
+                result = backend.detect(self.event, qualification)
+                self.assertEqual(any(obj.get("temporal_consensus") for obj in result.objects), bool(visible))
+                self.assertEqual(bool(result.sampled_look), not visible)
+                calls = backend._read_recorded_frames.call_args_list
+                self.assertEqual(sum(len(c.args[1]) for c in calls), decoded)
+                self.assertEqual(backend._detect_objects.call_count, inferred)
+                self.assertEqual(len(calls), processes)
+
     def test_a_complete_positive_stage_can_refine_once_without_proving_absence(self):
         for condition in ("confirmed", "adaptive_core", "cover", "missing_cover", "missing_core",
                           "damaged", "inexact", "ignored", "missing"):
@@ -807,6 +926,47 @@ class RecordedBatchPolicyTest(unittest.TestCase):
         backend = self.backend(event_refinement_retry_seconds=0)
         backend.detect(self.event, {"evidence_sampling": {"timeout_seconds": 0}})
         backend._read_recorded_frames.assert_not_called()
+
+    def test_decoder_budget_includes_time_waiting_for_a_process(self):
+        from survng.app.motion_pipeline.recorded_evidence import SamplingFailure
+
+        frame = np.zeros((16, 16, 3), np.uint8)
+        for batch in (True, False):
+            for wait in (1.75, 2.0):
+                with self.subTest(batch=batch, wait=wait):
+                    backend = self.backend(real_batch=True)
+                    del backend._read_recorded_frame
+                    backend.recorder.hardware_acceleration = "none"
+                    backend.recorder.ffmpeg_path = "ffmpeg"
+                    backend.decode_budget = Mock()
+                    lease = Mock()
+                    now = 100.0
+
+                    def acquire(**kwargs):
+                        nonlocal now
+                        now += wait
+                        return lease
+
+                    backend.decode_budget.acquire_process.side_effect = acquire
+                    result = SimpleNamespace(
+                        ok=True,
+                        output=[frame] if batch else cv2.imencode(".bmp", frame)[1].tobytes(),
+                        stderr=b"[showinfo@event_sample] n: 0 pts_time:0.5\n",
+                    )
+                    failures = []
+                    with (
+                        patch("survng.app.motion_pipeline.object_detection.time.monotonic", lambda: now),
+                        patch("survng.app.motion_pipeline.object_detection.run_decoder", return_value=result) as decode,
+                    ):
+                        read = backend._read_recorded_frames if batch else backend._read_recorded_frame
+                        read(Path(__file__), [.5] if batch else .5, deadline=102., failed=failures.append)
+                    lease.release.assert_called_once()
+                    if wait == 2.0:
+                        decode.assert_not_called()
+                        self.assertEqual(failures, [SamplingFailure.BUDGET])
+                    else:
+                        self.assertEqual(decode.call_args.kwargs["timeout"], .25)
+                        self.assertFalse(failures)
 
     def test_mutating_detector_stage_lists_cannot_modify_the_defaults(self):
         from survng.app.config import DetectorConfig
