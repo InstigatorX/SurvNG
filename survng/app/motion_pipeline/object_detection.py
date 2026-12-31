@@ -316,6 +316,25 @@ class _DecodedRecordedFrame:
     source_row: dict[str, Any] | None = None
 
 
+@dataclass
+class _BatchTail:
+    """Display interval of the last picture seen before a clean EOF."""
+
+    start: float = 0.0
+    end: float = 0.0
+
+    def observe(self, stderr: bytes) -> None:
+        clocks = re.findall(rb"showinfo@event_tail[^\r\n]*config in time_base: (\d+)/(\d+)", stderr)
+        pictures = re.findall(rb"showinfo@event_tail[^\r\n]*\bpts:\s*(\d+)[^\r\n]*\bduration:\s*(\d+)", stderr)
+        if len(clocks) != 1 or not pictures:
+            return
+        numerator, denominator = map(int, clocks[0])
+        pts, duration = map(int, pictures[-1])
+        if numerator and denominator and 0 < duration * numerator / denominator <= RECORDED_OPEN_SEGMENT_TAIL_SECONDS:
+            self.start = pts * numerator / denominator
+            self.end = (pts + duration) * numerator / denominator
+
+
 class _RouteAnalysis:
     """One watch's successful raw predictions, independent of its turn in the queue."""
 
@@ -544,16 +563,8 @@ class _EventRecordedSampler:
                 # The re-read after a waited discovery always asks: the
                 # segment that closes the hole may be what was just indexed.
                 return known[1] if known[1] is not None else ends_here
-            for_hole = getattr(self.recorder, "recording_for_index_hole", None)
-            row = for_hole(self.camera_id, epoch) if callable(for_hole) else None
-            # Kept by instant, not by range: the row may start after it.
-            self._hole_rows[hole_key] = (
-                time.monotonic(), dict(row) if row is not None else None,
-            )
-            if row is not None:
-                self.index_hole_lookups += 1
-                return self._hole_rows[hole_key][1]
-            return ends_here
+            row = self._read_index_hole(epoch)
+            return row if row is not None else ends_here
         if row is not None and row.get("start_epoch") is not None:
             normalized = dict(row)
             if normalized.get("end_epoch") is None:
@@ -566,6 +577,16 @@ class _EventRecordedSampler:
             )
             return normalized
         return row
+
+    def _read_index_hole(self, epoch: float) -> dict[str, Any] | None:
+        for_hole = getattr(self.recorder, "recording_for_index_hole", None)
+        row = for_hole(self.camera_id, epoch) if callable(for_hole) else None
+        found = dict(row) if row is not None else None
+        # Kept by instant, not by range: the row may start after it.
+        self._hole_rows[round(epoch, 3)] = (time.monotonic(), found)
+        if found is not None:
+            self.index_hole_lookups += 1
+        return found
 
     def first_read_of_open(self, path: Path) -> bool:
         """True the first time this job reads ``path`` while it is open."""
@@ -620,10 +641,68 @@ class _EventRecordedSampler:
             return self._frames.get(key)
         return self._frames[key]
 
-    def _next_at_eof(
-        self, path: Path, offset: float, deadline: float | None,
+    def _measured_end(
+        self, row: dict[str, Any], target: float, next_start: float, *, indexed_successor: bool,
+    ) -> float | None:
+        duration = row.get("playback_duration_seconds")
+        if isinstance(duration, (int, float)) and math.isfinite(duration) and duration > 0:
+            return float(row["start_epoch"]) + duration
+
+        if indexed_successor:
+            # A clean EOF may be just inside a capped row. Probe the
+            # index hole at its cutoff at most once, even for several seeks.
+            cutoff = float(row["end_epoch"])
+            known = self._hole_rows.get(round(max(target, cutoff), 3))
+            if known is None and target < cutoff and next_start - cutoff > 1e-6:
+                measured = self._read_index_hole(cutoff)
+            else:
+                measured = known[1] if known else None
+        else:
+            # Before indexing, the recorder measures the last closed file
+            # directly. Its nominal length alone cannot prove continuity.
+            measured = row if row is self._recently_closed else self._open_recording(target)
+            if not measured or measured.get("open") is not False:
+                return None
+        if (measured and measured.get("path") == row["path"] and measured.get("start_epoch") == row["start_epoch"]
+                and not measured.get("open") and not measured.get("timing_uncertain")):
+            end = measured.get("end_epoch")
+            if isinstance(end, (int, float)) and math.isfinite(end) and target < end:
+                return end
+        return None
+
+    def _readable_successor(self, target: float) -> dict[str, Any] | None:
+        """Consult the recorder for one exact seek without extending indexed prefetch."""
+        row = self._open_recording(target + RECORDED_OPEN_SEGMENT_TAIL_SECONDS)
+        if not row or not isinstance(row.get("open"), bool):
+            return None
+        if row["open"] and not row.get("unindexed"):
+            return None
+        end = row.get("end_epoch")
+        if (isinstance(end, (int, float)) and math.isfinite(end)
+                and float(row["start_epoch"]) + RECORDED_OPEN_SEGMENT_TAIL_SECONDS <= end):
+            return row
+        return None
+
+    def _exact_at_cut(
+        self, path: Path, seek: float, deadline: float | None,
     ) -> tuple[_DecodedRecordedFrame | None, int]:
-        """Read the first exact picture across an already indexed cut.
+        if self.may_follow_cut is None or not self.may_follow_cut():
+            return None, 0
+        if deadline is not None and time.monotonic() >= deadline:
+            return None, 0
+        frames, processes, _ = self.frames_at(
+            path, [seek], deadline=deadline, single_frame_fallback=False,
+        )
+        frame = frames.get(seek)
+        if (frame is None or not frame.exact_timestamp or frame.damaged or frame.source_row is not None
+                or not self.may_follow_cut() or self.time_uncertain(path)):
+            return None, processes
+        return frame, processes
+
+    def _next_at_eof(
+        self, path: Path, offset: float, deadline: float | None, tail: _BatchTail | None,
+    ) -> tuple[_DecodedRecordedFrame | None, int]:
+        """Read an exact picture at a verified cut.
 
         A row can extend one frame period beyond its last presentation
         timestamp. Prefer the first PTS at or after the request to nudging
@@ -631,35 +710,64 @@ class _EventRecordedSampler:
         """
         if self.may_follow_cut is None or not self.may_follow_cut():
             return None, 0
-        for before, after in zip(self._rows, self._rows[1:]):
-            if str(before.get("path")) != str(path) or before.get("end_epoch") is None:
+        if deadline is not None and time.monotonic() >= deadline:
+            return None, 0
+        for index, before in enumerate((*self._rows, self._recently_closed)):
+            if not before or str(before.get("path")) != str(path) or before.get("end_epoch") is None:
                 continue
+            origin = float(before["start_epoch"])
             end = float(before["end_epoch"])
-            target = float(before["start_epoch"]) + offset - recording_video_lead(before)
+            target = origin + offset - recording_video_lead(before)
+            indexed = index + 1 < len(self._rows)
+            if indexed:
+                after = self._rows[index + 1]
+                if after.get("open"):
+                    return None, 0
+            else:
+                if not GENERATED_SUFFIX.search(path.name):
+                    return None, 0
+                after = self._readable_successor(target)
+                if after is None:
+                    return None, 0
             start = float(after["start_epoch"])
-            if not target <= end <= start <= target + RECORDED_OPEN_SEGMENT_TAIL_SECONDS:
+            if not target <= start <= target + RECORDED_OPEN_SEGMENT_TAIL_SECONDS:
                 return None, 0
             following = Path(str(after["path"]))
-            if (after.get("open") or after.get("timing_uncertain") or following == path
+            if (before.get("open") or before.get("timing_uncertain")
+                    or after.get("timing_uncertain") or following == path
                     or self.time_uncertain(path) or self.time_uncertain(following)):
                 return None, 0
             left, right = GENERATED_SUFFIX.search(path.name), GENERATED_SUFFIX.search(following.name)
-            if (left or right) and not (
-                left and right and left[1] == right[1] and int(right[2]) == int(left[2]) + 1
-                and start - end <= 1e-6
-            ):
+            if left or right:
+                if not (left and right and left[1] == right[1] and int(right[2]) == int(left[2]) + 1):
+                    return None, 0
+                # Use the same continuity rule before and after validation
+                # replaces the nominal index end with the measured video end.
+                measured = self._measured_end(before, target, start, indexed_successor=indexed)
+                if measured is not None:
+                    if measured < start:
+                        # A real gap precludes handing off. The requested instant
+                        # can still be inside the final picture of this file.
+                        if (tail is None or target >= measured or not tail.start <= offset < tail.end
+                                or abs(origin - recording_video_lead(before) + tail.end - measured) > 1e-6):
+                            return None, 0
+                        # Batch seeks use milliseconds. Round down, then require
+                        # the actual decoded timestamp to match the last PTS.
+                        seek = math.floor(tail.start * 1000) / 1000
+                        frame, processes = self._exact_at_cut(path, seek, deadline)
+                        if frame and abs(frame.actual_offset - tail.start) <= 1e-6:
+                            return frame, processes
+                        return None, processes
+                    if max(end, measured) >= start + .001:
+                        return None, 0
+                    end = start
+                elif not indexed or start - end > 1e-6:
+                    return None, 0
+            if not target <= end <= start:
                 return None, 0
             lead = recording_video_lead(after)
-            frames, processes, _ = self.frames_at(
-                following, [lead], deadline=deadline, single_frame_fallback=False,
-            )
-            frame = frames.get(lead)
-            if (
-                frame is not None and frame.exact_timestamp and not frame.damaged
-                and frame.source_row is None and self.may_follow_cut()
-                and target <= start + frame.actual_offset - lead <= target + RECORDED_OPEN_SEGMENT_TAIL_SECONDS
-                and not self.time_uncertain(following)
-            ):
+            frame, processes = self._exact_at_cut(following, lead, deadline)
+            if frame and target <= start + frame.actual_offset - lead <= target + RECORDED_OPEN_SEGMENT_TAIL_SECONDS:
                 return replace(frame, source_row=after), processes
             return None, processes
         return None, 0
@@ -693,14 +801,24 @@ class _EventRecordedSampler:
                 missing.append(offset)
 
         batch_processes = 0
+        tail = None
         if missing and self.batch_frame_reader is not None:
             # Decode settled neighbours together. Only the explicitly requested
             # offsets enter inference or single-frame fallback on this pass.
             batch = list(dict.fromkeys(missing + [
                 t for t in prefetch if (str(path), round(t, 3)) not in self._frames
             ]))
+            # Only trace pre-selection timestamps close to a closed cut.
+            if single_frame_fallback and GENERATED_SUFFIX.search(path.name) and any(
+                row and str(row.get("path")) == str(path) and not row.get("open")
+                and row.get("end_epoch") is not None
+                and abs(_recording_file_offset(row, float(row["end_epoch"])) - max(missing))
+                <= RECORDED_OPEN_SEGMENT_TAIL_SECONDS
+                for row in (*self._rows, self._recently_closed)
+            ):
+                tail = _BatchTail()
             decoded, batch_processes = self.batch_frame_reader(
-                path, batch, deadline=deadline
+                path, batch, deadline=deadline, tail=tail,
             )
             decoded_by_key = {
                 round(max(0.0, offset), 3): frame
@@ -720,11 +838,11 @@ class _EventRecordedSampler:
         for offset in missing if single_frame_fallback else ():
             if offset in frames:
                 continue
-            following, processes = self._next_at_eof(path, offset, deadline)
+            recovered, processes = self._next_at_eof(path, offset, deadline, tail)
             batch_processes += processes
-            if following is not None:
-                frames[offset] = following
-                self._frames[(str(path), round(offset, 3))] = following
+            if recovered is not None:
+                frames[offset] = recovered
+                self._frames[(str(path), round(offset, 3))] = recovered
                 continue
             fallback_count += 1
             frame = self.frame_at(path, offset, deadline=deadline)
@@ -1775,10 +1893,12 @@ class RecordedMotionObjectDetector:
             offsets_seconds: list[float],
             *,
             deadline: float | None = None,
+            tail: _BatchTail | None = None,
         ) -> tuple[dict[float, _DecodedRecordedFrame], int]:
             return self._read_recorded_frames(
                 path,
                 offsets_seconds,
+                tail=tail,
                 deadline=deadline,
                 incident_epoch=event_epoch,
                 budget_wait_sink=timing,
@@ -1791,7 +1911,7 @@ class RecordedMotionObjectDetector:
             frame_reader=frame_reader,
             batch_frame_reader=batch_frame_reader,
             rows=prefetched_rows,
-            may_follow_cut=lambda: failure is None,
+            may_follow_cut=lambda: failure is None and not self.stop_requested(),
         )
 
         progressive_route = (
@@ -1930,7 +2050,6 @@ class RecordedMotionObjectDetector:
 
                 sampler.request_index_refresh = True
                 timing["recording_open_segment_lookups"] = float(sampler.open_segment_lookups)
-                timing["recording_index_hole_lookups"] = float(sampler.index_hole_lookups)
                 batches = list(pending_by_path.items())
                 if (
                     progressive_route and stage_index > start_stage
@@ -2100,6 +2219,7 @@ class RecordedMotionObjectDetector:
                                 stage_consensus = True
                                 required_count = requested_stage_offsets.index(sample_offset) + 1
 
+                timing["recording_index_hole_lookups"] = float(sampler.index_hole_lookups)
                 # On retry, the stage can confirm before its originally
                 # planned end. Keep the prefix it used and any earlier
                 # stages, including holes, but not a deliberately skipped tail.
@@ -2877,12 +2997,13 @@ class RecordedMotionObjectDetector:
         incident_epoch: float | None = None,
         budget_wait_sink: dict[str, float] | None = None,
         failed: Callable[[SamplingFailure], None] | None = None,
+        tail: _BatchTail | None = None,
     ) -> tuple[dict[float, _DecodedRecordedFrame], int]:
         """Decode several ordered samples from one segment in one process.
 
         The select expression emits exactly the first decoded frame at or
-        after each requested segment-relative timestamp. Missing outputs are
-        intentionally left to the established nudged single-frame fallback.
+        after each requested segment-relative timestamp. At a segment
+        boundary also retain the last display interval for an exact retry.
         """
         if untrusted_recording_path(path):
             if failed:
@@ -2915,6 +3036,7 @@ class RecordedMotionObjectDetector:
                 break
             # Download only the selected surfaces from the hardware decoder.
             download_filter = f"{plan.download_filter}," if plan.download_filter else ""
+            trace = "showinfo@event_tail=checksum=0," if tail is not None else ""
             command = build_decode_command(
                 self.recorder.ffmpeg_path,
                 path,
@@ -2925,7 +3047,7 @@ class RecordedMotionObjectDetector:
                 copyts=True,
                 start_at_zero=True,
                 first_video_stream=True,
-                video_filter=f"select={expression},{download_filter}showinfo@event_sample",
+                video_filter=f"{trace}select={expression},{download_filter}showinfo@event_sample",
                 passthrough_timestamps=True,
                 frames=len(offsets),
             )
@@ -2957,9 +3079,11 @@ class RecordedMotionObjectDetector:
             ]
             damaged = decoder_reported_damage(stderr)
             unpaired = len(actual_offsets) != len(decoded_frames)
+            if tail is not None and result.ok and not damaged and not unpaired and len(decoded_frames) < len(offsets):
+                tail.observe(stderr)
             if not result.ok or not decoded_frames or unpaired:
-                # Only a clean EOF with no selected pictures can hand off
-                # to the following cut. A missing image or timestamp breaks
+                # Only a clean EOF with no selected pictures can try an
+                # exact boundary read. A missing image or timestamp breaks
                 # positional pairing for the entire batch.
                 if self.decode_budget is not None:
                     self.decode_budget.record_ffmpeg(backend, success=False)
