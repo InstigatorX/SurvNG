@@ -1017,7 +1017,12 @@ class EventStoreJobsMixin:
                          and redelivery_deadline is null and ready + :probe_age <= :now
                          then own_ready + :event_age
                     when kind = 0 then min(coalesce(redelivery_deadline, 1e30), ready + :probe_age)
-                    when kind = 1 and attempts = 0 then ready + :event_age
+                    -- Away from a competing probe or the final window,
+                    -- linked events keep their usual newest-first order.
+                    when kind = 1 and attempts = 0 and (
+                        ready + :event_age <= :now + :probe_age
+                        or exists (select 1 from due where kind = 0)
+                    ) then ready + :event_age
                 end asc nulls last,
                 kind, (route_watch_id is not null) = :last_route, route_watch_id = :last_watch,
                 created_at desc, id desc limit 1

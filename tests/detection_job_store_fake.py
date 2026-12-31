@@ -140,6 +140,13 @@ class MemoryDetectionJobStore:
                 releases = self._watch_releases(camera_id)
                 epoch_offset = now - time.time()
 
+                probe_due = any(
+                    job["payload"].get("existing_event_id") is None
+                    and not (job["payload"].get("qualification") or {}).get("scene_discovery")
+                    and not isinstance(job["payload"].get("refined_outcome"), dict)
+                    for job in queued
+                )
+
                 def claim_rank(candidate):
                     if isinstance(candidate["payload"].get("refined_outcome"), dict):
                         return 3, 0
@@ -148,8 +155,10 @@ class MemoryDetectionJobStore:
                         return 2, 0
                     if candidate["payload"].get("existing_event_id") is not None:
                         if not candidate["attempts"] and (event_maximum_age_seconds or 0) > maximum_age_seconds:
-                            return 0, self._evidence_ready(candidate, epoch_offset) + event_maximum_age_seconds, 1
-                        return 1, 0
+                            deadline = self._evidence_ready(candidate, epoch_offset) + event_maximum_age_seconds
+                            if probe_due or deadline <= now + maximum_age_seconds:
+                                return 0, deadline, 1
+                        return 1, -candidate["created_at_monotonic"]
                     if (event_maximum_age_seconds or 0) <= maximum_age_seconds:
                         return 0, 0
                     watch = route_watch_of_check(candidate["payload"])
