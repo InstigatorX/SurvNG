@@ -458,6 +458,49 @@ class RecordedBatchPolicyTest(unittest.TestCase):
                     backend._detect_objects.assert_not_called()
                     self.assertIsNotNone(result.sampling_failure)
 
+    def test_last_picture_covers_a_request_before_a_real_video_gap(self):
+        from survng.app.recorded_decoder import DecodeResult
+
+        # Measured VFR cut. Its last picture is visible for 3,000 ticks,
+        # then 33 ms of video is missing before the next file starts.
+        with tempfile.TemporaryDirectory() as root:
+            prefix = "19700101-001630.040390+0000-" + "d" * 32
+            path = Path(root, prefix + "-000000033.mp4")
+            following = Path(root, prefix + "-000000034.mp4")
+            path.touch()
+            following.touch()
+            picture = np.zeros((8, 8, 3), np.uint8)
+            trace = (b"[showinfo@event_tail] config in time_base: 1/90000, frame_rate: 30/1\n"
+                     b"[showinfo@event_tail] n: 48 pts: 893991 pts_time:9.933233 duration: 3000\n")
+            for request, covered in ((9.95961, True), (9.97961, False)):
+                origin = 1000 - request
+                rows = [
+                    dict(path=str(path), start_epoch=origin, end_epoch=origin + 9.999888,
+                         playback_duration_seconds=896991 / 90000),
+                    dict(path=str(following), start_epoch=origin + 9.999888, end_epoch=1010),
+                ]
+                backend = self.backend(real_batch=True, stages=[[0]], rows=rows, event_refinement_retry_seconds=0)
+                backend.recorder.ffmpeg_path = "ffmpeg"
+                backend.recorder.hardware_acceleration = ""
+                backend._detect_objects.side_effect = lambda *a, **kw: []
+                with self.subTest(request=request), patch(
+                    "survng.app.motion_pipeline.object_detection.run_decoder",
+                    side_effect=[DecodeResult([], "cpu", 0, [], trace),
+                                 DecodeResult([], "cpu", 0, [picture], b"[showinfo@event_sample] n:0 pts_time:9.933233\n")],
+                ) as decode:
+                    result = backend.detect(self.event)
+                    if covered:
+                        self.assertEqual(decode.call_count, 2)
+                        self.assertIn("showinfo@event_tail", " ".join(decode.call_args_list[0].args[0]))
+                        self.assertTrue(result.frame_timestamp_exact)
+                        self.assertAlmostEqual(result.frame_captured_at_epoch, origin + 9.933233)
+                        self.assertEqual(result.recording_path, str(path))
+                        backend._read_recorded_frame.assert_not_called()
+                    else:
+                        self.assertEqual(decode.call_count, 1)
+                        backend._detect_objects.assert_not_called()
+                        self.assertIsNotNone(result.sampling_failure)
+
     def test_unpaired_or_damaged_batch_is_not_a_clean_end_of_cut(self):
         from survng.app.recorded_decoder import DecodeResult
         from survng.app.motion_pipeline.recorded_evidence import SamplingFailure
