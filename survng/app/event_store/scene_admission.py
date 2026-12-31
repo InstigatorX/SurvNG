@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import time
+from dataclasses import dataclass
 from itertools import batched
 
 from .incident_priority import IncidentPriorityEvidenceMixin, record_priority
@@ -112,6 +113,58 @@ def _presentation_sources(camera_id, at, item):
     """Off-cover detections lack an image index. Acquisition rounds to microseconds."""
     captured = _event_observation_epoch(item, at)
     return {observation_identity(camera_id, epoch, item) for epoch in {captured, round(captured, 6)}}
+
+
+# Separate live triggers must agree closely on both the event and receipt
+# clocks. The longer recorded verification window belongs to a single trigger.
+_LIVE_NOTICE_SECONDS = 3.0
+
+
+@dataclass(frozen=True)
+class _LiveLook:
+    row: dict
+    objects: list
+    qualification: dict
+    capture_id: str
+    sample_id: str
+    source: str
+    epoch: float
+
+
+def _live_look(conn, row, objects):
+    """Only independent, unfinished live looks can corroborate each other."""
+    capture_id = next((o.get("live_capture_id") for o in objects if o.get("status") == "scene_observations"), None)
+    if not capture_id or row["evidence_revision"] != 1:
+        return None
+    q = next((o["motion_qualification"] for o in objects if o.get("motion_qualification")), {})
+    policy = q.get("camera_notice_admission") or {}
+    if (not isinstance(policy, dict) or policy.get("version") != 1
+            or q.get("historical") or q.get("route_occurrence_id") or q.get("scene_discovery") or q.get("scene_confirmation")
+            or not isinstance(q.get("establishment_zone_policy"), dict)):
+        return None
+    trigger = q.get("trigger_source")
+    kind = policy.get("trigger_class")
+    if trigger == "camera" and kind == "semantic_camera" and not q.get("scene_evidence_present"):
+        source = "event_notice"
+    elif q.get("alert_eligible") and (
+        (trigger == "camera" and kind == "generic_camera")
+        or (trigger in {"visual_backup", "active_followup"} and kind == "adaptive")
+    ):
+        source = "live_fast_path"
+    else:
+        return None
+    # An unconfirmed notice has an establishment decision even when it
+    # belongs to no episode. Its one acquisition is still a valid source.
+    sample = conn.execute(
+        "select s.id,s.captured_epoch,d.verdict,d.reason from scene_event_establishment x "
+        "join scene_activity_decisions d on d.id=x.decision_id "
+        "join acquired_samples s on s.id=json_extract(d.sample_ids_json,'$[0]') "
+        "where x.event_id=? and json_array_length(d.sample_ids_json)=1 "
+        "and s.source=? and s.status='complete'", (row["id"], source),
+    ).fetchone()
+    if not sample or (sample["verdict"] == "supported" and incident_kind(sample["reason"]) != "motion"):
+        return None
+    return _LiveLook(dict(row), objects, q, capture_id, sample["id"], source, sample["captured_epoch"])
 
 
 class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
@@ -510,6 +563,60 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
         )
         return assessment, samples, notice
 
+    def _confirm_live_notice(self, conn, row, objects):
+        """Join one affirmative camera claim and one existing live observation.
+
+        Run only on initial admission under the event writer. Keep the original
+        object event as owner of its observation, presentation and alert facts.
+        """
+        current = _live_look(conn, row, objects)
+        if current is None:
+            return
+        is_notice = current.source == "event_notice"
+        source = "live_fast_path" if is_notice else "event_notice"
+        # Begin with the indexed camera/time range, including triggers that
+        # finished out of order. A previously paired notice is already linked
+        # to its supporting event.
+        peers = conn.execute(
+            "select e.*,s.id as sample_id from acquired_samples s "
+            "cross join acquired_sample_events a on a.sample_id=s.id "
+            "cross join events e on e.id=a.event_id and e.camera_id=s.camera_id "
+            "where s.camera_id=? and s.captured_epoch between ? and ? and s.source=? and e.evidence_revision=1 "
+            "and not exists (select 1 from acquired_sample_events p where p.sample_id=s.id and p.event_id!=e.id) "
+            "order by abs(s.captured_epoch-?),s.id limit 4",
+            (row["camera_id"], current.epoch - _LIVE_NOTICE_SECONDS, current.epoch + _LIVE_NOTICE_SECONDS,
+             source, current.epoch),
+        ).fetchall()
+        for peer in peers:
+            other = _live_look(conn, peer, _objects(peer["objects_json"]))
+            if other is None or other.sample_id != peer["sample_id"] or other.capture_id != current.capture_id:
+                continue
+            report, sighting = (current, other) if is_notice else (other, current)
+            received = _epoch(report.qualification.get("trigger_received_at_epoch"))
+            if (abs(sighting.epoch - received) > _LIVE_NOTICE_SECONDS
+                    or report.qualification["establishment_zone_policy"] != sighting.qualification["establishment_zone_policy"]):
+                continue
+            samples = self._sample_payloads(conn, [report.sample_id, sighting.sample_id])
+            assessment, samples, _ = self._assess_scene_samples(
+                conn, report.row, report.objects, report.qualification, samples,
+            )
+            if assessment["status"] != "supported" or assessment["reason"] != "semantic_camera_notice_confirmed":
+                continue
+            # Acquisition precedes final attribution and EMA correlation.
+            # A raw box must never override a later veto on that observation.
+            eligible = set()
+            for item in sighting.objects:
+                if (item.get("label") and item.get("alert_eligible") is True
+                        and item.get("frame_geometry_trusted") is True and item.get("frame_source") == "live_fast_path"):
+                    eligible.update(_presentation_sources(row["camera_id"], sighting.epoch, item))
+            supporting = set(assessment["supporting_observation_ids"])
+            if not supporting or not supporting <= eligible:
+                continue
+            assessment["camera_notice_event_id"] = report.row["id"]
+            self._scene_ingest(conn, sighting.row, objects=sighting.objects, zone_alert_objects=sighting.objects,
+                               live_confirmation=(assessment, samples))
+            return
+
     def _route_confirmation_epoch(self, conn, candidate, proposed):
         """An earlier check must establish activity under its own frozen policy."""
         objects = _objects(candidate["objects_json"])
@@ -571,17 +678,20 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
 
     @timed_scene_phase("scene_ingest_ms", "scene_ingest_sql_ms")
     def _scene_ingest(self, conn, row, *, historical=False, notify=True, activity=True, force_revision=False,
-                      objects=None, zone_alert_objects=None):
+                      objects=None, zone_alert_objects=None, live_confirmation=None):
         """``objects`` is the decoded ``row["objects_json"]`` when the caller has it; it is only read."""
         from ..scene_activity import evaluate_scene_activity
 
         row = dict(row)
         objects = _objects(row.get("objects_json")) if objects is None else objects
         qualification = next((o.get("motion_qualification", {}) for o in objects if o.get("status") == "motion_qualification"), {})
-        sample_ids = qualification.get("scene_sample_ids") or []
-        samples = list(self._ordered_scene_samples(conn, sample_ids))
-        with conn.time_phase("sample_load_ms", sql_field="sample_load_sql_ms"):
-            samples.extend(self._acquire_event_samples(conn, row, objects))
+        if live_confirmation is not None:
+            assessment, samples = live_confirmation
+        else:
+            sample_ids = qualification.get("scene_sample_ids") or []
+            samples = list(self._ordered_scene_samples(conn, sample_ids))
+            with conn.time_phase("sample_load_ms", sql_field="sample_load_sql_ms"):
+                samples.extend(self._acquire_event_samples(conn, row, objects))
         conn.count_phase_items("loaded_samples_count", len(samples))
         sample_ids = list(dict.fromkeys(s["id"] for s in samples))
         at = _epoch(row["created_at"])
@@ -606,7 +716,7 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
             if qualification.get("scene_discovery") and assessment["status"] == "pending":
                 assessment.update(status="incomplete", reason="historical_activity_unverified",
                                   summary="Activity could not be established from retained historical observations.")
-        else:
+        elif live_confirmation is None:
             assessment, samples, notice = self._assess_scene_samples(conn, row, objects, qualification, samples)
         # A qualifying object found after motion established the event makes
         # it an object incident, whatever the times of the two looks: motion
@@ -820,7 +930,7 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
                     "delete from scene_zone_alerts where published=0 and episode_id in "
                     "(select id from scene_episodes where incident_id=?)", (incident_id,))
         revision = conn.execute("select revision from scene_incidents where id=?", (incident_id,)).fetchone()[0]
-        if priority_changed or zone_alerts_added or revision != previous_revision:
+        if (live_confirmation and kind_upgrade) or priority_changed or zone_alerts_added or revision != previous_revision:
             self._scene_changed(conn, incident_id, notify=notify and supported)
         if supported and activity and not historical:
             if prior is None or held is not None:

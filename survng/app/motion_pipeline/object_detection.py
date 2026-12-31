@@ -7,6 +7,7 @@ import math
 import re
 import threading
 import time
+import uuid
 from collections import deque
 from contextlib import contextmanager
 from copy import deepcopy
@@ -746,6 +747,8 @@ class RecordedMotionObjectDetector:
         # event timing and must never enter the recorded fallback.
         self.timestamped_live_frame_provider = timestamped_live_frame_provider
         self.timestamped_evidence_frame_provider = timestamped_evidence_frame_provider
+        # Camera and capture generations can start over on worker replacement.
+        self._live_session = uuid.uuid4().hex
         self._camera_stop_requested = stop_requested
         self.decode_budget = decode_budget
         self._scene_frames: deque[TimestampedLiveFrame] = deque(maxlen=4)
@@ -1383,6 +1386,11 @@ class RecordedMotionObjectDetector:
             refinement_pending=True,
             frame_captured_at_epoch=float(captured_at),
             frame_source="live_fast_path",
+            # An empty but successful look has no boxes to carry its provenance.
+            live_capture_id=(
+                f"{self._live_session}:{generation}:{capture_generation}"
+                if sample.geometry_trusted and not detection_failure(objects) else ""
+            ),
             # When the video arrived here, not a time from the camera.
             frame_timestamp_exact=False,
         )
@@ -2505,6 +2513,7 @@ class RecordedMotionObjectDetector:
         frame_captured_at_epoch: float | None = None,
         frame_source: str = "",
         frame_timestamp_exact: bool = False,
+        live_capture_id: str = "",
         scene_observations: list[dict[str, Any]] | None = None,
         scene_samples: list[dict[str, Any]] | None = None,
         review_image: dict[str, Any] | None = None,
@@ -2529,6 +2538,7 @@ class RecordedMotionObjectDetector:
         if frame is not None or scene_observations or scene_samples:
             objects = [*objects, {
                 "status": "scene_observations", "observations": scene_observations,
+                **({"live_capture_id": live_capture_id} if live_capture_id else {}),
                 **({"samples":scene_samples} if scene_samples is not None else {}),
                 **({"review_image":review_image} if review_image is not None else {}),
                 "coverage": {"sampled_frames": int(timing.get("recording_samples_decoded", 0))

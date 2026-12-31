@@ -1560,6 +1560,15 @@ class EventStoreSceneMixin:
         insert_rows(conn, "insert or ignore into scene_facet_zones(value)", [(zone,) for zone in facet_zones])
         for index, cover in presentation:
             supporting_id = cover_observations.get(index)
+            if (supporting_id is None and cover.get("frame_source") == "live_fast_path"
+                    and "alert_eligible" in cover and cover.get("frame_captured_at_epoch") is not None):
+                # Live decisions keep the capture clock even when the trigger
+                # and frame are seconds apart. Match the exact raw observation
+                # without changing which image, if any, represents the event.
+                source_id = observation_identity(camera_id, _epoch(cover["frame_captured_at_epoch"]), cover)
+                projected = known.get(known.identity(source_id))
+                if projected is not None:
+                    supporting_id = projected["id"]
             if supporting_id is None:
                 absolute = cover.get("captured_at_epoch", cover.get("snapshot_captured_at"))
                 captured = (_epoch(absolute, evidence_at) if absolute is not None else

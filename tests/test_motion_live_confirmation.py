@@ -1,0 +1,192 @@
+"""Independent motion decisions can corroborate the same live sighting."""
+from datetime import datetime, timezone
+import json
+import time
+from unittest.mock import Mock, patch
+
+import pytest
+
+from survng.app.config import CameraConfig
+from survng.app.detector import objects_to_json
+from survng.app.events import EventStore
+from survng.app.incident_lifecycle import IncidentLifecycle
+from survng.app.motion_pipeline.decision_handler import MotionDecisionHandler
+from survng.app.motion_pipeline.object_detection import (
+    RecordedDetectionResult, RecordedMotionObjectDetector, TimestampedLiveFrame,
+)
+from tests.test_manager_lifecycle import manager_with_mocks
+from tests.test_scene_establishment import GENERIC_NOTICE, PERSON_NOTICE, VEHICLE_NOTICE, detection, picture
+from tests.test_scene_zone_admission import policy, zone
+
+
+class LiveCamera:
+    """Run the real live detector and store with synthetic camera and model inputs."""
+
+    def __init__(self, store, camera_id="yard"):
+        self.camera = CameraConfig(id=camera_id, name="Yard", stream_url="rtsp://example.invalid/main")
+        self.detector = RecordedMotionObjectDetector(
+            self.camera, Mock(), Mock(), timestamped_live_frame_provider=lambda: self.frame,
+        )
+        self.detect = self.detector._detect_objects = Mock()
+        self.zones = policy(zone("Ignore", "ignore", 0, 0.25), require=False)
+        self.handler = MotionDecisionHandler(
+            camera_id=camera_id, events=store, object_serializer=objects_to_json,
+            initial_evidence_detection_provider=self.detector.detect_initial,
+            detection_provider=Mock(side_effect=AssertionError("unexpected recorded work")),
+            snapshot_writer=lambda frame, at: "", establishment_zone_policy=lambda: self.zones,
+        )
+
+    def send(self, admission, at, captured, received, *, objects=(), generation=1, trusted=True,
+             source="camera", regions=(), correlate=False):
+        self.frame = TimestampedLiveFrame(
+            picture(), captured, time.monotonic(), self.detect.call_count + 1, 1, generation,
+            geometry_trusted=trusted,
+        )
+        self.detect.return_value = list(objects)
+        semantic = admission.get("trigger_class") == "semantic_camera"
+        topic = "RuleEngine/CellMotionDetector/Motion"
+        if semantic:
+            label = "People" if admission == PERSON_NOTICE else "Vehicle"
+            topic = f"RuleEngine/MyRuleDetector/{label}Detect"
+        elif source != "camera":
+            topic = "adaptive/" + source
+        qualification = {
+            "trigger_source": source, "trigger_received_at_epoch": received,
+            "camera_notice_admission": admission, "features": {"motion_regions": list(regions)},
+            "evidence_lifecycle_generation": 1, "motion_episode_sequence": self.frame.sequence,
+        }
+        if semantic:
+            qualification["camera_semantics"] = {"reports": [
+                {"category": category, "topic": topic} for category in admission["categories"]
+            ]}
+        with patch("time.time", return_value=max(captured, received) + .1):
+            outcome = self.handler.handle(
+                topic, "", datetime.fromtimestamp(at, timezone.utc), qualification,
+                require_motion_correlation=correlate,
+            )
+        assert outcome.refinement_pending
+        assert outcome.event_id
+        return outcome.event_id
+
+
+def subject(**changes):
+    return detection(**{"confidence": .731, "confidence_eligible": True, "incident_eligible": True, **changes})
+
+
+def test_direct_report_keeps_the_alert_decision_on_the_exact_live_box(tmp_path):
+    store = EventStore(tmp_path)
+    camera = LiveCamera(store)
+    t = int(time.time()) - 5
+    event = camera.send(PERSON_NOTICE, t, t + .93, t + 1.05, objects=[
+        subject(), subject(x=90, incident_eligible=False, confidence_eligible=False, confidence=.4),
+    ])
+    [pending] = store.scene_pending_notifications()
+    [decision] = pending["payload"]["alert_decisions"]
+    assert decision["event_id"] == event
+    [item] = [o for o in decision["objects"] if o["eligible"]]
+    with store._connect() as conn:
+        row = conn.execute("select captured_epoch,payload_json from scene_observations where id=?",
+                           (item["observation_id"],)).fetchone()
+    assert row["captured_epoch"] == t + .93
+    assert json.loads(row["payload_json"])["box"]["x1"] == 20
+
+
+def test_generic_live_sighting_then_empty_person_notice_promotes_the_existing_incident(tmp_path):
+    store = EventStore(tmp_path)
+    camera = LiveCamera(store)
+    manager = manager_with_mocks()
+    manager.config.cameras = [camera.camera]
+    manager.config.integration_notifications.exclude_motion = True
+    published = []
+    lifecycle = IncidentLifecycle(store, published.append)
+    t = int(time.time()) - 5
+    first = camera.send(GENERIC_NOTICE, t, t + .93, t + 1.05, objects=[subject()],
+                        regions=[[.1, .5, .3, .8]])
+    assert lifecycle.run_once() == 1
+    assert published[0]["kind"] == "motion"
+    assert not manager.incident_notification_allowed(published[0])
+
+    report = camera.send(PERSON_NOTICE, t + 3, t + 3.5, t + 3.62)
+    assert camera.detect.call_count == 2
+    assert lifecycle.run_once() == 1
+    assert published[1]["kind"] == "object"
+    assert published[1]["incident_id"] == published[0]["incident_id"]
+    assert manager.incident_notification_allowed(published[1])
+    with store._connect() as conn:
+        decision = conn.execute(
+            "select d.* from scene_event_establishment x join scene_activity_decisions d "
+            "on d.id=x.decision_id where x.event_id=?", (first,),
+        ).fetchone()
+        [observed] = conn.execute("select id, captured_epoch from acquired_observations").fetchall()
+    evidence = json.loads(decision["evidence_json"])
+    assert observed["captured_epoch"] == t + .93
+    assert decision["reason"] == "semantic_camera_notice_confirmed"
+    assert evidence["supporting_observation_ids"] == [observed["id"]]
+    assert evidence["camera_notice_event_id"] == report
+    assert len(json.loads(decision["sample_ids_json"])) == 2
+    assert not any(o.get("label") for o in json.loads(store.get(report)["objects_json"]))
+    restarted = EventStore(tmp_path)
+    assert not restarted.scene_pending_notifications()
+    assert IncidentLifecycle(restarted, published.append).snapshot()[0]["kind"] == "object"
+
+
+def test_empty_notice_then_live_detection_without_prior_membership(tmp_path):
+    store = EventStore(tmp_path, zone_alert_rules=lambda _: {"Drive": True})
+    camera = LiveCamera(store)
+    camera.zones = policy(zone("Drive", "incident", .5, 1))
+    t = int(time.time()) - 5
+    report = camera.send(VEHICLE_NOTICE, t, t + .1, t + .2)
+    assert store.scene_incident(event_id=report) is None
+    assert not store.scene_pending_notifications()
+    seen = camera.send(GENERIC_NOTICE, t + 1, t + 1.1, t + 1.2,
+                       objects=[subject(label="car", zones=["Drive"])])
+    [pending] = store.scene_pending_notifications()
+    assert pending["payload"]["kind"] == "object"
+    [alert] = pending["payload"]["zone_alerts"]
+    assert (alert["zone"], alert["label"]) == ("Drive", "car")
+    assert seen in pending["payload"]["event_ids"]
+    published = []
+    lifecycle = IncidentLifecycle(store, published.append)
+    assert lifecycle.run_once() == 1
+
+    # A normal later confirmation can improve the evidence for the same incident.
+    confirmed = subject(label="car", zones=["Drive"], temporal_consensus=True,
+                        frame_source="recorded_main", captured_at_epoch=t + 2)
+    camera.handler.detection_provider.return_value = RecordedDetectionResult(
+        picture(), [confirmed], "", {}, frame_captured_at_epoch=t + 2, frame_source="recorded_main",
+    )
+    camera.handler.detection_provider.side_effect = None
+    refined = camera.handler.refine(
+        "RuleEngine/MyRuleDetector/VehicleDetect", "", datetime.fromtimestamp(t, timezone.utc),
+        {"trigger_source": "camera", "camera_notice_admission": VEHICLE_NOTICE}, existing_event_id=report,
+    )
+    assert refined.event_id == report
+    assert lifecycle.run_once() == 1
+    assert published[1]["incident_id"] == published[0]["incident_id"]
+    assert published[1]["kind"] == "object"
+    assert not published[1].get("zone_alerts")
+    assert len(lifecycle.snapshot()) == 1
+
+
+@pytest.mark.parametrize("case", ["different_class", "ignore_zone", "uncorrelated_ema", "reconnect", "later_motion"])
+def test_a_nearby_notice_keeps_existing_admission_limits(tmp_path, case):
+    store = EventStore(tmp_path)
+    camera = LiveCamera(store)
+    t = int(time.time()) - 7
+    report = VEHICLE_NOTICE if case == "different_class" else PERSON_NOTICE
+    if case == "ignore_zone":
+        camera.zones = policy(zone("Ignore", "ignore", 0, 1), require=False)
+    camera.send(report, t, t + .1, t + .2)
+    if case == "uncorrelated_ema":
+        camera.send({"version": 1, "trigger_class": "adaptive"}, t + 1, t + 1.1, t + 1.2,
+                    objects=[subject()], source="active_followup", correlate=True, regions=[[.8, .8, .95, .95]])
+    else:
+        at = t + (5 if case == "later_motion" else 1)
+        camera.send(GENERIC_NOTICE, at, at + .1, at + .2, objects=[subject()],
+                    generation=2 if case == "reconnect" else 1, regions=[[.6, .5, .8, .8]])
+    assert camera.detect.call_count == 2
+    assert all(p["payload"]["kind"] == "motion" for p in store.scene_pending_notifications())
+    with store._connect() as conn:
+        assert not conn.execute(
+            "select 1 from scene_activity_decisions where reason='semantic_camera_notice_confirmed'"
+        ).fetchone()
