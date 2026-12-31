@@ -26,7 +26,6 @@ from .live_links import (
 )
 from .object_classes import reconcile_object_ignores, remember_ignored_observations
 from .scene_acquisition import insert_rows, packed_rows
-from ..motion_topics import DOORBELL_TOPIC, SPEECH_TOPIC
 from ..scene_zone_admission import (
     DOORBELL_INCIDENT_REASONS,
     MOTION_INCIDENT_REASONS,
@@ -2536,7 +2535,7 @@ class EventStoreSceneMixin:
         return incidents
 
     def _card_cover_choice(self, members, present, choose, cover_priorities):
-        """Which event represents an incident on its card, and each event's capture time.
+        """Cache the cover and each presented event's capture time and trigger.
 
         Deciding it reads and scores every event of the incident, which is most
         of the work of listing busy incidents, and the gallery lists the same
@@ -2544,7 +2543,7 @@ class EventStoreSceneMixin:
         depends on the stored event rows and the ranks of their current images.
         """
         if not members:
-            return None, {}
+            return None, {}, {}
         # A digest, not the rows: objects_json can run to kilobytes per event.
         digest = hashlib.blake2b(digest_size=16)
         digest.update(repr(sorted(cover_priorities.items())).encode())
@@ -2558,12 +2557,17 @@ class EventStoreSceneMixin:
         found = cache.get(key)
         if found is None:
             presented = [present(dict(event)) for event in members]
-            found = (choose(presented, cover_priorities=cover_priorities)["id"],
-                     {event["id"]: event["snapshot_captured_at"] for event in presented if event.get("snapshot_captured_at")})
+            # A joined motion request's effective source can differ from its
+            # topic. Reuse the detail presenter's decision for every member.
+            found = (
+                choose(presented, cover_priorities=cover_priorities)["id"],
+                {event["id"]: event["snapshot_captured_at"] for event in presented if event.get("snapshot_captured_at")},
+                {event["id"]: event["trigger_source"] for event in presented},
+            )
             if len(cache) >= _CARD_COVER_CACHE_ENTRIES:
                 cache.clear()
             cache[key] = found
-        return found[0], dict(found[1])
+        return found[0], dict(found[1]), dict(found[2])
 
     def list_scene_incident_cards(self,*,start_epoch=None,end_epoch=None,start_at=None,end_at=None,camera_id="",limit=200,offset=0,
                                   event_type="all",object_label="",zone="",min_confidence=0.0,review="",object_class="",priority="",
@@ -2698,14 +2702,15 @@ class EventStoreSceneMixin:
             labels=sorted(labels_by.get(incident_id, ()))
             classifications = classes_by.get(incident_id, [])
             cover_priorities = _event_cover_priorities(members, images_by.get(incident_id, []))
-            best_id,captured_by=self._card_cover_choice(members,_event_row,_best_incident_event,cover_priorities)
+            best_id, captured_by, trigger_by = self._card_cover_choice(
+                members, _event_row, _best_incident_event, cover_priorities,
+            )
             representative=next(
                 (event for event in members if event["id"] == best_id),
                 members[-1] if members else None,
             )
             opener=members[0] if members else None
-            raw_trigger=str((opener["topic"] if opener else None) or "camera").lower()
-            trigger="ema" if raw_trigger in {"ema","adaptive","visual_backup","adaptive/visual_backup"} else "speech" if raw_trigger==SPEECH_TOPIC else "doorbell" if raw_trigger==DOORBELL_TOPIC else "camera"
+            trigger = trigger_by[opener["id"]] if opener else "camera"
             snapshot_observation_id=None
             snapshot_url=None
             selected = _scene_observation_cover(
@@ -2783,7 +2788,7 @@ class EventStoreSceneMixin:
                     "evidence_revision":int(event["evidence_revision"] or 0),
                     "has_objects":bool(labels),
                     "labels":labels,
-                    "trigger_source":trigger if event is opener else "camera",
+                    "trigger_source":trigger_by[event["id"]],
                     **({"objects":cover_objects} if cover_event_id is not None and int(event["id"]) == cover_event_id else {}),
                 } for event in members],
             })
