@@ -70,6 +70,25 @@ class MemoryDetectionJobStore:
             }
             return "queued"
 
+    def _watch_releases(self, camera_id):
+        releases = {}
+        for job in self._jobs.values():
+            watch = route_watch_of_check(job["payload"])
+            if watch is not None and job["camera_id"] == camera_id:
+                release = job["lease_expires_at"]
+                if release is None:
+                    release = job["released_at_monotonic"]
+                if release is not None:
+                    releases[watch] = max(releases.get(watch, 0), release)
+        return releases
+
+    @staticmethod
+    def _evidence_ready(job, epoch_offset):
+        # Project durable evidence times onto the fake's monotonic clock.
+        predicted = job["payload"].get("evidence_ready_epoch")
+        created = job["created_at_monotonic"]
+        return created if predicted is None else max(created, predicted + epoch_offset)
+
     def claim_detection_job(
         self,
         camera_id,
@@ -118,11 +137,21 @@ class MemoryDetectionJobStore:
                     and candidate["state"] == "queued"
                     and candidate["available_at"] <= now
                 ]
+                releases = self._watch_releases(camera_id)
+                epoch_offset = now - time.time()
+
                 def claim_rank(candidate):
+                    if isinstance(candidate["payload"].get("refined_outcome"), dict):
+                        return 3, 0
                     qualification = candidate["payload"].get("qualification")
                     if isinstance(qualification, dict) and qualification.get("scene_discovery") is True:
-                        return 2
-                    return 1 if candidate["payload"].get("existing_event_id") is not None else 0
+                        return 2, 0
+                    if candidate["payload"].get("existing_event_id") is not None:
+                        return 1, 0
+                    if (event_maximum_age_seconds or 0) <= maximum_age_seconds:
+                        return 0, 0
+                    release = releases.get(route_watch_of_check(candidate["payload"]), 0)
+                    return 0, max(self._evidence_ready(candidate, epoch_offset), release)
 
                 job = min(queued, key=claim_rank, default=None)
                 if job is None:
@@ -188,17 +217,8 @@ class MemoryDetectionJobStore:
             else max(0.0, float(event_maximum_age_seconds))
         )
         event_cutoff = now - event_maximum_age
-        # Project durable evidence times onto the fake's monotonic clock.
         epoch_offset = now - time.time()
-        watch_releases = {}
-        for job in self._jobs.values():
-            watch = route_watch_of_check(job["payload"])
-            if watch is not None and job["camera_id"] == camera_id:
-                release = job["lease_expires_at"]
-                if release is None:
-                    release = job["released_at_monotonic"]
-                if release is not None:
-                    watch_releases[watch] = max(watch_releases.get(watch, 0), release)
+        watch_releases = self._watch_releases(camera_id)
         expired = 0
         for job in self._jobs.values():
             checkpointed = isinstance(job["payload"].get("refined_outcome"), dict)
@@ -213,9 +233,7 @@ class MemoryDetectionJobStore:
             )
             reference = job["created_at_monotonic"]
             if not checkpointed:
-                predicted = job["payload"].get("evidence_ready_epoch")
-                if predicted is not None:
-                    reference = max(reference, predicted + epoch_offset)
+                reference = self._evidence_ready(job, epoch_offset)
                 release = watch_releases.get(route_watch_of_check(job["payload"]))
                 if release is not None:
                     reference = max(reference, min(release, reference + DETECTION_EVENT_JOB_MAXIMUM_AGE_SECONDS))
