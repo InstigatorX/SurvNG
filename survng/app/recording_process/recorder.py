@@ -112,6 +112,7 @@ class Recorder(RecordingIndexMixin):
         self._watchdog_thread: threading.Thread | None = None
         self._timestamp_rollover_pending: dict[RecorderKey, tuple[int, str]] = {}
         self._timestamp_rollover_history: dict[RecorderKey, deque[float]] = {}
+        self._timestamp_alerts: set[RecorderKey] = set()
         self._clock_health: dict[RecorderKey, dict[str, str]] = {}
         self._timestamp_health: dict[RecorderKey, dict[str, object]] = {}
         # Keep generations distinct across a rapid disable/re-enable cycle.
@@ -624,6 +625,8 @@ class Recorder(RecordingIndexMixin):
             # original request until the oldest restart leaves the window.
             if not limited or running is not None or key in self._starting:
                 self._timestamp_rollover_pending[key] = (process_pid, reason)
+                if limited and key[0] not in self._disabled_cameras:
+                    self._timestamp_alerts.add(key)
         if limited:
             LOGGER.error(
                 "Recorder %s/%s timestamp recovery rate-limited after %d rollovers in %.0f seconds",
@@ -646,7 +649,7 @@ class Recorder(RecordingIndexMixin):
         with self._lock:
             pending = set(self._timestamp_rollover_pending)
             health = {
-                key: {**values, "rollover_pending": key in pending}
+                key: {**values, "rollover_pending": key in pending, "upstream_alert": key in self._timestamp_alerts}
                 for key, values in self._timestamp_health.items()
             }
             for key, clock in self._clock_health.items():
@@ -700,6 +703,8 @@ class Recorder(RecordingIndexMixin):
                 self._disabled_cameras.discard(camera_id)
             else:
                 self._disabled_cameras.add(camera_id)
+                for source in ("main", "live"):
+                    self._timestamp_alerts.discard((camera_id, source))
         if not enabled:
             self.stop(camera_id)
 
@@ -841,6 +846,7 @@ class Recorder(RecordingIndexMixin):
         wanted = self._wanted_keys(camera_map)
         self._apply_timestamp_rollovers(wanted)
         with self._lock:
+            self._refresh_timestamp_alerts_locked(wanted)
             active_items = dict(self.processes)
         for key, item in active_items.items():
             process = item[0]
@@ -857,6 +863,24 @@ class Recorder(RecordingIndexMixin):
         self.cleanup_duplicate_recorders(set(wanted))
         for key in pending:
             self._recover_recording_segments(*key, drain=False)
+
+    def _refresh_timestamp_alerts_locked(self, wanted: dict[RecorderKey, CameraConfig]) -> None:
+        # A successful spawn alone does not establish recovery. The current
+        # publisher reads the previous cut's media end before naming each
+        # successor, so three consecutive paths give two closed intervals.
+        self._timestamp_alerts.intersection_update(wanted)
+        for key in self._timestamp_alerts.copy():
+            item = self.processes.get(key)
+            if not item or key in self._timestamp_rollover_pending or item[0].poll() is not None:
+                continue
+            published = getattr(item[2], "published_paths", None)
+            paths = list(published)[-3:] if isinstance(published, deque) else []
+            if len(paths) < 3 or any(self.recording_time_uncertain(path) for path in paths):
+                continue
+            first, second, third = map(self.recording_start_epoch, paths)
+            if (first is not None and second is not None and third is not None
+                    and first < second < third and third - first >= self.segment_seconds):
+                self._timestamp_alerts.discard(key)
 
     def _apply_timestamp_rollovers(self, wanted: dict[RecorderKey, CameraConfig]) -> None:
         with self._lock:
@@ -876,6 +900,10 @@ class Recorder(RecordingIndexMixin):
                     self._timestamp_rollover_pending.pop(key, None)
                     continue
                 if self._rollover_limited_locked(key):
+                    # A replacement can report a new fault inside start(),
+                    # before this watchdog charged its previous restart.
+                    if key[0] not in self._disabled_cameras:
+                        self._timestamp_alerts.add(key)
                     continue
                 self._timestamp_rollover_pending.pop(key, None)
             LOGGER.info(

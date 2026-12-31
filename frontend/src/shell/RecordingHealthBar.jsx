@@ -79,7 +79,7 @@ export function RecordingHealthBar() {
   }
 
   return <div className="recording-health" aria-label="System health" onMouseLeave={() => setHovered(null)}>
-    <span className={`recording-health-item ${health.cameraDataKnown && health.activeCount === health.expectedCount ? "healthy" : "attention"}`} {...metricProps("recording")}><Radio size={15} /><strong>{recordingLabel}</strong></span>
+    <span className={`recording-health-item ${!health.cameraIssue ? "healthy" : "attention"}`} {...metricProps("recording")}><Radio size={15} /><strong>{recordingLabel}</strong></span>
     <span className={`recording-health-item ${health.storage.state}`} {...metricProps("storage")} aria-label={`${storageTitle}: ${storageLabel}`}><HardDrive size={15} /><strong>{storageLabel}</strong></span>
     <span {...metricProps("attention")} className={`recording-health-item ${health.issues ? "attention" : "healthy"}`}><CircleAlert size={15} /><strong>{health.issues ? "Needs attention" : "No issues"}</strong></span>
     <button ref={buttonRef} type="button" className="recording-health-expand" onMouseEnter={() => setHovered(null)} onClick={() => { setHovered(null); setFocused(null); setOpen((value) => !value); }} aria-expanded={open} aria-controls="recording-health-details">
@@ -99,7 +99,7 @@ export function RecordingHealthBar() {
         <span>Memory <strong>{health.systemFresh && Number.isFinite(resources?.application_memory_bytes) ? formatBytes(resources.application_memory_bytes) : "Unavailable"}</strong></span>
         <span>Detection <strong>{!health.systemFresh || !detector ? "Unavailable" : detector.enabled === false ? "Disabled" : `${formatMilliseconds(detector.runtime?.last_inference_ms)} · ${formatRate(detector.runtime?.detection_fps)} det/s`}</strong></span>
       </div>
-      <div className="recording-health-rows">{health.rows.length ? health.rows.map((row) => <div className={`recording-health-row ${row.state}`} key={row.id}><span><strong>{row.name}</strong><small>{row.state === "stale" ? "Last known status; refresh needed" : row.state === "healthy" ? "Recording" : row.state === "paused" ? "Recording paused" : row.state === "disabled" ? "Camera disabled" : row.missing.length ? `Missing ${row.missing.join(" and ")}` : "Runtime unavailable"}</small></span><em>{row.state === "stale" ? "last known" : row.state}</em></div>) : <div className="recording-health-empty">Camera status unavailable</div>}</div>
+      <div className="recording-health-rows">{health.rows.length ? health.rows.map((row) => <div className={`recording-health-row ${row.state}`} key={row.id}><span><strong>{row.name}</strong><small>{row.state === "stale" ? "Last known status; refresh needed" : row.state === "healthy" ? "Recording" : row.state === "paused" ? "Recording paused" : row.state === "disabled" ? "Camera disabled" : row.timingAlert ? "Timestamp errors" : row.missing.length ? `Missing ${row.missing.join(" and ")}` : "Runtime unavailable"}</small></span><em>{row.state === "stale" ? "last known" : row.state}</em></div>) : <div className="recording-health-empty">Camera status unavailable</div>}</div>
       <footer><span>System uptime: {formatDuration(health.uptimeSeconds)}</span><span>{health.cameraDataKnown ? "Camera status current" : "Camera status unavailable or stale"}</span></footer>
     </section> : null}
   </div>;

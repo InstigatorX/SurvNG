@@ -67,6 +67,16 @@ const healthy = recordingHealth({
 assert.deepEqual(overviewAttention({ health: healthy, detector: { enabled: true, loaded_backend: "openvino" } }), []);
 assert.deepEqual(overviewAttention({ health: healthy, detector: { enabled: false } }), []);
 
+const timingHealth = recordingHealth({
+  appConfig: { cameras: [{ id: "gate", name: "Gate", record: true }] },
+  cameras: [{ id: "gate", recording: true, recording_timestamp_health: { main: { upstream_alert: true } } }],
+  camerasUpdatedAt: now, system: healthy, systemUpdatedAt: now, now,
+});
+const timingItem = overviewAttention({ health: timingHealth })[0];
+assert.equal(timingItem.title, "Gate has recording timestamp errors");
+assert.match(timingItem.detail, /main stream.*upstream relay/);
+assert.equal(overviewCameraRows({ health: timingHealth })[0].status.label, "Timestamp errors");
+
 // Stale camera data is reported once instead of blaming every camera.
 const stale = recordingHealth({ cameras: runtime, appConfig, system: {}, camerasUpdatedAt: now - 600_000, now });
 assert.deepEqual(overviewAttention({ health: stale }).map((item) => item.id), ["camera-status"]);

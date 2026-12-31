@@ -458,7 +458,7 @@ class ApplicationRuntimeMonitor:
             "onvif_ema_window_observations", "onvif_ema_window_without_onvif",
             "onvif_renewals", "onvif_renewal_errors", "last_motion_at",
             "detection_enabled", "recording", "sub_recording", "recording_enabled",
-            "recording_configured", "stream_dimensions",
+            "recording_configured", "recording_timestamp_health", "stream_dimensions",
             "incident_notifications_enabled", "doorbell_enabled",
         )
         motion = status.get("motion_qualification") or {}

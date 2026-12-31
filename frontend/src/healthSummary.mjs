@@ -2,6 +2,7 @@
 // pipeline trends from the /api/telemetry payload plus hourly availability.
 
 import { uptimePercent, uptimeSlots } from "./adminOverview.mjs";
+import { recordingTimingAlert } from "./recordingHealth.mjs";
 
 function finite(value) {
   return typeof value === "number" && Number.isFinite(value);
@@ -50,6 +51,7 @@ export function healthCameraRows(data, availability = {}, cameraId = "", now = D
     return {
       id: camera.id,
       name: camera.name || camera.id,
+      timingAlert: recordingTimingAlert(camera.recording_timestamps),
       uptimePercent: uptimePercent(slots),
       unavailableMinutes: unavailableMinutes(slots, now),
       offlineNow: cameraOfflineNow(camera),
@@ -70,6 +72,15 @@ export function healthFindings({ data, rows = [] } = {}) {
   // Availability problems first (worst first), then recovered interruptions.
   const byUptime = [...rows].sort((left, right) => (left.uptimePercent ?? 100) - (right.uptimePercent ?? 100));
   for (const row of byUptime) {
+    if (row.timingAlert) {
+      findings.push({
+        id: `timestamps-${row.id}`,
+        severity: "critical",
+        title: `${row.name} has recording timestamp errors`,
+        detail: row.timingAlert,
+        actions: [{ id: "logs", label: "View logs" }],
+      });
+    }
     const offlineNow = row.offlineNow;
     if (offlineNow || (row.uptimePercent !== null && row.uptimePercent < 99 && row.unavailableMinutes > 0)) {
       findings.push({

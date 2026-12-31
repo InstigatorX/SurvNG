@@ -1079,6 +1079,13 @@ class ManagerLifecycleTest(unittest.TestCase):
             original,
             ApplicationRuntimeMonitor.camera_state_fingerprint({
                 **status,
+                "recording_timestamp_health": {"main": {"upstream_alert": True}},
+            }),
+        )
+        self.assertNotEqual(
+            original,
+            ApplicationRuntimeMonitor.camera_state_fingerprint({
+                **status,
                 "onvif_motion_events_received": 3,
             }),
         )

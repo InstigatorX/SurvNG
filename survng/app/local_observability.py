@@ -369,6 +369,8 @@ def _camera_snapshot(raw: dict[str, Any]) -> dict[str, Any]:
     live_stats = raw.get("capture_stats")
     live_stats = live_stats.get("live") if isinstance(live_stats, dict) else None
     live_stats = live_stats if isinstance(live_stats, dict) else {}
+    timestamps = raw.get("recording_timestamp_health")
+    timestamps = timestamps if isinstance(timestamps, dict) else {}
     return {
         "id": str(raw.get("id") or ""),
         "name": str(raw.get("name") or ""),
@@ -379,6 +381,10 @@ def _camera_snapshot(raw: dict[str, Any]) -> dict[str, Any]:
         "last_frame_age_seconds": _optional_number(raw.get("last_frame_age_seconds")),
         "recording": bool(raw.get("recording")),
         "recording_enabled": bool(raw.get("recording_enabled", True)),
+        "recording_timestamp_alerts": [
+            source for source in ("main", "live")
+            if isinstance(timestamps.get(source), dict) and timestamps[source].get("upstream_alert") is True
+        ],
         "detection_enabled": bool(raw.get("detection_enabled")),
         "detection_cleanup_required": bool(lifecycle.get("detection_cleanup_required")),
         "onvif_connected": bool(raw.get("onvif_connected")),

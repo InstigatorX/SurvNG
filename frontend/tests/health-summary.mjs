@@ -52,6 +52,10 @@ assert.equal(findings[0].detail.startsWith("73.3% available over 24 h (about 48 
 const recovered = healthFindings({ data: {}, rows: healthCameraRows({ cameras: [data.cameras[0]] }, { front: slots([100, 95, 100]) }, "", END) });
 assert.deepEqual(recovered.map((item) => [item.severity, item.title]), [["warning", "Front Door was unavailable for about 3 min in the last 24 h"]]);
 assert.equal(findings[1].title, "Side Gate: 4 stream interruptions in the last 24 h");
+const timingRows = healthCameraRows({ cameras: [{ id: "gate", recording_timestamps: { live: { upstream_alert: true } } }] });
+const timingFinding = healthFindings({ data: {}, rows: timingRows })[0];
+assert.equal(timingFinding.id, "timestamps-gate");
+assert.match(timingFinding.detail, /substream.*upstream relay/);
 assert.deepEqual(healthFindings({ data: {}, rows: healthCameraRows({ cameras: data.cameras.slice(0, 1) }, availability, "", END) }), []);
 // A low current hour from an outage that already ended is not "offline now".
 const reconnected = healthCameraRows({ cameras: [{ id: "garage", name: "Garage", connected: true }] }, { garage: slots([100, 100, 20]) }, "", END);

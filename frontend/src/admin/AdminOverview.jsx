@@ -76,7 +76,7 @@ export function AdminOverview({ config, detectorStatus = null, retentionStatus =
   const recentRows = useMemo(() => recentChangeRows(changes?.changes, now), [changes, now]);
   const expected = health.expectedCount;
   const active = health.activeCount;
-  const offlineRows = health.rows.filter((row) => row.state === "attention" || row.state === "unavailable");
+  const problemRows = health.rows.filter((row) => row.state === "attention" || row.state === "unavailable");
   const storage = telemetry?.system?.storage || null;
   const usedBytes = Number(storage?.used_bytes);
   const totalBytes = Number(storage?.total_bytes);
@@ -107,8 +107,8 @@ export function AdminOverview({ config, detectorStatus = null, retentionStatus =
         <article>
           <span className="label">Cameras recording</span>
           <strong>{health.cameraDataKnown ? <>{active}<small>/{expected}</small></> : "—"}</strong>
-          {offlineRows.length
-            ? <span className="admin-overview-chip bad"><i />{offlineRows.length === 1 ? `${offlineRows[0].name} not recording` : `${offlineRows.length} not recording`}</span>
+          {problemRows.length
+            ? <span className="admin-overview-chip bad"><i />{problemRows.length === 1 ? `${problemRows[0].name} ${problemRows[0].timingAlert ? "has timestamp errors" : "not recording"}` : `${problemRows.length} need attention`}</span>
             : health.cameraDataKnown ? <span className="admin-overview-chip good"><i />All recording</span> : null}
         </article>
         <article>

@@ -69,13 +69,14 @@ export function overviewAttention({ health, detector = null, retention = null, r
     const parts = [];
     if (row.state === "unavailable") parts.push("The camera process is not reporting status.");
     else if (row.missing.length) parts.push(`Missing ${row.missing.join(" and ")}.`);
+    if (row.timingAlert) parts.push(row.timingAlert);
     if (offline && age) parts.push(`Last frame ${age} ago.`);
     if (reconnects) parts.push(`${reconnects.toLocaleString()} reconnect${reconnects === 1 ? "" : "s"} since restart.`);
     items.push({
       id: `camera-${row.id}`,
       severity: "critical",
       cameraId: row.id,
-      title: `${row.name} is not recording`,
+      title: row.timingAlert ? `${row.name} has recording timestamp errors` : `${row.name} is not recording`,
       detail: parts.join(" "),
       actions: [
         { id: "diagnostics", label: "Run diagnostics", cameraId: row.id },
@@ -175,6 +176,7 @@ export function cameraStatusSummary(row) {
   if (row.state === "unavailable") return { label: "No status", tone: "bad" };
   const age = formatAgeShort(row.runtime?.last_frame_age_seconds);
   if (cameraOffline(row.runtime)) return { label: age ? `Offline ${age}` : "Offline", tone: "bad" };
+  if (row.timingAlert) return { label: "Timestamp errors", tone: "bad" };
   return { label: "Not recording", tone: "bad" };
 }
 

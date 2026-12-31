@@ -34,6 +34,28 @@ assert.equal(result.expectedCount, 0, "disabled cameras are not expected to reco
 result = recordingHealth(base({ appConfig: { cameras: [{ id: "both", record: true, record_sub: true }] }, cameras: [{ id: "both", recording: true, sub_recording: false }] }));
 assert.deepEqual(result.rows[0].missing, ["substream"]);
 
+const timingFault = base({
+  appConfig: { cameras: [{ id: "gate", name: "Gate", record: true, record_sub: true }] },
+  cameras: [{ id: "gate", recording: true, sub_recording: true, recording_timestamp_health: {
+    main: { upstream_alert: true, rollover_pending: false },
+    live: { rate_limited: 2, upstream_alert: false },
+  } }],
+});
+result = recordingHealth(timingFault);
+assert.equal(result.rows[0].state, "attention");
+assert.equal(result.activeCount, 1, "a running recorder can have unreliable timestamps");
+assert.equal(result.issues, 1);
+assert.match(recordingHealthContext(result).attention[0], /Gate.*main stream.*upstream relay/);
+assert.doesNotMatch(recordingHealthContext(result).attention[0], /missing|substream/);
+for (const override of [{ recording_enabled: false }, { expected_enabled: false }]) {
+  result = recordingHealth({ ...timingFault, cameras: [{ ...timingFault.cameras[0], ...override }] });
+  assert.equal(result.issues, 0);
+}
+result = recordingHealth({ ...timingFault, camerasError: true });
+assert.doesNotMatch(recordingHealthContext(result).attention[0], /timestamp/);
+result = recordingHealth({ ...timingFault, appConfig: { cameras: [{ id: "gate", record_sub: true }] } });
+assert.equal(result.issues, 0, "ignore past rate limits and unconfigured streams");
+
 result = recordingHealth(base({ appConfig: null, cameras: null, system: null, camerasUpdatedAt: null, systemUpdatedAt: null }));
 assert.equal(result.cameraFresh, false); assert.equal(result.storage.state, "unavailable"); assert.ok(result.issues > 0);
 

@@ -37,6 +37,11 @@ def _manager(secret: str = "must-not-leak") -> SimpleNamespace:
             "last_frame_age_seconds": 0.2,
             "recording": True,
             "recording_enabled": True,
+            "recording_timestamp_health": {
+                "main": {"upstream_alert": True, "last_reason": secret},
+                "live": {"upstream_alert": False},
+                secret: {"upstream_alert": True},
+            },
             "detection_enabled": True,
             "onvif_connected": True,
             "last_error": secret,
@@ -132,6 +137,7 @@ def test_runtime_status_is_effective_and_strictly_allowlisted() -> None:
     }
     assert payload["storage"]["free_bytes"] == 600
     assert payload["cameras"][0]["connectivity"] == "healthy"
+    assert payload["cameras"][0]["recording_timestamp_alerts"] == ["main"]
     encoded = json.dumps(payload)
     assert secret not in encoded
     assert "rtsp://" not in encoded

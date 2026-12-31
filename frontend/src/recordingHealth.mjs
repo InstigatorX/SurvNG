@@ -14,6 +14,15 @@ export function formatDuration(seconds) {
   return `${days ? `${days}d ` : ""}${hours}h ${minutes}m`;
 }
 
+export function recordingTimingAlert(sources, mainRequired = true, subRequired = true) {
+  const streams = [];
+  if (mainRequired && sources?.main?.upstream_alert) streams.push("main stream");
+  if (subRequired && sources?.live?.upstream_alert) streams.push("substream");
+  return streams.length
+    ? `Repeated timestamp errors on the ${streams.join(" and ")} may cause playback gaps. Check the camera or upstream relay.`
+    : "";
+}
+
 export function recordingHealth({ cameras, appConfig, system, camerasUpdatedAt, systemUpdatedAt, camerasError = false, systemError = false, now = Date.now() } = {}) {
   const configById = cameraConfigMap(appConfig);
   const runtimeById = new Map(Array.isArray(cameras) ? cameras.filter((camera) => camera?.id).map((camera) => [camera.id, camera]) : []);
@@ -37,11 +46,14 @@ export function recordingHealth({ cameras, appConfig, system, camerasUpdatedAt, 
       if (runtime.running === false) missing.push("camera process");
       if (runtime.capture_connectivity === false || ["offline", "disconnected", "error"].includes(runtime.capture_connectivity)) missing.push("capture");
     }
-    const state = !cameraDataKnown ? "stale" : !enabled ? "disabled" : !expected ? "paused" : !runtime ? "unavailable" : missing.length ? "attention" : "healthy";
-    return { id, name: config?.name || runtime?.name || id, expected, mainRequired, subRequired, state, missing, runtime };
+    const timingAlert = cameraDataKnown && expected
+      ? recordingTimingAlert(runtime?.recording_timestamp_health, mainRequired, subRequired)
+      : "";
+    const state = !cameraDataKnown ? "stale" : !enabled ? "disabled" : !expected ? "paused" : !runtime ? "unavailable" : missing.length || timingAlert ? "attention" : "healthy";
+    return { id, name: config?.name || runtime?.name || id, expected, mainRequired, subRequired, state, missing, timingAlert, runtime };
   });
   const expectedRows = rows.filter((row) => row.expected);
-  const activeCount = cameraDataKnown ? expectedRows.filter((row) => row.state === "healthy").length : null;
+  const activeCount = cameraDataKnown ? expectedRows.filter((row) => !row.missing.length).length : null;
   const retention = appConfig?.retention || {};
   const warningPercent = finite(retention.minimum_free_percent) ? retention.minimum_free_percent : 15;
   const emergencyPercent = finite(retention.emergency_free_percent) ? retention.emergency_free_percent : 5;
@@ -63,7 +75,7 @@ export function recordingHealth({ cameras, appConfig, system, camerasUpdatedAt, 
   }
   const issues = Number(cameraIssue) + Number(!systemFresh || storageIssue) + Number(systemReasons.length > 0);
   return {
-    rows, systemReasons, expectedCount: expectedRows.length, activeCount, issues, cameraFresh, cameraDataKnown, systemFresh,
+    rows, systemReasons, expectedCount: expectedRows.length, activeCount, issues, cameraIssue, cameraFresh, cameraDataKnown, systemFresh,
     storage: { ...storage, state: storageState, freePercent, warningPercent, emergencyPercent },
     uptimeSeconds: system?.uptime_seconds,
   };
@@ -74,7 +86,10 @@ export function recordingHealthContext(health) {
   const cameraReasons = !health.cameraDataKnown
     ? ["Camera status or configuration is unavailable or stale; recording cannot be confirmed."]
     : health.rows.filter((row) => row.state === "attention" || row.state === "unavailable")
-      .map((row) => `${row.name}: missing ${row.missing.join(" and ") || "runtime status"}.`);
+      .map((row) => {
+        const missing = row.missing.length ? `missing ${row.missing.join(" and ")}.` : "";
+        return `${row.name}: ${[missing, row.timingAlert].filter(Boolean).join(" ")}`;
+      });
   const storage = health.storage;
   const storageReason = storage.state === "unavailable"
     ? !health.systemFresh ? "System status is unavailable or stale; free storage cannot be confirmed." : "Storage status is unavailable; free space cannot be confirmed."

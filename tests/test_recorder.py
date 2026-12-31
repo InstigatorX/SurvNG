@@ -233,6 +233,78 @@ class RecorderTest(unittest.TestCase):
         start_recorder.assert_called_once_with(camera, "main")
         self.assertEqual(health["epoch_rollovers"], 1)
         self.assertFalse(health["rollover_pending"])
+        self.assertFalse(health["upstream_alert"])
+
+    def test_timestamp_alert_survives_retry_until_replacement_clock_advances(self) -> None:
+        key = ("gate", "main")
+        camera = CameraConfig(id="gate", name="Gate", stream_url="rtsp://camera/main")
+        with tempfile.TemporaryDirectory() as tmpdir, patch.object(Recorder, "cleanup_duplicate_recorders"):
+            recorder = Recorder("ffmpeg", Path(tmpdir), segment_seconds=10)
+            recorder._timestamp_rollover_history[key] = deque([time.monotonic()] * 3)
+            process = Mock(pid=123)
+            process.poll.return_value = None
+            recorder.processes[key] = (process, threading.Event(), Mock())
+            recorder._request_timestamp_rollover(key, process.pid, "compressed_dts")
+            self.assertTrue(recorder.timestamp_health()[key]["upstream_alert"])
+
+            paths = deque()
+            replacement = Mock(pid=456)
+            replacement.poll.return_value = None
+            recorder.processes[key] = (replacement, threading.Event(), SimpleNamespace(published_paths=paths))
+            recorder.reconcile({"gate": camera})
+            self.assertFalse(recorder.timestamp_health()[key]["rollover_pending"])
+            self.assertTrue(recorder.timestamp_health()[key]["upstream_alert"])
+
+            # A quick succession of compressed cuts is not a recovery.
+            for seconds in (0, 1, 2):
+                paths.append(Path(f"20261231-10250{seconds}+0000.mp4"))
+            recorder.reconcile({"gate": camera})
+            self.assertTrue(recorder.timestamp_health()[key]["upstream_alert"])
+            paths.extend([Path("20261231-102512+0000.mp4"), Path("20261231-102522+0000.mp4")])
+            with patch.object(recorder, "recording_time_uncertain", return_value=True):
+                recorder.reconcile({"gate": camera})
+                self.assertTrue(recorder.timestamp_health()[key]["upstream_alert"])
+            recorder.reconcile({"gate": camera})
+            self.assertFalse(recorder.timestamp_health()[key]["upstream_alert"])
+            self.assertEqual(recorder.timestamp_health()[key]["rate_limited"], 1)
+
+            recorder._request_timestamp_rollover(key, replacement.pid, "compressed_dts")
+            self.assertTrue(recorder.timestamp_health()[key]["upstream_alert"])
+
+            def draining(_camera_id):
+                live = ("gate", "live")
+                recorder.processes[live] = (Mock(pid=789), threading.Event(), Mock())
+                recorder._timestamp_rollover_history[live] = deque([time.monotonic()] * 3)
+                recorder._request_timestamp_rollover(live, 789, "compressed_dts")
+                recorder._apply_timestamp_rollovers({live: camera})
+
+            with patch.object(recorder, "stop", side_effect=draining):
+                recorder.set_camera_enabled("gate", False)
+            self.assertFalse(recorder.timestamp_health()[key]["upstream_alert"])
+            self.assertFalse(recorder.timestamp_health()[("gate", "live")]["upstream_alert"])
+
+    def test_timestamp_alert_when_third_replacement_fails_during_start(self) -> None:
+        key = ("gate", "main")
+        wanted = {key: CameraConfig(id="gate", name="Gate", stream_url="rtsp://camera/main")}
+        with tempfile.TemporaryDirectory() as tmpdir:
+            recorder = Recorder("ffmpeg", Path(tmpdir))
+            recorder._timestamp_rollover_history[key] = deque([time.monotonic()] * 2)
+            recorder.processes[key] = (Mock(pid=123), threading.Event(), Mock())
+            recorder._request_timestamp_rollover(key, 123, "compressed_dts")
+
+            def start(_camera, _source):
+                replacement = Mock(pid=456)
+                replacement.poll.return_value = None
+                recorder.processes[key] = (replacement, threading.Event(), Mock())
+                recorder._request_timestamp_rollover(key, replacement.pid, "compressed_dts")
+
+            with patch.object(recorder, "stop"), patch.object(recorder, "start", side_effect=start) as restart:
+                recorder._apply_timestamp_rollovers(wanted)
+                recorder._apply_timestamp_rollovers(wanted)
+                recorder._apply_timestamp_rollovers(wanted)
+                restart.assert_called_once()
+            self.assertTrue(recorder.timestamp_health()[key]["upstream_alert"])
+            self.assertTrue(recorder.timestamp_health()[key]["rollover_pending"])
 
     def test_timestamp_rollovers_are_rate_limited_without_repeating_log_flood(self) -> None:
         key = ("gate", "main")
