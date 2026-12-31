@@ -126,8 +126,8 @@ const recordedNotices = incidentSplitVerdict({
 });
 assert.equal(recordedNotices.tone, OCCUPANCY_TONES.warning);
 assert.doesNotMatch(recordedNotices.detail, /unhealthy|ONVIF is working/i);
-assert.match(recordedNotices.detail, /disconnected/i);
-assert.match(recordedNotices.suggestion, /Check the ONVIF connection/);
+assert.match(recordedNotices.detail, /delivery is currently unverified/i);
+assert.match(recordedNotices.suggestion, /Check delivery in ONVIF Inspector/);
 
 const matchedEma = incidentSplitVerdict({
   cameraObjects: 12,
@@ -147,8 +147,8 @@ assert.match(matchedEma.suggestion, /1\.5 seconds.*weaker motion/);
 
 const brokenOnvif = incidentSplitVerdict({ cameraObjects: 0, emaObjects: 18, backupEnabled: true, onvifHealthy: false });
 assert.equal(brokenOnvif.tone, OCCUPANCY_TONES.warning);
-assert.match(brokenOnvif.suggestion, /Check the ONVIF connection/);
-assert.match(brokenOnvif.detail, /disconnected/);
+assert.match(brokenOnvif.suggestion, /Check delivery in ONVIF Inspector/);
+assert.match(brokenOnvif.detail, /delivery is currently unverified/);
 
 assert.equal(cameraOnvifHealthy({ onvif: { enabled: false, connected: false } }), null);
 const emaOnlyCamera = { onvif: { enabled: true, connected: false } };
@@ -456,8 +456,8 @@ const onvifWorkingHighEma = buildOccupancyReport({
 const onvifWorkingAdmission = onvifWorkingHighEma.pillars.find((row) => row.id === "admission");
 assert.equal(onvifWorkingAdmission.tone, OCCUPANCY_TONES.warning);
 assert.doesNotMatch(onvifWorkingAdmission.detail, /unhealthy/);
-assert.match(onvifWorkingAdmission.detail, /disconnected/i);
-assert.match(onvifWorkingAdmission.suggestion, /Check the ONVIF connection/);
+assert.match(onvifWorkingAdmission.detail, /delivery is currently unverified/i);
+assert.match(onvifWorkingAdmission.suggestion, /Check delivery in ONVIF Inspector/);
 
 const wastedChecks = buildOccupancyReport({
   coverage: { coveragePercent: 99, deferred: 0, staleSkipped: 0 },

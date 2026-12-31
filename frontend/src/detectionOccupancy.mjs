@@ -382,10 +382,10 @@ export function incidentSplitVerdict({
   let setting = WEAK_MOTION_SETTING;
   if (onvifHealthy === false) {
     tone = OCCUPANCY_TONES.warning;
-    detail = "ONVIF is currently disconnected.";
+    detail = "ONVIF delivery is currently unverified.";
     suggestion = backupEnabled
-      ? "Check the ONVIF connection. EMA can still start checks independently."
-      : "Check the ONVIF connection. EMA triggers are off.";
+      ? "Check delivery in ONVIF Inspector. EMA can still start checks independently."
+      : "Check delivery in ONVIF Inspector. EMA triggers are off.";
     setting = MOTION_BEHAVIOR_SETTING;
   } else if (!backupEnabled) {
     tone = OCCUPANCY_TONES.idle;
