@@ -14,7 +14,7 @@ import re
 from datetime import datetime, timezone
 from pathlib import PurePath
 
-from .motion_topics import DOORBELL_TOPIC, SPEECH_TOPIC
+from .motion_topics import DOORBELL_TOPIC, SPEECH_TOPIC, is_ema_trigger_source
 from .scene_sample_refs import expand_scene_samples
 from .incident_utils import (
     display_confidence,
@@ -117,7 +117,7 @@ def _event_row(row: dict) -> dict:
     ).lower()
     event["trigger_source"] = (
         "ema"
-        if raw_trigger_source in {"adaptive", "visual_backup", "adaptive/visual_backup"}
+        if is_ema_trigger_source(raw_trigger_source)
         else "speech"
         if raw_trigger_source in {"speech", SPEECH_TOPIC}
         else "doorbell"
