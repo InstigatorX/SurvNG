@@ -79,7 +79,7 @@ try {
       const camera = url.searchParams.get("camera_id");
       days.push(url.searchParams.get("day"));
       reviewParams.push(url.searchParams.get("review"));
-      searches.push({ limit, offset, floor, label, type: url.searchParams.get("event_type"), camera, zone: url.searchParams.get("zone"), person: url.searchParams.get("person_id") });
+      searches.push({ limit, offset, floor, label, defer: url.searchParams.has("defer_facets"), type: url.searchParams.get("event_type"), camera, zone: url.searchParams.get("zone"), person: url.searchParams.get("person_id") });
       if (offset === 16) await opening;
       if (failMore && offset > 0) return route.fulfill({ status: 500, json: {} });
       const wanted = label ? label.split(",") : [];
@@ -88,7 +88,7 @@ try {
       const review = honorReview ? url.searchParams.get("review") : null;
       const matched = incidents.filter((item) => (!wanted.length || item.labels.some((name) => wanted.includes(name))) && (!cameras.length || cameras.includes(item.camera_id)) && item.objects.some((object) => object.confidence >= floor)
         && (!review || reviewed(item) === (review === "reviewed")));
-      return route.fulfill({ json: { items: matched.slice(offset, offset + limit), total: matched.length, facets: { camera_ids: CAMERAS.map((camera) => camera.id), labels: ["car", "person"], zones: ["Entry"] } } });
+      return route.fulfill({ json: { items: matched.slice(offset, offset + limit), total: matched.length, facets: url.searchParams.has("defer_facets") ? undefined : { camera_ids: CAMERAS.map((camera) => camera.id), labels: ["car", "person"], zones: ["Entry"] } } });
     }
     if (path.endsWith("/incidents/detail")) return route.fulfill({ json: incidents.find((item) => item.id === url.searchParams.get("incident_id")) || incidents[Number(url.searchParams.get("event_ids")) - 1000] || incidents[0] });
     if (path.endsWith(".jpg") || path.endsWith(".webp") || path.endsWith("/snapshot")) return route.fulfill({ contentType: "image/svg+xml", body: svg });
@@ -104,11 +104,13 @@ try {
   await tiles.first().waitFor();
   assert.equal(await page.locator(".gallery-expanded").count(), 1);
   assert.equal(await tiles.count(), 16, "first rows are usable before the rest of the chunk arrives");
+  assert.ok(await page.getByText("Loading filters…", { exact: true }).count() > 0);
   continueOpening();
   await page.waitForFunction((count) => document.querySelectorAll("#incident-results .live-activity-item").length === count, INCIDENT_GALLERY_CHUNK);
   // The next incidents are fetched ahead of need, but not shown yet.
   await page.waitForFunction(() => true);
   await page.waitForTimeout(300);
+  assert.deepEqual(searches.map(({ defer }) => defer), [true, false, false]);
   assert.deepEqual(searches.map(({ limit, offset }) => [limit, offset]), [[16, 0], [INCIDENT_GALLERY_CHUNK - 16, 16], [INCIDENT_GALLERY_CHUNK, INCIDENT_GALLERY_CHUNK]]);
   assert.equal(await tiles.count(), INCIDENT_GALLERY_CHUNK);
   assert.ok(!requests.some((path) => path.includes("face-captures")), "the desktop gallery does not look up names it never shows");

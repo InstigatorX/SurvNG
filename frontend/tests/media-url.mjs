@@ -11,7 +11,13 @@ assert.equal(safeMediaUrl("//other.test/image", "/survng", "https://nvr.test"), 
 
 globalThis.window = { __SURVNG_BASE_PATH__: "/survng" };
 globalThis.document = { documentElement: { dataset: {} } };
-const { eventSnapshotUrl, eventThumbnailUrl, recordingDayHlsUrl } = await import("../src/shared/mediaUrls.js");
+const { eventSnapshotUrl, eventThumbnailUrl, recordingDayHlsUrl, recordingDayUrl, recordingGridDayUrl } = await import("../src/shared/mediaUrls.js");
+for (const dayUrl of [recordingDayUrl.bind(null, "gate"), recordingGridDayUrl]) {
+  const timeline = new URL(dayUrl(100, 200, "main", false), "https://nvr.test");
+  assert.equal(timeline.searchParams.get("compact"), "true");
+  assert.equal(timeline.searchParams.get("include_identities"), "false");
+  assert.ok(!dayUrl(100, 200, "main").includes("compact"));
+}
 const oldCover = { id: 7, snapshot_path: "available", evidence_revision: 1 };
 const newCover = { ...oldCover, evidence_revision: 2 };
 assert.equal(eventSnapshotUrl(oldCover), "/survng/api/events/7/snapshot.jpg?v=1");
