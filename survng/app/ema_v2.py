@@ -18,7 +18,7 @@ import math
 import threading
 import uuid
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from typing import Iterable
 
@@ -92,6 +92,7 @@ class EmaSignalDecision:
 class _SignalSample:
     captured_at: float
     strong: bool
+    credible: bool
 
 
 class EmaSignalConditioner:
@@ -152,11 +153,12 @@ class EmaSignalConditioner:
         ):
             self.scene_ready = True
 
-        strong = bool(
-            result.accepted
-            and result.score >= required_score
-            and result.reason not in VISUAL_BACKUP_EXCLUDED_REASONS
+        excluded = (
+            result.reason in VISUAL_BACKUP_EXCLUDED_REASONS
+            or result.reason in UNSTABLE_BASELINE_REASONS
         )
+        credible = result.accepted and not excluded and result.score >= result.threshold
+        strong = credible and result.score >= required_score
         if not self.scene_ready:
             audit_needed = bool(strong and not self.readiness_audited)
             self.readiness_audited = self.readiness_audited or audit_needed
@@ -169,6 +171,10 @@ class EmaSignalConditioner:
                 readiness_audit_needed=audit_needed,
             )
 
+        if excluded:
+            self.clear_candidate()
+            return EmaSignalDecision(EmaSignalAction.REJECTED, result, required_score, True)
+
         expected_interval = 1.0 / max(
             0.5, min(policy.sample_fps, policy.background_fps)
         )
@@ -176,29 +182,47 @@ class EmaSignalConditioner:
             self._samples
             and captured_at - self._samples[-1].captured_at > expected_interval * 2.5
         ):
-            self._samples.clear()
-        self._samples.append(_SignalSample(captured_at, strong))
-        # Keep enough history to represent the configured elapsed grace period.
-        # A fixed ``minimum_consecutive + 1`` window made longer grace values
-        # impossible to satisfy regardless of how long motion persisted.
-        grace_samples = math.ceil(policy.grace_seconds / expected_interval) + 2
-        maximum_samples = max(
-            policy.minimum_consecutive + 1,
-            grace_samples,
-            3,
-        )
-        while len(self._samples) > maximum_samples:
+            self.clear_candidate()
+        self._samples.append(_SignalSample(captured_at, strong, credible))
+
+        # Strong motion needs K of the last K+1 samples. Only weaker motion
+        # needs extra visual evidence over time. Both use the same history
+        # regardless of ONVIF health or the arrival order of camera reports.
+        minimum = policy.minimum_consecutive
+        persistent_minimum = minimum + 2
+        # Live windows can arrive ahead of the nominal background cadence.
+        # Keep enough history for the elapsed interval, bounded by sampling FPS.
+        maximum_samples = math.ceil(policy.grace_seconds * policy.sample_fps) + 2
+        while len(self._samples) > persistent_minimum + 1 and (
+            len(self._samples) > maximum_samples
+            or self._samples[1].captured_at <= captured_at - policy.grace_seconds
+        ):
             self._samples.popleft()
 
-        qualifying = sum(sample.strong for sample in self._samples)
-        strong_times = [sample.captured_at for sample in self._samples if sample.strong]
-        persistence = (
-            strong_times[-1] - strong_times[0] if len(strong_times) >= 2 else 0.0
-        )
-        if (
-            qualifying >= policy.minimum_consecutive
-            and persistence >= policy.grace_seconds
-        ):
+        recent = list(self._samples)[-(minimum + 1):]
+        times = [s.captured_at for s in recent if s.strong]
+        window_samples = len(recent)
+        eligible = strong and len(times) >= minimum
+        if not eligible and credible and len(self._samples) >= persistent_minimum:
+            accepted_times = [s.captured_at for s in self._samples if s.credible]
+            eligible = (
+                len(accepted_times) >= persistent_minimum
+                and captured_at - accepted_times[0] >= policy.grace_seconds
+            )
+            if eligible:
+                times = accepted_times
+                window_samples = len(self._samples)
+                required_score = float(result.threshold)
+                result = replace(
+                    result,
+                    features={
+                        **result.features,
+                        "security_verification": True,
+                        "security_verification_reason": "persistent_ema",
+                    },
+                )
+        qualifying = len(times)
+        if eligible:
             qualified = EmaQualified(
                 camera_id=self.camera_id,
                 captured_at=captured_at,
@@ -206,8 +230,8 @@ class EmaSignalConditioner:
                 result=result,
                 required_score=required_score,
                 qualifying_samples=qualifying,
-                window_samples=len(self._samples),
-                candidate_started_at=strong_times[0],
+                window_samples=window_samples,
+                candidate_started_at=times[0],
             )
             self._samples.clear()
             return EmaSignalDecision(
@@ -219,22 +243,15 @@ class EmaSignalConditioner:
                 window_samples=qualified.window_samples,
                 qualified=qualified,
             )
-        if strong or any(sample.strong for sample in self._samples):
+        if qualifying:
             return EmaSignalDecision(
                 EmaSignalAction.ACCUMULATING,
                 result,
                 required_score,
                 True,
                 qualifying_samples=qualifying,
-                window_samples=len(self._samples),
+                window_samples=window_samples,
             )
-        # Preserve only a short weak sample as dropout context; a known nuisance
-        # or unstable baseline must not accumulate toward a later qualification.
-        if (
-            result.reason in VISUAL_BACKUP_EXCLUDED_REASONS
-            or result.reason in UNSTABLE_BASELINE_REASONS
-        ):
-            self._samples.clear()
         return EmaSignalDecision(
             EmaSignalAction.REJECTED,
             result,

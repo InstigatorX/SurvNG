@@ -133,12 +133,38 @@ def test_one_borderline_dropout_does_not_erase_persistent_motion() -> None:
     assert decisions[-1].window_samples == 4
 
 
-def test_long_grace_period_retains_enough_samples_to_qualify() -> None:
+def test_strong_ema_qualifies_without_waiting_for_camera_grace() -> None:
+    conditioner = EmaSignalConditioner("gate")
+    policy = _policy(warmup_seconds=0.0, grace_seconds=5.0)
+    for at in (1.0, 1.5, 2.0):
+        conditioner.evaluate(
+            _result(0.0, accepted=False), at, at, policy, detection_enabled=True
+        )
+
+    decisions = [
+        conditioner.evaluate(_result(0.8), at, at, policy, detection_enabled=True)
+        for at in (10.0, 10.5, 11.0)
+    ]
+
+    assert [item.action for item in decisions] == [
+        EmaSignalAction.ACCUMULATING,
+        EmaSignalAction.ACCUMULATING,
+        EmaSignalAction.QUALIFIED,
+    ]
+    assert decisions[-1].qualified is not None
+    assert decisions[-1].qualified.candidate_started_at == 10.0
+
+
+@pytest.mark.parametrize(("interval", "count"), [(0.5, 11), (0.43, 13)])
+def test_weaker_motion_retains_enough_samples_for_long_persistence(
+    interval: float, count: int,
+) -> None:
     conditioner = EmaSignalConditioner("gate")
     policy = _policy(
         warmup_seconds=0.0,
         grace_seconds=5.0,
         minimum_consecutive=3,
+        sample_fps=5.0,
     )
     for at in (1.0, 1.5, 2.0):
         conditioner.evaluate(
@@ -150,12 +176,13 @@ def test_long_grace_period_retains_enough_samples_to_qualify() -> None:
         )
 
     decisions = [
-        conditioner.evaluate(_result(0.8), at, at, policy, detection_enabled=True)
-        for at in (10.0, 10.5, 11.0, 11.5, 12.0, 12.5, 13.0, 13.5, 14.0, 14.5, 15.0)
+        conditioner.evaluate(_result(0.55), at, at, policy, detection_enabled=True)
+        for at in (10.0 + i * interval for i in range(count))
     ]
 
+    assert all(item.qualified is None for item in decisions[:-1])
     assert decisions[-1].action is EmaSignalAction.QUALIFIED
-    assert decisions[-1].qualifying_samples == 11
+    assert decisions[-1].qualifying_samples == count
 
 
 def test_known_nuisance_cannot_accumulate() -> None:
