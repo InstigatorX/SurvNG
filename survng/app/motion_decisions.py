@@ -15,6 +15,7 @@ from .config import MotionQualificationConfig
 from .ema_v2 import CameraNotice, EmaQualified
 from .database_polling import database_polling_session
 from .motion import MotionQualificationResult
+from .object_motion import temporal_object_motion_evidence
 from .motion_audits import AUDITED_MODES, refinement_audit
 from .motion_topics import (
     MotionTriggerKind,
@@ -461,7 +462,10 @@ class MotionDecisionOrchestrator:
                 batch.camera_notice_policy["motion_validated"]
                 and result.features.get("motion_regions") and representative.detection_intent_id
             ):
-                self._events.episode_controller.mark_camera_covered(representative.detection_intent_id)
+                self._events.episode_controller.mark_camera_covered(
+                    representative.detection_intent_id, result.features["motion_regions"],
+                    result.features.get("motion_region_track_id"),
+                )
             # A late background verdict can classify the scene as persistent
             # after the subject that triggered the notice has moved on. Verify
             # the object without treating the motion as validated.
@@ -1088,11 +1092,15 @@ class MotionDecisionOrchestrator:
                     # Persisted activities include unconfirmed observations.
                     # Only an eligible match covers this semantic claim.
                     labels = qualification["camera_notice_admission"].get("compatible_labels")
-                    if labels and qualification.get("alert_eligible") and any(
-                        item.get("alert_eligible") and semantic_label_compatible(item.get("label"), labels)
-                        for item in decision.detected_objects
-                    ):
-                        self._events.episode_controller.mark_camera_covered(representative.detection_intent_id)
+                    if labels and qualification.get("alert_eligible"):
+                        boxes = [
+                            temporal_object_motion_evidence(item).normalized_box
+                            for item in decision.detected_objects
+                            if item.get("alert_eligible") and item.get("frame_geometry_trusted") is True
+                            and item.get("frame_source") == "live_fast_path"
+                            and semantic_label_compatible(item.get("label"), labels)
+                        ]
+                        self._events.episode_controller.mark_camera_covered(representative.detection_intent_id, boxes)
             object_outcome = outcome.get("object_detected")
             if object_outcome is False and (
                 outcome.get("refinement_pending") or outcome.get("rejection_reason") == "route_target_already_admitted"

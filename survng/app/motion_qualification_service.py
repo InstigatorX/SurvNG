@@ -12,7 +12,7 @@ import numpy as np
 
 from .config import CameraConfig, DetectionZone, MotionQualificationConfig
 from .motion import ContinuousMotionFailure, MotionQualificationResult
-from .ema_v2 import EmaPolicy
+from .ema_v2 import MIN_SAMPLE_INTERVAL_RATIO, EmaPolicy
 from .motion_topics import is_manual_topic
 from .motion_pipeline import (
     MotionContext,
@@ -209,7 +209,7 @@ class MotionQualificationService:
         interval = 1.0 / max(0.5, background_fps)
         return bool(
             last_processed_at <= 0.0
-            or captured_at - last_processed_at >= interval * 0.85
+            or captured_at - last_processed_at >= interval * MIN_SAMPLE_INTERVAL_RATIO
         )
 
     def frame_analysis_required(self) -> bool:

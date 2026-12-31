@@ -18,6 +18,7 @@ from .config import MotionQualificationConfig
 from .detection_watch import DetectionWatch, RouteWatchProvider
 from .domain_events import MotionObserved
 from .ema_v2 import (
+    MIN_SAMPLE_INTERVAL_RATIO,
     DetectionIntent,
     EmaPolicy,
     EmaQualified,
@@ -527,7 +528,7 @@ class MotionAnalysisService:
             return False
         interval = 1.0 / max(1.0, self.config.sample_fps)
         with self.frame_lock:
-            if frame_clock - self.last_sample_clock < interval * 0.85:
+            if frame_clock - self.last_sample_clock < interval * MIN_SAMPLE_INTERVAL_RATIO:
                 return False
             self.last_sample_clock = frame_clock
         return True

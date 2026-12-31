@@ -17,7 +17,7 @@ from .object_motion import (
 MOTION_REGION_MARGIN_RATIO = 0.035
 
 
-def _intersects_motion_region(
+def intersects_motion_region(
     box: tuple[float, float, float, float],
     regions: list[object],
 ) -> bool:
@@ -105,11 +105,11 @@ def motion_clearly_separate(
         if evidence.credible_movement or evidence.zone_entry or evidence.robust_new_appearance:
             return False
         box = evidence.normalized_box
-        if box is None or not valid(box) or _intersects_motion_region(box, aligned):
+        if box is None or not valid(box) or intersects_motion_region(box, aligned):
             return False
         # Live detections can come from the exact image used for motion.
         # Mapping that motion to the recording may move it off the live box.
-        if subject.get("frame_source") != "recorded_main" and _intersects_motion_region(box, regions):
+        if subject.get("frame_source") != "recorded_main" and intersects_motion_region(box, regions):
             return False
     return bool(subjects)
 
@@ -156,7 +156,7 @@ def assess_motion_objects(
         spatial = bool(
             alignment_reliable
             and box is not None
-            and _intersects_motion_region(box, regions)
+            and intersects_motion_region(box, regions)
         )
         temporal = evidence.displacement_ratio >= evidence.movement_threshold
         temporal_path = bool(

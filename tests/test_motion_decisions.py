@@ -1450,12 +1450,14 @@ def test_first_zone_evidence_survives_peer_arrival_after_claim(tmp_path, camera_
     assert incident["labels"] == []
 
 
-@pytest.mark.parametrize(("label", "eligible", "recheck"), [
-    ("", False, True), ("car", True, True), ("person", False, True), ("person", True, False),
+@pytest.mark.parametrize(("label", "eligible", "x", "recheck"), [
+    ("", False, 20, True), ("car", True, 20, True), ("person", False, 20, True),
+    ("person", True, 20, False), ("person", True, 104, True),
 ])
-def test_only_a_confirmed_camera_class_covers_the_next_visual_check(label, eligible, recheck):
+def test_only_a_confirmed_camera_class_covers_the_next_visual_check(label, eligible, x, recheck):
     from survng.app.ema_v2 import EmaQualified, EpisodeDecisionReason
     from survng.app.motion_pipeline.decision_handler import MotionDecisionOutcome
+    from tests.test_scene_establishment import detection
     events = MotionEventCoordinator(queue_size=4, retry_limit=2, camera_id="gate")
     worker, _, incidents, _ = _rescue_orchestrator(events)
     controller = events.episode_controller
@@ -1469,13 +1471,14 @@ def test_only_a_confirmed_camera_class_covers_the_next_visual_check(label, eligi
 
     def detect(_topic, _message, _at, qualification, **_):
         qualification["alert_eligible"] = eligible
-        objects = ({"label": label, "alert_eligible": eligible},) if label else ()
+        objects = (detection(x, label=label, alert_eligible=eligible, frame_source="live_fast_path",
+                             frame_geometry_trusted=True),) if label else ()
         return MotionDecisionOutcome(42, "", bool(objects), detected_objects=objects)
 
     incidents.process.side_effect = detect
     worker._process_batch(MotionTriggerBatch((trigger,)), threading.Event())
     result = MotionQualificationResult(True, .8, .5, "qualified", 3, {
-        "motion_region_track_id": 4, "motion_regions": [[.1, .6, .5, .9]],
+        "motion_region_track_id": 4, "motion_regions": [[.1, .2, .3, .7]],
     })
     followup = controller.observe_ema(EmaQualified("gate", 11, 101, result, .7, 3, 3, 10), generation=0)
     if recheck:
