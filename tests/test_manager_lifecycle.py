@@ -815,6 +815,23 @@ class ManagerLifecycleTest(unittest.TestCase):
         manager.mqtt.track_incident.assert_not_called()
         manager.mqtt.publish.assert_not_called()
 
+    def test_cover_refresh_can_record_a_face_without_requeuing_an_acknowledged_incident(self):
+        manager = manager_with_mocks()
+        with tempfile.TemporaryDirectory() as root:
+            store = manager.events = EventStore(Path(root))
+            event = store.add_event("gate", "motion", created_at="2026-08-15T12:00:00+00:00", objects_json="[]")
+            store.settle_scene_incidents()
+            [pending] = store.scene_pending_notifications()
+            store.acknowledge_scene_notification(pending["incident_id"], pending["revision"])
+            manager._event_identity_faces = Mock(return_value=[
+                {"identity_id": 7, "person_id": 7, "status": "confirmed", "name": "Visitor"},
+            ])
+            manager.publish_event("incident_update", {
+                "camera_id": "gate", "event_id": event["id"], "reason": "cover_promoted",
+            })
+            self.assertEqual(store.scene_identities_of(event["id"])[0]["identity_id"], 7)
+            self.assertEqual(store.scene_pending_notifications(), [])
+
     def test_allocator_trim_is_safe_while_inference_is_idle(self) -> None:
         self.assertTrue(ApplicationRuntimeMonitor.allocator_trim_safe({}))
 

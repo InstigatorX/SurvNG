@@ -54,28 +54,44 @@ class _Activity:
     subjects: set[tuple[str, str | None]]
     regions: set[str]
     legacy: bool
+    single_track: bool
 
     def corroborates(self, other):
         return bool(self.subjects & other.subjects) or (self.legacy and other.legacy)
+
+    def allows_handoff(self, other):
+        # Keep the timing fallback for missing evidence. A known change
+        # in both class and zone is evidence against that fallback.
+        if not self.subjects or not other.subjects:
+            return True
+        return any(not zone or not previous_zone or label == previous_label or zone == previous_zone
+                   for label, zone in self.subjects for previous_label, previous_zone in other.subjects)
 
     def shares_motion(self, other):
         return bool(self.regions & (other.regions | {zone for _, zone in other.subjects})
                     or other.regions & {zone for _, zone in self.subjects})
 
 
-def _activity(episode, event, incident, end, evidence, labels):
+def _activity(episode, event, incident, end, evidence, observations):
     """Match each supporting class to its own recorded zones, never the whole scene."""
     spatial = evidence.get("zone_interpretation") or {}
     support = evidence.get("supporting_observation_ids") or ()
     by_id = {item["observation_id"]: _zones(item) for item in spatial.get("observations") or ()
              if item.get("establishment_eligible") and item.get("observation_id")}
-    subjects = {(labels[key], zone) for key in support if key in labels for zone in by_id.get(key) or (None,)}
+    subjects = {(observations[key][0], zone) for key in support if key in observations
+                for zone in by_id.get(key) or (None,)}
+    # Track keys identify observations within this analysis only. Two
+    # people with the same label and zone are not one witness for a join.
+    single_track = bool(subjects) and all(key in observations for key in support) and len({
+        observations[key][1] or key for key in support
+    }) == 1
     regions = set()
     if not support and spatial.get("motion_alignment_reliable"):
         regions = {zone for region in spatial.get("motion_regions") or ()
                    if region.get("establishment_eligible") for zone in _zones(region)}
     legacy = evidence.get("reason") == "admitted_camera_notice" and evidence.get("policy_version") == 1
-    return _Activity(episode, event, incident, evidence.get("start_epoch") or end, end, subjects, regions, legacy)
+    return _Activity(episode, event, incident, evidence.get("start_epoch") or end, end,
+                     subjects, regions, legacy, single_track)
 
 
 def _activities(conn, episodes, camera, first, last, *, extra=None):
@@ -96,14 +112,43 @@ def _activities(conn, episodes, camera, first, last, *, extra=None):
         records.append(("", None, "", extra["activity_epoch"], extra["evidence"]))
     keys = {key for *_, item in records for key in item.get("supporting_observation_ids") or ()}
     # Track keys belong to one analysis, and presentation labels can change.
-    labels = {}
+    observations = {}
     if keys:
-        labels = {key: str(label).strip().casefold() for key, label in conn.execute(
-            "select a.id,json_extract(a.payload_json,'$.label') from json_each(?) ids "
+        observations = {key: (str(label).strip().casefold(), track) for key, label, track in conn.execute(
+            "select a.id,json_extract(a.payload_json,'$.label'),json_extract(a.payload_json,'$.scene_track_key') "
+            "from json_each(?) ids "
             "cross join acquired_observations a where a.id=ids.value and a.camera_id=?",
             (json.dumps(list(keys)), camera),
         ) if label}
-    return [_activity(*record, labels) for record in records]
+    return [_activity(*record, observations) for record in records]
+
+
+def _bridge(current, close):
+    """A late, single-subject look can explain two different adjacent changes."""
+    if len(close) < 2 or len(current.subjects) != 1 or not current.single_track:
+        return None
+    # Repeated confirmations of the same episode and class/zone are one
+    # alternative. A second episode, ambiguous track or time tie abstains.
+    sides = {}
+    for look in close:
+        if len(look.subjects) != 1 or not look.single_track or look.end == current.end:
+            return None
+        prior = sides.setdefault(look.end < current.end, look)
+        if prior.episode != look.episode or prior.subjects != look.subjects:
+            return None
+    before, after = sides.get(True), sides.get(False)
+    if not before or not after or before.incident == after.incident:
+        return None
+    (label, zone), = current.subjects
+    (first_label, first_zone), = before.subjects
+    (last_label, last_zone), = after.subjects
+    if not (first_zone and last_zone and first_zone != last_zone and first_label != last_label):
+        return None
+    # For example, a passenger appears in the vehicle's zone before
+    # crossing to the next zone. Two zone-only or class-only ties abstain.
+    if (label, zone) in ((last_label, first_zone), (first_label, last_zone)):
+        return before
+    return None
 
 
 def _choose(current, neighbors, *, reconcile=False):
@@ -116,12 +161,11 @@ def _choose(current, neighbors, *, reconcile=False):
         return None if reconcile and len(matches) != 1 else next(iter(matches.values()))
     if reconcile:
         return None
-    close = {}
-    for look in neighbors:
-        if abs(look.end - current.end) <= HANDOFF_SECONDS:
-            close.setdefault(look.incident, look)
+    close = [look for look in neighbors if abs(look.end - current.end) <= HANDOFF_SECONDS]
     if close:
-        return next(iter(close.values())) if len(close) == 1 else None
+        if len({look.incident for look in close}) > 1:
+            return _bridge(current, close)
+        return next((look for look in close if current.allows_handoff(look)), None)
     # Only activity already present at the time of a motion extension can
     # compete for it. When the new look precedes every other observation,
     # consider the first resulting opportunity for an extension.
@@ -167,7 +211,7 @@ def match_activity(conn, candidates, decision, *, reconcile=False):
     return ActivityMatch(episodes[match.episode], handoff)
 
 
-def chronological_groups(conn, episodes, decision, event_id):
+def chronological_groups(conn, episodes, decision, event_id, *, new_event):
     """Re-evaluate tentative links when a look arrived out of capture order.
 
     An episode owns its admitted observations and published alerts permanently.
@@ -200,4 +244,11 @@ def chronological_groups(conn, episodes, decision, event_id):
     corroborated = current is not None and any(
         other.event != event_id and current.corroborates(other)
         and groups[other.episode] == groups[current.episode] for other in looks)
+    if current is not None and new_event and not corroborated:
+        # Recheck both sides against the recorded order. A refinement of
+        # an existing member cannot supply a new bridge on timing alone.
+        close = [other for other in looks if other.event != event_id
+                 and abs(other.end - current.end) <= HANDOFF_SECONDS]
+        corroborated = _bridge(current, close) is not None and all(
+            groups[other.episode] == groups[current.episode] for other in close)
     return groups, corroborated

@@ -814,6 +814,154 @@ class SceneIncidentTest(unittest.TestCase):
         self.store.update_scene_identities(stationary["id"],identity)
         self.assertNotEqual(self.store.scene_incident(event_id=stationary["id"])["id"],linked["id"])
 
+    def moving_pair(self, offset=0):
+        from tests.scene_activity_helpers import record_person_motion
+
+        pair = [self.add(offset, camera="entry"), self.add(offset + 30, camera="drive")]
+        for event in pair:
+            record_person_motion(self.store, event["id"])
+        return [event["id"] for event in pair]
+
+    def test_face_arrival_order_preserves_earliest_link_and_current_activity(self):
+        identity = [{"identity_id": 7, "status": "automatic"}]
+        for index, reverse in enumerate((False, True)):
+            with self.subTest(reverse=reverse):
+                base = index * 200
+                first, second = self.moving_pair(base)
+                now = 1780000050 + base
+                self.store.settle_scene_incidents(now)
+                a, b = [self.store.scene_incident(event_id=i) for i in (first, second)]
+                self.assertEqual((a["state"], b["state"]), ("complete", "active"))
+                with patch("survng.app.event_store.scenes.time.time", return_value=now):
+                    for event in ((second, first) if reverse else (first, second)):
+                        self.store.update_scene_identities(event, identity)
+                self.store.settle_scene_incidents(now)
+                merged = self.store.scene_incident(b["id"])
+                self.assertEqual(merged["id"], a["id"])
+                self.assertEqual(merged["state"], "active")
+                self.assertEqual(merged["scene_objects"][0]["id"], a["scene_objects"][0]["id"])
+                self.store.settle_scene_incidents(now + 60)
+                self.assertEqual(self.store.scene_incident(a["id"])["state"], "complete")
+
+    def test_revoked_face_flags_contradiction_without_rewriting_history(self):
+        first, second = self.moving_pair()
+        identity = [{"identity_id": 7, "status": "confirmed"}]
+        for event in (first, second):
+            self.store.update_scene_identities(event, identity)
+        joined = self.store.scene_incident(event_id=first)
+        self.assertFalse(joined["continuity_uncertain"])
+        self.store.set_incident_review(joined["id"], "reviewed")
+        self.store.update_scene_identities(first, [], notify=False)
+        after = self.store.scene_incident(event_id=second)
+        self.assertEqual(after["id"], joined["id"])
+        self.assertEqual(after["event_ids"], joined["event_ids"])
+        self.assertTrue(after["continuity_uncertain"])
+        self.assertTrue(after["identity_review_required"])
+        self.assertTrue(self.store.incident_review(joined["id"])["changed_since_review"])
+        self.store.update_scene_identities(first, identity, notify=False)
+        restored = self.store.scene_incident(event_id=second)
+        self.assertFalse(restored["identity_review_required"])
+        self.assertFalse(restored["continuity_uncertain"])
+
+    def test_cross_camera_identity_cannot_bridge_simultaneous_sightings(self):
+        from itertools import permutations
+        from tests.scene_activity_helpers import record_person_motion
+
+        identity = [{"identity_id": 7, "status": "automatic"}]
+        for index, order in enumerate(permutations(range(3))):
+            with self.subTest(order=order):
+                first, second = self.moving_pair(index * 200)
+                third = self.add(index * 200, camera="garage")["id"]
+                record_person_motion(self.store, third)
+                for position in order:
+                    self.store.update_scene_identities((first, second, third)[position], identity)
+                self.assertNotEqual(self.store.scene_incident(event_id=first)["id"],
+                                    self.store.scene_incident(event_id=third)["id"])
+
+    def test_reassigned_face_can_be_split_and_stays_split_when_identity_returns(self):
+        first, second = self.moving_pair()
+        identity = [{"identity_id": 7, "status": "confirmed"}]
+        for event in (first, second):
+            self.store.update_scene_identities(event, identity)
+        self.store.update_scene_identities(first, [{"identity_id": 8, "status": "confirmed"}], notify=False)
+        scene = self.store.scene_incident(event_id=second)
+        self.assertTrue(scene["identity_review_required"])
+        self.assertTrue(scene["scene_objects"][0]["continuity_uncertain"])
+        self.store.correct_scene_incident(scene["id"], scene["revision"], {
+            "operation": "split", "episode_ids": [scene["episodes"][1]["id"]],
+        })
+        for event in (first, second):
+            self.store.update_scene_identities(event, identity, notify=False)
+            split = self.store.scene_incident(event_id=event)
+            self.assertEqual(split["event_ids"], [event])
+            self.assertFalse(split["identity_review_required"])
+
+    def test_revoked_link_from_hidden_sighting_still_needs_review(self):
+        from tests.scene_activity_helpers import record_person_motion
+
+        first = self.add(objects=[person(confidence_eligible=False)])["id"]
+        second = self.add(30, camera="drive")["id"]
+        for event in (first, second):
+            record_person_motion(self.store, event)
+            self.store.update_scene_identities(event, [{"identity_id": 7, "status": "confirmed"}])
+        self.store.update_scene_identities(first, [], notify=False)
+        scene = self.store.scene_incident(event_id=second)
+        self.assertEqual(set(scene["event_ids"]), {first, second})
+        self.assertTrue(scene["identity_review_required"])
+        self.assertTrue(scene["continuity_uncertain"])
+
+    def test_removed_identity_cannot_bridge_another_camera_through_remaining_match(self):
+        from tests.scene_activity_helpers import record_person_motion
+
+        first, second = self.moving_pair()
+        identity = [{"identity_id": 7, "status": "automatic"}]
+        for event in (first, second):
+            self.store.update_scene_identities(event, identity)
+        self.store.update_scene_identities(first, [], notify=False)
+        third = self.add(60, camera="porch")["id"]
+        record_person_motion(self.store, third)
+        self.store.update_scene_identities(third, identity)
+        self.assertEqual(self.store.scene_incident(event_id=third)["event_ids"], [third])
+
+    def test_mixed_subject_incident_cannot_be_merged_by_one_event_face(self):
+        first, second = self.moving_pair()
+        self.add(3, camera="entry", objects=[person(95)])
+        original = self.store.scene_incident(event_id=first)
+        self.assertEqual(len(original["scene_objects"]), 2)
+        for event in (first, second):
+            self.store.update_scene_identities(event, [{"identity_id": 7, "status": "confirmed"}])
+        self.assertEqual(self.store.scene_incident(event_id=second)["event_ids"], [second])
+
+    def test_silent_identity_merge_transfers_pending_alert_without_resending(self):
+        first, second = self.moving_pair()
+        identity = [{"identity_id": 7, "status": "confirmed"}]
+        survivor = self.store.scene_incident(event_id=first)
+        self.store.acknowledge_scene_notification(survivor["id"], survivor["revision"])
+        for event in (first, second):
+            self.store.update_scene_identities(event, identity, notify=False)
+        [pending] = self.store.scene_pending_notifications()
+        self.assertEqual(pending["incident_id"], survivor["id"])
+        self.assertEqual(set(pending["payload"]["event_ids"]), {first, second})
+        self.store.acknowledge_scene_notification(survivor["id"], pending["revision"])
+        self.store.update_scene_identities(first, [], notify=False)
+        self.assertEqual(self.store.scene_pending_notifications(), [])
+
+    def test_backfill_face_capture_does_not_republish_old_nonhistorical_incident(self):
+        from survng.app.manager import AppManager
+        from survng.app.config import AppConfig
+
+        manager = object.__new__(AppManager)
+        manager.config = AppConfig()
+        manager.events = self.store
+        manager._event_identity_faces = lambda _: [{"identity_id": 7, "person_id": 7, "status": "confirmed"}]
+        row = self.add()
+        self.store.settle_scene_incidents(1780000100)
+        [pending] = self.store.scene_pending_notifications()
+        self.store.acknowledge_scene_notification(pending["incident_id"], pending["revision"])
+        manager._face_capture_identities(row["id"], "upper-garage", 1.0)
+        self.assertEqual(self.store.scene_identities_of(row["id"])[0]["identity_id"], 7)
+        self.assertEqual(self.store.scene_pending_notifications(), [])
+
     def test_stationary_discovery_keeps_one_object_and_inactivity_boundary(self):
         event=self.add();initial=self.store.scene_incident(event_id=event["id"])
         self.store.record_scene_observations(event["id"],[person(captured_at_epoch=1780000010)],activity=False)

@@ -818,7 +818,7 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
         if not upgrading and not any(p["last_activity_epoch"] >= end for p in episodes.values()
                                     if p["id"] != episode["id"]) and episode["last_activity_epoch"] <= end:
             return episode
-        groups, corroborated = chronological_groups(conn, episodes, decision, event_id)
+        groups, corroborated = chronological_groups(conn, episodes, decision, event_id, new_event=not upgrading)
         if episode["id"] not in groups:
             return episode
         # Decide all partitions against the same snapshot before moving
@@ -1150,15 +1150,10 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
         self._connect_scene_incidents(conn, incident_id, source)
         # Keep the episodes and their existing clocks. Late processing must
         # never grant another 45 seconds to activity that already expired.
-        conn.execute("""
-            update scene_incidents set state=case when exists (
-                select 1 from scene_episodes where incident_id=? and last_activity_epoch>?
-            ) then 'active' else 'complete' end where id=?
-        """, (incident_id, now - DEFAULT_INCIDENT_GAP_SECONDS, incident_id))
+        self._scene_reconcile_lifecycle(conn, incident_id, now)
         conn.execute("insert into scene_corrections(incident_id,revision,payload_json,created_at) values(?,0,?,?)",
                      (incident_id, _json({"operation": "activity_overlap", "source_incident_id": source,
                                           "event_id": event_id}), now))
-        self._scene_recalculate(conn, incident_id)
         self._scene_changed(conn, incident_id, notify=notify)
         return incident_id
 
