@@ -37,6 +37,9 @@ class SamplingFailure(StrEnum):
     BUDGET = "decode_budget_timeout"
     INCOMPLETE = "recording_incomplete"
     INFERENCE = "inference_error"
+    CLOCK = "recording_clock_changed"
+    BEFORE_START = "before_recording_start"
+    GAP = "recording_coverage_gap"
 
 
 @dataclass

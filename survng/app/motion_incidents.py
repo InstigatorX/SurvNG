@@ -874,7 +874,15 @@ class MotionIncidentService:
             beat()
             return bool(self._refinement_stop and self._refinement_stop.is_set())
 
-        def defer(reason: str) -> None:
+        def defer(reason: str, *, index_only: bool = False, sampling: str = "") -> None:
+            # The job row retains only its most recent reason. Keep a scoped
+            # record of each failed claim, including those without a decision.
+            LOGGER.info(
+                "scene verification deferred camera=%s candidate=%s generation=%s attempt=%s "
+                "early=%s index_only=%s reason=%s sampling=%s",
+                self.camera_id, job["id"], job["lease_generation"], job["attempts"],
+                bool(job.get("early")), index_only, reason, sampling or "-",
+            )
             # A speculative miss must not restart the original 15-second hold.
             retry = {"retry_delay_seconds": max(0.0, job["available_at_epoch"] - time.time())} if job.get("early") else {}
             self.refinement_store.defer_scene_candidate(job["id"], reason=reason, **owner, **retry)
@@ -888,6 +896,7 @@ class MotionIncidentService:
                 "scene_candidate_id": job["id"], "scene_candidate_lease_owner": self._lease_owner,
                 "scene_candidate_lease_token": job["lease_token"],
                 "scene_seed_sample_ids": job["seed_sample_ids"],
+                "scene_deadline_epoch": job["deadline_epoch"], "scene_retry_reason": job.get("reason", ""),
                 "scene_confirmation_window": {"start_epoch": job["start_epoch"], "end_epoch": job["end_epoch"]},
                 "detection_intent_id": "scene-confirmation:" + job["id"] + ":" + str(job["lease_generation"]),
             }
@@ -913,6 +922,11 @@ class MotionIncidentService:
                         require_eligible_object=False, require_motion_correlation=False,
                     )
             decision_id = outcome.scene_activity_decision_id
+            if not decision_id and outcome.refinement_resume_at is not None and job.get("reason") in (
+                SamplingFailure.BEFORE_START, SamplingFailure.GAP,
+            ):
+                defer(job["reason"], index_only=True)
+                return True
             if not decision_id and job.get("early") and outcome.retry_recording:
                 defer(outcome.rejection_reason or "verification_incomplete")
                 return True
@@ -920,7 +934,9 @@ class MotionIncidentService:
                 raise RuntimeError("verification did not persist an activity decision")
             decision = self.refinement_store.scene_activity_decision(decision_id)
             if decision["verdict"] in {"pending", "incomplete"}:
-                defer(decision["reason"])
+                reason = outcome.rejection_reason
+                gap = reason in (SamplingFailure.BEFORE_START, SamplingFailure.GAP)
+                defer(reason if gap else decision["reason"], sampling=reason if reason in tuple(SamplingFailure) else "")
             else:
                 self.refinement_store.finish_scene_candidate(job["id"], decision_id=decision_id, **owner)
             self._record_timing(outcome, kind="refine")

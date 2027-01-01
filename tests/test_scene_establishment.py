@@ -1060,3 +1060,48 @@ def test_confirmation_failure_cannot_strand_claimed_ordinary_job(tmp_path, monke
         assert tuple(row)[:2] == ("pending", "")
         if failure == "launch":
             assert row[2] == max(1015, now + 1)
+
+
+def test_recording_gap_rechecks_index_without_replacing_evidence(tmp_path, monkeypatch, caplog):
+    from tests.test_motion_incidents import _service
+    from tests.test_recorded_object_detection import RecordedBatchPolicyTest
+
+    now = 1000
+    monkeypatch.setattr("time.time", lambda: now)
+    store = EventStore(tmp_path)
+    service, _ = _service(acquire(store, tmp_path), refinement_store=store)
+    rows = [{"path": "19700101-001640.000000+0000-" + "a"*32 + "-000000000.mp4",
+             "start_epoch": 1000, "end_epoch": 1010}]
+    backend = RecordedBatchPolicyTest().backend(rows=rows)
+    backend._detect_objects.side_effect = lambda *a, **kw: []
+    service.decision_processor = processor(store, None, tmp_path)
+    service.decision_processor.detection_provider = backend.detect
+    caplog.set_level("INFO", logger="survng.app.motion_incidents")
+    now = 1015
+    assert service._run_scene_candidate()
+    reads = backend._read_recorded_frames.call_count
+    assert reads > 0
+    now = 1030
+    assert service._run_scene_candidate()
+    assert backend._read_recorded_frames.call_count == reads
+    assert "index_only=True reason=before_recording_start" in caplog.text
+    with store._connect() as conn:
+        job = conn.execute("select * from scene_candidate_jobs").fetchone()
+        assert job["state"] == "pending" and job["deadline_epoch"] == 1300
+        assert conn.execute("select count(*) from scene_activity_decisions where verdict='incomplete'").fetchone()[0] == 1
+    assert not store.list_scene_incidents()
+    # A late index entry reopens the whole check and can admit new activity.
+    rows.append({"path": "prior.mp4", "start_epoch": 990, "end_epoch": 1000})
+    read = backend.detect
+
+    def recovered(at, qualification):
+        result = read(at, qualification)
+        assert result.sampling_failure is None and result.resume_at is None
+        return confirmation_result()
+
+    service.decision_processor.detection_provider = recovered
+    now = 1045
+    assert service._run_scene_candidate()
+    assert backend._read_recorded_frames.call_count > reads
+    assert len(store.list_scene_incidents()) == 1
+    assert not service._run_scene_candidate()

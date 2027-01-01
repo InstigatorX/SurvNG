@@ -1070,6 +1070,93 @@ class RecordedBatchPolicyTest(unittest.TestCase):
         self.assertIsNone(result.frame)
         sleep.assert_not_called()
 
+    def test_scene_confirmation_distinguishes_clock_rejection_and_budget(self):
+        for cause in ("recording_clock_changed", "decode_budget_timeout"):
+            with self.subTest(cause=cause):
+                backend = self.backend()
+                if cause == "recording_clock_changed":
+                    backend.recorder.recording_clocks_current = Mock(return_value=False)
+                else:
+                    backend.decode_budget = Mock()
+                    backend.decode_budget.reserve_workflow.return_value = None
+                result = backend.detect(self.event, {"scene_confirmation": True})
+                self.assertEqual(result.timings_ms["recording_samples_decoded"], 5 if cause.startswith("recording") else 0)
+                samples = next(o["samples"] for o in result.objects if o.get("status") == "scene_observations")
+                self.assertEqual([(s["status"], s["metadata"]["reason"]) for s in samples], [("failed", cause)] * 5)
+                self.assertEqual(str(result.sampling_failure), cause)
+
+    def test_scene_confirmation_reuses_only_identical_valid_predictions(self):
+        backend = self.backend()
+        del backend._detect_objects
+        backend.detector.detect = Mock(side_effect=lambda *a, **kw: [])
+        qualification = {"scene_confirmation": True, "detection_intent_id": "scene-confirmation:a:1"}
+        backend.recorder.recording_clocks_current = Mock(return_value=False)
+        first = backend.detect(self.event, qualification)
+        self.assertEqual(str(first.sampling_failure), "recording_clock_changed")
+        self.assertEqual(backend.detector.detect.call_count, 5)
+        backend.recorder.recording_clocks_current.return_value = True
+        qualification["scene_retry_reason"] = "source_evidence_unavailable"
+
+        def changed(*args, **kwargs):
+            frames, processes = self.decode(*args, **kwargs)
+            frames[5].frame[0, 0, 0] += 1
+            return frames, processes
+
+        backend._read_recorded_frames.side_effect = changed
+        backend.detector.detect.side_effect = lambda *a, **kw: [{"status": "detector_unavailable"}]
+        result = backend.detect(self.event, qualification)
+        self.assertEqual(backend.detector.detect.call_count, 6)
+        self.assertEqual(str(result.sampling_failure), "inference_error")
+        backend.detector.detect.side_effect = lambda *a, **kw: [detected("custom-label", .98, (10, 10, 70, 70))]
+        result = backend.detect(self.event, qualification)
+        self.assertEqual(backend.detector.detect.call_count, 7)
+        samples = next(o["samples"] for o in result.objects if o.get("status") == "scene_observations")
+        self.assertTrue(any(o["label"] == "custom-label" for s in samples for o in s["observations"]))
+        from copy import deepcopy
+        backend.detector.config = deepcopy(backend.detector.config)
+        backend.detect(self.event, qualification)
+        self.assertEqual(backend.detector.detect.call_count, 12)
+
+    def test_scene_recording_start_gap_polls_index_until_coverage_changes(self):
+        rows = [{"path": "19700101-001640.000000+0000-" + "a"*32 + "-000000000.mp4",
+                 "start_epoch": 1000, "end_epoch": 1010}]
+        backend = self.backend(rows=rows)
+        backend._detect_objects.side_effect = lambda *a, **kw: []
+        qualification = {"scene_confirmation": True, "detection_intent_id": "scene-confirmation:a:1",
+                         "scene_deadline_epoch": time.time() + 300}
+        result = backend.detect(self.event, qualification)
+        self.assertEqual(str(result.sampling_failure), "before_recording_start")
+        calls = backend._read_recorded_frames.call_count
+        self.assertGreater(calls, 0)
+        qualification["scene_retry_reason"] = "before_recording_start"
+        result = backend.detect(self.event, qualification)
+        self.assertIsNotNone(result.resume_at)
+        self.assertEqual(backend._read_recorded_frames.call_count, calls)
+        rows.append({"path": "prior.mp4", "start_epoch": 995, "end_epoch": 1000})
+        result = backend.detect(self.event, qualification)
+        self.assertIsNone(result.resume_at)
+        self.assertIsNone(result.sampling_failure)
+        self.assertEqual(len(result.sampled_offsets), 5)
+
+    def test_measured_gap_skips_only_unchanged_checks_and_preserves_final_read(self):
+        # Upper Garage had a sample 6 ms past the last video frame and
+        # 44 ms before the next cut. Neither file can supply that instant.
+        rows = [{"path": "a.mp4", "start_epoch": 995, "end_epoch": 999.994,
+                 "playback_duration_seconds": 4.994},
+                {"path": "b.mp4", "start_epoch": 1000.044, "end_epoch": 1010}]
+        backend = self.backend(rows=rows)
+        backend._detect_objects.side_effect = lambda *a, **kw: []
+        request = {"scene_confirmation": True, "detection_intent_id": "scene-confirmation:a:1",
+                   "scene_deadline_epoch": time.time() + 300}
+        result = backend.detect(self.event, request)
+        self.assertEqual(str(result.sampling_failure), "recording_coverage_gap")
+        request["scene_retry_reason"] = "recording_coverage_gap"
+        self.assertIsNotNone(backend.detect(self.event, request).resume_at)
+        merged = {**request, "detection_intent_id": "scene-confirmation:a:2"}
+        self.assertIsNone(backend.detect(self.event, merged).resume_at)
+        request["scene_deadline_epoch"] = time.time() + 20
+        self.assertIsNone(backend.detect(self.event, request).resume_at)
+
     def test_scene_consensus_retries_only_missing_offsets(self):
         backend = self.backend()
         attempts = []

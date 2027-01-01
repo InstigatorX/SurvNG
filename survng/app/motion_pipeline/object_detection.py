@@ -41,7 +41,7 @@ from ..recorded_decoder import (
     recorded_decode_plans,
     run_decoder,
 )
-from ..recording_media import mp4_video_dimensions, recording_decode_seek, recording_video_lead
+from ..recording_media import first_cut_epoch, mp4_video_dimensions, recording_decode_seek, recording_video_lead
 from ..zones import apply_depth_zone_filters, apply_detection_zones, zone_geometry_required
 from .context import Frame
 from .recorded_decode_budget import RecordedDecodeBudget, refinement_frame_count
@@ -336,14 +336,15 @@ class _BatchTail:
 
 
 class _RouteAnalysis:
-    """Successful raw predictions for overlapping route checks on one camera."""
+    """Successful raw predictions for overlapping recorded checks on one camera."""
 
     # Cover overlapping dense lookbacks across a burst without retaining
     # images. Cap both the number of frames and the cost of crowded scenes.
     MAX_FRAMES = 256
     MAX_OBJECTS = 512
 
-    def __init__(self, policy: str, config: DetectorConfig) -> None:
+    def __init__(self, policy: str, config: DetectorConfig, *, metric: str = "route") -> None:
+        self.metric = metric
         self.policy = policy
         self.config = config
         self._predictions: OrderedDict[tuple, list[dict[str, Any]]] = OrderedDict()
@@ -362,8 +363,8 @@ class _RouteAnalysis:
         started = time.monotonic()
         key = (source, frame.shape, hashlib.sha256(frame).digest())
         if timing is not None:
-            timing["route_fingerprint_ms"] = (
-                timing.get("route_fingerprint_ms", 0.0) + (time.monotonic() - started) * 1000
+            timing[f"{self.metric}_fingerprint_ms"] = (
+                timing.get(f"{self.metric}_fingerprint_ms", 0.0) + (time.monotonic() - started) * 1000
             )
         with self._lock:
             prior = self._predictions.get(key)
@@ -371,7 +372,7 @@ class _RouteAnalysis:
                 self._predictions.move_to_end(key)
         if prior is not None:
             if timing is not None:
-                timing["route_inference_reused"] = timing.get("route_inference_reused", 0.0) + 1
+                timing[f"{self.metric}_inference_reused"] = timing.get(f"{self.metric}_inference_reused", 0.0) + 1
             return deepcopy(prior)
         objects = infer()
         check_evidence_cancellation()
@@ -383,6 +384,27 @@ class _RouteAnalysis:
                     while len(self._predictions) > self.MAX_FRAMES or self._object_count > self.MAX_OBJECTS:
                         self._object_count -= len(self._predictions.popitem(last=False)[1])
         return objects
+
+
+class _FirstScenePass:
+    """Defer expensive pixel hashes until we know a retry may need them."""
+
+    def __init__(self, cache: _RouteAnalysis) -> None:
+        self.config = cache.config
+        self.cache = cache
+        self.pending: list[tuple[tuple, Frame, list[dict]]] = []
+
+    def infer(self, source, frame, infer, timing):
+        objects = infer()
+        check_evidence_cancellation()
+        if len(objects) <= self.cache.MAX_OBJECTS:
+            self.pending.append((source, frame, deepcopy(objects)))
+        return objects
+
+    def remember(self, timing):
+        for source, frame, objects in self.pending:
+            check_evidence_cancellation()
+            self.cache.infer(source, frame, lambda objects=objects: objects, timing)
 
 
 class MotionObjectDetectorBackend(Protocol):
@@ -422,6 +444,24 @@ StopRequested = Callable[[], bool]
 def _recording_file_offset(row: dict[str, Any], target_epoch: float) -> float:
     """Clamp index holes to the first video frame and seek on the MP4 clock."""
     return recording_video_lead(row) + max(0.0, target_epoch - float(row["start_epoch"]))
+
+
+def _closed_scene_gap(rows: list[dict], missing: tuple[float, ...]) -> SamplingFailure | None:
+    """Distinguish a closed recording gap from an unavailable read or live tail."""
+    if not rows or not missing or any(r.get("open") or r.get("timing_uncertain") for r in rows):
+        return None
+    first = min(rows, key=lambda r: r["start_epoch"])
+    if max(missing) < first["start_epoch"] and first_cut_epoch(Path(first["path"])) is not None:
+        return SamplingFailure.BEFORE_START
+    for epoch in missing:
+        previous = [r for r in rows if r["start_epoch"] <= epoch]
+        if not previous or len(previous) == len(rows):
+            return None
+        for row in previous:
+            duration = row.get("playback_duration_seconds")
+            if not duration or not 0 < duration <= epoch - row["start_epoch"]:
+                return None
+    return SamplingFailure.GAP
 
 
 class _EventRecordedSampler:
@@ -888,6 +928,8 @@ class RecordedMotionObjectDetector:
         self._route_gaps: dict[tuple[str, int], float] = {}
         self._route_analysis: _RouteAnalysis | None = None
         self._route_analysis_lock = threading.Lock()
+        self._scene_analysis: _RouteAnalysis | None = None
+        self._scene_gaps: OrderedDict[str, tuple] = OrderedDict()
 
     def stop_requested(self) -> bool:
         return self._camera_stop_requested() or evidence_cancelled()
@@ -903,6 +945,18 @@ class RecordedMotionObjectDetector:
                 analysis = _RouteAnalysis(policy, self.detector.config)
             self._route_analysis = analysis if pending else None
             return analysis
+
+    def _scene_predictions(self) -> _RouteAnalysis:
+        # Keep the route watch's lifetime independent of confirmation work.
+        # Raw predictions alone are reusable. Attribution, geometry and zone
+        # decisions are recomputed for every discovery and merged window.
+        policy = self._look_policy((), False)
+        with self._route_analysis_lock:
+            cache = self._scene_analysis
+            if cache is None or cache.config is not self.detector.config or cache.policy != policy:
+                cache = self._scene_analysis = _RouteAnalysis(policy, self.detector.config, metric="scene")
+                self._scene_gaps.clear()
+            return cache
 
     def remember_scene_frame(self, sample: TimestampedLiveFrame) -> None:
         """Keep only scheduled discovery frames while their durable jobs wait.
@@ -1257,6 +1311,8 @@ class RecordedMotionObjectDetector:
                     recording_gap=True,
                 )
         analysis = None
+        if confirming_scene and watch:
+            analysis = self._scene_predictions()
         if route_probe and policy and qualification:
             analysis = self._route_predictions(policy, bool(qualification.get("route_siblings_pending")))
         result = self._detect(
@@ -1273,6 +1329,7 @@ class RecordedMotionObjectDetector:
             minimum_last_offset_seconds=minimum_last_offset,
             preserve_confirmation_counts=bool(qualification and qualification.get("scene_discovery")),
             scene_confirmation=confirming_scene,
+            scene_request=qualification if confirming_scene and watch else None,
             start_stage=start_stage,
             split_allowed=resumable,
             skip_missing_samples=bool(isinstance(sampling, dict) and sampling.get("second_look")),
@@ -1320,10 +1377,23 @@ class RecordedMotionObjectDetector:
                 sampled_window=window if route_window and valid and result.resume_at is None else None,
                 sampling_failure=result.sampling_failure if valid else SamplingFailure.INCOMPLETE,
             )
-        if confirming_scene and not any(item.get("samples") is not None for item in result.objects if item.get("status")=="scene_observations"):
-            result=replace(result,objects=[*result.objects,{"status":"scene_observations","observations":[],
-                           "samples":_scene_sample_records([],[],event_at.timestamp(),self.camera.id,_flatten_refinement_stages(stages)),
-                           "coverage":{"state":"incomplete","sampled_frames":0}}])
+        if confirming_scene and result.resume_at is None:
+            batches = [o for o in result.objects if o.get("status") == "scene_observations"]
+            if not any(batch.get("samples") for batch in batches):
+                batch = {"status": "scene_observations", "observations": [],
+                         "samples": _scene_sample_records([], [], event_at.timestamp(), self.camera.id,
+                                                          _flatten_refinement_stages(stages)),
+                         "coverage": {"state": "incomplete", "sampled_frames": 0}}
+                result = replace(result, objects=[*result.objects, batch])
+                batches = [batch]
+            if result.sampling_failure:
+                for batch in batches:
+                    for sample in batch.get("samples", ()):
+                        if sample["status"] == "failed":
+                            metadata = sample["metadata"]
+                            metadata["sampling_failure"] = str(result.sampling_failure)
+                            if metadata.get("reason") in (None, "recorded_frame_unavailable"):
+                                metadata["reason"] = str(result.sampling_failure)
         return result
 
     def _annotate_live_objects(
@@ -1574,6 +1644,7 @@ class RecordedMotionObjectDetector:
         minimum_last_offset_seconds: float | None = None,
         preserve_confirmation_counts: bool = False,
         scene_confirmation: bool = False,
+        scene_request: dict | None = None,
         start_stage: int = 0,
         split_allowed: bool = False,
         skip_missing_samples: bool = False,
@@ -1634,6 +1705,24 @@ class RecordedMotionObjectDetector:
             planned_offsets=planned_offsets,
             timing=timing,
         )
+        # A previous pass already evaluated every available slot after
+        # recording began. Poll the index without reserving decode memory
+        # until the coverage changes. Always do a final discovery read.
+        gap_key = (scene_request or {}).get("detection_intent_id")
+        if gap_key:
+            coverage = (event_epoch, planned_offsets, tuple(
+                (r["path"], r["start_epoch"], r.get("end_epoch"), r.get("modified_at"),
+                 r.get("size_bytes"), r.get("playback_duration_seconds"))
+                for r in prefetched_rows
+            ))
+            reason = scene_request.get("scene_retry_reason")
+            if (reason in (SamplingFailure.BEFORE_START, SamplingFailure.GAP)
+                    and time.time() + 25 < scene_request.get("scene_deadline_epoch", 0)):
+                with self._route_analysis_lock:
+                    unchanged = self._scene_gaps.get(gap_key) == coverage
+                if unchanged:
+                    return RecordedDetectionResult(None, [], "", timing, resume_at=time.time() + 15,
+                                                   sampling_failure=SamplingFailure(reason))
         memory_lease = None
         budget = self.decode_budget
         if budget is not None:
@@ -1682,8 +1771,11 @@ class RecordedMotionObjectDetector:
                     sampling_failure=SamplingFailure.BUDGET,
                 )
 
+        first_pass = None
+        if scene_request and not scene_request.get("scene_retry_reason") and route_analysis is not None:
+            first_pass = _FirstScenePass(route_analysis)
         try:
-            return self._detect_with_budget(
+            result = self._detect_with_budget(
                 stages=stages,
                 route_dense=route_dense,
                 single_pass=single_pass,
@@ -1705,10 +1797,22 @@ class RecordedMotionObjectDetector:
                 split_allowed=split_allowed,
                 skip_missing_samples=skip_missing_samples,
                 route_probe=route_probe,
-                route_analysis=route_analysis,
+                route_analysis=first_pass or route_analysis,
                 gallery_request=gallery_request,
             )
+            if first_pass and result.sampling_failure:
+                first_pass.remember(result.timings_ms)
+            if (gap_key and not scene_request.get("early_scene_confirmation")
+                    and result.sampling_failure in (SamplingFailure.BEFORE_START, SamplingFailure.GAP)):
+                with self._route_analysis_lock:
+                    if self._scene_analysis is route_analysis:
+                        self._scene_gaps[gap_key] = coverage
+                        while len(self._scene_gaps) > 32:
+                            self._scene_gaps.popitem(last=False)
+            return result
         finally:
+            if first_pass:
+                first_pass.pending.clear()
             if memory_lease is not None:
                 memory_lease.release()
 
@@ -1780,7 +1884,7 @@ class RecordedMotionObjectDetector:
         split_allowed: bool = False,
         skip_missing_samples: bool = False,
         route_probe: bool = False,
-        route_analysis: _RouteAnalysis | None = None,
+        route_analysis: _RouteAnalysis | _FirstScenePass | None = None,
         gallery_request: dict | None = None,
     ) -> RecordedDetectionResult:
         refinement_deadline: float | None = None
@@ -1822,6 +1926,10 @@ class RecordedMotionObjectDetector:
             return last, self._predicted_index_epoch(event_epoch + last, settle_seconds)
 
         def invalid_clock() -> RecordedDetectionResult:
+            if scene_confirmation:
+                # A live fallback cannot repair the requested recording clock.
+                return self._result(None, [], "", timing, workflow_started,
+                                    refinement_pending=False, sampling_failure=SamplingFailure.CLOCK)
             # A correction during refinement invalidates the consensus and
             # any partial checkpoint built from the earlier timestamps.
             return replace(
@@ -1851,6 +1959,10 @@ class RecordedMotionObjectDetector:
                 issue = SamplingFailure.DECODE
             elif not complete or len(successful) != len(samples):
                 issue = failure or SamplingFailure.INCOMPLETE
+                if (scene_confirmation and not failure and not complete and len(successful) == len(samples)
+                        and origins.keys() <= {r["path"] for r in prefetched_rows}):
+                    missing = tuple(event_epoch + t for t in planned_offsets if t not in samples_by_offset)
+                    issue = _closed_scene_gap(prefetched_rows, missing) or issue
             return replace(
                 result, sampling_failure=issue,
                 recording_gap=(
@@ -2060,7 +2172,7 @@ class RecordedMotionObjectDetector:
                         if sampler.time_rejected:
                             # This immutable generation has lost its clock.
                             # A fresh index cannot repair the same cut.
-                            failed(SamplingFailure.INCOMPLETE)
+                            failed(SamplingFailure.CLOCK if scene_confirmation else SamplingFailure.INCOMPLETE)
                             attempted.add(sample_offset)
                             continue
                         recording_missing = True
@@ -2730,7 +2842,7 @@ class RecordedMotionObjectDetector:
         *,
         timing: dict[str, float] | None = None,
         workload: str = "refinement",
-        route_analysis: _RouteAnalysis | None = None,
+        route_analysis: _RouteAnalysis | _FirstScenePass | None = None,
         source: tuple = (),
     ) -> list[dict[str, Any]]:
         check_evidence_cancellation()
