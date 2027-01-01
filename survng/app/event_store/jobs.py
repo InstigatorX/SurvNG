@@ -212,6 +212,34 @@ def detection_job_occurrence_equivalent(
     }
 
 
+def _needs_first_alert_validation(payload: dict[str, Any]) -> bool:
+    """Only a live hit still awaiting a verdict on its own event may advance."""
+    event_id = payload.get("existing_event_id")
+    context = payload.get("completion_context")
+    qualification = payload.get("qualification")
+    return (
+        event_id is not None
+        and isinstance(context, dict) and context.get("live_event_id") == event_id
+        and isinstance(qualification, dict)
+        and qualification.get("alert_eligible") is False
+        and qualification.get("object_requirement_evidence_present") is True
+        and not qualification.get("cover_only")
+        and not qualification.get("scene_discovery")
+        and not isinstance(payload.get("refined_outcome"), dict)
+    )
+
+
+def queued_detection_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """Record enqueue intent separately from the worker's mutable evidence."""
+    if payload.get("existing_event_id") is None:
+        return payload
+    return {**payload, "first_alert_validation": _needs_first_alert_validation(payload)}
+
+
+def _legacy_first_alert_validation(raw: str) -> bool:
+    return _needs_first_alert_validation(json.loads(raw))
+
+
 def route_check_key(occurrence: str) -> str:
     """The same key links a live delivery and its recorded follow-up."""
     return f"check:{occurrence}"
@@ -308,7 +336,12 @@ class EventStoreJobsMixin:
     """Durable detection-job and motion-trigger ledger on detection-jobs.sqlite3."""
 
     def _connect_jobs(self) -> sqlite3.Connection:
-        return connect_database(self.jobs_db_path, "jobs")
+        conn = connect_database(self.jobs_db_path, "jobs")
+        # Register once per connection. Replacing the function during a
+        # claim invalidates SQLite's prepared statements on a reused writer.
+        conn.create_function("legacy_first_alert_validation", 1, _legacy_first_alert_validation,
+                             deterministic=True)
+        return conn
 
     def _init_jobs_db(self) -> None:
         """Initialize the small local security-work ledger independently."""
@@ -768,7 +801,7 @@ class EventStoreJobsMixin:
         now = time.time()
         now_iso = datetime.fromtimestamp(now, timezone.utc).isoformat()
         available_at = now if available_at is None else max(now, float(available_at))
-        payload_json = durable_json_dumps(payload, sort_keys=True)
+        payload_json = durable_json_dumps(queued_detection_payload(payload), sort_keys=True)
         watch = route_watch_of_check(payload)
         policy = route_policy(payload) if watch else None
         requested_window = payload["qualification"].get("route_requested_window") if watch else None
@@ -1031,29 +1064,25 @@ class EventStoreJobsMixin:
                            when json_extract(payload_json, '$.qualification.scene_discovery') = 1 then 2
                            when json_extract(payload_json, '$.existing_event_id') is not null then 1
                            else 0
-                       end as kind,
-                       case when :last_route_claim is not null and route_watch_id is null
-                                 and attempts = 0 and released_at is null and redelivery_deadline is null
-                            then json_extract(payload_json, '$.existing_event_id') =
-                                 json_extract(payload_json, '$.completion_context.live_event_id')
-                                 and json_type(payload_json, '$.qualification.alert_eligible') = 'false'
-                                 and json_type(payload_json, '$.qualification.object_requirement_evidence_present') = 'true'
-                                 and json_extract(payload_json, '$.qualification.cover_only') is not 1
-                       end as live_hit
+                       end as kind
                 from detection_jobs
                 where camera_id = :camera and state = 'queued' and available_at <= :now
             ),
             -- Only the next linked event may advance. Do not jump an earlier
             -- deadline or a watch that has not yet had a turn.
             next_event as (
-                select id, ready, live_hit from due where kind = 1 and attempts = 0
+                select id, ready from due where kind = 1 and attempts = 0
                 order by own_ready, created_at desc, id desc limit 1
             ),
             live_turn as materialized (
-                select id from next_event
-                where live_hit and :event_age > :probe_age and ready + :probe_age > :now
+                select e.id from next_event e join detection_jobs j on j.id=e.id
+                where :event_age > :probe_age and e.ready + :probe_age > :now
+                  and j.route_watch_id is null and j.released_at is null and j.redelivery_deadline is null
                   and exists (select 1 from due where kind = 0)
                   and exists (select 1 from detection_jobs where id = :last_route_claim and state = 'completed')
+                  -- Evaluate at most one legacy event, without rewriting it.
+                  and coalesce(json_extract(j.payload_json, '$.first_alert_validation'),
+                               legacy_first_alert_validation(j.payload_json)) = 1
                   -- Each competing watch needs a completion while its
                   -- siblings waited. A pause or a lease cannot count.
                   and not exists (

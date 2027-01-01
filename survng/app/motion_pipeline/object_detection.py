@@ -1436,7 +1436,8 @@ class RecordedMotionObjectDetector:
             )
         if confirming_scene and result.resume_at is None:
             batches = [o for o in result.objects if o.get("status") == "scene_observations"]
-            if not any(batch.get("samples") for batch in batches):
+            missing_batch = not any(batch.get("samples") for batch in batches)
+            if missing_batch:
                 batch = {"status": "scene_observations", "observations": [],
                          "samples": _scene_sample_records([], [], event_at.timestamp(), self.camera.id,
                                                           _flatten_refinement_stages(stages)),
@@ -1449,9 +1450,11 @@ class RecordedMotionObjectDetector:
                         if sample["status"] == "failed":
                             metadata = sample["metadata"]
                             metadata["sampling_failure"] = str(result.sampling_failure)
+                            # A rejected pass without retained samples has one
+                            # cause. A partial pass can have distinct failures
+                            # in each slot, including frames never inferred.
                             if not metadata.get("reason") or (
-                                metadata["reason"] == "recorded_frame_unavailable"
-                                and result.sampling_failure != SamplingFailure.INCOMPLETE
+                                missing_batch and result.sampling_failure != SamplingFailure.INCOMPLETE
                             ):
                                 metadata["reason"] = str(result.sampling_failure)
         return result
@@ -1767,18 +1770,19 @@ class RecordedMotionObjectDetector:
         )
         # A previous pass already evaluated every available slot after
         # recording began. Poll the index without reserving decode memory
-        # until coverage changes. Claims in the last 25 seconds get a
-        # full read (one retry interval plus the decode budget and margin).
+        # until coverage changes. Reserve a full read before the deadline.
         gap_key = (scene_request or {}).get("detection_intent_id")
         if gap_key:
             coverage = (event_epoch, planned_offsets, _recording_coverage(prefetched_rows))
             reason = scene_request.get("scene_retry_reason")
-            if (reason in (SamplingFailure.BEFORE_START, SamplingFailure.GAP)
-                    and time.time() + 25 < scene_request.get("scene_deadline_epoch", 0)):
+            resume_at = scene_verification.next_verification_at(
+                time.time(), deadline=scene_request.get("scene_deadline_epoch", 0), decode_seconds=retry_seconds,
+            )
+            if reason in (SamplingFailure.BEFORE_START, SamplingFailure.GAP) and resume_at is not None:
                 with self._route_analysis_lock:
                     unchanged = self._scene_gaps.get(gap_key) == coverage
                 if unchanged:
-                    return RecordedDetectionResult(None, [], "", timing, resume_at=time.time() + 15,
+                    return RecordedDetectionResult(None, [], "", timing, resume_at=resume_at,
                                                    sampling_failure=SamplingFailure(reason))
         memory_lease = None
         budget = self.decode_budget

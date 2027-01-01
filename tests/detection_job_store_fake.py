@@ -17,6 +17,7 @@ from survng.app.event_store.jobs import (
     DETECTION_EVENT_JOB_MAXIMUM_AGE_SECONDS,
     DETECTION_JOB_MAXIMUM_AGE_SECONDS,
     detection_job_occurrence_equivalent,
+    queued_detection_payload,
     route_watch_of_check,
     route_policy,
 )
@@ -62,7 +63,7 @@ class MemoryDetectionJobStore:
                 return "coalesced"
             self._jobs[job_id] = {
                 "id": job_id, "camera_id": camera_id, "dedupe_key": dedupe_key,
-                "payload": copy.deepcopy(payload), "state": "queued", "attempts": 0,
+                "payload": copy.deepcopy(queued_detection_payload(payload)), "state": "queued", "attempts": 0,
                 "available_at": time.monotonic() + delay,
                 "created_at_monotonic": time.monotonic(),
                 "released_at_monotonic": None,
@@ -179,16 +180,10 @@ class MemoryDetectionJobStore:
                     ), default=None)
 
                     if next_event is not None:
-                        payload = next_event["payload"]
-                        context = payload.get("completion_context") or {}
-                        qualification = payload.get("qualification") or {}
                         if (
                             self._evidence_ready(next_event, epoch_offset) + maximum_age_seconds > now
                             and next_event["released_at_monotonic"] is None and not next_event.get("redelivery_deadline")
-                            and context.get("live_event_id") == payload["existing_event_id"]
-                            and qualification.get("alert_eligible") is False
-                            and qualification.get("object_requirement_evidence_present") is True
-                            and not qualification.get("cover_only")
+                            and next_event["payload"].get("first_alert_validation") is True
                         ):
                             borrowed_turn = next_event
 

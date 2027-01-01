@@ -700,7 +700,7 @@ class FaceCaptureService:
                 progress = paused.progress
             del paused
             with cancellable_evidence_work(
-                cancelled, source="face_capture", admission_wait=CAPTURE_WAIT_SECONDS,
+                stopped, poll=cancelled, source="face_capture", admission_wait=CAPTURE_WAIT_SECONDS,
             ):
                 budget = admission_budget()
                 result = capture_event(

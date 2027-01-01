@@ -2013,16 +2013,28 @@ def test_parallel_confirmation_is_bounded_and_joined_on_worker_exit(monkeypatch)
         if priority_only and release.wait(3):
             finished.set()
 
-    monkeypatch.setattr(first, "_claim_scene_candidate", lambda **kwargs: {"id": "one"})
-    monkeypatch.setattr(first, "_verify_scene_candidate", verify)
+    waiting = threading.Event()
     claim_other = Mock(return_value=None)
-    monkeypatch.setattr(other, "_claim_scene_candidate", claim_other)
+
+    def claim_first(*, priority_only, before_claim, **kwargs):
+        assert priority_only and before_claim()
+        return {"id": "one"}
+
+    def wait_to_claim(*, priority_only, before_claim, **kwargs):
+        waiting.set()
+        if before_claim():
+            return claim_other(priority_only=priority_only)
+
+    monkeypatch.setattr(first, "_claim_scene_candidate", claim_first)
+    monkeypatch.setattr(first, "_verify_scene_candidate", verify)
+    monkeypatch.setattr(other, "_claim_scene_candidate", wait_to_claim)
 
     def loop():
         first._start_confirmation()
         try:
             assert started.wait(3)
             other._start_confirmation()
+            assert waiting.wait(3)
             claim_other.assert_not_called()
         finally:
             release.set()
@@ -2032,5 +2044,445 @@ def test_parallel_confirmation_is_bounded_and_joined_on_worker_exit(monkeypatch)
     with pytest.raises(sqlite3.OperationalError, match="locked"):
         first._run_refinements_until_error()
     assert finished.is_set() and first._confirmation is None
-    other._start_confirmation()
+    other._confirmation.join(3)
+    assert not other._confirmation.is_alive()
     claim_other.assert_called_once_with(priority_only=True)
+
+
+def _queue_candidate(store, camera, *, early=False, suffix=""):
+    now = time.time()
+    seed = f"seed-{camera}{suffix}"
+    store.acquire_scene_sample(
+        camera_id=camera, sample_id=seed, captured_epoch=now - 7,
+        source="live_discovery", status="complete", observations=[],
+    )
+    return store.enqueue_scene_candidate(
+        camera, seed_sample_id=seed, start_epoch=now - 12, end_epoch=now - 2,
+        available_at_epoch=now + 15 if early else now - 1, deadline_epoch=now + 60,
+    )
+
+
+def _ordinary_work(store, camera):
+    now = datetime.now(timezone.utc)
+    store.enqueue_detection_job(
+        job_id=camera, camera_id=camera, dedupe_key=camera,
+        payload={"topic": "motion", "event_at": now.isoformat()},
+    )
+
+
+def test_slow_recording_probe_neither_leases_a_candidate_nor_blocks_busy_cameras(tmp_path):
+    store = EventStore(tmp_path)
+    probing, release = threading.Event(), threading.Event()
+    completed = {cam: threading.Event() for cam in ("fast", "slow")}
+    confirmed = threading.Event()
+
+    def probe(*args):
+        probing.set()
+        assert release.wait(10)
+        return False
+
+    def service(camera):
+        _queue_candidate(store, camera, early=camera == "slow")
+        _ordinary_work(store, camera)
+        decision = Mock()
+        instance = MotionIncidentService(
+            camera_id=camera, decision_processor=decision, refinement_store=store,
+            scene_evidence_ready=probe if camera == "slow" else None,
+        )
+
+        def refine(topic, message, event_at, qualification, **kwargs):
+            if topic == "motion":
+                if camera == "fast":
+                    assert confirmed.wait(10)
+                return MotionDecisionOutcome(None, "", False)
+            store.record_scene_activity_decision(
+                decision_id=camera, sample_ids=qualification["scene_seed_sample_ids"],
+                verdict="unsupported", activity_epoch=None, reason="clear", policy_version=1,
+            )
+            return MotionDecisionOutcome(None, "", False, scene_activity_decision_id=camera)
+
+        def observe(stage, started):
+            if stage == "verification" and camera == "fast":
+                confirmed.set()
+            if stage == "complete":
+                completed[camera].set()
+
+        decision.refine.side_effect = refine
+        instance._record_worker_stage = observe
+        return instance
+
+    slow, fast = service("slow"), service("fast")
+    stop = threading.Event()
+    try:
+        slow.start(stop)
+        assert probing.wait(3)
+        fast.start(stop)
+        assert completed["slow"].wait(3)
+        assert confirmed.wait(3)
+        assert completed["fast"].wait(3)
+        with store._connect() as conn:
+            assert list(map(tuple, conn.execute(
+                "select camera_id,state,attempts,lease_owner from scene_candidate_jobs order by camera_id"
+            ))) == [("fast", "complete", 1, ""), ("slow", "pending", 0, "")]
+    finally:
+        stop.set()
+        release.set()
+        slow.request_stop()
+        fast.request_stop()
+        assert slow.wait_stopped(3) and fast.wait_stopped(3)
+    assert not store.pending_detection_job_ids("slow")
+    assert not store.pending_detection_job_ids("fast")
+
+
+def test_parallel_confirmation_serves_ready_cameras_fifo_and_cancels_waiters():
+    from concurrent.futures import ThreadPoolExecutor
+    from survng.app.motion_incidents import _confirmation_turn
+
+    served = []
+    stop = threading.Event()
+
+    def wait_for_turn(camera, queued):
+        def cancelled():
+            queued.set()
+            return camera == "stopping" and stop.is_set()
+
+        with _confirmation_turn(cancelled) as reserve:
+            if reserve():
+                served.append(camera)
+                return True
+            return False
+
+    with ThreadPoolExecutor(max_workers=3) as workers:
+        with _confirmation_turn(lambda: False) as first:
+            assert first()
+            tasks = {}
+            for camera in ("waiting", "stopping", "returning"):
+                queued = threading.Event()
+                tasks[camera] = workers.submit(wait_for_turn, camera, queued)
+                assert queued.wait(3)
+            stop.set()
+            assert tasks["stopping"].result(timeout=3) is False
+            assert not served
+        assert tasks["waiting"].result(timeout=3)
+        assert tasks["returning"].result(timeout=3)
+    assert served == ["waiting", "returning"]
+
+
+def test_parallel_turn_wait_holds_no_scene_lease_and_rechecks_merged_evidence(tmp_path):
+    store = EventStore(tmp_path)
+    initial = _queue_candidate(store, "gate", early=True)
+    merged = []
+
+    def reserve():
+        row = _queue_candidate(store, "gate", early=True, suffix="-new")
+        assert row["id"] == initial["id"]
+        merged.append((row["generation"], row["state"], row["attempts"]))
+        return True
+
+    assert store.claim_scene_candidate(
+        "gate", lease_owner="worker", priority_only=True, early_ready=lambda *_: True,
+        before_claim=reserve,
+    ) is None
+    assert merged == [(2, "pending", 0)]
+
+
+@pytest.mark.parametrize("stopping", [False, True])
+def test_camera_retires_queued_parallel_turn_when_ordinary_work_ends(tmp_path, monkeypatch, stopping):
+    from survng.app.motion_incidents import _confirmation_turn
+
+    store = EventStore(tmp_path)
+    _queue_candidate(store, "gate")
+    _ordinary_work(store, "gate")
+    waiting, stop = threading.Event(), threading.Event()
+    service, decision = _service(MotionDecisionOutcome(None, "", False), refinement_store=store)
+    claim = store.claim_scene_candidate
+
+    def observe_claim(*args, before_claim=None, **kwargs):
+        def enter_queue():
+            waiting.set()
+            return before_claim()
+
+        return claim(*args, before_claim=enter_queue if before_claim else None, **kwargs)
+
+    def refine(topic, message, event_at, qualification, **kwargs):
+        if topic == "motion":
+            assert waiting.wait(3)
+            return MotionDecisionOutcome(None, "", False)
+        store.record_scene_activity_decision(
+            decision_id="idle", sample_ids=qualification["scene_seed_sample_ids"],
+            verdict="unsupported", activity_epoch=None, reason="clear", policy_version=1,
+        )
+        return MotionDecisionOutcome(None, "", False, scene_activity_decision_id="idle")
+
+    def record(stage, started):
+        if stage == ("complete" if stopping else "verification"):
+            stop.set()
+
+    monkeypatch.setattr(store, "claim_scene_candidate", observe_claim)
+    decision.refine.side_effect = refine
+    service._record_worker_stage = record
+    try:
+        with _confirmation_turn(lambda: False) as busy_camera:
+            assert busy_camera()
+            service.start(stop)
+            assert waiting.wait(3) and stop.wait(3)
+            # Even with the extra slot occupied elsewhere, the worker can
+            # either stop cleanly or verify on its newly idle ordinary turn.
+            assert service.wait_stopped(3)
+    finally:
+        stop.set()
+        service.request_stop()
+        assert service.wait_stopped(3)
+    with store._connect() as conn:
+        row = conn.execute("select state,attempts,lease_owner from scene_candidate_jobs").fetchone()
+        assert tuple(row) == (("pending", 0, "") if stopping else ("complete", 1, ""))
+    assert not store.pending_detection_job_ids("gate")
+
+
+def test_blocked_idle_probe_releases_worker_for_ordinary_work_and_scheduled_verification(tmp_path, monkeypatch):
+    now = time.time()
+    monkeypatch.setattr("time.time", lambda: now)
+    store = EventStore(tmp_path)
+    _queue_candidate(store, "gate", early=True)
+    service, decision = _service(MotionDecisionOutcome(None, "", False), refinement_store=store)
+    probing, release, verified = (threading.Event() for _ in range(3))
+    order = []
+
+    def probe(*window):
+        probing.set()
+        assert release.wait(10)
+        return True
+
+    def refine(topic, message, event_at, qualification, **kwargs):
+        order.append(topic)
+        if topic == "motion":
+            return MotionDecisionOutcome(None, "", False)
+        assert not qualification.get("early_scene_confirmation")
+        store.record_scene_activity_decision(
+            decision_id="fallback", sample_ids=qualification["scene_seed_sample_ids"],
+            verdict="unsupported", activity_epoch=None, reason="clear", policy_version=1,
+        )
+        return MotionDecisionOutcome(None, "", False, scene_activity_decision_id="fallback")
+
+    def observe(stage, started):
+        if stage == "verification":
+            verified.set()
+
+    service.scene_evidence_ready = probe
+    service._record_worker_stage = observe
+    decision.refine.side_effect = refine
+    stop = threading.Event()
+    try:
+        service.start(stop)
+        assert probing.wait(3)
+        now += 16
+        service._queue_refinement(_RefinementJob(
+            "motion", "", datetime.fromtimestamp(now, timezone.utc), {}, None, True, True, None, None,
+        ))
+        assert verified.wait(3)
+    finally:
+        stop.set()
+        service.request_stop()
+        release.set()
+        assert service.wait_stopped(3)
+    assert order == ["motion", "scene/confirmation"]
+    with store._connect() as conn:
+        assert tuple(conn.execute(
+            "select state, attempts, lease_owner from scene_candidate_jobs"
+        ).fetchone()) == ("complete", 1, "")
+
+
+def test_idle_readiness_wakes_owner_and_reuses_a_single_helper(tmp_path, monkeypatch):
+    from survng.app.motion_incidents import _confirmation_turn
+
+    monkeypatch.setattr("survng.app.motion_incidents.SCENE_PROBE_INTERVAL_SECONDS", 0.1)
+    store = EventStore(tmp_path)
+    _queue_candidate(store, "gate", early=True)
+    service, decision = _service(MotionDecisionOutcome(None, "", False), refinement_store=store)
+    probes, owners = [], []
+
+    def probe(*window):
+        probes.append(threading.current_thread())
+        return len(probes) == 2
+
+    def refine(topic, message, event_at, qualification, **kwargs):
+        assert qualification["early_scene_confirmation"]
+        owners.append(threading.current_thread())
+        store.record_scene_activity_decision(
+            decision_id="early", sample_ids=qualification["scene_seed_sample_ids"],
+            verdict="unsupported", activity_epoch=None, reason="clear", policy_version=1,
+        )
+        return MotionDecisionOutcome(None, "", False, scene_activity_decision_id="early")
+
+    stop = threading.Event()
+    service.scene_evidence_ready = probe
+    decision.refine.side_effect = refine
+    service._record_worker_stage = lambda stage, _: stop.set() if stage == "verification" else None
+    try:
+        with _confirmation_turn(lambda: False) as busy_camera:
+            assert busy_camera()
+            service.start(stop)
+            worker = service._refinement_thread
+            assert stop.wait(3)
+    finally:
+        stop.set()
+        service.request_stop()
+        assert service.wait_stopped(3)
+    assert owners == [worker]
+    assert len(probes) == 2 and probes[0] is probes[1] and probes[0] is not worker
+    assert not probes[0].is_alive()
+
+
+def test_ready_window_cannot_be_borrowed_by_a_different_candidate(tmp_path, monkeypatch):
+    monkeypatch.setattr("survng.app.motion_incidents.SCENE_PROBE_INTERVAL_SECONDS", 0.2)
+    store = EventStore(tmp_path)
+    seed = _queue_candidate(store, "gate", early=True)
+    service, decision = _service(MotionDecisionOutcome(None, "", False), refinement_store=store)
+    checking, release, rechecked, stop = (threading.Event() for _ in range(4))
+
+    def probe(captured, start, end):
+        if start == seed["start_epoch"]:
+            checking.set()
+            return release.wait(5)
+        rechecked.set()
+        return False
+
+    service.scene_evidence_ready = probe
+    try:
+        service.start(stop)
+        assert checking.wait(3)
+        # A different recording window moves to the head while the original
+        # one is being probed. Only the original window has been observed.
+        now = time.time()
+        store.acquire_scene_sample(
+            camera_id="gate", sample_id="earlier", captured_epoch=now - 50,
+            source="live_discovery", status="complete", observations=[],
+        )
+        store.enqueue_scene_candidate(
+            "gate", seed_sample_id="earlier", start_epoch=now - 55, end_epoch=now - 45,
+            available_at_epoch=now + 7, deadline_epoch=now + 60,
+        )
+        release.set()
+        assert rechecked.wait(3)
+    finally:
+        stop.set()
+        service.request_stop()
+        release.set()
+        assert service.wait_stopped(3)
+    decision.refine.assert_not_called()
+    with store._connect() as conn:
+        assert tuple(conn.execute("select count(*),sum(attempts) from scene_candidate_jobs").fetchone()) == (2, 0)
+
+
+@pytest.mark.parametrize("transition", ["before_claim", "during_claim", "after_empty_claim", "during_retirement"])
+@pytest.mark.parametrize("scheduled", [False, True], ids=["recording_ready", "scheduled_check"])
+def test_ready_idle_probe_follows_worker_into_a_long_ordinary_job(tmp_path, monkeypatch, transition, scheduled):
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
+    monkeypatch.setattr("survng.app.motion_incidents.SCENE_PROBE_INTERVAL_SECONDS", 0.1)
+    store = EventStore(tmp_path)
+    _queue_candidate(store, "gate", early=True)
+    service, decision = _service(MotionDecisionOutcome(None, "", False), refinement_store=store)
+    probing, ready, sleeping, resume = (threading.Event() for _ in range(4))
+    retiring, ordinary, finish, verified, stop = (threading.Event() for _ in range(5))
+    probed = []
+    next_delay, claim, candidate = (
+        service._recovery_wait_seconds, store.claim_detection_job, store.claim_scene_candidate,
+    )
+
+    def probe(*window):
+        nonlocal now
+        probed.append(window)
+        probing.set()
+        assert ready.wait(10)
+        if scheduled:
+            # The recording was unavailable. The next poll finds the
+            # scheduled check due without any early readiness result.
+            now += 16
+            return False
+        return True
+
+    def idle(deadline):
+        if not sleeping.is_set():
+            sleeping.set()
+            assert resume.wait(10)
+        return next_delay(deadline)
+
+    def queue_ordinary():
+        service._queue_refinement(_RefinementJob(
+            "motion", "", datetime.now(timezone.utc), {}, None, True, True, None, None,
+        ))
+
+    def take_job(*args, **kwargs):
+        if transition == "during_claim" and sleeping.is_set() and not ready.is_set():
+            ready.set()
+            assert service._confirmation_exit.wait(3)
+        job = claim(*args, **kwargs)
+        if transition == "after_empty_claim" and ready.is_set() and job is None:
+            # Admission can interrupt the idle claim before its hint is used.
+            queue_ordinary()
+        return job
+
+    def check_candidate(*args, **kwargs):
+        before = kwargs.get("before_claim")
+
+        def decline():
+            # A reservation was declined while idle. The worker gets busy
+            # before the helper can hand back its ready window.
+            assert not before()
+            retiring.set()
+            assert ordinary.wait(3)
+            return False
+
+        if transition == "during_retirement" and before and not retiring.is_set():
+            kwargs["before_claim"] = decline
+        return candidate(*args, **kwargs)
+
+    def refine(topic, message, event_at, qualification, **kwargs):
+        if topic == "motion":
+            ordinary.set()
+            assert finish.wait(10)
+            return MotionDecisionOutcome(None, "", False)
+        assert bool(qualification.get("early_scene_confirmation")) is not scheduled
+        store.record_scene_activity_decision(
+            decision_id="validated", sample_ids=qualification["scene_seed_sample_ids"],
+            verdict="unsupported", activity_epoch=None, reason="clear", policy_version=1,
+        )
+        return MotionDecisionOutcome(None, "", False, scene_activity_decision_id="validated")
+
+    def observe(stage, started):
+        if stage == "verification":
+            verified.set()
+        if stage == "complete":
+            stop.set()
+
+    monkeypatch.setattr(store, "claim_detection_job", take_job)
+    monkeypatch.setattr(store, "claim_scene_candidate", check_candidate)
+    service._recovery_wait_seconds = idle
+    service._record_worker_stage = observe
+    service.scene_evidence_ready = probe
+    decision.refine.side_effect = refine
+    try:
+        service.start(stop)
+        assert probing.wait(3) and sleeping.wait(3)
+        if transition != "after_empty_claim":
+            queue_ordinary()
+        if transition != "during_claim":
+            ready.set()
+            assert (retiring if transition == "during_retirement" else service._confirmation_exit).wait(3)
+        resume.set()
+        assert ordinary.wait(3) and verified.wait(3)
+        finish.set()
+        assert stop.wait(3)
+    finally:
+        ready.set()
+        resume.set()
+        finish.set()
+        stop.set()
+        service.request_stop()
+        assert service.wait_stopped(3)
+    assert len(probed) == 1
+    with store._connect() as conn:
+        assert tuple(conn.execute(
+            "select state, attempts, lease_owner from scene_candidate_jobs"
+        ).fetchone()) == ("complete", 1, "")

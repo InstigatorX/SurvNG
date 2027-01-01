@@ -23,6 +23,7 @@ SCENE_CONFIRMATION_MAX_WINDOW_SECONDS = 40.0
 # A speculative attempt may miss a segment that is still being finalized.
 # Reserve a turn for the first check and one retry, never an unbounded series.
 SCENE_PRIORITY_ATTEMPTS = 2
+_PRIORITY_CANDIDATE_FILTER = f"and attempts<{SCENE_PRIORITY_ATTEMPTS} and decision_id is null "
 
 
 def _json(value):
@@ -711,36 +712,49 @@ class EventStoreSceneAcquisitionMixin:
                                (candidate_id,generation)).fetchone()
             return dict(row) if row else None
 
-    def claim_scene_candidate(self, camera_id, *, lease_owner, lease_seconds=60, early_ready=None, priority_only=False):
-        if not lease_owner:
-            raise ValueError("lease owner required")
-        now=time.time()
-        # Apply the same restriction before the readiness probe and again
-        # under the writer lock. An old retry cannot steal a reserved turn.
-        priority_filter = (
-            f"and attempts<{SCENE_PRIORITY_ATTEMPTS} and decision_id is null " if priority_only else ""
-        )
-        ordering = "attempts,available_at_epoch,created_at" if priority_only else "available_at_epoch,created_at"
+    def _poll_scene_candidate(self, camera_id, *, priority_only, allow_early):
+        """Check durable eligibility without claiming work or probing storage."""
+        now = time.time()
+        priority_filter = _PRIORITY_CANDIDATE_FILTER if priority_only else ""
         # Idle camera workers must not reserve the shared SQLite writer.
         with polling_connection(self.db_path) as conn:
             due=conn.execute("select 1 from scene_candidate_jobs where camera_id=? and state in ('pending','running') "
                              "and (lease_expires_at_epoch is null or lease_expires_at_epoch<=?) "
                              f"{priority_filter}and (available_at_epoch<=? or deadline_epoch<=?) limit 1",(camera_id,now,now,now)).fetchone()
             early = None
-            if due is None and early_ready is not None:
+            if due is None and allow_early:
                 early = conn.execute(
                     "select j.id,j.generation,j.start_epoch,j.end_epoch,s.captured_epoch "
                     "from scene_candidate_jobs j join acquired_samples s "
                     "on s.id=json_extract(j.seed_sample_ids_json,'$[0]') "
                     "where j.camera_id=? and j.state='pending' and j.attempts=0 and j.generation=1 "
                     "and j.available_at_epoch>? and j.end_epoch<=? and j.deadline_epoch>? "
-                    "order by j.available_at_epoch limit 1", (camera_id,now,now,now),
+                    f"{priority_filter}order by j.available_at_epoch limit 1", (camera_id,now,now,now),
                 ).fetchone()
-        # Recording I/O must not hold a transaction or the events lock.
-        if due is None and (early is None or not early_ready(
+        return due is not None, early
+
+    def has_priority_scene_candidate(self, camera_id, *, allow_early):
+        """An advisory hint for launching a helper. The claim rechecks everything."""
+        due, early = self._poll_scene_candidate(camera_id, priority_only=True, allow_early=allow_early)
+        return due or early is not None
+
+    def claim_scene_candidate(self, camera_id, *, lease_owner, lease_seconds=60, early_ready=None,
+                              priority_only=False, before_claim=None):
+        if not lease_owner:
+            raise ValueError("lease owner required")
+        due, early = self._poll_scene_candidate(
+            camera_id, priority_only=priority_only, allow_early=early_ready is not None,
+        )
+        # Both recording I/O and waiting for a parallel turn must finish
+        # before acquiring a lease, opening a transaction or taking a lock.
+        if not due and (early is None or not early_ready(
             early["captured_epoch"], early["start_epoch"], early["end_epoch"],
         )):
             return None
+        if before_claim is not None and not before_claim():
+            return None
+        priority_filter = _PRIORITY_CANDIDATE_FILTER if priority_only else ""
+        ordering = "attempts,available_at_epoch,created_at" if priority_only else "available_at_epoch,created_at"
         with self._lock,self._connect() as conn:
             conn.execute("begin immediate")
             now = time.time()
@@ -753,7 +767,7 @@ class EventStoreSceneAcquisitionMixin:
             if row is None and early is not None:
                 row = conn.execute(
                     "select * from scene_candidate_jobs where id=? and generation=? "
-                    "and state='pending' and attempts=0 and deadline_epoch>?",
+                    f"and state='pending' and attempts=0 and deadline_epoch>? {priority_filter}",
                     (early["id"], early["generation"], now),
                 ).fetchone()
             if row is None:

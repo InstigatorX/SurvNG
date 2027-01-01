@@ -760,6 +760,74 @@ class InferenceSupervisorTest(unittest.TestCase):
             self.assertTrue(pending.result(timeout=1))
         supervisor._leave_device_workload(refinement)
 
+    def test_confirmation_heartbeat_does_not_hold_up_live_admission(self) -> None:
+        from survng.app.evidence_work import cancellable_evidence_work
+
+        supervisor = self.supervisor
+        refinement = InferenceWorkload.INCIDENT_REFINEMENT
+        initial = InferenceWorkload.INCIDENT_INITIAL
+        self.assertTrue(supervisor._enter_device_workload(refinement))
+        waited, renewing, release = threading.Event(), threading.Event(), threading.Event()
+        wait = supervisor._device_condition.wait
+
+        def signal_wait(timeout):
+            waited.set()
+            return wait(timeout)
+
+        def heartbeat():
+            if waited.is_set():
+                renewing.set()
+                self.assertTrue(release.wait(3))
+            return False
+
+        def confirm():
+            with cancellable_evidence_work(heartbeat, optional=False, admission_wait=.65):
+                return supervisor._enter_device_workload(refinement)
+
+        with patch.object(supervisor._device_condition, "wait", side_effect=signal_wait), ThreadPoolExecutor(2) as pool:
+            pending = pool.submit(confirm)
+            try:
+                self.assertTrue(renewing.wait(1))
+                live = pool.submit(supervisor._enter_device_workload, initial, timeout=.05)
+                self.assertTrue(live.result(timeout=1))
+                supervisor._leave_device_workload(refinement)
+                supervisor._leave_device_workload(initial)
+            finally:
+                release.set()
+            self.assertTrue(pending.result(timeout=1))
+            supervisor._leave_device_workload(refinement)
+        self.assertEqual(supervisor.workload_status()["security_waiting"], 0)
+
+    def test_confirmation_wait_rechecks_generation_and_request_deadline(self) -> None:
+        from survng.app.evidence_work import cancellable_evidence_work
+
+        supervisor = self.supervisor
+        refinement = InferenceWorkload.INCIDENT_REFINEMENT
+        self.assertTrue(supervisor._enter_device_workload(refinement))
+
+        def wait(timeout):
+            nonlocal now
+            now += timeout
+            if restart:
+                supervisor._fence_device_locked()
+                supervisor._device_accepting = True
+
+        def heartbeat():
+            nonlocal now
+            if not restart and now > 0:
+                now += 1
+            return False
+
+        for restart in (True, False):
+            now = 0.
+            with self.subTest(restart=restart), \
+                 patch("survng.app.inference_runtime.supervisor.time.monotonic", lambda: now), \
+                 patch.object(supervisor._device_condition, "wait", side_effect=wait), \
+                 cancellable_evidence_work(heartbeat, optional=False, admission_wait=.04):
+                self.assertFalse(supervisor._enter_device_workload(refinement, timeout=.1))
+            self.assertEqual(supervisor.workload_status()["security_waiting"], 0)
+        supervisor._leave_device_workload(refinement)
+
     def test_confirmation_wait_is_bounded_per_frame_and_per_job(self) -> None:
         from survng.app.evidence_work import cancellable_evidence_work
         supervisor = self.supervisor
@@ -1380,6 +1448,108 @@ class InferenceSupervisorTest(unittest.TestCase):
 
         self.assertFalse(stopped)
         stop_tracker.assert_not_called()
+
+    def test_worker_heartbeat_does_not_block_a_live_request_or_survive_restart(self) -> None:
+        from survng.app.evidence_work import cancellable_evidence_work
+
+        worker = self.supervisor._object
+        waited, renewing, release = threading.Event(), threading.Event(), threading.Event()
+        wait = worker._admission.wait
+        connection = Mock()
+        connection.recv.side_effect = lambda: {
+            "id": connection.send.call_args.args[0]["id"], "ok": True, "result": [],
+        }
+
+        def signal_wait(timeout):
+            waited.set()
+            return wait(timeout)
+
+        def heartbeat():
+            if waited.is_set():
+                renewing.set()
+                self.assertTrue(release.wait(3))
+            return False
+
+        def confirm():
+            with cancellable_evidence_work(lambda: False, poll=heartbeat, optional=False):
+                return worker.request("detect", workload=InferenceWorkload.INCIDENT_REFINEMENT)
+
+        def finish_active_and_detect():
+            with worker._admission:
+                worker._admission_active = False
+                worker._admission.notify_all()
+            return worker.request("detect", workload=InferenceWorkload.INCIDENT_INITIAL, admission_timeout=.05)
+
+        with (
+            patch.object(worker._admission, "wait", side_effect=signal_wait),
+            patch.object(worker, "_connection", connection),
+            patch.object(worker, "_ensure_worker_locked", return_value=True),
+            ThreadPoolExecutor(2) as pool,
+        ):
+            worker._admission_active = True
+            confirmation = pool.submit(confirm)
+            try:
+                self.assertTrue(renewing.wait(1))
+                self.assertEqual(pool.submit(finish_active_and_detect).result(timeout=1), [])
+                worker.stop()
+                self.assertTrue(worker.start())
+                self.assertTrue(worker._admission_open)
+                # A replacement worker can run an equally ranked request
+                # even while the retired waiter is still in its slow poll.
+                worker._connection = connection
+                self.assertEqual(worker.request("detect", workload=InferenceWorkload.INCIDENT_REFINEMENT,
+                                                admission_timeout=.1), [])
+            finally:
+                release.set()
+            with self.assertRaises(InferenceUnavailable):
+                confirmation.result(timeout=1)
+        self.assertEqual(connection.send.call_count, 2)
+        self.assertEqual(worker.pending_requests(), 0)
+        self.assertFalse(worker._admission_active)
+        self.assertEqual(worker._admission_waiters, [])
+
+    def test_worker_restart_fences_frame_preparation_and_admitted_lock_wait(self) -> None:
+        frame = np.zeros((8, 8, 3), dtype=np.uint8)
+        for stage in ("resize", "admitted"):
+            worker = _InferenceWorker(_single_object_detector(), "object", {})
+            paused, release = threading.Event(), threading.Event()
+            fresh = Mock()
+            fresh.recv.side_effect = lambda: {"id": fresh.send.call_args.args[0]["id"], "ok": True, "result": []}
+
+            def prepare(image):
+                if stage == "resize":
+                    paused.set()
+                    self.assertTrue(release.wait(3))
+                return image, None
+
+            with (
+                self.subTest(stage=stage),
+                patch.object(worker, "_ensure_worker_locked", return_value=True),
+                patch.object(worker, "_prepare_object_frame", side_effect=prepare),
+                patch.object(worker, "_write_frame_locked", return_value={}),
+                ThreadPoolExecutor(1) as pool,
+            ):
+                with worker._lock:
+                    request = pool.submit(worker.request, "detect", frame=frame)
+                    try:
+                        if stage == "resize":
+                            self.assertTrue(paused.wait(1))
+                        else:
+                            deadline = time.monotonic() + 1
+                            while not worker._admission_active and time.monotonic() < deadline:
+                                time.sleep(.001)
+                            self.assertTrue(worker._admission_active)
+                        worker.stop()
+                        worker._connection = fresh
+                        self.assertTrue(worker.start())
+                    finally:
+                        release.set()
+                with self.assertRaises(InferenceUnavailable):
+                    request.result(timeout=1)
+                fresh.send.assert_not_called()
+                self.assertEqual(worker.request("detect", frame=frame), [])
+                self.assertEqual(worker.pending_requests(), 0)
+                worker.stop()
 
     def test_cancelled_refinement_respects_dispatch_and_reply_ownership(self) -> None:
         from survng.app.evidence_work import EvidenceWorkPreempted, cancellable_evidence_work

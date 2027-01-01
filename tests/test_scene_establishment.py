@@ -1056,10 +1056,9 @@ def test_confirmation_failure_cannot_strand_claimed_ordinary_job(tmp_path, monke
     assert service._refinements_completed == 1
     assert not store.pending_detection_job_ids("gate")
     with store._connect() as conn:
-        row = conn.execute("select state,lease_owner,available_at_epoch from scene_candidate_jobs").fetchone()
-        assert tuple(row)[:2] == ("pending", "")
-        if failure == "launch":
-            assert row[2] == max(1015, now + 1)
+        # Thread startup and unready probes spend no attempt and hold no lease.
+        row = conn.execute("select state,lease_owner,available_at_epoch,attempts from scene_candidate_jobs").fetchone()
+        assert tuple(row) == ("pending", "", 1015, 0)
 
 
 def test_recording_gap_rechecks_index_without_replacing_evidence(tmp_path, monkeypatch, caplog):
