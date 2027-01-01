@@ -1241,6 +1241,19 @@ class EventStoreJobsMixin:
             self.reconcile_motion_audits()
         return cancelled
 
+    def close_camera_evidence(self, camera_id: str, *, reason: str) -> int:
+        """Settle unfinished verification and cover work after a bounded drain.
+
+        The detection worker has stopped admitting work. Preserve other
+        workers' live claims and the evidence behind each terminal decision.
+        """
+        with self._lock, self._connect() as conn:
+            conn.execute("begin immediate")
+            now = time.time()
+            scenes = self._expire_scene_candidates(conn, camera_id, now, close_reason=reason)
+            covers = self._expire_cover_requirements(conn, camera_id, now, close_reason=reason)
+            return scenes + covers
+
     def pending_detection_job_ids(self, camera_id: str) -> set[str]:
         """Identify live jobs when their owner reconciles expired local state."""
         with self._connect_jobs() as conn:

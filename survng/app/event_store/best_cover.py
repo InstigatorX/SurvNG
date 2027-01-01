@@ -1,6 +1,6 @@
 """Durable whole-episode cover jobs ("best cover" pass).
 
-One job per closed camera episode, owned by the episode's first event (the
+One job per closed playback window, owned by its first admitted event (the
 event whose cover the incident shows). The job is presentation work only: it
 never changes admission, establishment, activity clocks, or alert decisions,
 and its promotion commits without an external notification. The lifecycle
@@ -17,6 +17,8 @@ from typing import Any
 
 from ..database_polling import polling_connection
 from ..incident_utils import portable_media_path
+from ..main_database import create_index_logged
+from .scene_continuity import CAMERA_EPISODES, CAMERA_GROUP, CAMERA_RUN_SQL
 
 BEST_COVER_TERMINAL_STATES = frozenset({"done", "skipped", "exhausted"})
 # Matches the fixed episode inactivity grace in scene admission: an episode
@@ -139,20 +141,43 @@ class EventStoreBestCoverMixin:
                     on event_best_cover_jobs(camera_id, state, available_at_epoch);
             """)
 
+            create_index_logged(
+                conn, "scene_camera_activity",
+                "create index if not exists scene_camera_activity on scene_episodes(camera_id,last_activity_epoch)",
+            )
+
     # A pending cover requirement owns the cover first; the pass waits rather
     # than racing that writer.
     _BEST_COVER_BLOCKED_SQL = (
         "exists(select 1 from event_cover_requirements r where r.event_id=b.event_id and r.state='pending')"
     )
-    _BEST_COVER_DISCOVERY_SQL = (
-        "select p.id as episode_id, min(m.event_id) as event_id from scene_episodes p "
-        "join scene_incidents i on i.id=p.incident_id "
-        "join scene_event_membership m on m.episode_id=p.id "
-        "where p.camera_id=:camera and p.last_activity_epoch<=:closed_before and p.last_activity_epoch>=:oldest "
-        "and i.state not in ('unconfirmed','merged') "
-        "and not exists(select 1 from event_best_cover_jobs b where b.episode_id=p.id) "
-        "group by p.id order by p.last_activity_epoch limit :limit"
-    )
+    # Limit discovery by camera and time before expanding complete groups.
+    # A more recent member may still be open or already own the job.
+    _BEST_COVER_DISCOVERY_SQL = f"""
+        with recent as (
+            select distinct p.incident_id,{CAMERA_GROUP} as camera_group
+            from {CAMERA_EPISODES} join scene_incidents i on i.id=p.incident_id
+            where p.camera_id=:camera and p.last_activity_epoch between :oldest and :closed_before
+              and i.state not in ('unconfirmed','merged')
+              and not exists(select 1 from event_best_cover_jobs b where b.episode_id={CAMERA_GROUP})
+        ), ready as (
+            select min(m.event_id) as event_id,max(p.last_activity_epoch) as latest
+            from recent r cross join {CAMERA_EPISODES}
+            join scene_event_membership m on m.episode_id=p.id
+            left join event_best_cover_jobs b on b.episode_id=p.id
+            where p.incident_id=r.incident_id and {CAMERA_GROUP}=r.camera_group
+            group by r.camera_group having latest<=:closed_before and count(b.event_id)=0
+            order by latest limit :limit
+        )
+        select m.episode_id,m.event_id from ready join scene_event_membership m using(event_id) order by ready.latest
+    """
+
+    @staticmethod
+    def _cover_scene_version(conn, event_id):
+        row = conn.execute(
+            "select i.id,i.revision from scene_event_membership m join scene_episodes p on p.id=m.episode_id "
+            "join scene_incidents i on i.id=p.incident_id where m.event_id=?", (event_id,)).fetchone()
+        return tuple(row) if row else None
 
     def claim_best_cover(
         self, camera_id: str, *, lease_owner: str, lease_seconds: float = 120.0,
@@ -205,10 +230,15 @@ class EventStoreBestCoverMixin:
             if row is None:
                 return None
             event = conn.execute("select * from events where id=?", (row["event_id"],)).fetchone()
-            episode = conn.execute("select * from scene_episodes where id=?", (row["episode_id"],)).fetchone()
-            if event is None or episode is None:
+            run = conn.execute(CAMERA_RUN_SQL + "select * from run", {"episode": row["episode_id"]}).fetchall()
+            if event is None or not run:
                 conn.execute("update event_best_cover_jobs set state='skipped',reason='episode_unavailable',"
                              "updated_at=? where event_id=?", (now, row["event_id"]))
+                return None
+            latest = max(p["last_activity_epoch"] for p in run)
+            if latest > params["closed_before"]:
+                conn.execute("update event_best_cover_jobs set available_at_epoch=? where event_id=?",
+                             (latest + settle_seconds, row["event_id"]))
                 return None
             conn.execute("update event_best_cover_jobs set attempts=attempts+1,lease_owner=?,"
                          "lease_expires_at_epoch=?,updated_at=? where event_id=?",
@@ -216,13 +246,16 @@ class EventStoreBestCoverMixin:
             job = self._decode_best_cover(conn.execute(
                 "select * from event_best_cover_jobs where event_id=?", (row["event_id"],)).fetchone())
             job["event"] = dict(event)
-            job["episode"] = dict(episode)
+            job["scene_version"] = self._cover_scene_version(conn, row["event_id"])
+            episode = next(p for p in run if p["id"] == row["episode_id"])
+            job["episode"] = dict(episode, start_epoch=min(p["start_epoch"] for p in run),
+                                  end_epoch=max(p["end_epoch"] for p in run), last_activity_epoch=latest)
             # Subjects of the episode's other events share its window; the
             # pass must not present one of theirs as this event's subject.
             labels: set[str] = set()
             for other in conn.execute("select e.objects_json from scene_event_membership m join events e "
-                                      "on e.id=m.event_id where m.episode_id=? and m.event_id!=?",
-                                      (row["episode_id"], row["event_id"])):
+                                      "on e.id=m.event_id where m.episode_id in (select value from json_each(?)) "
+                                      "and m.event_id!=?", (json.dumps([p["id"] for p in run]), row["event_id"])):
                 try:
                     items = json.loads(other["objects_json"] or "[]")
                 except (TypeError, ValueError):
@@ -285,7 +318,8 @@ class EventStoreBestCoverMixin:
     def promote_best_cover(
         self, event_id: int, *, snapshot_path: str, captured_at: float, frame_width: int,
         frame_height: int, subject: dict[str, Any], cover_metrics: dict[str, Any],
-        expected_revision: int, lease_owner: str, diagnostics: dict[str, Any] | None = None,
+        expected_revision: int, expected_scene: tuple[str, int], lease_owner: str,
+        diagnostics: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         """Replace presentation evidence only; admission facts stay as recorded.
 
@@ -313,7 +347,7 @@ class EventStoreBestCoverMixin:
                         snapshot_size_bytes=snapshot_size_bytes, captured_at=captured_at,
                         frame_width=frame_width, frame_height=frame_height, subject=subject,
                         cover_metrics=cover_metrics, expected_revision=expected_revision,
-                        lease_owner=lease_owner,
+                        lease_owner=lease_owner, expected_scene=expected_scene,
                     )
             except Exception:
                 # Revision races and database errors alike: nothing references
@@ -332,7 +366,7 @@ class EventStoreBestCoverMixin:
 
     def _promote_best_cover_locked(
         self, conn, event_id, *, portable_snapshot, snapshot_size_bytes, captured_at,
-        frame_width, frame_height, subject, cover_metrics, expected_revision, lease_owner,
+        frame_width, frame_height, subject, cover_metrics, expected_revision, lease_owner, expected_scene,
     ) -> tuple[str, Any, str]:
         """Return (decline reason, updated row, replaced snapshot) inside one transaction."""
         from .evidence import EventSnapshotChangedError
@@ -341,6 +375,10 @@ class EventStoreBestCoverMixin:
                         "and lease_owner=? and lease_expires_at_epoch>?",
                         (event_id, lease_owner, time.time())).fetchone() is None:
             raise EventSnapshotChangedError("best cover lease changed or expired")
+        # A split or correction may change the playback window without
+        # touching the event's evidence revision.
+        if self._cover_scene_version(conn, event_id) != expected_scene:
+            raise EventSnapshotChangedError("best cover scene changed")
         if self._snapshot_deletion_claimed(conn, portable_snapshot):
             return "snapshot_deletion_claimed", None, ""
         row = conn.execute("select * from events where id=?", (event_id,)).fetchone()

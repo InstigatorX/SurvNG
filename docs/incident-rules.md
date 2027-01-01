@@ -34,14 +34,15 @@ An incident closes after 45 seconds without activity on a camera. Unchanged
 stationary objects, recording padding and background observations do not keep
 it open. A new incident can start on the same camera during those 45 seconds.
 
+- SurvNG checks all confirmed activity in the window for a matching class
+  and incident zone. The class comes from the detector's own observation
+  and is paired with the zones recorded for that observation. Full-frame
+  detections without named zones can match by class. A match suggests
+  continuity but cannot prove identity.
 - Within 10 seconds of confirmed activity, a new event can continue the
   sequence even when the class or zone changes. This keeps an arrival and
-  a passenger stepping out together. Empty frames before the activity do
-  not establish this short interval.
-- After a longer pause, SurvNG looks for the same detected class in a shared
-  incident zone, using the zones recorded for each supporting detection.
-  A matching class and zone suggest continuity but cannot prove identity.
-  Full-frame detections without named zones can match by class.
+  a passenger stepping out together. The interval uses confirmation times.
+  Neither a late trigger nor an empty frame can supply a handoff.
 - When only one incident is a candidate, motion without a qualifying object
   can continue activity in the same named zone. For example, more movement
   on the road can extend a vehicle incident. After a quiet period, a person
@@ -52,9 +53,23 @@ it open. A new incident can start on the same camera during those 45 seconds.
 
 Late confirmation can still join two incidents when the recorded activity
 matches within the 45-second window. Timing alone cannot merge existing
-incidents. The earlier link stays valid and the newer one redirects to it.
-Manual splits stay in place. Older camera notices that predate zone policies
-retain their original grouping behavior with one another.
+incidents. For example, when two unrelated incidents already exist and a
+late third subject is close to both, it stays separate. On a merge, the
+earlier link stays valid and the newer one redirects to it. Older camera
+notices that predate zone policies retain their original grouping behavior
+with one another.
+
+A handoff based on time or motion alone stays reversible. If an earlier
+observation arrives or a recorded pass identifies a different object,
+SurvNG rechecks the affected camera episodes in capture order. Each episode
+keeps its evidence, event links and alert IDs. A published alert is not
+queued again when its episode moves. Manual boundaries, operator corrections
+and confirmed identity associations take precedence.
+
+Playback, speech matching and cover selection use one continuous window
+for episodes joined by that automatic handoff. The correction view retains
+individual episodes. Existing incidents keep their original episode
+boundaries when you upgrade.
 
 ## Things that don't move
 
@@ -70,6 +85,11 @@ offers "Use global setting"). They apply without a restart.
 | **Double-check a parked car before alerting** | `detector.parked_double_check_seconds` | `5` | 0 (Off), 3, 5, 10 or 30 seconds. See below. |
 
 Anything that moves, arrives or leaves always counts.
+
+SurvNG learns a stationary location only from accepted evidence. If an
+earlier recording finishes after a later one, the camera still uses the
+times of the observations. Movement clears the old sightings at that
+location, and a subject that settles there later starts a new history.
 
 ### How long before an object is ignored
 

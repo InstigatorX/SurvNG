@@ -49,6 +49,8 @@ _CONFIRMATION_SLOT = threading.BoundedSemaphore(1)
 class MotionDecisionProcessor(Protocol):
     def activity_status(self) -> dict[str, Any]: ...
 
+    def recover_recorded_activity(self, event: dict[str, Any], intent_id: str) -> None: ...
+
     def handle(
         self,
         topic: str,
@@ -90,6 +92,9 @@ class DetectionJobStore(Protocol):
     ) -> int: ...
     def detection_job_status(self, camera_id: str) -> dict[str, int | float]: ...
     def pending_detection_job_ids(self, camera_id: str) -> set[str]: ...
+    def next_camera_work_delay_seconds(
+        self, camera_id: str, *, scene_probe_seconds: float | None = None,
+    ) -> float | None: ...
 
     def refine(
         self,
@@ -697,9 +702,11 @@ class MotionIncidentService:
             if admission == "coalesced":
                 self._refinements_coalesced += 1
                 return admission
-            # Coalescing can refer to a terminal job; only new admission is
-            # a wakeup. Existing durable retries are checked by the worker.
-            self._security_work_pending.set()
+            # Wake the worker to recompute its sleep on every admission, but
+            # only preempt running work when the new job can actually run.
+            # _priority_check also polls for jobs becoming due without a wake.
+            if job.evidence_ready_epoch is None or job.evidence_ready_epoch <= time.time():
+                self._security_work_pending.set()
             if job.callback is not None:
                 self._refinement_callbacks[job_id] = job.callback
             self._refinements_queued += 1
@@ -749,15 +756,19 @@ class MotionIncidentService:
         if deadline is None:
             return False
         if time.monotonic() < deadline:
-            if self.refinement_store.pending_detection_job_ids(self.camera_id):
+            # The worker has tried every due queue. Future confirmations
+            # and required covers also own a turn within this drain.
+            if self.refinement_store.next_camera_work_delay_seconds(self.camera_id) is not None:
                 return False
             LOGGER.info("finished pending detection work for %s", self.camera_id)
             return True
         detections = self.discard_queued_work("camera_disabled")
+        close_evidence = getattr(self.refinement_store, "close_camera_evidence", None)
+        evidence = close_evidence(self.camera_id, reason="camera_disabled") if callable(close_evidence) else 0
         LOGGER.warning(
-            "closed out %d detection job(s) for %s; "
+            "closed out %d detection job(s) and %d evidence job(s) for %s; "
             "detection was off longer than the drain limit",
-            detections, self.camera_id,
+            detections, evidence, self.camera_id,
         )
         return True
 
@@ -807,7 +818,8 @@ class MotionIncidentService:
             now = time.monotonic()
             if callable(renew) and now >= due:
                 due = now + LEASE_RENEWAL_SECONDS
-                renew(*args, **owner)
+                if renew(*args, **owner) is False:
+                    raise EvidenceWorkPreempted("evidence lease expired or superseded")
 
         return beat
 
@@ -905,6 +917,7 @@ class MotionIncidentService:
             event_at = datetime.fromtimestamp(seed["captured_epoch"], timezone.utc)
             admitted = self.refinement_store.scene_candidate_admission(job["id"], job["lease_generation"])
             if admitted:
+                self.decision_processor.recover_recorded_activity(admitted, qualification["detection_intent_id"])
                 outcome = MotionDecisionOutcome(
                     event_id=admitted["id"],
                     snapshot_path="",

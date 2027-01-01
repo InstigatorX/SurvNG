@@ -13,7 +13,9 @@ from datetime import datetime, timezone
 
 from ..scene_zone_admission import discovery_requires_confirmation, evaluate_scene_establishment
 from ..detector import detection_failure
+from ..evidence_work import check_evidence_cancellation
 from ..scene_identity import analysis_observation_ids
+from ..scene_verification import VERIFICATION_DEADLINE_SECONDS, next_verification_at
 
 
 def _key(value):
@@ -80,8 +82,10 @@ def acquire_detection_result(events, camera_id, event_at, qualification, frame, 
             frame_height=int(metadata.get("frame_height") or 0),
         )
         if (raw or status == "failed") and confirm and not qualification.get("scene_confirmation"):
+            now = time.time()
             request = {"start_epoch": sample_at - 10, "end_epoch": sample_at + 5,
-                       "deadline_epoch": time.time() + 300, "available_at_epoch": time.time() + 15}
+                       "deadline_epoch": now + VERIFICATION_DEADLINE_SECONDS,
+                       "available_at_epoch": next_verification_at(now)}
         acquired = events.acquire_scene_sample(
             sample_id=sample_id, camera_id=camera_id, captured_epoch=sample_at,
             source=sample_source, status=status, observations=raw, metadata=metadata,
@@ -104,10 +108,19 @@ def acquire_detection_result(events, camera_id, event_at, qualification, frame, 
     seed_ids = list(qualification.get("scene_seed_sample_ids") or [])
     all_ids = list(dict.fromkeys([*seed_ids, *ids]))
     decision_id = "activity-" + _key([all_ids, assessment])
+    lease = None
+    if qualification.get("scene_candidate_id"):
+        lease = {
+            "candidate_id": qualification["scene_candidate_id"],
+            "lease_owner": qualification["scene_candidate_lease_owner"],
+            "lease_token": qualification["scene_candidate_lease_token"],
+        }
+    check_evidence_cancellation()
     events.record_scene_activity_decision(
         decision_id=decision_id, sample_ids=all_ids, verdict=assessment["status"],
         activity_epoch=assessment.get("activity_epoch"), reason=assessment["reason"],
         policy_version=assessment.get("policy_version", 1), evidence=assessment,
+        **({"candidate_lease": lease} if lease else {}),
     )
     qualification.update(scene_sample_ids=all_ids, scene_activity_decision_id=decision_id)
     associate = getattr(events, "associate_scene_samples", None)

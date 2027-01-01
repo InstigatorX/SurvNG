@@ -83,12 +83,10 @@ tests/test_runtime_directory.py
 tests/test_runtime_isolation.py
 tests/test_runtime_monitor.py
 tests/test_scene_acquisition.py
-tests/test_scene_acquisition_ledger.py
 tests/test_scene_activity.py
 tests/test_scene_alert_decisions.py
 tests/test_scene_associations.py
 tests/test_scene_consumer_queries.py
-tests/test_scene_establishment.py
 tests/test_scene_identity_projection.py
 tests/test_scene_playback_api.py
 tests/test_scene_recording_projection.py
