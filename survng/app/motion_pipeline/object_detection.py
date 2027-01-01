@@ -46,6 +46,7 @@ from ..zones import apply_depth_zone_filters, apply_detection_zones, zone_geomet
 from .context import Frame
 from .recorded_decode_budget import RecordedDecodeBudget, refinement_frame_count
 from .recorded_evidence import (
+    RECORDED_LOOK_MAXIMUM_GAP_SECONDS,
     SamplingFailure,
     _RecordedDetectionSample,
     _RecordedEvidenceCache,
@@ -94,9 +95,6 @@ FAST_LIVE_FRAME_MAX_AGE_SECONDS = 1.0
 FAST_LIVE_FRAME_MAX_CAPTURE_AGE_SECONDS = 3.0
 FAST_LIVE_FRAME_FUTURE_TOLERANCE_SECONDS = 0.5
 RECORDED_LIVE_FALLBACK_EVENT_TOLERANCE_SECONDS = 1.5
-# Samples no further apart than this count as one unbroken look. Later, isolated
-# samples of a plan confirm a subject; they do not cover the gap before them.
-RECORDED_LOOK_MAXIMUM_GAP_SECONDS = 1.0
 # Motion this close to the last sample is hardly followed: a subject needs more
 # than one frame to be confirmed.
 RECORDED_LOOK_FOLLOW_SECONDS = 2.0
@@ -2739,6 +2737,11 @@ class RecordedMotionObjectDetector:
         confirmation_offsets: tuple[float, ...] | None = None,
         gallery_request: dict | None = None,
     ) -> RecordedDetectionResult:
+        if analysis is not None and confirmation_offsets is None:
+            resolved = analysis.resolve_nested_duplicate()
+            if resolved is not analysis:
+                analysis = resolved
+                selected, objects = analysis.consensus
         frame = selected.frame
         if frame is None:
             raise ValueError("selected recorded frame was released too early")

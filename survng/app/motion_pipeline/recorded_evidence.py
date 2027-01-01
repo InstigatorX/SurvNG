@@ -17,6 +17,11 @@ from .context import Frame
 
 # Preserve the detector's log category for evidence diagnostics.
 LOGGER = logging.getLogger(f"{__package__}.object_detection")
+# Samples no further apart than this count as one unbroken look. Later, isolated
+# samples of a plan confirm a subject; they do not cover the gap before them.
+RECORDED_LOOK_MAXIMUM_GAP_SECONDS = 1.0
+TEMPORAL_NESTED_MIN_IOU = 0.45
+TEMPORAL_NESTED_MIN_CONTAINMENT = 0.90
 TEMPORAL_ASSOCIATION_MIN_IOU = 0.05
 TEMPORAL_ASSOCIATION_MAX_DISTANCE_RATIO = 2.5
 REPRESENTATIVE_DYNAMIC_DISPLACEMENT_RATIO = 0.01
@@ -195,6 +200,19 @@ def _box(detected: dict[str, Any]) -> tuple[float, float, float, float] | None:
     return x1, y1, x2, y2
 
 
+def _box_overlap(
+    first: tuple[float, float, float, float],
+    second: tuple[float, float, float, float],
+) -> tuple[float, float, float]:
+    """Return intersection area, first box area and intersection over union."""
+    px1, py1, px2, py2 = first
+    dx1, dy1, dx2, dy2 = second
+    area = (px2 - px1) * (py2 - py1)
+    intersection = max(0.0, min(px2, dx2) - max(px1, dx1)) * max(0.0, min(py2, dy2) - max(py1, dy1))
+    union = area + (dx2 - dx1) * (dy2 - dy1) - intersection
+    return intersection, area, intersection / union if union > 0 else 0.0
+
+
 def _temporal_association_score(
     previous: dict[str, Any],
     detected: dict[str, Any],
@@ -203,13 +221,11 @@ def _temporal_association_score(
     detected_box = _box(detected)
     if previous_box is None or detected_box is None:
         return None
-    px1, py1, px2, py2 = previous_box
-    dx1, dy1, dx2, dy2 = detected_box
-    intersection = max(0.0, min(px2, dx2) - max(px1, dx1)) * max(0.0, min(py2, dy2) - max(py1, dy1))
-    union = (px2 - px1) * (py2 - py1) + (dx2 - dx1) * (dy2 - dy1) - intersection
-    iou = intersection / union if union > 0 else 0.0
+    _, _, iou = _box_overlap(previous_box, detected_box)
     if iou >= TEMPORAL_ASSOCIATION_MIN_IOU:
         return 2.0 + iou
+    px1, py1, px2, py2 = previous_box
+    dx1, dy1, dx2, dy2 = detected_box
     previous_center = ((px1 + px2) / 2.0, (py1 + py2) / 2.0)
     detected_center = ((dx1 + dx2) / 2.0, (dy1 + dy2) / 2.0)
     center_distance = math.hypot(
@@ -480,11 +496,13 @@ class _TemporalAnalysis:
     def __init__(
         self, samples: list[_RecordedDetectionSample], minimum: int,
         overrides: dict[str, int], quality: _QualityCache,
+        *, tracks: list[_TemporalDetectionEvidence] | None = None,
     ) -> None:
         self.samples = list(samples)
         self.minimum = minimum
+        self.overrides = overrides
         self.quality = quality
-        self.tracks = _collect_temporal_evidence(self.samples)
+        self.tracks = tracks if tracks is not None else _collect_temporal_evidence(self.samples)
         self.required: dict[int, int] = {}
         self.rescue_thresholds: dict[int, float] = {}
         self.normal: set[int] = set()
@@ -516,6 +534,68 @@ class _TemporalAnalysis:
         self.confirmed = self.normal | self.rescues
         if self.confirmed:
             self.confirmed.update(faces)
+
+    def resolve_nested_duplicate(self) -> _TemporalAnalysis:
+        """Repair a split only after sampling, without changing its stopping rule.
+
+        Look for two strong sightings, the second with a weak box inside it,
+        followed by more strong sightings assigned to that weak box. Any other
+        track, break in continuity or existing normal confirmation keeps the original
+        assignment. Never count the weak observation toward confirmation.
+        """
+        if self.normal or len(self.tracks) != 2:
+            return self
+        established, continuation = self.tracks
+        head, tail = established.observations, continuation.observations
+        if len(head) != 2 or len(tail) < 2 or len(tail) + 1 < self.required[id(established)]:
+            return self
+        first, shared = head
+        end = shared + len(tail)
+        if shared != first + 1 or list(tail) != list(range(shared, end)):
+            return self
+        weak = tail[shared]
+        if weak.get("auxiliary_detection") or _meets_configured_confidence_floor(weak):
+            return self
+        # Retain the full box at the shared timestamp and preserve source order.
+        strong = dict(head)
+        strong.update((i, tail[i]) for i in range(shared + 1, end))
+        label = str(weak["label"]).strip()
+        if not label or not all(
+            str(item["label"]).strip() == label
+            and _is_confirming_detection(item) and _eligible_detection(item)
+            for item in strong.values()
+        ):
+            return self
+
+        frames = self.samples[first:end]
+        source = frames[0].recording_path
+        if (
+            not source or frames[0].offset < 0
+            or any(s.recording_path != source or not s.exact_timestamp or s.decoder_damage for s in frames)
+            or any(not 0 < b.offset - a.offset <= RECORDED_LOOK_MAXIMUM_GAP_SECONDS
+                   for a, b in zip(frames, frames[1:]))
+        ):
+            return self
+        # A distance-only match anywhere in the proposed track is ambiguous.
+        boxes = [_box(item) for item in strong.values()]
+        small = _box(weak)
+        if small is None or any(
+            a is None or b is None or _box_overlap(a, b)[2] < TEMPORAL_ASSOCIATION_MIN_IOU
+            for a, b in zip(boxes, boxes[1:])
+        ):
+            return self
+        intersection, weak_area, iou = _box_overlap(small, boxes[1])
+        if iou < TEMPORAL_NESTED_MIN_IOU or intersection < TEMPORAL_NESTED_MIN_CONTAINMENT * weak_area:
+            return self
+        # Preserve a possible second subject when its box merely changes size.
+        intersection, next_area, _ = _box_overlap(boxes[2], small)
+        if intersection >= TEMPORAL_NESTED_MIN_CONTAINMENT * min(weak_area, next_area):
+            return self
+
+        return _TemporalAnalysis(
+            self.samples, self.minimum, self.overrides, self.quality,
+            tracks=[_TemporalDetectionEvidence(strong), _TemporalDetectionEvidence({shared: weak})],
+        )
 
     @property
     def stage_complete(self) -> bool:
