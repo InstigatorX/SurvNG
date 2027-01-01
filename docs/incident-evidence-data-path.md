@@ -138,6 +138,22 @@ recorded timestamps. Recorded observations retain their actual frame time when
 available. A missing or failed analysis pass cannot erase preceding observations.
 Off-cover boxes never inherit the cover's image reference or coordinate plane.
 
+A weak recorded track can suggest a cover before it has enough evidence
+for an alert. Sampling can continue within the original plan and deadline.
+A confirmed subject can still proceed while a peer remains uncertain.
+When a complete later stage shows no remaining subject for a full
+confirmation window, a rescue-only attempt may end without claiming an
+early positive.
+
+The temporal decision carries the number of ordinary votes separately
+from the number in an incident zone. A confirmed track may cross into a
+zone for only one sample. For current standard decisions the writer checks
+the exact recorded source, matching model version, label, track, zone,
+threshold and vetoes. A representative median remains a display value.
+It cannot confer eligibility or cancel a supported raw decision. A
+different supporting frame requires authorization for the same track
+and zone. Legacy decisions without a vote count keep their existing path.
+
 ## Scheduling under load
 
 Each camera can use one helper to check recording readiness. A slow check

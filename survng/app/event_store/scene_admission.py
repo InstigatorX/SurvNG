@@ -157,6 +157,140 @@ def _presentation_sources(camera_id, at, item):
     return {observation_identity(camera_id, epoch, item) for epoch in {captured, round(captured, 6)}}
 
 
+def _alert_observation(item):
+    """A recorded source may carry the decision only with its own intact evidence."""
+    return (
+        item.get("frame_source") == "recorded_main"
+        and item.get("incident_eligible") is True and item.get("confidence_eligible") is True
+        and item.get("alert_eligible") is not False and item.get("frame_timestamp_exact") is True
+        and not item.get("decoder_damage") and not item.get("auxiliary_detection")
+        and not item.get("depth_zone_filtered")
+    )
+
+
+def _confirmed_zone_source(decision, observed):
+    """Validate a temporal decision against its original detector score.
+
+    Ordinary confirmations and observations admitted in the zone are two
+    different counts. The representative carries a median for display only.
+    """
+    votes = decision.get("temporal_confirming_observations")
+    required = decision.get("temporal_required_observations")
+    admitted = decision.get("temporal_incident_observations")
+    median = decision.get("semantic_median_confidence")
+    return (
+        decision.get("temporal_eligible") is True and decision.get("temporal_consensus") is True
+        and decision.get("alert_eligible") is True
+        and type(required) is int and type(votes) is int and 0 < required <= votes
+        and type(admitted) is int and admitted > 0
+        and type(median) in (int, float) and 0 <= median <= 1 and decision.get("confidence") == median
+        and observed.get("confidence_threshold") is not None
+        and observed["confidence_threshold"] == decision.get("confidence_threshold")
+        and bool(observed.get("scene_track_key"))
+        and decision.get("scene_track_key", observed["scene_track_key"]) == observed["scene_track_key"]
+        and set(observed.get("zones") or ()) == set(decision.get("zones") or ())
+        and _alert_observation(decision) and _alert_observation(observed)
+        and _display_confidence(observed)
+    )
+
+
+def _zone_alert_sources(camera_id, at, candidates, presentation, supporting):
+    """Bind each presentation to one source before applying the activity support set."""
+    raw = {}
+    denied = set()
+    for index, item in candidates:
+        captured = _event_observation_epoch(item, at)
+        source = observation_identity(camera_id, captured, item)
+        prior = raw.setdefault(source, (index, item, captured))[1]
+        if item.get("alert_eligible") is False or (prior is not item and any(
+            prior.get(key) != item.get(key) for key in (
+                "confidence", "confidence_threshold", "confidence_eligible", "incident_eligible",
+                "frame_timestamp_exact", "decoder_damage", "auxiliary_detection", "depth_zone_filtered",
+                "scene_track_key", "zones",
+            )
+        )):
+            denied.add(source)
+
+    # An explicit veto wins regardless of input order. A thumbnail attached
+    # by overlap alone must never confer a different observation's permission.
+    temporal_indices = set()
+    direct = {}
+    confirmed = {}
+    for index, item in presentation:
+        sources = _presentation_sources(camera_id, at, item)
+        if item.get("alert_eligible") is False:
+            denied.update(sources)
+        if (item.get("frame_source") == "recorded_main" and item.get("semantic_tier") == "standard"
+                and "temporal_confirming_observations" in item):
+            temporal_indices.add(index)
+            matches = sources & raw.keys()
+            # _scene_candidates falls back to presentation itself for
+            # legacy events without raw observations. A decision cannot
+            # supply its own detector score.
+            if candidates is presentation or len(matches) != 1:
+                denied.update(sources)
+                continue
+            source = next(iter(matches))
+            _, observed, captured = raw[source]
+            if not _confirmed_zone_source(item, observed):
+                denied.add(source)
+                continue
+            if source in supporting:
+                direct[source] = (observed, captured)
+            else:
+                confirmed[source] = (item, True)
+        elif sources & supporting:
+            # Legacy and live sightings may carry policy directly.
+            if "alert_eligible" in item or "incident_eligible" in item:
+                for source in sources & supporting:
+                    direct[source] = (item, _event_observation_epoch(item, at))
+        elif (item.get("alert_eligible") is True and item.get("incident_eligible") is True
+              and item.get("temporal_consensus") is True and _display_confidence(item)):
+            for source in sources:
+                confirmed[source] = (item, False)
+
+    def track_key(item):
+        return item.get("scene_track_key"), item["label"], item.get("model_version")
+
+    # A different raw frame can support a confirmed subject, but only
+    # within the same model generation, label, track and authorized zones.
+    confirmed_zones = {}
+    recorded_zones = {}
+    for source, (decision, recorded) in confirmed.items():
+        if source in denied or source not in raw:
+            continue
+        observed = raw[source][1]
+        if observed.get("scene_track_key"):
+            track = track_key(observed)
+            if recorded:
+                zones = recorded_zones.setdefault((track, decision["confidence_threshold"]), set())
+            else:
+                zones = confirmed_zones.setdefault(track, set())
+            zones.update(decision.get("zones") or ())
+
+    for source in sorted(supporting - denied):
+        if source in direct:
+            yield direct[source]
+            continue
+        if source not in raw:
+            continue
+        index, item, captured = raw[source]
+        if index in temporal_indices:
+            continue
+        if "alert_eligible" in item or (index is not None and "incident_eligible" in item):
+            yield item, captured
+        elif (item.get("incident_eligible") is True and item.get("frame_timestamp_exact") is True
+              and not item.get("decoder_damage") and not item.get("auxiliary_detection")
+              and not item.get("depth_zone_filtered")):
+            track = track_key(item)
+            allowed = confirmed_zones.get(track, set())
+            if _alert_observation(item):
+                allowed = allowed | recorded_zones.get((track, item.get("confidence_threshold")), set())
+            zones = [zone for zone in item.get("zones") or [] if zone in allowed]
+            if zones:
+                yield {**item, "zones": zones}, captured
+
+
 # Separate live triggers must agree closely on both the event and receipt
 # clocks. The longer recorded verification window belongs to a single trigger.
 _LIVE_NOTICE_SECONDS = 3.0
@@ -541,53 +675,10 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
             return False
         _, candidates, presentation = self._scene_candidates(row, objects)
         at = _evidence_epoch(row)
-        eligible = {}
-        confirmed_sources = {}
-        for _, item in presentation:
-            sources = _presentation_sources(camera_id, at, item)
-            direct = sources & supporting
-            if direct:
-                # Acquisition rounds to microseconds. Keep an explicit veto
-                # authoritative even when the original timestamp was finer.
-                for source in direct:
-                    if "alert_eligible" in item or "incident_eligible" in item:
-                        eligible[source] = (item, _event_observation_epoch(item, at))
-            elif (item.get("alert_eligible") is True and item.get("incident_eligible") is True
-                  and item.get("temporal_consensus") is True and _display_confidence(item)):
-                for source in sources:
-                    confirmed_sources[source] = item.get("zones") or []
-
-        # The detector can choose a different representative from the
-        # frames that established activity. Join it to its own raw track
-        # by source identity, never by time proximity or label alone.
-        confirmed_zones = {}
-        witnesses = []
-        for index, item in candidates:
-            captured = _event_observation_epoch(item, at)
-            source = observation_identity(camera_id, captured, item)
-            track = item.get("scene_track_key")
-            if track and source in confirmed_sources:
-                confirmed_zones[track, item["label"]] = confirmed_sources[source]
-            if source not in supporting:
-                continue
-            previous = eligible.get(source)
-            if previous and "alert_eligible" in previous[0]:
-                continue
-            if "alert_eligible" in item or (index is not None and "incident_eligible" in item):
-                eligible[source] = (item, captured)
-            elif (track and item.get("incident_eligible") is True
-                  and item.get("frame_timestamp_exact") is True and not item.get("decoder_damage")):
-                witnesses.append((source, item, captured))
-
-        for source, item, captured in witnesses:
-            allowed = confirmed_zones.get((item["scene_track_key"], item["label"]), ())
-            zones = [zone for zone in item.get("zones") or [] if zone in allowed]
-            if zones:
-                eligible.setdefault(source, ({**item, "zones": zones}, captured))
-
+        eligible = _zone_alert_sources(camera_id, at, candidates, presentation, supporting)
         confirmed = time.time()
         changed = False
-        for item, captured in sorted(eligible.values(), key=lambda hit: hit[1]):
+        for item, captured in sorted(eligible, key=lambda hit: hit[1]):
             if item.get("alert_eligible", item.get("incident_eligible")) is not True or not _display_confidence(item):
                 continue
             for zone in item.get("zones") or []:

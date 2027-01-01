@@ -357,3 +357,75 @@ def test_zone_alert_uses_activity_witness_from_confirmed_track(tmp_path, mismatc
             assert not store._record_scene_zone_alerts(conn, row, episode, objects, evidence)
             [alert] = conn.execute("select zone,label,observed_epoch from scene_zone_alerts")
             assert tuple(alert) == ("Driveway", "car", 1002)
+
+
+@pytest.mark.parametrize("direct", [True, False])
+@pytest.mark.parametrize("change", [
+    None, "veto", "insufficient_votes", "weak", "different_model", "damaged", "different_generations",
+    "conflicting_copy", "auxiliary", "missing_source", "outside_zone", "no_observations",
+    "lower_threshold", "missing_threshold", "missing_eligibility",
+])
+def test_recorded_alert_uses_confirmed_source_instead_of_display_median(tmp_path, direct, change):
+    from survng.app.scene_identity import observation_identity
+
+    # A single eligible zone observation can be confirmed outside that
+    # zone. Neither a weak track median nor a prettier snapshot is a vote.
+    source = dict(
+        zone_alert_detection(1001, "Driveway", frame_source="recorded_main"),
+        label="parcel_robot", confidence=.89, confidence_threshold=.7, confidence_eligible=True,
+        incident_eligible=True, model_version="v1", scene_track_key="track-1", frame_timestamp_exact=True,
+    )
+    del source["alert_eligible"]
+    witness = dict(source, captured_at_epoch=1002, zones=["Driveway", "Road"], snapshot_visible=False)
+    cover = dict(
+        source, confidence=.6935, semantic_median_confidence=.6935, temporal_consensus=True,
+        semantic_tier="standard", temporal_eligible=True, alert_eligible=True,
+        temporal_required_observations=3, temporal_confirming_observations=3, temporal_incident_observations=1,
+    )
+    observations = [source, witness]
+    supporting = source if direct else witness
+    if change == "weak":
+        supporting["confidence"] = .69
+    elif change == "different_model":
+        supporting["model_version"] = "v2"
+    elif change == "damaged":
+        supporting["decoder_damage"] = True
+    elif change == "different_generations":
+        cover["model_version"] = "v2"
+    elif change == "conflicting_copy":
+        observations.append(dict(source, confidence=.01))
+    elif change == "auxiliary":
+        supporting["auxiliary_detection"] = True
+    elif change == "missing_source":
+        observations.remove(source)
+    elif change == "no_observations":
+        observations.clear()
+        cover.update(confidence=.90, semantic_median_confidence=.90)
+    elif change == "lower_threshold":
+        supporting.update(confidence=.4, confidence_threshold=.3)
+    elif change == "missing_threshold":
+        supporting.update(confidence=.4, confidence_threshold=None)
+    elif change == "missing_eligibility":
+        del supporting["confidence_eligible"]
+    elif change == "outside_zone":
+        supporting["zones"] = ["Road"]
+    elif change == "insufficient_votes":
+        cover.update(temporal_confirming_observations=2, confidence=.91, semantic_median_confidence=.91)
+    objects = [cover, {"status": "scene_observations", "observations": observations}]
+    if change == "veto":
+        objects.insert(0, dict(cover, alert_eligible=False, captured_at_epoch=1001.0000003))
+    original = deepcopy(objects)
+    identity = observation_identity("drive", supporting["captured_at_epoch"], supporting)
+    evidence = {"supporting_observation_ids": [identity]}
+    store = EventStore(tmp_path, zone_alert_rules=lambda _: {"Driveway": True, "Road": True})
+    row = {"camera_id": "drive", "created_at": datetime.fromtimestamp(1001, timezone.utc).isoformat()}
+    seed = zone_alert_detection(1001, "Driveway", eligible=False)
+    store.add_event("drive", "motion", created_at=row["created_at"], objects_json=zone_alert_objects(seed))
+    with store._connect() as conn:
+        episode = conn.execute("select id from scene_episodes").fetchone()[0]
+        assert store._record_scene_zone_alerts(conn, row, episode, objects, evidence) is (change is None)
+        assert not store._record_scene_zone_alerts(conn, row, episode, objects, evidence)
+        alerts = conn.execute("select zone,label,observed_epoch from scene_zone_alerts").fetchall()
+        expected = [] if change else [("Driveway", "parcel_robot", supporting["captured_at_epoch"])]
+        assert [tuple(alert) for alert in alerts] == expected
+    assert objects == original

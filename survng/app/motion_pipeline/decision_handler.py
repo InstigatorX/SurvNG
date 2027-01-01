@@ -184,7 +184,13 @@ def _admit_semantic_rescues(
             1,
             int(detected.get("temporal_required_observations") or 1),
         )
-        confirmations_allowed = qualifying_observations >= required_observations
+        # Older providers only supplied the in-zone count. A current
+        # candidate must also have enough independent ordinary votes.
+        votes = detected.get("temporal_confirming_observations", qualifying_observations)
+        confirmations_allowed = (
+            qualifying_observations >= required_observations
+            and type(votes) is int and votes >= required_observations
+        )
         eligible = bool(
             confidence_allowed
             and confirmations_allowed

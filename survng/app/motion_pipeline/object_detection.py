@@ -2445,7 +2445,16 @@ class RecordedMotionObjectDetector:
                 if samples and (not scene_confirmation or stage_complete):
                     analysis = evidence_cache.analyze(samples)
                     selected, objects = analysis.consensus
-                    if any(item.get("temporal_consensus") is True for item in objects) and (
+                    # Presentation consensus alone cannot cancel the next
+                    # stage. An ordinary confirmation need not wait for a
+                    # weak peer. A disappeared candidate may finish the look
+                    # but earns neither confirmation nor complete coverage.
+                    exhausted = (
+                        stage_index > start_stage and stage_complete and analysis.rescue_expired
+                        and not damaged_pictures and failure is None
+                        and all(s.exact_timestamp and not detection_failure(s.objects) for s in samples)
+                    )
+                    if (analysis.normal or exhausted) and (
                         minimum_last_offset_seconds is None or any(
                             item.requested_offset is not None
                             and item.requested_offset >= minimum_last_offset_seconds
@@ -2528,7 +2537,7 @@ class RecordedMotionObjectDetector:
                                 gallery_request=gallery_request,
                             ),
                             confirmed_prefix=(
-                                (stage_complete or stage_consensus)
+                                not exhausted and (stage_complete or stage_consensus)
                                 and all(offset in samples_by_offset
                                         for prefix in required_by_stage.values() for offset in prefix)
                             ),

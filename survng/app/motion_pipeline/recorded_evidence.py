@@ -423,7 +423,8 @@ def _collect_temporal_evidence(
                 (score, evidence_index, object_index)
                 for evidence_index in available
                 for object_index, detected in enumerate(candidates)
-                if _temporally_compatible_labels(evidence[evidence_index].latest, detected)
+                if evidence[evidence_index].latest.get("model_version") == detected.get("model_version")
+                and _temporally_compatible_labels(evidence[evidence_index].latest, detected)
                 and (score := _temporal_association_score(
                     evidence[evidence_index].latest,
                     detected,
@@ -487,6 +488,7 @@ class _TemporalAnalysis:
         self.tracks = _collect_temporal_evidence(self.samples)
         self.required: dict[int, int] = {}
         self.rescue_thresholds: dict[int, float] = {}
+        self.ordinary_votes: dict[int, int] = {}
         self.normal: set[int] = set()
         self.rescues: set[int] = set()
         self._motions: dict[int, ObjectMotionEstimate] = {}
@@ -499,12 +501,13 @@ class _TemporalAnalysis:
             self.required[id(track)] = required
             threshold = min(0.99, max((_semantic_rescue_threshold(item) for item in items), default=0.0))
             self.rescue_thresholds[id(track)] = threshold
+            self.ordinary_votes[id(track)] = sum(_is_confirming_detection(item) for item in items)
             if len(items) < required:
                 continue
             if label == "face":
                 faces.add(id(track))
             if (
-                sum(_is_confirming_detection(item) for item in items) >= required
+                self.ordinary_votes[id(track)] >= required
                 and any(_eligible_detection(item) for item in items)
             ):
                 self.normal.add(id(track))
@@ -521,6 +524,14 @@ class _TemporalAnalysis:
     def stage_complete(self) -> bool:
         # Rescue-only evidence may be presented but cannot stop sampling.
         return bool(self.normal) and len(self.confirmed) == len(self.tracks)
+
+    @property
+    def rescue_expired(self) -> bool:
+        """A full confirmation window without any remaining subject ends a rescue look."""
+        return bool(self.rescues) and not self.normal and all(
+            len(self.samples) - 1 - max(track.observations) >= self.required[id(track)]
+            for track in self.tracks
+        )
 
     def motion(self, track: _TemporalDetectionEvidence) -> ObjectMotionEstimate:
         if id(track) not in self._motions:
@@ -860,6 +871,9 @@ def _select_temporal_cover(
             ),
             "temporal_observations": len(track.winning_observations),
             "temporal_track_observations": len(track.observations),
+            # Crossing a boundary can leave only one eligible observation
+            # inside the zone. Corroboration can come from outside it.
+            "temporal_confirming_observations": analysis.ordinary_votes[id(track)],
             "temporal_incident_observations": sum(
                 1
                 for item in track.winning_observations
