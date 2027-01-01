@@ -1772,6 +1772,174 @@ def test_late_refinement_exit_drains_once_at_original_off_cutoff(
         assert not worker.motion_runtime.active_workers()
 
 
+def _linked_check(event_id):
+    return {
+        "existing_event_id": event_id,
+        "completion_context": {"live_event_id": event_id},
+        "qualification": {
+            "alert_eligible": False,
+            "object_requirement_evidence_present": True,
+        },
+    }
+
+
+@pytest.fixture
+def busy_watch(recovery_store, route_clock):
+    def enqueue(name, second, payload=None, *, watch="west", available=None):
+        ready = route_clock(second)
+        if payload is None:
+            payload = {"qualification": {"detection_intent_id": f"route:drive:{watch}"}}
+        recovery_store.enqueue_detection_job(
+            job_id=name, camera_id="drive", dedupe_key=name,
+            payload={**payload, "evidence_ready_epoch": ready},
+            available_at=ready if available is None else ready + (available - second),
+        )
+
+    def claim(second):
+        route_clock(second)
+        return recovery_store.claim_detection_job("drive", lease_owner="worker", event_maximum_age_seconds=60)["id"]
+
+    def complete(name, second):
+        route_clock(second)
+        assert recovery_store.complete_detection_job(name, None, lease_owner="worker")
+
+    enqueue("running", 0)
+    assert claim(0) == "running"
+    enqueue("older", 0.5)
+    enqueue("younger", 1)
+    return enqueue, claim, complete
+
+
+def test_waiting_live_evidence_gets_one_turn_between_repeated_route_checks(busy_watch):
+    enqueue, claim, complete = busy_watch
+    enqueue("waiting", 2, _linked_check(11))
+    enqueue("another", 3, _linked_check(12))
+    complete("running", 9)
+    assert claim(9.1) == "waiting"
+    complete("waiting", 12)
+    # The watch gets its next turn before a second linked event.
+    assert claim(12.1) == "older"
+    complete("older", 15)
+    assert claim(15.1) == "another"
+    complete("another", 18)
+    assert claim(18.1) == "younger"
+
+
+@pytest.mark.parametrize("flags", [
+    {"alert_eligible": True},
+    {"object_requirement_evidence_present": False},
+    {"alert_eligible": None},
+    {"cover_only": True},
+    {"scene_discovery": True},
+])
+def test_first_turn_requires_live_evidence_still_awaiting_validation(busy_watch, flags):
+    enqueue, claim, complete = busy_watch
+    payload = _linked_check(11)
+    payload["qualification"].update(flags)
+    enqueue("waiting", 2, payload)
+    complete("running", 9)
+    assert claim(9.1) == "older"
+
+
+@pytest.mark.parametrize("exception", [
+    "borrowed_event", "not_ready", "fresh_probe", "other_watch", "new_sibling",
+    "late_probe", "paused_watch", "stale_link",
+])
+def test_watch_cannot_yield_an_unserved_or_unsafe_turn(
+    busy_watch, recovery_store, route_clock, exception,
+):
+    enqueue, claim, complete = busy_watch
+    payload = _linked_check(11)
+    if exception == "borrowed_event":
+        payload["completion_context"]["live_event_id"] = None
+    enqueue("waiting", 2, payload, available=12 if exception == "not_ready" else None)
+    if exception == "fresh_probe":
+        enqueue("fresh", 6, {})
+    elif exception == "other_watch":
+        enqueue("fresh", 6, watch="east")
+    elif exception == "new_sibling":
+        enqueue("delayed", 6, available=9.05)
+    if exception == "paused_watch":
+        route_clock(9)
+        assert recovery_store.defer_detection_job("running", lease_owner="worker")
+    else:
+        complete("running", 23 if exception == "stale_link" else 9)
+    if exception in ("fresh_probe", "other_watch"):
+        assert claim(9.1) == "fresh"
+    elif exception == "paused_watch":
+        assert claim(9.1) == "running"
+    else:
+        at = {"late_probe": 14, "stale_link": 23.1}.get(exception, 9.1)
+        assert claim(at) == "older"
+
+
+@pytest.mark.parametrize(("age", "hit_ready", "expected"), [(6, 3, "sibling"), (48, 34, "existing"), (50, 36, "existing")])
+def test_live_hit_cannot_jump_a_linked_check_with_an_earlier_deadline(
+    recovery_store, route_clock, age, hit_ready, expected,
+):
+    def add(name, at, payload):
+        ready = route_clock(at)
+        recovery_store.enqueue_detection_job(
+            job_id=name, camera_id="drive", dedupe_key=name,
+            payload={**payload, "evidence_ready_epoch": ready},
+        )
+
+    def claim(at):
+        route_clock(at)
+        return recovery_store.claim_detection_job("drive", lease_owner="worker", event_maximum_age_seconds=60)["id"]
+
+    add("existing", 0, {"existing_event_id": 10})
+    watch = {"qualification": {"detection_intent_id": "route:drive:north"}}
+    add("running", 1, watch)
+    assert claim(1) == "running"
+    add("sibling", hit_ready - 1, watch)
+    add("hit", hit_ready, _linked_check(11))
+    route_clock(age - 1)
+    assert recovery_store.complete_detection_job("running", None, lease_owner="worker")
+    assert claim(age) == expected
+
+
+def test_released_linked_check_cannot_repeatedly_borrow_a_turn(busy_watch, recovery_store, route_clock):
+    enqueue, claim, complete = busy_watch
+    enqueue("waiting", 2, _linked_check(11))
+    complete("running", 9)
+    assert claim(9.1) == "waiting"
+    route_clock(10)
+    assert recovery_store.defer_detection_job("waiting", lease_owner="worker")
+    assert claim(10.1) == "older"
+    complete("older", 12)
+    assert claim(12.1) == "younger"
+
+
+@pytest.mark.parametrize("end", [33, 61])
+def test_slow_live_check_only_protects_the_waiting_route_until_its_cap(
+    busy_watch, recovery_store, route_clock, tmp_path, end,
+):
+    enqueue, claim, complete = busy_watch
+    enqueue("waiting", 2, _linked_check(11))
+    complete("running", 9)
+    assert claim(9.1) == "waiting"
+    enqueue("new", 10, watch="east")
+    row = _recovery_row(recovery_store, "waiting")
+    payload = row["payload"] if "payload" in row else json.loads(row["payload_json"])
+    payload["refined_outcome"] = {"event_id": 11}
+    assert recovery_store.checkpoint_detection_job("waiting", payload, lease_owner="worker")
+    complete("waiting", end)
+    if isinstance(recovery_store, EventStore):
+        recovery_store = EventStore(tmp_path)
+    # The worker was occupied longer than a probe window. Only the two
+    # earlier checks gave up a turn, and neither may live past its cap.
+    route_clock(end + .1)
+    expired = recovery_store.expire_stale_detection_jobs(
+        "drive", maximum_age_seconds=20, event_maximum_age_seconds=60,
+    )
+    assert expired == (1 if end == 33 else 3)
+    assert _recovery_row(recovery_store, "new")["last_error"] == "stale_refinement"
+    if end == 33:
+        result = recovery_store.claim_detection_job("drive", lease_owner="worker", event_maximum_age_seconds=60)
+        assert result["id"] == "older"
+
+
 def test_busy_camera_gives_waiting_watches_one_bounded_first_turn(recovery_store, route_clock):
     def enqueue(name, second, watch=None):
         ready = route_clock(second)

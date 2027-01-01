@@ -647,6 +647,48 @@ def test_reclaimed_route_result_after_event_commit_precedes_the_shared_watch(tmp
     assert recorded.call_count == 1
 
 
+def test_first_live_validation_precedes_repeated_checks_without_losing_earlier_motion(tmp_path):
+    from tests.test_scene_zone_admission import policy, zone
+
+    camera = _WatchedCamera(tmp_path, _nothing_seen_live(), age=15)
+    camera.store._zone_alert_rules = lambda _: {"Road": True}
+    for second in (1, 3):
+        camera.route_motion(second)
+        camera.decide("adaptive/visual_backup")
+    looks = []
+
+    def evidence(at, *, provisional=False):
+        result = _route_person(at, in_zone=True)
+        for item in (result.objects[0], *result.objects[1]["observations"]):
+            item.update(label="delivery_cart", zones=["Road"], incident_eligible=not provisional,
+                        confidence_eligible=not provisional, confidence=.4 if provisional else .94)
+        return replace(result, refinement_pending=provisional)
+
+    def recorded(at, qualification):
+        looks.append(at)
+        if at == camera.at(1):
+            return _route_person(at, in_zone=False)
+        return evidence(at)
+
+    camera.incidents.decision_processor = MotionDecisionHandler(
+        "downstairs", camera.store, recorded, lambda *_: "", json.dumps,
+        initial_evidence_detection_provider=lambda at, _: evidence(at, provisional=True),
+        route_admission_callback=camera.watches.consume_origin,
+        establishment_zone_policy=lambda: policy(zone("Road", "incident", 0, 1, classes=["delivery_cart"])),
+    )
+    camera.route_motion(6)
+    camera.decide("adaptive/visual_backup")
+    with camera.store._connect() as conn:
+        assert conn.execute("select count(*) from scene_zone_alerts").fetchone()[0] == 0
+    _run_worker(camera)
+    assert looks == [camera.at(sec) for sec in (1, 6, 3)]
+    with camera.store._connect() as conn:
+        assert [row[0] for row in conn.execute("select created_at from events")] == [camera.at(3).isoformat()]
+        assert [tuple(row) for row in conn.execute("select zone, label from scene_zone_alerts")] == [
+            ("Road", "delivery_cart"),
+        ]
+
+
 def test_later_occurrence_on_same_watch_cannot_refine_another_live_winner(tmp_path):
     camera = _WatchedCamera(tmp_path, _nothing_seen_live())
     for seconds in (1, 2):
