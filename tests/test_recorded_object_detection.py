@@ -85,6 +85,91 @@ class RecordedBatchPolicyTest(unittest.TestCase):
             for t in offsets
         }, 1
 
+    def test_weak_track_must_not_cancel_the_next_confirmation_stage(self):
+        from survng.app.events import EventStore
+        from tests.test_scene_zone_admission import policy, zone
+
+        # With the extra weak detection at +0.5 the first stage has a
+        # plausible track but only one ordinary vote. The final three
+        # samples supply the two other votes required by this class.
+        scores = {0: .6406, .5: .4009, 1: .8975, 1.5: .3823, 2: .7465, 2.5: .8894}
+
+        def infer(frame, **kwargs):
+            offset = frame[0, 0, 0].item() / 10 - 5
+            if offset not in scores:
+                return []
+            score = scores[offset]
+            left = int(15 + 10 * offset)
+            return [dict(
+                detected("parcel_robot", score, (left, 20, left + 45, 75)),
+                detection_frame_width=100, detection_frame_height=100,
+                confidence_threshold=.70, confidence_eligible=score >= .70,
+                temporal_candidate_threshold=.25, temporal_candidate_eligible=True,
+                spatial_zone_eligible=True, incident_eligible=score >= .70, zones=["Approach"],
+            )]
+
+        def decode(*args, **kwargs):
+            frames, count = self.decode(*args, **kwargs)
+            for sample in frames.values():
+                sample.frame[1::2, ::2] = 240
+            return frames, count
+
+        for adaptive in (True, False):
+            with self.subTest(adaptive=adaptive):
+                backend = self.backend(
+                    stages=[[-1, -.5, 0, .5, 1], [1.5, 2, 2.5, 3]],
+                    event_class_confirmation_frames={"parcel_robot": 3},
+                )
+                backend.detector.config.recorded_adaptive_sampling = adaptive
+                backend._read_recorded_frames.side_effect = decode
+                backend._detect_objects.side_effect = infer
+                result = backend.detect(self.event)
+                self.assertEqual(backend._detect_objects.call_count, 8)
+                self.assertTrue(result.confirmed_early)
+                [decision] = [item for item in result.objects if item.get("label")]
+                self.assertTrue(decision["incident_eligible"])
+                self.assertEqual(decision["temporal_confirming_observations"], 3)
+                self.assertEqual(decision["semantic_median_confidence"], .6935)
+
+                with tempfile.TemporaryDirectory() as tmp:
+                    store = EventStore(Path(tmp), zone_alert_rules=lambda _: {"Approach": True})
+                    handler = MotionDecisionHandler(
+                        "gate", store, lambda *args: result, lambda *_: "", json.dumps,
+                        establishment_zone_policy=lambda: policy(
+                            zone("Approach", "incident", 0, 1), confidence_threshold=.7,
+                        ),
+                    )
+                    outcome = handler.handle(
+                        "adaptive/visual_backup", "", self.event,
+                        {"trigger_source": "visual_backup"}, require_eligible_object=True,
+                    )
+                    self.assertTrue(outcome.object_detected)
+                    [notice] = store.scene_pending_notifications()
+                    [fact] = notice["payload"]["zone_alerts"]
+                    self.assertEqual((fact["label"], fact["zone"]), ("parcel_robot", "Approach"))
+
+    def test_expired_rescue_neither_claims_confirmation_nor_chases_empty_late_stages(self):
+        backend = self.backend(
+            stages=[[-1, -.5, 0, .5, 1], [1.5, 2, 2.5, 3], [8, 8.5]],
+            event_class_confirmation_frames={"marten": 3},
+        )
+
+        def infer(frame, **kwargs):
+            if frame[0, 0, 0] not in (50, 55, 60):
+                return []
+            return [dict(
+                detected("marten", .61, (20, 20, 75, 75)),
+                confidence_threshold=.70, confidence_eligible=False, temporal_candidate_threshold=.25,
+                temporal_candidate_eligible=True, spatial_zone_eligible=True, incident_eligible=False,
+            )]
+
+        backend._detect_objects.side_effect = infer
+        result = backend.detect(self.event)
+        self.assertEqual(backend._detect_objects.call_count, 9)
+        self.assertFalse(result.confirmed_early)
+        self.assertFalse(result.objects[0]["incident_eligible"])
+        self.assertIsNotNone(result.sampling_failure)
+
     def test_ordinary_confirmation_does_not_lookup_the_next_segment(self):
         backend = self.backend(stages=[[-1, -.5, 0, .5, 1], [2, 2.5, 3]])
         backend.recorder.segment_seconds = 10.0
@@ -2727,6 +2812,14 @@ class RecordedObjectConsensusTest(unittest.TestCase):
         self.assertFalse(objects[0]["incident_eligible"])
         self.assertEqual(objects[0]["temporal_observations"], 1)
 
+    def test_votes_from_different_model_versions_cannot_confirm_a_single_subject(self):
+        samples = [
+            sample(t, [dict(detected("parcel_robot", .85, (4, 4, 20, 18)), model_version=version)])
+            for t, version in [(0.0, "one"), (.5, "two")]
+        ]
+        _, objects = _temporal_consensus(samples, minimum_confirmations=2)
+        self.assertFalse(any(item["incident_eligible"] for item in objects))
+
     def test_zone_admission_in_one_frame_carries_across_the_same_confirmed_track(self) -> None:
         admitted = detected("car", 0.82, (100, 100, 180, 180))
         admitted["zones"] = ["Driveway"]
@@ -2745,6 +2838,7 @@ class RecordedObjectConsensusTest(unittest.TestCase):
         self.assertTrue(objects[0]["temporal_consensus"])
         self.assertEqual(objects[0]["temporal_observations"], 2)
         self.assertEqual(objects[0]["temporal_incident_observations"], 1)
+        self.assertEqual(objects[0]["temporal_confirming_observations"], 2)
         self.assertEqual(objects[0]["zones"], ["Driveway"])
 
     def test_track_never_admitted_by_incident_policy_remains_ineligible(self) -> None:

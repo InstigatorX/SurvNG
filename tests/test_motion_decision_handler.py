@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import unittest
 from datetime import datetime, timezone
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import numpy as np
 
@@ -1149,6 +1149,19 @@ class MotionDecisionHandlerTest(unittest.TestCase):
         self.assertFalse(outcome.detected_objects[0]["alert_eligible"])
         self.assertTrue(outcome.object_detected)
         self.assertEqual(len(outcome.detected_objects), 1)
+
+    def test_rescue_does_not_count_an_auxiliary_zone_hit_as_an_ordinary_vote(self):
+        from survng.app.motion_pipeline import decision_handler
+
+        candidate = {
+            "label": "parcel_robot", "confidence_eligible": True, "spatial_zone_eligible": True,
+            "semantic_tier": "rescue_candidate", "temporal_incident_observations": 2,
+            "temporal_confirming_observations": 1, "temporal_required_observations": 2,
+        }
+        with patch.object(decision_handler, "motion_correlated_objects", return_value=([candidate], {})):
+            decision_handler._admit_semantic_rescues(object(), [candidate], {}, {})
+        self.assertFalse(candidate["incident_eligible"])
+        self.assertEqual(candidate["incident_admission_reason"], "insufficient_qualifying_confirmations")
 
     def test_semantic_rescue_cannot_override_missing_qualifying_confirmation(self) -> None:
         events = RecordingEventStore()
