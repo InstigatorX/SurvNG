@@ -180,13 +180,24 @@ When a camera's detection turns off, nothing new is admitted, but queued
 refinement for footage captured before that time keeps running for up to ten
 minutes. Anything still unfinished is then closed out.
 
-Confirmed identity evidence can connect temporally compatible moving subjects
-across cameras, using configured camera transition windows or a 45-second
-fallback. Both sides require recorded physical activity associated with the
-person, and the camera being admitted must have zone-eligible activity.
-Detector-box movement alone cannot connect them. An ignore-only camera does not
-become a bridge. Operator split
-boundaries prevent automatic reconnection.
+Confirmed and automatic face matches can connect a moving person across
+cameras. Possible matches are investigation leads only. Recorded person
+intervals determine travel direction. The matching enabled route supplies
+the travel window, with a 0 to 45 second fallback when none applies. Both
+sides require physical activity associated with the person and the camera
+being admitted must have zone-eligible activity. Detector-box movement alone
+cannot connect them. An ignore-only camera cannot bridge the sightings.
+
+Identity joins require a single matching subject on each side and consistent
+identity support across involved person episodes. Overlapping person
+intervals on different cameras, competing incidents, operator split locks
+and historical-to-live joins block the connection. The earlier incident
+survives, with its ID as a tie-breaker for equal starts. Absorbed IDs resolve
+through aliases. Every retained episode contributes its original activity
+clock when the store derives the merged state. Revoking or reassigning the
+supporting face can set `identity_review_required` and
+`continuity_uncertain`. Reviewers can inspect and split the original
+membership even when a supporting sighting falls below display confidence.
 
 ## Presentation and consumers
 
@@ -328,7 +339,9 @@ publication time, so superseded revisions are coalesced rather than replayed,
 and acknowledges only after successful delivery. MQTT is only a
 transport; it does not construct incidents. Consumers deduplicate by incident
 ID and revision. A crash after delivery but before acknowledgment may replay a
-revision. Historical identity enrichment does not emit a new alert.
+revision. Historical identity enrichment and background name sync do not
+emit new alerts. A pending publication on an absorbed incident transfers
+to the survivor, including when a background update caused the join.
 
 ## Scope of "all objects"
 

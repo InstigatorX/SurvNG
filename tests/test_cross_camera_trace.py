@@ -33,6 +33,36 @@ def _incident(
 
 
 class CrossCameraTraceTests(unittest.TestCase):
+    def test_other_camera_only_and_automatic_matches_reconcile(self):
+        face = {"identity_id": 7, "name": "Visitor", "status": "automatic"}
+        when = "2026-08-01T12:00:00+00:00"
+        anchor = _incident(42, "gate", when, faces=[face])
+        rows = [_incident(43, "gate", when, faces=[face]),
+                _incident(44, "front-door", when, faces=[face])]
+        manager = SimpleNamespace(events=SimpleNamespace(list_scene_incidents=lambda **kw: rows))
+        payload = build_cross_camera_trace(
+            manager, resolve_event=lambda *_: anchor, hydrate=lambda _, items: items,
+            with_faces=lambda _, items: items, event_id=42, limit=1,
+        )
+        self.assertEqual([m["event_id"] for m in payload["matches"]], [44])
+        self.assertEqual(payload["counts"]["automatic_identity"], 1)
+        self.assertEqual(sum(payload["counts"].values()), len(payload["matches"]))
+        self.assertIn("1 automatic", payload["summary"])
+        self.assertFalse(payload["scan_truncated"])
+
+    def test_busy_window_discloses_partial_scan_without_excluding_unanchored_search(self):
+        rows = [_incident(i, "gate", "2026-08-01T12:00:00+00:00") for i in range(1, 502)]
+        manager = SimpleNamespace(events=SimpleNamespace(
+            list_scene_incidents=lambda **kw: rows[:kw["limit"]],
+        ))
+        payload = build_cross_camera_trace(
+            manager, resolve_event=lambda *_: None, hydrate=lambda _, items: items,
+            with_faces=lambda _, items: items, object_label="person",
+        )
+        self.assertTrue(payload["scan_truncated"])
+        self.assertIn("500", payload["summary"])
+        self.assertEqual(len(payload["matches"]), 12)
+
     def test_confirmed_face_match_is_ranked_first(self) -> None:
         anchor = _incident(
             42,

@@ -1,6 +1,7 @@
 """Zones gate establishment and prolongation, not scene contents or alerts."""
 import json
 from datetime import datetime, timezone
+from itertools import permutations
 from types import SimpleNamespace
 
 import numpy as np
@@ -1291,10 +1292,70 @@ def test_road_motion_and_later_grass_activity_stay_separate(tmp_path, order):
     assert sorted(alerts) == sorted([(first_id, "Road", "delivery_cart"), (second_id, "Grass", "visitor")])
 
 
+@pytest.mark.parametrize("order", list(permutations((0, 9, 22))))
+@pytest.mark.parametrize("passenger", [False, True])
+def test_road_and_lawn_activity_is_independent_of_admission_order(tmp_path, order, passenger):
+    """A nearby person in the road can be a passenger. A walker on the lawn stays separate."""
+    store = EventStore(tmp_path, zone_alert_rules=lambda _: {"Road": True, "Lawn": True})
+    zones = policy(zone("Road", "incident", 0, .5), zone("Lawn", "incident", .5, 1))
+    events = {}
+    for offset in order:
+        label = "person" if offset == 9 else "car"
+        y, place = (80, "Lawn") if offset == 9 and not passenger else (40, "Road")
+        event, _ = commit(store, "gate", 1000 + offset, [[(label, box(x, y))] for x in (20, 50)],
+                          zones, confidence=.9, alert=True, named=[place])
+        events[offset] = event["id"]
+
+    incidents = {offset: store.scene_incident(event_id=key) for offset, key in events.items()}
+    if passenger:
+        assert len({incident["id"] for incident in incidents.values()}) == 1
+        assert set(incidents[0]["event_ids"]) == set(events.values())
+        return
+    assert incidents[0]["id"] == incidents[22]["id"] != incidents[9]["id"]
+    assert set(incidents[0]["event_ids"]) == {events[0], events[22]}
+    assert incidents[9]["event_ids"] == [events[9]]
+    alerts = {(entry["incident_id"], alert["zone"]) for entry in store.scene_pending_notifications()
+              for alert in entry["payload"].get("zone_alerts", [])}
+    assert alerts == {(incidents[0]["id"], "Road"), (incidents[9]["id"], "Lawn")}
+
+
+@pytest.mark.parametrize("order", list(permutations((0, 9, 18))))
+def test_passenger_crossing_zones_after_arrival_uses_both_sides_of_handoff(tmp_path, order):
+    store = EventStore(tmp_path)
+    zones = policy(zone("Road", "incident", 0, .5), zone("Lawn", "incident", .5, 1))
+    events = []
+    for offset in order:
+        label, y = {0: ("car", 40), 9: ("person", 40), 18: ("person", 80)}[offset]
+        event, _ = commit(store, "gate", 1000 + offset, [[(label, box(x, y))] for x in (20, 50)], zones)
+        events.append(event["id"])
+    incident, = store.list_scene_incidents()
+    assert set(incident["event_ids"]) == set(events)
+
+
+def test_competing_zone_handoffs_and_refinement_cannot_join_existing_incidents(tmp_path):
+    store = EventStore(tmp_path)
+    zones = policy(zone("Road", "incident", 0, 1))
+
+    def frames(label):
+        return [[(label, box(x, 40))] for x in (20, 50)]
+
+    first, _ = commit(store, "gate", 1000, frames("car"), zones)
+    second, _ = commit(store, "gate", 1018, frames("person"), zones)
+    before = [store.scene_incident(event_id=e["id"])["id"] for e in (first, second)]
+    assert len(set(before)) == 2
+    later_looks(store, second, recorded_frames("gate", 1009, frames("person")), zones)
+    assert [store.scene_incident(event_id=e["id"])["id"] for e in (first, second)] == before
+    third, _ = commit(store, "gate", 1009, frames("dog"), zones)
+    assert store.scene_incident(event_id=third["id"])["id"] not in before
+
+
 @pytest.mark.parametrize("gap,label,y,joined", [
-    (2, "courier", 80, True),  # Immediate handoff between classes and zones.
-    (10, "courier", 80, True),
-    (10.001, "courier", 80, False),
+    (2, "courier", 80, False),  # Unrelated labels in disjoint named zones.
+    (10, "courier", 80, False),
+    (10, "courier", 40, True),  # Different subject in the same zone.
+    (10.001, "courier", 40, False),
+    (10, "forklift", 80, True),  # Same class crossing a zone boundary.
+    (10.001, "forklift", 80, False),
     (20, "courier", 40, False),
     (20, "forklift", 80, False),
     (40, "forklift", 40, True),

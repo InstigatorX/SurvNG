@@ -16,7 +16,7 @@ from functools import wraps
 from itertools import chain
 from datetime import datetime, timezone
 from .incident_priority import LEVELS as PRIORITY_LEVELS, REJECTED, activity_and_candidates, priority_fields
-from ..incident_utils import display_confidence as _display_confidence, incident_subject, portable_media_path
+from ..incident_utils import DEFAULT_INCIDENT_GAP_SECONDS, display_confidence as _display_confidence, incident_subject, portable_media_path
 from ..main_database import create_index_logged
 from ..perf_samples import ACQUISITION_PROFILE_FIELDS
 from ..scene_identity import observation_identity
@@ -1804,8 +1804,14 @@ class EventStoreSceneMixin:
                                     "join scene_episodes p on p.id=o.episode_id where p.incident_id=? order by o.captured_epoch,o.id",(incident_id,)).fetchall()
         visible, decoded = [], []
         grouped = {}
+        identity_support = {}
         for row in observations:
             raw = json.loads(row["payload_json"])
+            # An identity join can rely on a sighting hidden by the display
+            # threshold. A later revocation must still invalidate that link.
+            if len(episodes) > 1 and not row["association_locked"] and raw.get("label") in {"person", "pedestrian"}:
+                participants = identity_support.setdefault(row["object_id"], {})
+                participants.setdefault(row["episode_id"], set()).add(row["event_id"])
             if not _display_confidence(raw):
                 continue
             visible.append(row)
@@ -1915,8 +1921,23 @@ class EventStoreSceneMixin:
             # Its empty summary must not give a muted subject a motion alert.
             if entry["objects"] or entry["event_id"] not in semantic_members:
                 alerts.append(entry)
-        identities=[identity for r in conn.execute("select s.payload_json from scene_identities s join scene_event_membership m on m.event_id=s.event_id "
-                                                  "join scene_episodes p on p.id=m.episode_id where p.incident_id=?",(incident_id,)) for identity in json.loads(r[0])]
+        by_event = {r[0]: json.loads(r[1]) for r in conn.execute(
+            "select s.event_id,s.payload_json from scene_identities s join scene_event_membership m on m.event_id=s.event_id "
+            "join scene_episodes p on p.id=m.episode_id where p.incident_id=?", (incident_id,))}
+        identities = [identity for items in by_event.values() for identity in items]
+        payload["identity_review_required"] = False
+        # An accepted face may be cleared or reassigned after a cross-camera
+        # join. Retain the history and aliases but stop claiming continuity.
+        if len(cameras) > 1:
+            for subject_id, participants in identity_support.items():
+                if len(participants) < 2:
+                    continue
+                support = [{int(face["identity_id"]) for event in events for face in by_event.get(event, ())}
+                           for events in participants.values()]
+                if any(not ids for ids in support) or len(set.union(*support)) != 1:
+                    if subject_id in grouped:
+                        grouped[subject_id]["continuity_uncertain"] = True
+                    payload["identity_review_required"] = True
         payload["establishment"] = self._scene_establishment(conn, incident_id)
         payload["kind"] = kinds.get(incident_id) or ("object" if labels else "motion")
         payload.update(id=incident_id,incident_id=incident_id,revision=incident["revision"],schema_version=3,state=incident["state"],historical=bool(incident["historical"]),
@@ -1925,7 +1946,7 @@ class EventStoreSceneMixin:
                        camera_ids=cameras,scene_objects=scene_objects,episodes=episode_payloads,labels=labels,zones=zones,has_objects=bool(scene_objects),
                        ai_title=incident["ai_title"], ai_title_revision=incident["ai_title_revision"],
                        summary=_incident_display_summary(scene_objects),
-                       continuity_uncertain=bool(uncertain_labels),activity=activity,coverage=coverage,alert_decisions=alerts,identities=identities,
+                       continuity_uncertain=bool(uncertain_labels or payload["identity_review_required"]),activity=activity,coverage=coverage,alert_decisions=alerts,identities=identities,
                        object_classes=object_classes)
         representative_event = next(
             (event for event in rows if int(event["id"]) == int(payload.get("representative_event_id") or 0)),
@@ -2873,7 +2894,16 @@ class EventStoreSceneMixin:
         conn.execute("delete from scene_notification_outbox where incident_id=?",(source,))
         self._scene_merge_shared_objects(conn,incident_id)
 
-    def update_scene_identities(self,event_id,identities,*,routes=()):
+    def _scene_reconcile_lifecycle(self, conn, incident_id, now):
+        """Derive the merged state from every retained activity clock."""
+        self._scene_recalculate(conn, incident_id)
+        conn.execute("""
+            update scene_incidents set state=case when historical=0 and exists (
+                select 1 from scene_episodes where incident_id=? and last_activity_epoch>?
+            ) then 'active' else 'complete' end where id=? and state in ('active','complete')
+        """, (incident_id, now - DEFAULT_INCIDENT_GAP_SECONDS, incident_id))
+
+    def update_scene_identities(self, event_id, identities, *, routes=(), notify=True):
         """Attach accepted identity evidence and conservatively connect episodes.
 
         Appearance candidates never enter this path. Repeated stationary presence
@@ -2892,6 +2922,15 @@ class EventStoreSceneMixin:
             connected = False
             conn.execute("insert into scene_identities values(?,?) on conflict(event_id) do update set payload_json=excluded.payload_json",(event_id,raw))
             incident_id=member["incident_id"]
+            known = {int(i["identity_id"]) for i in accepted}
+            if identity_changed and old and {int(i["identity_id"]) for i in json.loads(old[0])} != known:
+                # Changing support for a prior join must invalidate a review
+                # even when the number and timestamps of observations agree.
+                if conn.execute("select 1 from scene_episodes where incident_id=? and camera_id!=? limit 1",
+                                (incident_id, member["camera_id"])).fetchone():
+                    conn.execute("insert into scene_corrections(incident_id,revision,payload_json,created_at) "
+                                 "select id,revision+1,?,? from scene_incidents where id=?",
+                                 (_json({"operation": "identity_changed", "event_id": event_id}), time.time(), incident_id))
             at=_epoch(member["created_at"])
             def person_interval(anchor):
                 people = conn.execute(
@@ -2923,25 +2962,28 @@ class EventStoreSceneMixin:
                     if observed and json.loads(observed[0]).get("label") in {"person","pedestrian"}:
                         return True
                 return False
-            if len({i["identity_id"] for i in accepted})==1 and current_interval and not member["boundary_locked"] and active(event_id):
+            if len(known) == 1 and current_interval and not member["boundary_locked"] and active(event_id):
                 candidates=conn.execute("select s.event_id,s.payload_json,p.*,e.created_at from scene_identities s "
                                         "join events e on e.id=s.event_id join scene_event_membership m on m.event_id=e.id "
                                         "join scene_episodes p on p.id=m.episode_id where p.camera_id!=? and e.created_at>=? and e.created_at<=? "
-                                        "and p.boundary_locked=0 order by e.created_at desc",(member["camera_id"],_iso(at-search_window),_iso(at+search_window))).fetchall()
-                known={int(i["identity_id"]) for i in accepted}
+                                        "and p.boundary_locked=0 order by e.created_at desc,e.id desc",(member["camera_id"],_iso(at-search_window),_iso(at+search_window))).fetchall()
                 matches={}
                 for c in candidates:
                     other_known={int(i["identity_id"]) for i in json.loads(c["payload_json"])}
-                    other_interval=person_interval(c["event_id"])
-                    if known != other_known or not other_interval or c["incident_id"]==incident_id:
+                    if known != other_known or c["incident_id"] == incident_id:
                         continue
-                    other_at=_epoch(c["created_at"])
+                    other_interval = person_interval(c["event_id"])
+                    if not other_interval:
+                        continue
                     # Conflicting simultaneous sightings do not establish a
                     # transition. Overlapping camera views need human review.
                     if min(current_interval[1],other_interval[1]) >= max(current_interval[0],other_interval[0]):
                         continue
                     transition_gap=max(current_interval[0],other_interval[0])-min(current_interval[1],other_interval[1])
-                    previous_camera,next_camera=(c["camera_id"],member["camera_id"]) if other_at<=at else (member["camera_id"],c["camera_id"])
+                    # Evidence order, independent of callback order or equal notice times.
+                    previous_camera, next_camera = (c["camera_id"], member["camera_id"]) if (
+                        other_interval[1] < current_interval[0]
+                    ) else (member["camera_id"], c["camera_id"])
                     windows=[]
                     for route in route_values:
                         if not route.get("enabled",True):
@@ -2953,22 +2995,70 @@ class EventStoreSceneMixin:
                     if active(c["event_id"]):
                         matches[c["incident_id"]]=c
                 # Competing accepted identities/episodes require human review.
-                if len(matches)==1:
-                    connected = True
-                    source=next(iter(matches))
-                    self._connect_scene_incidents(conn, incident_id, source)
-                    other_event=matches[source]["event_id"]
-                    people=[]
-                    for anchor in (other_event,event_id):
-                        ids={o["object_id"] for o in conn.execute("select object_id,payload_json from scene_observations where event_id=?",(anchor,)) if json.loads(o["payload_json"]).get("label") in {"person","pedestrian"}}
-                        people.append(ids)
-                    if all(len(ids)==1 for ids in people) and len(known)==1:
-                        self._scene_join_subjects(conn,next(iter(people[0])),next(iter(people[1])))
-                    conn.execute("insert into scene_corrections(incident_id,revision,payload_json,created_at) values(?,0,?,?)",
-                                 (incident_id,_json({"operation":"identity_connection","source_incident_id":source,"event_id":event_id}),time.time()))
-                    self._scene_recalculate(conn,incident_id)
+                if len(matches) == 1:
+                    other = next(iter(matches.values()))
+                    owners = conn.execute(
+                        "select id,historical,state from scene_incidents where id in (?,?) order by start_epoch,id",
+                        (incident_id, other["incident_id"]),
+                    ).fetchall()
+                    # A historical incident must never absorb a live alert.
+                    if (len(owners) == 2 and owners[0]["historical"] == owners[1]["historical"]
+                            and all(o["state"] in ("active", "complete") for o in owners)):
+                        survivor, source = (o["id"] for o in owners)
+                        anchors = (event_id, other["event_id"]) if incident_id == survivor else (other["event_id"], event_id)
+                        connected, pending = self._connect_matching_people(conn, survivor, source, anchors, known)
+                        if connected:
+                            incident_id = survivor
+                            notify = notify or pending
             if identity_changed or connected:
-                self._scene_changed(conn,incident_id,facets_changed=connected)
+                self._scene_changed(conn, incident_id, notify=notify, facets_changed=connected)
+
+    @staticmethod
+    def _matching_people(conn, survivor, source, known):
+        # One event may have one person while its incident has several.
+        # Check all person windows before moving either side's evidence.
+        people = {}
+        support = {}
+        latest_end = latest_camera = None
+        for row in conn.execute("""
+            select p.incident_id,p.id,p.boundary_locked,p.camera_id,o.object_id,s.payload_json,
+                   min(o.captured_epoch) as started,max(o.captured_epoch) as ended
+            from scene_episodes p cross join scene_observations o on o.episode_id=p.id
+            left join scene_identities s on s.event_id=o.event_id
+            where p.incident_id in (?,?) and json_extract(o.payload_json,'$.label') in ('person','pedestrian')
+            group by p.id,o.event_id,o.object_id order by started
+        """, (survivor, source)):
+            subject = people.setdefault(row["incident_id"], row["object_id"])
+            if row["boundary_locked"] or subject != row["object_id"]:
+                return None
+            # A third camera cannot bridge simultaneous observations on
+            # two others. Same-camera event windows may legitimately overlap.
+            if latest_end is not None and row["started"] <= latest_end and row["camera_id"] != latest_camera:
+                return None
+            if latest_end is None or row["ended"] > latest_end:
+                latest_end, latest_camera = row["ended"], row["camera_id"]
+            ids = support.setdefault(row["id"], set())
+            if row["payload_json"]:
+                ids.update(int(i["identity_id"]) for i in json.loads(row["payload_json"]))
+        if len(people) != 2 or any(ids != known for ids in support.values()):
+            return None
+        return people[survivor], people[source]
+
+    def _connect_matching_people(self, conn, survivor, source, anchors, known):
+        people = self._matching_people(conn, survivor, source, known)
+        if not people or not self._scene_join_subjects(conn, *people):
+            return False, False
+        # The source marker is deleted by the merge. Transfer its publication
+        # obligation even if this update itself was a silent name sync.
+        pending = conn.execute("select 1 from scene_notification_outbox where incident_id=? limit 1", (source,)).fetchone()
+        self._connect_scene_incidents(conn, survivor, source)
+        now = time.time()
+        evidence = {"operation": "identity_connection", "source_incident_id": source,
+                    "event_id": anchors[0], "other_event_id": anchors[1], "identity_id": next(iter(known))}
+        conn.execute("insert into scene_corrections(incident_id,revision,payload_json,created_at) "
+                     "select id,revision+1,?,? from scene_incidents where id=?", (_json(evidence), now, survivor))
+        self._scene_reconcile_lifecycle(conn, survivor, now)
+        return True, pending is not None
 
     def scene_pending_notifications(self,limit=100):
         """Newest snapshot for each incident with an unpublished change.
