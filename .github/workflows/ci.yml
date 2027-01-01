@@ -186,9 +186,11 @@ jobs:
             tests/test_object_classes*.py
       - name: Run motion subsystem regression tests
         if: matrix.group == 'motion-and-checks'
+        run: scripts/run-tests.sh tests/test_motion*.py
+      - name: Run camera capture and ONVIF regression tests
+        if: matrix.group == 'motion-and-checks'
         run: |
           scripts/run-tests.sh \
-            tests/test_motion*.py \
             tests/test_ema*.py \
             tests/test_adaptive_motion.py \
             tests/test_capture_protocols.py \
@@ -196,7 +198,11 @@ jobs:
             tests/test_onvif_inspector.py \
             tests/test_onvif_addressing.py \
             tests/test_onvif_push.py \
-            tests/test_onvif_push_consumer.py \
+            tests/test_onvif_push_consumer.py
+      - name: Run recorded detection and object policy regression tests
+        if: matrix.group == 'motion-and-checks'
+        run: |
+          scripts/run-tests.sh \
             tests/test_recorded_object_detection.py \
             tests/test_recorded_activity_commit.py \
             tests/test_recorded_decode_budget.py \
