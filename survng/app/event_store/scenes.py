@@ -12,7 +12,7 @@ import time
 import uuid
 from contextlib import contextmanager, nullcontext
 from copy import deepcopy
-from functools import wraps
+from functools import cache, wraps
 from itertools import chain
 from datetime import datetime, timezone
 from .incident_priority import LEVELS as PRIORITY_LEVELS, REJECTED, activity_and_candidates, priority_fields
@@ -672,6 +672,13 @@ class EventStoreSceneMixin:
                     check(episode_id!=anchor_id)
                 ) without rowid;
                 create index if not exists scene_activity_handoff_anchor on scene_activity_handoffs(anchor_id);
+                -- A mechanical rollover bounds analysis only. Never infer a
+                -- continuation from old locked rows, which include user edits.
+                create table if not exists scene_alert_rollovers (
+                    previous_id text primary key references scene_episodes(id) on delete cascade,
+                    next_id text not null unique references scene_episodes(id) on delete cascade,
+                    check(previous_id!=next_id)
+                ) without rowid;
                 create table if not exists scene_event_membership (
                     event_id integer primary key references events(id) on delete cascade,
                     episode_id text not null references scene_episodes(id)
@@ -846,6 +853,30 @@ class EventStoreSceneMixin:
                 create table if not exists scene_identities (
                     event_id integer primary key references events(id) on delete cascade, payload_json text not null
                 );
+                -- Current, reversible route disputes. A direct conflict uses the
+                -- destination as its witness. A bypass has a distinct middle event.
+                create table if not exists scene_route_conflicts (
+                    incident_id text not null references scene_incidents(id) on delete cascade,
+                    before_id integer not null references events(id) on delete cascade,
+                    after_id integer not null references events(id) on delete cascade,
+                    witness_id integer not null references events(id) on delete cascade,
+                    primary key(incident_id,before_id,after_id,witness_id)
+                ) without rowid;
+                create index if not exists scene_route_witness on scene_route_conflicts(witness_id);
+                create index if not exists scene_route_before on scene_route_conflicts(before_id);
+                create index if not exists scene_route_after on scene_route_conflicts(after_id);
+                -- Cascading evidence deletion can invalidate a different
+                -- incident's cached review without a call to _scene_changed.
+                create trigger if not exists scene_route_evidence_expired after delete on scene_route_conflicts
+                when not exists(select 1 from events where id=old.witness_id)
+                  or not exists(select 1 from events where id=old.before_id)
+                  or not exists(select 1 from events where id=old.after_id)
+                begin
+                    update scene_incidents set revision=revision+1 where id=old.incident_id;
+                    insert into scene_corrections(incident_id,revision,payload_json,created_at)
+                    select id,revision,json_object('operation','route_evidence_expired','witness_id',old.witness_id),
+                           unixepoch('now') from scene_incidents where id=old.incident_id;
+                end;
                 create table if not exists scene_expired_snapshots (snapshot_path text primary key);
                 create table if not exists scene_snapshot_assets (
                     snapshot_path text primary key,camera_id text not null,created_at text not null,
@@ -1323,6 +1354,7 @@ class EventStoreSceneMixin:
             episode = conn.execute("select * from scene_episodes where id=?", (target_episode_id,)).fetchone()
         if new_event:
             continued_incident = None
+            rollover = None
             handoff = None
             if episode is None:
                 candidates = conn.execute(OPEN_EPISODE_SQL, {
@@ -1345,6 +1377,7 @@ class EventStoreSceneMixin:
                             episode = match.episode
                 if episode is not None and at - float(episode["start_epoch"]) >= MAX_SCENE_EPISODE_SECONDS:
                     conn.execute("update scene_episodes set boundary_locked=1 where id=?", (episode["id"],))
+                    rollover = episode["id"]
                     continued_incident, episode = episode["incident_id"], None
             if episode is None:
                 incident_id, episode_id = continued_incident or "incident-"+uuid.uuid4().hex, "episode-"+uuid.uuid4().hex
@@ -1358,6 +1391,9 @@ class EventStoreSceneMixin:
                 self._note_scene_camera(conn, camera_id)
                 if handoff:
                     attach_handoff(conn, episode_id, handoff)
+                if rollover:
+                    conn.execute("insert into scene_alert_rollovers(previous_id,next_id) values (?,?)",
+                                 (rollover, episode_id))
                 episode = conn.execute("select * from scene_episodes where id=?", (episode_id,)).fetchone()
             conn.execute("insert into scene_event_membership values(?,?)", (event_id,episode["id"]))
             conn.execute("insert or ignore into scene_aliases values(?,?)", (f"incident-{camera_id}-{event_id}", episode["incident_id"]))
@@ -2020,7 +2056,10 @@ class EventStoreSceneMixin:
             "select s.event_id,s.payload_json from scene_identities s join scene_event_membership m on m.event_id=s.event_id "
             "join scene_episodes p on p.id=m.episode_id where p.incident_id=?", (incident_id,))}
         identities = [identity for items in by_event.values() for identity in items]
-        payload["identity_review_required"] = False
+        payload["route_review_required"] = len(cameras) > 1 and conn.execute(
+            "select 1 from scene_route_conflicts where incident_id=? limit 1", (incident_id,)
+        ).fetchone() is not None
+        payload["identity_review_required"] = payload["route_review_required"]
         # An accepted face may be cleared or reassigned after a cross-camera
         # join. Retain the history and aliases but stop claiming continuity.
         if len(cameras) > 1:
@@ -2029,7 +2068,7 @@ class EventStoreSceneMixin:
                     continue
                 support = [{int(face["identity_id"]) for event in events for face in by_event.get(event, ())}
                            for events in participants.values()]
-                if any(not ids for ids in support) or len(set.union(*support)) != 1:
+                if payload["route_review_required"] or any(not ids for ids in support) or len(set.union(*support)) != 1:
                     if subject_id in grouped:
                         grouped[subject_id]["continuity_uncertain"] = True
                     payload["identity_review_required"] = True
@@ -2604,6 +2643,9 @@ class EventStoreSceneMixin:
         where,args=self._scene_query_where(start_epoch=start_epoch,end_epoch=end_epoch,camera_id=camera_id,
                                           event_type=event_type,object_label=object_label,zone=zone,min_confidence=min_confidence,review=review,object_class=object_class,priority=priority)
         with self._connect() as conn:
+            # The bounded candidate page and its labels must see the same
+            # corrections, even if a writer changes owners while we hydrate.
+            conn.execute("begin")
             ids=conn.execute("select i.id,i.start_epoch from scene_incidents i where "+where+" order by i.start_epoch desc,i.id limit ? offset ?",
                              (*args,max(1,min(int(limit),1000)),max(0,int(offset)))).fetchall()
             if summary_only:
@@ -3044,6 +3086,7 @@ class EventStoreSceneMixin:
             current_interval = person_interval(event_id)
             route_values = [r.model_dump() if hasattr(r,"model_dump") else r for r in routes]
             search_window = max([45.0, *[float(r.get("max_seconds",45)) for r in route_values if r.get("enabled",True)]])
+            @cache
             def active(anchor):
                 # Identity links use the same physical evidence as episode
                 # establishment. Detector-box drift and newly-seen flags do
@@ -3064,6 +3107,12 @@ class EventStoreSceneMixin:
                     if observed and json.loads(observed[0]).get("label") in {"person","pedestrian"}:
                         return True
                 return False
+            # Include any owner for which this event used to be a witness,
+            # even when the face was removed or assigned to someone else.
+            affected = {incident_id}
+            affected.update(row[0] for row in conn.execute(
+                "select distinct incident_id from scene_route_conflicts where witness_id=?", (event_id,)))
+            matches = {}
             if len(known) == 1 and current_interval and not member["boundary_locked"] and active(event_id):
                 # Trigger time is only an indexed prefilter. Allow the full
                 # episode context for delayed notices on either side, then
@@ -3078,11 +3127,11 @@ class EventStoreSceneMixin:
                     order by e.created_at desc,e.id desc
                 """, (_iso(current_interval[0] - margin), _iso(current_interval[1] + margin),
                       member["camera_id"], incident_id))
-                matches={}
                 for c in candidates:
                     other_known={int(i["identity_id"]) for i in json.loads(c["payload_json"])}
                     if known != other_known:
                         continue
+                    affected.add(c["incident_id"])
                     other_interval = person_interval(c["event_id"])
                     if not other_interval:
                         continue
@@ -3099,60 +3148,171 @@ class EventStoreSceneMixin:
                         continue
                     if active(c["event_id"]):
                         matches[c["incident_id"]]=c
-                # Competing accepted identities/episodes require human review.
-                if len(matches) == 1:
-                    other = next(iter(matches.values()))
-                    owners = conn.execute(
-                        "select id,historical,state from scene_incidents where id in (?,?) order by start_epoch,id",
-                        (incident_id, other["incident_id"]),
-                    ).fetchall()
-                    # A historical incident must never absorb a live alert.
-                    if (len(owners) == 2 and owners[0]["historical"] == owners[1]["historical"]
-                            and all(o["state"] in ("active", "complete") for o in owners)):
-                        survivor, source = (o["id"] for o in owners)
-                        anchors = (event_id, other["event_id"]) if incident_id == survivor else (other["event_id"], event_id)
-                        connected, pending = self._connect_matching_people(conn, survivor, source, anchors, known, route_values)
-                        if connected:
-                            incident_id = survivor
-                            notify = notify or pending
+            # Recheck the active policy before allowing an already disputed
+            # owner to absorb any other sighting, even on a silent name sync.
+            disputed = set()
+            review_changed = False
+            for owner in sorted(affected):
+                if not conn.execute("select 1 from scene_episodes where incident_id=? "
+                                    "group by incident_id having count(distinct camera_id)>1", (owner,)).fetchone():
+                    continue
+                # A later, unrelated occupant blocks a *new* join but must
+                # not erase a dispute on the subject already linked.
+                subjects = {}
+                for row in self._person_windows(conn, owner, owner):
+                    subjects.setdefault(row["object_id"], []).append(row)
+                conflicts = set()
+                for windows in subjects.values():
+                    path = self._scene_person_path(windows, owner, owner)
+                    if path and path[2]:
+                        conflicts.update(self._route_conflicts(conn, path, route_values, active))
+                if conflicts:
+                    disputed.add(owner)
+                if self._replace_route_conflicts(conn, owner, conflicts):
+                    if owner == incident_id:
+                        review_changed = True
+                    else:
+                        self._scene_changed(conn, owner, notify=False, facets_changed=False)
+
+            # Competing accepted identities/episodes require human review.
+            if len(matches) == 1 and incident_id not in disputed and disputed.isdisjoint(matches):
+                other = next(iter(matches.values()))
+                owners = conn.execute(
+                    "select id,historical,state from scene_incidents where id in (?,?) order by start_epoch,id",
+                    (incident_id, other["incident_id"]),
+                ).fetchall()
+                # A historical incident must never absorb a live alert.
+                if (len(owners) == 2 and owners[0]["historical"] == owners[1]["historical"]
+                        and all(o["state"] in ("active", "complete") for o in owners)):
+                    survivor, source = (o["id"] for o in owners)
+                    anchors = (event_id, other["event_id"]) if incident_id == survivor else (other["event_id"], event_id)
+                    connected, pending = self._connect_matching_people(conn, survivor, source, anchors, known, route_values, active)
+                    if connected:
+                        incident_id = survivor
+                        notify = notify or pending
             if identity_changed or connected:
                 self._scene_changed(conn, incident_id, notify=notify, facets_changed=connected)
+            elif review_changed:
+                self._scene_changed(conn, incident_id, notify=False, facets_changed=False)
 
     @staticmethod
-    def _matching_people(conn, survivor, source, known, routes):
-        # One event may have one person while its incident has several.
-        # Check all person windows before moving either side's evidence.
-        people = {}
-        support = {}
-        latest_end = latest_camera = None
-        for row in conn.execute(f"""
-            select p.incident_id,{CAMERA_GROUP} as camera_group,p.boundary_locked,p.camera_id,o.object_id,s.payload_json,
+    def _person_windows(conn, survivor, source):
+        return conn.execute(f"""
+            select p.incident_id,{CAMERA_GROUP} as camera_group,p.boundary_locked,p.camera_id,o.event_id,o.object_id,s.payload_json,
                    min(o.captured_epoch) as started,max(o.captured_epoch) as ended
             from {CAMERA_EPISODES} cross join scene_observations o on o.episode_id=p.id
             left join scene_identities s on s.event_id=o.event_id
             where p.incident_id in (?,?) and json_extract(o.payload_json,'$.label') in ('person','pedestrian')
-            group by p.id,o.event_id,o.object_id order by started
-        """, (survivor, source)):
+            group by p.id,o.event_id,o.object_id order by started,ended,o.event_id
+        """, (survivor, source))
+
+    @staticmethod
+    def _scene_person_path(windows, survivor, source):
+        people = {}
+        support = {}
+        transitions = []
+        latest = None
+        for row in windows:
             subject = people.setdefault(row["incident_id"], row["object_id"])
             if row["boundary_locked"] or subject != row["object_id"]:
                 return None
-            # A match to an older sighting cannot bypass a conflicting
-            # intervening sighting or its route's minimum travel time.
-            if latest_end is not None and row["camera_id"] != latest_camera:
-                if not _allows_person_transition(routes, latest_camera, row["camera_id"], row["started"] - latest_end):
-                    return None
-            if latest_end is None or row["ended"] > latest_end:
-                latest_end, latest_camera = row["ended"], row["camera_id"]
+            if latest and row["camera_id"] != latest["camera_id"]:
+                transitions.append((latest, row))
+            if latest is None or row["ended"] > latest["ended"]:
+                latest = row
             ids = support.setdefault(row["camera_group"], set())
             if row["payload_json"]:
                 ids.update(int(i["identity_id"]) for i in json.loads(row["payload_json"]))
-        if len(people) != 2 or any(ids != known for ids in support.values()):
+        if set(people) != {survivor, source}:
             return None
-        return people[survivor], people[source]
+        known = set().union(*support.values())
+        if len(known) != 1 or any(ids != known for ids in support.values()):
+            return None
+        return people, known, transitions
 
-    def _connect_matching_people(self, conn, survivor, source, anchors, known, routes):
-        people = self._matching_people(conn, survivor, source, known, routes)
-        if not people or not self._scene_join_subjects(conn, *people):
+    @staticmethod
+    def _route_conflicts(conn, path, routes, active):
+        """Check adjacent camera changes and credible intervening identities.
+
+        A third camera can arrive after the endpoints have been joined.
+        Preserve acknowledged evidence until the reviewer resolves the
+        conflict or the supporting identity or policy changes.
+        """
+        _, known, transitions = path
+        conflicts = set()
+        for earlier, later in transitions:
+            start, end = earlier["ended"], later["started"]
+            previous, following = earlier["camera_id"], later["camera_id"]
+            pair = earlier["event_id"], later["event_id"]
+            if not _allows_person_transition(routes, previous, following, end - start):
+                conflicts.add((*pair, later["event_id"]))
+                continue
+            # Trigger clocks can lag their pictures. Use the same indexed
+            # context margin as candidate lookup, then compare capture times.
+            for event, faces, camera, first, last in conn.execute("""
+                select e.id,s.payload_json,p.camera_id,min(o.captured_epoch),max(o.captured_epoch)
+                from events e cross join scene_identities s on s.event_id=e.id
+                join scene_event_membership m on m.event_id=e.id join scene_episodes p on p.id=m.episode_id
+                join scene_incidents i on i.id=p.incident_id
+                join scene_observations o on o.event_id=e.id
+                where e.created_at between ? and ? and s.payload_json!='[]' and p.boundary_locked=0
+                  and p.incident_id not in (?,?) and i.state in ('active','complete')
+                  and i.historical=(select historical from scene_incidents where id=?)
+                  and json_extract(o.payload_json,'$.label') in ('person','pedestrian')
+                group by e.id having count(distinct o.object_id)=1 and min(o.captured_epoch)>? and max(o.captured_epoch)<?
+            """, (_iso(start - CONTEXT_SPAN_SECONDS), _iso(end + CONTEXT_SPAN_SECONDS),
+                  earlier["incident_id"], later["incident_id"], earlier["incident_id"], start, end)):
+                if {int(face["identity_id"]) for face in json.loads(faces)} != known:
+                    continue
+                blocked = (
+                    previous != camera and not _allows_person_transition(routes, previous, camera, first - start)
+                    or camera != following and not _allows_person_transition(routes, camera, following, end - last)
+                )
+                if blocked and active(event):
+                    conflicts.add((*pair, event))
+        return conflicts
+
+    @staticmethod
+    def _replace_route_conflicts(conn, owner, conflicts):
+        prior = {tuple(row) for row in conn.execute(
+            "select before_id,after_id,witness_id from scene_route_conflicts where incident_id=?", (owner,))}
+        if prior == conflicts:
+            return False
+        conn.execute("delete from scene_route_conflicts where incident_id=?", (owner,))
+        conn.executemany("insert into scene_route_conflicts values(?,?,?,?)",
+                         ((owner, *events) for events in sorted(conflicts)))
+        change = {"operation": "route_review", "added": sorted(conflicts - prior), "removed": sorted(prior - conflicts)}
+        conn.execute("insert into scene_corrections(incident_id,revision,payload_json,created_at) "
+                     "select id,revision+1,?,? from scene_incidents where id=?", (_json(change), time.time(), owner))
+        return True
+
+    def _remove_locked_route_witnesses(self, conn, edited):
+        # An operator boundary overrides any automatic link to a moved
+        # episode. Keep independent witnesses on the same route intact.
+        for owner, in conn.execute("""
+            select distinct r.incident_id from scene_episodes p
+            join scene_event_membership m on m.episode_id=p.id
+            join scene_route_conflicts r on r.witness_id=m.event_id
+            where p.incident_id=? and p.boundary_locked=1 and r.incident_id!=?
+        """, (edited, edited)).fetchall():
+            remaining = {tuple(row) for row in conn.execute("""
+                select r.before_id,r.after_id,r.witness_id from scene_route_conflicts r
+                join scene_event_membership m on m.event_id=r.witness_id
+                join scene_episodes p on p.id=m.episode_id
+                where r.incident_id=? and p.boundary_locked=0
+            """, (owner,))}
+            if self._replace_route_conflicts(conn, owner, remaining):
+                self._scene_changed(conn, owner, notify=False, facets_changed=False)
+
+    def _connect_matching_people(self, conn, survivor, source, anchors, known, routes, active):
+        # For a new join, require one subject on each side across all
+        # events, including people outside the two matching face windows.
+        windows = self._person_windows(conn, survivor, source)
+        path = self._scene_person_path(windows, survivor, source)
+        if not path or path[1] != known or self._route_conflicts(conn, path, routes, active):
+            return False, False
+        people = path[0]
+        if not self._scene_join_subjects(conn, people[survivor], people[source]):
             return False, False
         # The source marker is deleted by the merge. Transfer its publication
         # obligation even if this update itself was a silent name sync.
@@ -3243,8 +3403,25 @@ class EventStoreSceneMixin:
                 historical=conn.execute("select historical from scene_incidents where id=?",(row[0],)).fetchone()[0]
                 self._scene_changed(conn,row[0],notify=not historical,facets_changed=False)
 
+    @staticmethod
+    def _end_alert_continuations(conn, incident_id):
+        # A user correction locks the affected episodes. Rejoining them
+        # later must not erase an opportunity for a new alert.
+        conn.execute("""
+            delete from scene_alert_rollovers
+            where previous_id in (select id from scene_episodes where incident_id=?)
+               or next_id in (select id from scene_episodes where incident_id=?)
+        """, (incident_id, incident_id))
+
     def _scene_split_subjects(self, conn, incident_id, new_id, *, manual):
         """Keep shared subjects and track aliases independently owned after moving episodes."""
+        # Event links follow membership. Canonical bookmarks (including
+        # aliases of previously merged owners) still resolve to the survivor.
+        conn.execute("""
+            update scene_aliases set incident_id=? where incident_id=? and alias in (
+                select 'incident-'||p.camera_id||'-'||m.event_id from scene_episodes p
+                join scene_event_membership m on m.episode_id=p.id where p.incident_id=?)
+        """, (new_id, incident_id, new_id))
         subjects = conn.execute(
             "select distinct o.object_id from scene_observations o join scene_episodes p on p.id=o.episode_id "
             "where p.incident_id=?", (new_id,)).fetchall()
@@ -3283,6 +3460,7 @@ class EventStoreSceneMixin:
             if current["revision"]!=expected_revision:
                 raise SceneConflict("incident changed; refresh before correcting")
             operation=correction.get("operation")
+            now = time.time()
             if operation=="merge":
                 for source in dict.fromkeys(correction.get("incident_ids",[])):
                     source=self._scene_resolve(conn,source)
@@ -3293,11 +3471,14 @@ class EventStoreSceneMixin:
                         raise LookupError("merge incident not found")
                     if correction.get("expected_revisions",{}).get(source)!=revision[0]:
                         raise SceneConflict("merge incident changed; refresh before correcting")
+                    self._end_alert_continuations(conn, source)
+                    self._replace_route_conflicts(conn, incident_id, set())
                     conn.execute("update scene_episodes set incident_id=?,boundary_locked=1 where incident_id=?",(incident_id,source))
                     conn.execute("insert or replace into scene_aliases values(?,?)",(source,incident_id))
                     conn.execute(MERGE_INCIDENT_ALIASES_SQL, (incident_id, source))
                     conn.execute("update scene_incidents set state='merged' where id=?",(source,))
                     self._carry_incident_review(conn,source,incident_id)
+                    self._replace_route_conflicts(conn, source, set())
                     conn.execute("delete from scene_notification_outbox where incident_id=?",(source,))
                 self._scene_merge_shared_objects(conn,incident_id)
             elif operation=="split":
@@ -3307,12 +3488,15 @@ class EventStoreSceneMixin:
                     raise ValueError("select some, but not all, camera episodes to split")
                 new_id="incident-"+uuid.uuid4().hex
                 conn.execute("insert into scene_incidents(id,start_epoch,end_epoch,historical,state) values(?,?,?,?,?)",(new_id,current["start_epoch"],current["end_epoch"],current["historical"],current["state"]))
+                self._end_alert_continuations(conn, incident_id)
                 for episode_id in selected:
                     conn.execute("update scene_episodes set incident_id=?,boundary_locked=1 where id=?",(new_id,episode_id))
                 conn.execute("update scene_episodes set boundary_locked=1 where incident_id=?",(incident_id,))
+                self._replace_route_conflicts(conn, incident_id, set())
                 self._scene_split_subjects(conn, incident_id, new_id, manual=True)
-                self._scene_recalculate(conn,new_id)
                 self._refresh_scene_establishment(conn,new_id)
+                self._scene_reconcile_lifecycle(conn, new_id, now)
+                self._remove_locked_route_witnesses(conn, new_id)
                 self._scene_changed(conn,new_id)
             elif operation in {"label","associate","separate"}:
                 owned={r[0] for r in conn.execute("select s.id from scene_objects s join scene_episodes p on p.id=s.episode_id where p.incident_id=?",(incident_id,))}
@@ -3356,8 +3540,12 @@ class EventStoreSceneMixin:
                     self._scene_rebuild_corrected_aliases(conn,affected_objects)
             else:
                 raise ValueError("unknown correction operation")
-            self._scene_recalculate(conn,incident_id)
             self._refresh_scene_establishment(conn,incident_id)
+            if operation in {"split", "merge"}:
+                self._remove_locked_route_witnesses(conn, incident_id)
+                self._scene_reconcile_lifecycle(conn, incident_id, now)
+            else:
+                self._scene_recalculate(conn,incident_id)
             conn.execute("insert into scene_corrections(incident_id,revision,payload_json,created_at) values(?,?,?,?)",
                          (incident_id,expected_revision+1,_json(correction),time.time()))
             self._scene_changed(conn,incident_id)

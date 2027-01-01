@@ -311,3 +311,71 @@ def test_retiring_analysis_skips_damaged_coverage_and_revises_an_incident_once(t
             assert json.loads(rows[key])["reason"] == "recorded analysis discontinued"
         revision = conn.execute("select revision from scene_incidents where id=?", (incident["id"],)).fetchone()[0]
         assert revision == incident["revision"] + 1
+
+
+@pytest.mark.parametrize("published", [False, True])
+def test_analysis_rollover_keeps_only_one_alert_per_continuing_visit(tmp_path, monkeypatch, published):
+    from survng.app.event_store import scenes
+    from survng.app.incident_lifecycle import IncidentLifecycle
+    from tests.test_scene_zone_admission import box, commit, policy, zone
+
+    monkeypatch.setattr(scenes, "MAX_SCENE_EPISODE_SECONDS", 60)
+    zones = policy(zone("West", "incident", 0, 1))
+    delivered = []
+
+    def reopen():
+        return EventStore(tmp_path, zone_alert_rules=lambda _: {"West": True})
+
+    def drain():
+        IncidentLifecycle(store, lambda p: delivered.extend(
+            item["alert_id"] for item in p.get("zone_alerts", [])
+        )).run_once()
+
+    def look(at, label):
+        monkeypatch.setattr("time.time", lambda: 10001 + at)
+        frames = [[(label, box(x, 40))] for x in (20, 50)]
+        commit(store, "one", 10000 + at, frames, zones, label=label,
+               confidence=.95, alert=True, named=["West"])
+        if published:
+            drain()
+
+    store = reopen()
+    for at in (0, 30, 55, 60, 85, 90, 120):
+        look(at, "marten" if at in (55, 85) else "otter")
+    store = reopen()
+    drain()
+    assert len(set(delivered)) == len(delivered) == 2
+    look(181, "otter")
+    drain()
+    assert len(set(delivered)) == len(delivered) == 3
+
+
+def test_manual_boundary_survives_rejoin_after_analysis_rollover(tmp_path, monkeypatch):
+    from survng.app.event_store import scenes
+    from tests.test_scene_zone_admission import box, commit, policy, zone
+
+    monkeypatch.setattr(scenes, "MAX_SCENE_EPISODE_SECONDS", 60)
+    zones = policy(zone("West", "incident", 0, 1))
+    store = EventStore(tmp_path, zone_alert_rules=lambda _: {"West": True})
+    for at in (0, 30, 60):
+        monkeypatch.setattr("time.time", lambda: 10001 + at)
+        event, _ = commit(store, "one", 10000 + at, [[("marten", box(x, 40))] for x in (20, 50)],
+                          zones, label="marten", confidence=.95, alert=at != 60, named=["West"])
+    visit = store.scene_incident(event_id=event["id"])
+    episode = next(e["id"] for e in visit["episodes"] if event["id"] in e["event_ids"])
+    store.correct_scene_incident(visit["id"], visit["revision"], {"operation": "split", "episode_ids": [episode]})
+    first = store.scene_incident(visit["id"])
+    last = store.scene_incident(event_id=event["id"])
+    store.correct_scene_incident(first["id"], first["revision"], {
+        "operation": "merge", "incident_ids": [last["id"]], "expected_revisions": {last["id"]: last["revision"]},
+    })
+    with store._connect() as db:
+        objects = json.loads(db.execute("select objects_json from events where id=?", (event["id"],)).fetchone()[0])
+    for obj in objects:
+        for item in [obj, *(obj.get("observations") or [])]:
+            if item.get("label"):
+                item.update(incident_eligible=True, alert_eligible=True)
+    for _ in range(2):
+        store.refine_event_evidence(event["id"], objects_json=json.dumps(objects), snapshot_path="", recording_path="")
+    with store._connect() as db:
+        assert db.execute("select count(distinct alert_id) from scene_zone_alerts").fetchone()[0] == 2

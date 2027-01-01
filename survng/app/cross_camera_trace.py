@@ -60,7 +60,7 @@ def build_cross_camera_trace(
     time_zone: str = "America/New_York",
     limit: int = 12,
 ) -> dict[str, Any]:
-    """Build a bounded cross-camera investigation timeline around an anchor incident."""
+    """Build a bounded cross-camera investigation timeline around the requested event."""
     wanted_label = str(object_label or "").strip().lower()
     wanted_face = str(face_name or "").strip()
     if not event_id and not wanted_face and not wanted_label:
@@ -76,9 +76,13 @@ def build_cross_camera_trace(
         raise ValueError("unknown timezone") from exc
 
     now = datetime.now(timezone.utc)
+    # An incident may have started long before the requested sighting.
+    # Keep both the search window and the displayed offsets on that clock.
+    events = (anchor or {}).get("events") or ()
+    event = next((item for item in events if item.get("id") == event_id), {})
     try:
         anchor_at = datetime.fromisoformat(
-            str((anchor or {}).get("start_at") or "").replace("Z", "+00:00")
+            str(event.get("created_at") or (anchor or {}).get("start_at") or "").replace("Z", "+00:00")
         )
     except ValueError:
         anchor_at = now
@@ -98,7 +102,7 @@ def build_cross_camera_trace(
     )
     scan_truncated = len(summaries) > TRACE_SCAN_LIMIT
     # A multi-camera incident can have a cover from a different event.
-    anchor_camera = next((
+    anchor_camera = event.get("camera_id") or next((
         episode["camera_id"] for episode in (anchor or {}).get("episodes") or ()
         if event_id in (episode.get("event_ids") or ()) and episode.get("camera_id")
     ), (anchor or {}).get("camera_id"))
@@ -107,6 +111,15 @@ def build_cross_camera_trace(
         for label in (anchor or {}).get("labels") or []
         if str(label).strip()
     }
+    # Face hydration populates each event. A partial incident may expose
+    # only a different person's face, even if just one event is present.
+    anchor_faces = event.get("faces") or []
+    # An accepted face can match despite different detector catalogs.
+    # Explicit class filters remain authoritative.
+    use_face = not wanted_label and any(
+        face.get("status") in {"confirmed", "automatic"} for face in anchor_faces
+        if isinstance(face, dict)
+    )
     target_labels = {wanted_label} if wanted_label else anchor_labels
     candidate_summaries = [
         summary
@@ -115,7 +128,7 @@ def build_cross_camera_trace(
         # spend a result slot on another view from the anchor camera.
         if (not anchor_camera or summary.get("camera_id") != anchor_camera)
         and (not anchor or not anchor.get("id") or summary.get("id") != anchor["id"])
-        and (not target_labels or wanted_face
+        and (not target_labels or use_face or (wanted_face and not wanted_label)
              or target_labels & {str(label).strip().lower() for label in summary.get("labels") or []})
     ]
 
@@ -129,7 +142,7 @@ def build_cross_camera_trace(
 
     candidate_summaries = sorted(candidate_summaries, key=distance_from_anchor)
     candidates = with_faces(manager, hydrate(manager, candidate_summaries))
-    correlation_anchor = anchor or {
+    correlation_anchor = {**anchor, "start_at": anchor_at.isoformat(), "faces": anchor_faces} if anchor else {
         "representative_event_id": 0,
         "camera_id": "",
         "start_at": start.isoformat(),

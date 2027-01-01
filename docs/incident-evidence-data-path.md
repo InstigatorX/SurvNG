@@ -251,6 +251,14 @@ supporting face can set `identity_review_required` and
 `continuity_uncertain`. Reviewers can inspect and split the original
 membership even when a supporting sighting falls below display confidence.
 
+Identity refresh checks existing links against intermediate sightings and
+configured travel times. The store records current contradictions in
+`scene_route_conflicts`. A disputed route sets `route_review_required`
+and `identity_review_required`. The review follows the supporting evidence.
+An event link follows its episode across a correction. A bookmark for an
+absorbed incident still opens the surviving incident. Both owners receive
+their updated activity state in the transaction that moves the episodes.
+
 ## Presentation and consumers
 
 `GET /api/incidents/{incident_id}` and
@@ -405,6 +413,15 @@ ID and revision. A crash after delivery but before acknowledgment may replay a
 revision. Historical identity enrichment, cover refreshes and background name sync do not
 emit new alerts. A pending publication on an absorbed incident transfers
 to the survivor, including when a background update caused the join.
+
+For new automatic rollovers, `scene_alert_rollovers` records one link
+between consecutive analysis episodes. Alert lookup traverses those links
+and camera handoffs inside the current incident and camera. Only the first
+matching zone, label and notification state needs a new fact. Previously
+queued facts and their frozen settings survive. No link is inferred for
+pre-upgrade locked episodes. A manual split removes automatic continuity
+on that incident. A manual merge ends it for the absorbed episodes.
+Existing fact IDs and per-episode uniqueness remain unchanged.
 
 ## Scope of "all objects"
 
