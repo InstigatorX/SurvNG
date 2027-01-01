@@ -432,7 +432,7 @@ class BestCoverPass:
                     int(job["event_id"]), snapshot_path=snapshot_path, captured_at=candidate.captured_at,
                     frame_width=width, frame_height=height, subject=subject, cover_metrics=metrics,
                     expected_revision=int(event["evidence_revision"]), lease_owner=self.lease_owner,
-                    diagnostics=diagnostics,
+                    diagnostics=diagnostics, expected_scene=job["scene_version"],
                 )
             except EventSnapshotChangedError:
                 # Refinement or an operator changed the cover after this job read

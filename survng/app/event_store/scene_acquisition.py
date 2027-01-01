@@ -14,6 +14,7 @@ from ..incident_utils import portable_media_path
 from ..main_database import MainDatabaseConnection, create_index_logged
 from ..perf_samples import ACQUISITION_PROFILE_FIELDS
 from ..scene_identity import observation_identity
+from ..scene_verification import next_verification_at
 from ..schema_contracts import DECISION_TRIGGERS
 
 # Five evenly spaced confirmation frames must remain close enough for the
@@ -574,9 +575,13 @@ class EventStoreSceneAcquisitionMixin:
         conn.execute("insert or ignore into scene_activity_decisions values(?,?,?,?,?,?,?,?,?)",(*values,time.time()))
         return self._activity_payload(conn.execute("select * from scene_activity_decisions where id=?",(decision_id,)).fetchone())
 
-    def record_scene_activity_decision(self, **kwargs):
+    def record_scene_activity_decision(self, *, candidate_lease=None, **kwargs):
         with self._lock, self._connect() as conn:
             conn.execute("begin immediate")
+            # A quiet look has no subsequent event admission to fence it.
+            # Validate the lease with the decision that authorizes learning.
+            if candidate_lease is not None:
+                self.assert_scene_candidate_lease(conn, **candidate_lease)
             return self._record_scene_activity_decision(conn, **kwargs)
 
     def scene_activity_decision(self, decision_id):
@@ -670,6 +675,31 @@ class EventStoreSceneAcquisitionMixin:
             conn.execute("begin immediate")
             return self._enqueue_scene_candidate(conn,camera_id,**kwargs)
 
+    def _expire_scene_candidates(self, conn, camera_id, now, *, close_reason=None):
+        """Record unavailable coverage even when detection stops before the deadline."""
+        expired = conn.execute(
+            "select id,seed_sample_ids_json from scene_candidate_jobs where camera_id=? "
+            "and state in ('pending','running') and (deadline_epoch<=? or ? is not null) "
+            "and (lease_expires_at_epoch is null or lease_expires_at_epoch<=?)",
+            (camera_id, now, close_reason, now),
+        ).fetchall()
+        reason = close_reason or "verification_deadline"
+        for job in expired:
+            decision_id = job["id"] + ":deadline"
+            self._record_scene_activity_decision(
+                conn, decision_id=decision_id, sample_ids=json.loads(job["seed_sample_ids_json"]),
+                verdict="incomplete", activity_epoch=None, reason=reason,
+                policy_version="verification_lifecycle_v1",
+            )
+            conn.execute(
+                "update scene_candidate_jobs set state='incomplete',reason=?,"
+                "decision_id=case when exists(select 1 from scene_activity_admissions a "
+                "where a.decision_id=scene_candidate_jobs.decision_id) then decision_id else ? end,"
+                "lease_owner='',lease_expires_at_epoch=null,updated_at=? where id=?",
+                (reason, decision_id, now, job["id"]),
+            )
+        return len(expired)
+
     def scene_candidate_admission(self, candidate_id, generation):
         """Recover committed admission before replaying any inference or alerts."""
         with self._connect() as conn:
@@ -678,7 +708,7 @@ class EventStoreSceneAcquisitionMixin:
                                (candidate_id,generation)).fetchone()
             return dict(row) if row else None
 
-    def claim_scene_candidate(self, camera_id, *, lease_owner, lease_seconds=60):
+    def claim_scene_candidate(self, camera_id, *, lease_owner, lease_seconds=60, early_ready=None):
         if not lease_owner:
             raise ValueError("lease owner required")
         now=time.time()
@@ -687,40 +717,57 @@ class EventStoreSceneAcquisitionMixin:
             due=conn.execute("select 1 from scene_candidate_jobs where camera_id=? and state in ('pending','running') "
                              "and (lease_expires_at_epoch is null or lease_expires_at_epoch<=?) "
                              "and (available_at_epoch<=? or deadline_epoch<=?) limit 1",(camera_id,now,now,now)).fetchone()
-        if due is None:
+            early = None
+            if due is None and early_ready is not None:
+                early = conn.execute(
+                    "select j.id,j.generation,j.start_epoch,j.end_epoch,s.captured_epoch "
+                    "from scene_candidate_jobs j join acquired_samples s "
+                    "on s.id=json_extract(j.seed_sample_ids_json,'$[0]') "
+                    "where j.camera_id=? and j.state='pending' and j.attempts=0 and j.generation=1 "
+                    "and j.available_at_epoch>? and j.end_epoch<=? and j.deadline_epoch>? "
+                    "order by j.available_at_epoch limit 1", (camera_id,now,now,now),
+                ).fetchone()
+        # Recording I/O must not hold a transaction or the events lock.
+        if due is None and (early is None or not early_ready(
+            early["captured_epoch"], early["start_epoch"], early["end_epoch"],
+        )):
             return None
         with self._lock,self._connect() as conn:
             conn.execute("begin immediate")
-            expired=conn.execute("select * from scene_candidate_jobs where camera_id=? "
-                                 "and state in ('pending','running') and deadline_epoch<=? "
-                                 "and (lease_expires_at_epoch is null or lease_expires_at_epoch<=?)",(camera_id,now,now)).fetchall()
-            for job in expired:
-                decision_id=job["id"]+":deadline"
-                self._record_scene_activity_decision(conn,decision_id=decision_id,
-                    sample_ids=json.loads(job["seed_sample_ids_json"]),verdict="incomplete",
-                    activity_epoch=None,reason="verification_deadline",policy_version="verification_lifecycle_v1")
-                conn.execute("update scene_candidate_jobs set state='incomplete',reason='verification_deadline',"
-                             "decision_id=case when exists(select 1 from scene_activity_admissions a where a.decision_id=scene_candidate_jobs.decision_id) "
-                             "then decision_id else ? end,lease_owner='',lease_expires_at_epoch=null,updated_at=? where id=?",(decision_id,now,job["id"]))
+            now = time.time()
+            self._expire_scene_candidates(conn, camera_id, now)
             row=conn.execute("select * from scene_candidate_jobs where camera_id=? and state in ('pending','running') "
                              "and available_at_epoch<=? and deadline_epoch>? "
                              "and (lease_expires_at_epoch is null or lease_expires_at_epoch<=?) "
                              "order by available_at_epoch,created_at limit 1",(camera_id,now,now,now)).fetchone()
+            # Due jobs always win. A merge or another worker invalidates the probe.
+            if row is None and early is not None:
+                row = conn.execute(
+                    "select * from scene_candidate_jobs where id=? and generation=? "
+                    "and state='pending' and attempts=0 and deadline_epoch>?",
+                    (early["id"], early["generation"], now),
+                ).fetchone()
             if row is None:
                 return None
             conn.execute("update scene_candidate_jobs set state='running',attempts=attempts+1,lease_owner=?,"
                          "lease_token=lease_token+1,lease_generation=generation,lease_expires_at_epoch=?,updated_at=? where id=?",
                          (lease_owner,min(row["deadline_epoch"],now+max(1,float(lease_seconds))),now,row["id"]))
-            return self._candidate_payload(conn.execute("select * from scene_candidate_jobs where id=?",(row["id"],)).fetchone())
+            job = self._candidate_payload(conn.execute("select * from scene_candidate_jobs where id=?",(row["id"],)).fetchone())
+            if row["available_at_epoch"] > now:
+                job["early"] = True
+            return job
 
     def renew_scene_candidate(self, candidate_id, *, lease_owner, lease_token, lease_seconds=60):
         """Keep a claim that is still being worked on, never past its deadline."""
-        now=time.time()
         with self._lock,self._connect() as conn:
+            # Waiting for either writer can consume the remaining lease.
+            conn.execute("begin immediate")
+            now = time.time()
             return bool(conn.execute(
                 "update scene_candidate_jobs set lease_expires_at_epoch=min(deadline_epoch,?),updated_at=? "
-                "where id=? and state='running' and lease_owner=? and lease_token=? and deadline_epoch>?",
-                (now+max(1,float(lease_seconds)),now,candidate_id,lease_owner,lease_token,now)).rowcount)
+                "where id=? and state='running' and lease_owner=? and lease_token=? "
+                "and deadline_epoch>? and lease_expires_at_epoch>?",
+                (now+max(1,float(lease_seconds)),now,candidate_id,lease_owner,lease_token,now,now)).rowcount)
 
     @staticmethod
     def assert_scene_candidate_lease(conn, candidate_id, lease_owner, lease_token):
@@ -732,9 +779,9 @@ class EventStoreSceneAcquisitionMixin:
         return dict(row)
 
     def finish_scene_candidate(self, candidate_id, *, lease_owner, lease_token, decision_id):
-        now=time.time()
         with self._lock,self._connect() as conn:
             conn.execute("begin immediate")
+            now = time.time()
             job=conn.execute("select * from scene_candidate_jobs where id=? and state='running' and lease_owner=? "
                              "and lease_token=? and lease_expires_at_epoch>?",(candidate_id,lease_owner,lease_token,now)).fetchone()
             if job is None:
@@ -753,13 +800,23 @@ class EventStoreSceneAcquisitionMixin:
                          (state,decision_id,decision["reason"],now,now,candidate_id))
             return True
 
-    def defer_scene_candidate(self, candidate_id, *, lease_owner, lease_token, reason, retry_delay_seconds=15):
-        now=time.time()
+    def defer_scene_candidate(self, candidate_id, *, lease_owner, lease_token, reason,
+                              retry_delay_seconds=None, retry_at_epoch=None):
+        if retry_delay_seconds is not None and retry_at_epoch is not None:
+            raise ValueError("supply a retry delay or an absolute time, not both")
+        # Count the delay from the request. Writer contention can consume
+        # that delay, and can also cost us the lease before we get to write.
+        if retry_at_epoch is None:
+            retry_at_epoch = (next_verification_at(time.time()) if retry_delay_seconds is None
+                              else time.time() + max(0, float(retry_delay_seconds)))
         with self._lock,self._connect() as conn:
+            conn.execute("begin immediate")
+            now = time.time()
+            available = max(now, _epoch(retry_at_epoch))
             return bool(conn.execute("update scene_candidate_jobs set state=case when deadline_epoch<=? then 'incomplete' else 'pending' end,"
                          "reason=?,available_at_epoch=?,lease_owner='',lease_expires_at_epoch=null,updated_at=? "
                          "where id=? and state='running' and lease_owner=? and lease_token=? and lease_expires_at_epoch>?",
-                         (now,str(reason),now+max(0,float(retry_delay_seconds)),now,candidate_id,lease_owner,lease_token,now)).rowcount)
+                         (now,str(reason),available,now,candidate_id,lease_owner,lease_token,now)).rowcount)
 
     def _expire_acquired_snapshots(self, conn, paths):
         for path in paths:

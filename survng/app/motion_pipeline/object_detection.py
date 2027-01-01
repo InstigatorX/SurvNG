@@ -29,6 +29,7 @@ from ..config import (
     RECORDED_ROUTE_DENSE_EVENT_FRAME_STAGES,
 )
 from ..scene_activity_evidence import scene_sample_records as _scene_sample_records
+from .. import scene_verification
 from ..evidence_gallery import GalleryBatch, encode_gallery
 from ..object_activity import ObjectActivityAttributor
 from ..recording_names import GENERATED_SUFFIX, untrusted_recording_path
@@ -171,7 +172,7 @@ def resolve_recorded_refinement_plan(
         # Work remains bounded even when a caller requests a wider interval.
         absolute = {start+(end-start)*i/4 for i in range(5)}
         absolute.update(t for t in (epoch-.5,epoch,epoch+.5) if start <= t <= end)
-        return (tuple(round(t-epoch,6) for t in sorted(absolute)),), 8.0, .25, .25, 0.0
+        return (tuple(round(t-epoch,6) for t in sorted(absolute)),), scene_verification.VERIFICATION_DECODE_SECONDS, .25, .25, 0.0
     if isinstance(qualification, dict) and qualification.get("scene_discovery"):
         # Periodic discovery shares the normal decode/inference budgets, but
         # samples one complete frame rather than doing a cover-selection pass.
@@ -913,6 +914,37 @@ class RecordedMotionObjectDetector:
         retained = replace(sample, frame=sample.frame.copy())
         with self._scene_frames_lock:
             self._scene_frames.append(retained)
+
+    def scene_evidence_ready(self, captured: float, start: float, end: float) -> bool:
+        """Check coverage of the actual confirmation plan without decoding or discovery."""
+        stages, *_ = resolve_recorded_refinement_plan(
+            self.detector.config, camera_id=self.camera.id,
+            event_at=datetime.fromtimestamp(captured, timezone.utc),
+            qualification={"scene_confirmation": True,
+                           "scene_confirmation_window": {"start_epoch": start, "end_epoch": end}},
+        )
+        offsets = _flatten_refinement_stages(stages)
+        sampler = _EventRecordedSampler(
+            camera_id=self.camera.id, recorder=self.recorder, frame_reader=self._read_recorded_frame,
+            rows=self._prefetch_recording_rows(event_epoch=captured, planned_offsets=offsets),
+        )
+        for offset in offsets:
+            target = captured + offset
+            row = sampler.recording_at(target, indexed_only=True)
+            if row is not None:
+                if not row.get("path") or row.get("open"):
+                    return False
+                continue
+            if sampler.time_rejected:
+                return False
+            row = sampler._open_recording(target)
+            if not row or not row.get("path") or row.get("timing_uncertain") or sampler.time_uncertain(row["path"]):
+                return False
+            if not float(row["start_epoch"]) <= target < float(row["end_epoch"]):
+                return False
+            if row.get("open", True) and target + RECORDED_OPEN_SEGMENT_TAIL_SECONDS > float(row["end_epoch"]):
+                return False
+        return True
 
     def recorded_evidence_ready_at(
         self,
@@ -2598,6 +2630,9 @@ class RecordedMotionObjectDetector:
                 observations,
                 event_key=datetime.fromtimestamp(event_epoch, timezone.utc).isoformat(),
                 observed_at_epoch=event_epoch,
+                # Coverage and source clocks are checked after this result is
+                # assembled. Only the decision owner can accept the evidence.
+                learn=False,
             )
         scene_samples = _scene_sample_records(samples,observations,event_epoch,
             self.camera.id, confirmation_offsets)

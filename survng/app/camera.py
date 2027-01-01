@@ -424,7 +424,12 @@ class CameraWorker:
             validate = getattr(self.motion_object_detector, "sampled_look_current", None)
             return callable(validate) and validate(at, qualification, look) is True
 
+        def scene_evidence_ready(captured, start, end):
+            ready = getattr(self.motion_object_detector, "scene_evidence_ready", None)
+            return callable(ready) and ready(captured, start, end) is True
+
         self.motion_incidents = MotionIncidentService(
+            scene_evidence_ready=scene_evidence_ready,
             camera_id=camera.id,
             decision_processor=self.motion_decision_handler,
             sampled_look_current=sampled_look_current,

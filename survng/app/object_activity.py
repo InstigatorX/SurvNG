@@ -16,6 +16,8 @@ from .object_motion import (
     temporal_object_motion_evidence,
 )
 from .scene_context_memory import (
+    CONTEXT_TTL_SECONDS,
+    MAX_CONTEXT_ENTRIES,
     InMemorySceneContextMemory,
     KnownSubject,
     Occluder,
@@ -406,8 +408,8 @@ class ObjectActivityAttributor:
     remains indeterminate and therefore fail-open.
     """
 
-    CONTEXT_MEMORY_TTL_SECONDS = 2 * 60 * 60
-    CONTEXT_MEMORY_MAX_ENTRIES = 128
+    CONTEXT_MEMORY_TTL_SECONDS = CONTEXT_TTL_SECONDS
+    CONTEXT_MEMORY_MAX_ENTRIES = MAX_CONTEXT_ENTRIES
     CONTEXT_MEMORY_MAX_SIGHTINGS = 16
 
     def __init__(
@@ -450,6 +452,7 @@ class ObjectActivityAttributor:
         }
         self._reasons: dict[str, int] = {}
         self._semantic_rescue_by_source: dict[str, dict[str, int]] = {}
+
     def attribute(
         self,
         objects: Iterable[dict[str, Any]],
@@ -457,17 +460,20 @@ class ObjectActivityAttributor:
         *,
         event_key: str = "",
         observed_at_epoch: float | None = None,
+        learn: bool = True,
     ) -> tuple[ObjectActivityAttribution, ...]:
         now = float(observed_at_epoch if observed_at_epoch is not None else time.time())
         key = event_key or f"runtime:{now:.6f}"
         items = [item for item in objects if isinstance(item, dict)]
         siblings = frame_siblings(items)
-        attributed = tuple(
-            self._attribute_one(
-                item, qualification, event_key=key, observed_at_epoch=now, siblings=siblings[index],
+        with self.memory.hold():
+            attributed = tuple(
+                self._attribute_one(
+                    item, qualification, event_key=key, observed_at_epoch=now, siblings=siblings[index],
+                    learn=learn,
+                )
+                for index, item in enumerate(items)
             )
-            for index, item in enumerate(items)
-        )
         self._record(attributed)
         return attributed
 
@@ -478,12 +484,14 @@ class ObjectActivityAttributor:
         *,
         event_key: str = "",
         observed_at_epoch: float | None = None,
+        learn: bool = True,
     ) -> tuple[ObjectIncidentAdmission, ...]:
         results = self.attribute(
             objects,
             qualification,
             event_key=event_key,
             observed_at_epoch=observed_at_epoch,
+            learn=learn,
         )
         return tuple(self._admit_one(result) for result in results)
 
@@ -552,27 +560,44 @@ class ObjectActivityAttributor:
         *,
         event_key: str,
         observed_at_epoch: float,
+        learn: bool = True,
     ) -> None:
-        """Record the same activity role on recorded observations.
+        """Stamp roles without learning when the recording is still speculative."""
+        self._recorded_activity(observations, event_key, observed_at_epoch, stamp=True, learn=learn)
 
-        Enforcement stays with establishment and alerts. This only writes the
-        role, and it does not remember subjects while attribution is off.
+    def learn_recorded(
+        self, observations: Iterable[dict[str, Any]], *, event_key: str, observed_at_epoch: float,
+    ) -> None:
+        """Commit accepted evidence against the current memory under its lock.
+
+        A live look can change the subject while the recording is being
+        validated. Re-evaluate the evidence instead of applying stale edits
+        or replacing the camera's working set with an earlier snapshot.
         """
+        self._recorded_activity(observations, event_key, observed_at_epoch, stamp=False, learn=True)
+
+    def _recorded_activity(
+        self, observations: Iterable[dict[str, Any]], event_key: str, observed_at_epoch: float,
+        *, stamp: bool, learn: bool,
+    ) -> None:
         if self.mode == "off":
             return
         items = [item for item in observations if isinstance(item, dict) and item.get("label")]
         siblings = frame_siblings(items)
-        for index, item in enumerate(items):
-            result = self._attribute_one(
-                item,
-                {},
-                event_key=event_key,
-                observed_at_epoch=observed_at_epoch,
-                siblings=siblings[index],
-            )
-            item["activity_role"] = result.role.value
-            item["activity_confidence"] = round(result.confidence, 4)
-            item["activity_evidence"] = result.evidence.as_dict()
+        with self.memory.hold():
+            for index, item in enumerate(items):
+                result = self._attribute_one(
+                    item,
+                    {},
+                    event_key=event_key,
+                    observed_at_epoch=observed_at_epoch,
+                    siblings=siblings[index],
+                    learn=learn,
+                )
+                if stamp:
+                    item["activity_role"] = result.role.value
+                    item["activity_confidence"] = round(result.confidence, 4)
+                    item["activity_evidence"] = result.evidence.as_dict()
 
     def _attribute_one(
         self,
@@ -582,6 +607,7 @@ class ObjectActivityAttributor:
         event_key: str,
         observed_at_epoch: float,
         siblings: tuple[Occluder, ...] = (),
+        learn: bool = True,
     ) -> ObjectActivityAttribution:
         if not observation.get("label"):
             return self._result(
@@ -622,18 +648,18 @@ class ObjectActivityAttributor:
             and motion.movement_extent_ratio <= stable_extent
             and not motion.zone_entry
         )
-        with self.memory.hold():
-            return self._attribute_stable(
-                observation,
-                qualification,
-                motion=motion,
-                stable=stable,
-                stable_observation=stable_observation,
-                consistent_track=consistent_track,
-                event_key=event_key,
-                observed_at_epoch=observed_at_epoch,
-                siblings=siblings,
-            )
+        return self._attribute_stable(
+            observation,
+            qualification,
+            motion=motion,
+            stable=stable,
+            stable_observation=stable_observation,
+            consistent_track=consistent_track,
+            event_key=event_key,
+            observed_at_epoch=observed_at_epoch,
+            siblings=siblings,
+            learn=learn,
+        )
 
     @staticmethod
     def _consistent_track(observation: Mapping[str, Any]) -> bool:
@@ -666,6 +692,7 @@ class ObjectActivityAttributor:
         consistent_track: bool,
         event_key: str,
         observed_at_epoch: float,
+        learn: bool,
         siblings: tuple[Occluder, ...] = (),
     ) -> ObjectActivityAttribution:
         raw_displacement, rejected_points = self._estimate_support(observation)
@@ -687,6 +714,7 @@ class ObjectActivityAttributor:
             event_key=event_key,
             observed_at_epoch=observed_at_epoch,
             occluders=occluders,
+            prune=learn,
         )
         occluded = found is not None and found.occluded
         memory_match = found is not None
@@ -790,6 +818,8 @@ class ObjectActivityAttributor:
             footprint_known=footprint_known,
             occluded=occluded,
         )
+        if not learn:
+            return result
         observed_box = self._normalized_box(observation)
         if occluded and observed_box is not None and role is not ObjectActivityRole.ACTIVE and (
             stable_observation or refresh_box is not None
@@ -820,6 +850,7 @@ class ObjectActivityAttributor:
             self._forget_scene_context_observation(
                 observation,
                 event_key=event_key,
+                observed_at_epoch=observed_at_epoch,
                 invalidate_location=bool(
                     motion.zone_entry
                     or motion.displacement_ratio >= displacement_bound
@@ -1033,6 +1064,7 @@ class ObjectActivityAttributor:
         *,
         event_key: str,
         observed_at_epoch: float,
+        prune: bool,
         occluders: tuple[Occluder, ...] = (),
     ) -> KnownSubject | None:
         label = str(observation.get("label") or "").strip().lower()
@@ -1048,6 +1080,7 @@ class ObjectActivityAttributor:
             min_iou=self.stationary_policy.scene_memory_min_iou,
             ttl_seconds=self.stationary_policy.scene_memory_ttl_seconds,
             occluders=occluders,
+            prune=prune,
         )
 
     def _remember_scene_context(
@@ -1078,6 +1111,7 @@ class ObjectActivityAttributor:
         observation: Mapping[str, Any],
         *,
         event_key: str,
+        observed_at_epoch: float,
         invalidate_location: bool,
     ) -> None:
         label = str(observation.get("label") or "").strip().lower()
@@ -1089,6 +1123,7 @@ class ObjectActivityAttributor:
             label=label,
             box=box,
             event_key=event_key,
+            observed_at_epoch=observed_at_epoch,
             invalidate_location=invalidate_location,
             min_iou=self.stationary_policy.scene_memory_min_iou,
         )

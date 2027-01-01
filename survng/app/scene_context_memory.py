@@ -1,10 +1,8 @@
 """Per-camera memory of subjects repeatedly seen at the same place.
 
-Live admission and recorded analysis share one memory. An in-memory memory
-keeps today's process-local behavior. A durable memory hydrates that working
-set from the event store and writes through only when the set of sightings
-changes, a subject is forgotten, an expired row is pruned, or a known subject
-is refreshed (at most once per event).
+Live admission and recorded analysis share one working set. A bounded
+history of departures prevents late analysis from reintroducing a departed
+subject. The durable backend commits changes to both sets together.
 """
 
 from __future__ import annotations
@@ -33,6 +31,8 @@ INTERCHANGEABLE_SUBJECT_LABELS = frozenset({"car", "truck", "bus"})
 REFERENCE_BOX_WEIGHT = 0.2
 
 Box = tuple[float, float, float, float]
+MAX_CONTEXT_ENTRIES = 128
+CONTEXT_TTL_SECONDS = 2 * 60 * 60
 # Another detection in the same frame: its label and normalized box.
 Occluder = tuple[str, Box]
 
@@ -349,6 +349,8 @@ def merge_subjects(
     survivor.stable_event_keys = keys
     survivor.sighting_epochs = {key: epochs[key] for key in keys if key in epochs}
     survivor.first_seen_epoch = min(subject.first_seen_epoch for subject in subjects)
+    if added:
+        survivor.first_seen_epoch = min(survivor.first_seen_epoch, observed_at_epoch)
     survivor.last_seen_epoch = last_seen
     moved = [subject.last_moved_epoch for subject in subjects if subject.last_moved_epoch is not None]
     if moved:
@@ -532,8 +534,26 @@ def occlusion_explained(
     return length >= OCCLUDER_MIN_STRIP_FRACTION * (strip[1] - strip[0])
 
 
-def leaves_occluded_view(subject: SceneContextSubject, label: str, box: Box) -> bool:
-    """Whether movement that leaves a place, with this box, also leaves ``subject``.
+def _same_stay(
+    subject: SceneContextSubject, label: str, box: Box, min_iou: float, epoch: float, ttl_seconds: float,
+) -> bool:
+    """Match a still sighting after pruning old subjects and checking departures.
+
+    Scoring can only see earlier evidence. Learning must also join a later
+    sighting received first, provided it is within the same TTL window.
+    Otherwise two valid sightings leave two subjects with one prior each.
+    """
+    return (
+        same_subject_label(subject.label, label)
+        and subject.first_seen_epoch <= epoch + ttl_seconds
+        and box_iou(subject.box, box) >= min_iou
+    )
+
+
+def _leaves_location(
+    subject_label: str, reference: Box, label: str, box: Box, min_iou: float,
+) -> bool:
+    """Whether movement leaves a remembered location, in either arrival order.
 
     Forgetting is symmetric with claiming: a vehicle box that could be
     claimed as the subject partly hidden, when still, forgets it when it
@@ -542,11 +562,75 @@ def leaves_occluded_view(subject: SceneContextSubject, label: str, box: Box) -> 
     remembered one left unseen thus removes it instead of inheriting it.
     This only ever forgets, so it fails open.
     """
-    return bool(
-        label in OCCLUSION_SUBJECT_LABELS
-        and same_subject_label(subject.label, label)
-        and hidden_side(subject.box, box) is not None
+    return same_subject_label(subject_label, label) and (
+        box_iou(reference, box) >= min_iou
+        or (label in OCCLUSION_SUBJECT_LABELS and hidden_side(reference, box) is not None)
     )
+
+
+@dataclass
+class _Departures:
+    """Latest movement by camera-local footprint. Replace the map on change
+    so the durable writer can compare one look with its initial state.
+    """
+
+    epochs: dict[tuple[str, Box], float] = field(default_factory=dict)
+
+    def record(self, label: str, box: Box, epoch: float) -> None:
+        key = (label, box)
+        if key in self.epochs and self.epochs[key] >= epoch:
+            return
+        cutoff = max(epoch, max(self.epochs.values(), default=epoch)) - CONTEXT_TTL_SECONDS
+        if epoch < cutoff:
+            return
+        self.expire(cutoff)
+        self.epochs = {**self.epochs, key: epoch}
+        if len(self.epochs) > MAX_CONTEXT_ENTRIES:
+            # Replay or a restart can present equal-time detections in a different order.
+            oldest = min(self.epochs, key=lambda item: (self.epochs[item], item))
+            del self.epochs[oldest]
+
+    def precedes_departure(self, label: str, box: Box, epoch: float, min_iou: float) -> bool:
+        # When full, we may have evicted a departure at the oldest retained
+        # time or earlier. A still that old cannot safely teach suppression.
+        if len(self.epochs) >= MAX_CONTEXT_ENTRIES and epoch <= min(self.epochs.values()):
+            return True
+        return any(
+            moved >= epoch and _leaves_location(label, box, moved_label, moved_box, min_iou)
+            for (moved_label, moved_box), moved in self.epochs.items()
+        )
+
+    def expire(self, cutoff: float) -> None:
+        if any(moved < cutoff for moved in self.epochs.values()):
+            self.epochs = {key: moved for key, moved in self.epochs.items() if moved >= cutoff}
+
+
+def _forget_sightings(
+    subject: SceneContextSubject, label: str, box: Box, min_iou: float, event_key: str,
+    invalidate_location: bool, observed_at_epoch: float | None,
+) -> bool:
+    """Apply a correction or a departure. Preserve evidence from after a late departure."""
+    if not invalidate_location:
+        return bool(
+            same_subject_label(subject.label, label) and box_iou(subject.box, box) >= min_iou
+            and revoke_sighting(subject, event_key)
+        )
+    if observed_at_epoch is not None and observed_at_epoch < subject.first_seen_epoch:
+        return False
+    if not _leaves_location(subject.label, subject.box, label, box, min_iou):
+        return False
+    # A legacy sighting with no recoverable time cannot prove continued
+    # presence after the movement. A refresh alone is not a stable sighting.
+    later = {
+        key: when for key, when in subject.sighting_epochs.items()
+        if observed_at_epoch is not None and when > observed_at_epoch
+    }
+    subject.stable_event_keys = [key for key in subject.stable_event_keys if key in later]
+    subject.sighting_epochs = later
+    if subject.stable_event_keys:
+        subject.first_seen_epoch = min(later.values())
+        subject.last_moved_epoch = observed_at_epoch
+    return True
 
 
 def _seen_until(subject: SceneContextSubject, observed_at_epoch: float) -> float:
@@ -874,6 +958,7 @@ class SceneContextMemory(Protocol):
         min_iou: float,
         ttl_seconds: float,
         occluders: Sequence[Occluder] = (),
+        prune: bool = False,
     ) -> KnownSubject | None: ...
 
     def known_subjects(
@@ -935,6 +1020,7 @@ class SceneContextMemory(Protocol):
         event_key: str,
         invalidate_location: bool,
         min_iou: float,
+        observed_at_epoch: float | None = None,
     ) -> None: ...
 
     def clear(self, camera_id: str = "") -> None: ...
@@ -948,6 +1034,7 @@ class InMemorySceneContextMemory:
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._subjects: list[tuple[str, SceneContextSubject]] = []
+        self._departures: dict[str, _Departures] = {}
         self.writes = 0
 
     @contextmanager
@@ -982,11 +1069,15 @@ class InMemorySceneContextMemory:
         min_iou: float,
         ttl_seconds: float,
         occluders: Sequence[Occluder] = (),
+        prune: bool = False,
     ) -> KnownSubject | None:
         with self._lock:
-            self._prune(camera_id, observed_at_epoch, ttl_seconds)
+            # Speculative lookups filter expired subjects but never evict them.
+            if prune:
+                self._prune(camera_id, observed_at_epoch, ttl_seconds)
+            cutoff = observed_at_epoch - ttl_seconds
             return best_known_subject(
-                (subject for stored, subject in self._subjects if stored == camera_id),
+                (s for stored, s in self._subjects if stored == camera_id and s.last_seen_epoch >= cutoff),
                 label=label, box=box, event_key=event_key,
                 observed_at_epoch=observed_at_epoch, min_iou=min_iou, occluders=occluders,
             )
@@ -1003,9 +1094,9 @@ class InMemorySceneContextMemory:
         ttl_seconds: float,
     ) -> list[KnownSubject]:
         with self._lock:
-            self._prune(camera_id, observed_at_epoch, ttl_seconds)
+            cutoff = observed_at_epoch - ttl_seconds
             return known_subjects(
-                (subject for stored, subject in self._subjects if stored == camera_id),
+                (s for stored, s in self._subjects if stored == camera_id and s.last_seen_epoch >= cutoff),
                 label=label, box=box, event_key=event_key,
                 observed_at_epoch=observed_at_epoch, min_iou=min_iou,
             )
@@ -1025,13 +1116,14 @@ class InMemorySceneContextMemory:
     ) -> None:
         with self._lock:
             self._prune(camera_id, observed_at_epoch, ttl_seconds)
+            history = self._departures.get(camera_id)
+            if history and history.precedes_departure(label, box, observed_at_epoch, min_iou):
+                return
             overlapping = [
                 subject
                 for stored_camera, subject in self._subjects
                 if stored_camera == camera_id
-                and same_subject_label(subject.label, label)
-                and subject_visible(subject, event_key, observed_at_epoch)
-                and box_iou(subject.box, box) >= min_iou
+                and _same_stay(subject, label, box, min_iou, observed_at_epoch, ttl_seconds)
             ]
             if overlapping:
                 _survivor, extras, _added = merge_subjects(
@@ -1120,21 +1212,15 @@ class InMemorySceneContextMemory:
         event_key: str,
         invalidate_location: bool,
         min_iou: float,
+        observed_at_epoch: float | None = None,
     ) -> None:
         with self._lock:
+            if invalidate_location and observed_at_epoch is not None:
+                self._departures.setdefault(camera_id, _Departures()).record(label, box, observed_at_epoch)
             retained: list[tuple[str, SceneContextSubject]] = []
             for stored_camera, subject in self._subjects:
-                matches = bool(
-                    stored_camera == camera_id
-                    and same_subject_label(subject.label, label)
-                    and box_iou(subject.box, box) >= min_iou
-                )
-                if invalidate_location and stored_camera == camera_id and (
-                    matches or leaves_occluded_view(subject, label, box)
-                ):
-                    continue
-                if matches:
-                    revoke_sighting(subject, event_key)
+                if stored_camera == camera_id:
+                    _forget_sightings(subject, label, box, min_iou, event_key, invalidate_location, observed_at_epoch)
                 if subject.stable_event_keys:
                     retained.append((stored_camera, subject))
             self._subjects[:] = retained
@@ -1142,10 +1228,12 @@ class InMemorySceneContextMemory:
     def clear(self, camera_id: str = "") -> None:
         with self._lock:
             if camera_id:
+                self._departures.pop(camera_id, None)
                 self._subjects = [
                     item for item in self._subjects if item[0] != camera_id
                 ]
             else:
+                self._departures.clear()
                 self._subjects.clear()
 
     def count(self, camera_id: str = "") -> int:
@@ -1156,6 +1244,8 @@ class InMemorySceneContextMemory:
 
     def _prune(self, camera_id: str, observed_at_epoch: float, ttl_seconds: float) -> None:
         cutoff = observed_at_epoch - ttl_seconds
+        if camera_id in self._departures:
+            self._departures[camera_id].expire(cutoff)
         self._subjects = [
             item
             for item in self._subjects
@@ -1163,15 +1253,23 @@ class InMemorySceneContextMemory:
         ]
 
 class DurableSceneContextMemory:
-    """Working set for one camera, persisted in ``scene_context_subjects``."""
+    """Working set for one camera, persisted in the event store."""
 
     def __init__(self, store: Any, camera_id: str) -> None:
         self._store = store
         self.camera_id = camera_id
         self._lock = threading.RLock()
         self._subjects: list[SceneContextSubject] = []
+        self._departures = _Departures()
+        self._pending: dict[int, SceneContextSubject] = {}
+        self._deleted: set[int] = set()
+        self._holding = False
         self.writes = 0
-        for row in store.load_scene_context(camera_id):
+        self._load()
+
+    def _load(self) -> None:
+        self._subjects = []
+        for row in self._store.load_scene_context(self.camera_id):
             first_seen = float(row["first_seen_epoch"])
             last_seen = float(row["last_seen_epoch"])
             self._subjects.append(SceneContextSubject(
@@ -1188,10 +1286,34 @@ class DurableSceneContextMemory:
                 ),
             ))
 
+        self._departures = _Departures(self._store.load_scene_departures(self.camera_id))
+        self._reload = False
+
     @contextmanager
     def hold(self) -> Iterator[None]:
+        """Coalesce all changes in a look. Acquire the SQLite writer only to flush."""
         with self._lock:
-            yield
+            if self._holding:
+                yield
+                return
+            if self._reload:
+                self._load()
+            self._holding = True
+            before = self._departures.epochs
+            try:
+                yield
+                self._flush(before)
+            except BaseException:
+                # RAM was edited in place. Reload on the next access, without
+                # masking the original error if the disk is still unavailable.
+                self._reload = True
+                self._subjects.clear()
+                self._departures = _Departures()
+                raise
+            finally:
+                self._pending.clear()
+                self._deleted.clear()
+                self._holding = False
 
     def match(
         self,
@@ -1220,13 +1342,17 @@ class DurableSceneContextMemory:
         min_iou: float,
         ttl_seconds: float,
         occluders: Sequence[Occluder] = (),
+        prune: bool = False,
     ) -> KnownSubject | None:
         if camera_id != self.camera_id:
             return None
-        with self._lock:
-            self._prune(observed_at_epoch, ttl_seconds)
+        with self.hold():
+            if prune:
+                self._prune(observed_at_epoch, ttl_seconds)
+            cutoff = observed_at_epoch - ttl_seconds
             return best_known_subject(
-                self._subjects, label=label, box=box, event_key=event_key,
+                (s for s in self._subjects if s.last_seen_epoch >= cutoff),
+                label=label, box=box, event_key=event_key,
                 observed_at_epoch=observed_at_epoch, min_iou=min_iou, occluders=occluders,
             )
 
@@ -1243,10 +1369,11 @@ class DurableSceneContextMemory:
     ) -> list[KnownSubject]:
         if camera_id != self.camera_id:
             return []
-        with self._lock:
-            self._prune(observed_at_epoch, ttl_seconds)
+        with self.hold():
+            cutoff = observed_at_epoch - ttl_seconds
             return known_subjects(
-                self._subjects, label=label, box=box, event_key=event_key,
+                (s for s in self._subjects if s.last_seen_epoch >= cutoff),
+                label=label, box=box, event_key=event_key,
                 observed_at_epoch=observed_at_epoch, min_iou=min_iou,
             )
 
@@ -1265,14 +1392,14 @@ class DurableSceneContextMemory:
     ) -> None:
         if camera_id != self.camera_id:
             return
-        with self._lock:
+        with self.hold():
             self._prune(observed_at_epoch, ttl_seconds)
+            if self._departures.precedes_departure(label, box, observed_at_epoch, min_iou):
+                return
             overlapping = [
                 subject
                 for subject in self._subjects
-                if same_subject_label(subject.label, label)
-                and subject_visible(subject, event_key, observed_at_epoch)
-                and box_iou(subject.box, box) >= min_iou
+                if _same_stay(subject, label, box, min_iou, observed_at_epoch, ttl_seconds)
             ]
             if overlapping:
                 survivor, extras, added = merge_subjects(
@@ -1314,7 +1441,7 @@ class DurableSceneContextMemory:
     ) -> None:
         if camera_id != self.camera_id:
             return
-        with self._lock:
+        with self.hold():
             self._prune(observed_at_epoch, ttl_seconds)
             for subject in self._subjects:
                 if (
@@ -1340,7 +1467,7 @@ class DurableSceneContextMemory:
         """Attach a partly hidden sighting to its subject (see attach_occluded_sighting)."""
         if camera_id != self.camera_id:
             return
-        with self._lock:
+        with self.hold():
             self._prune(observed_at_epoch, ttl_seconds)
             before = self._subjects[:]
             claimed, duplicates = attach_occluded_sighting(
@@ -1364,45 +1491,42 @@ class DurableSceneContextMemory:
         event_key: str,
         invalidate_location: bool,
         min_iou: float,
+        observed_at_epoch: float | None = None,
     ) -> None:
         if camera_id != self.camera_id:
             return
-        with self._lock:
+        with self.hold():
+            if invalidate_location and observed_at_epoch is not None:
+                self._departures.record(label, box, observed_at_epoch)
             retained: list[SceneContextSubject] = []
             for subject in self._subjects:
-                matches = bool(
-                    same_subject_label(subject.label, label)
-                    and box_iou(subject.box, box) >= min_iou
-                )
-                if invalidate_location and (matches or leaves_occluded_view(subject, label, box)):
-                    subject.last_moved_epoch = subject.last_seen_epoch
-                    self._delete(subject)
-                    continue
-                if matches and revoke_sighting(subject, event_key):
-                    if subject.stable_event_keys:
-                        self._persist(subject)
-                if subject.stable_event_keys:
-                    retained.append(subject)
-                elif matches:
-                    self._delete(subject)
+                if _forget_sightings(subject, label, box, min_iou, event_key, invalidate_location, observed_at_epoch):
+                    if not subject.stable_event_keys:
+                        self._delete(subject)
+                        continue
+                    self._persist(subject)
+                retained.append(subject)
             self._subjects = retained
 
     def clear(self, camera_id: str = "") -> None:
         if camera_id and camera_id != self.camera_id:
             return
         with self._lock:
-            self._subjects.clear()
-            self.writes += 1
             self._store.clear_scene_context(self.camera_id)
+            self._subjects.clear()
+            self._departures = _Departures()
+            self._reload = False
+            self.writes += 1
 
     def count(self, camera_id: str = "") -> int:
         if camera_id and camera_id != self.camera_id:
             return 0
-        with self._lock:
+        with self.hold():
             return len(self._subjects)
 
     def _prune(self, observed_at_epoch: float, ttl_seconds: float) -> None:
         cutoff = observed_at_epoch - ttl_seconds
+        self._departures.expire(cutoff)
         retained: list[SceneContextSubject] = []
         for subject in self._subjects:
             if subject.last_seen_epoch >= cutoff:
@@ -1412,9 +1536,23 @@ class DurableSceneContextMemory:
         self._subjects = retained
 
     def _persist(self, subject: SceneContextSubject) -> None:
-        self.writes += 1
-        subject.row_id = self._store.save_scene_context(
-            self.camera_id,
+        self._pending[id(subject)] = subject
+
+    def _delete(self, subject: SceneContextSubject) -> None:
+        self._pending.pop(id(subject), None)
+        if subject.row_id is not None:
+            self._deleted.add(subject.row_id)
+
+    def _flush(self, before: dict[tuple[str, Box], float]) -> None:
+        after = self._departures.epochs
+        if not self._pending and not self._deleted and (before is after or before == after):
+            return
+        departures = {}
+        expired = set()
+        if before is not after:
+            departures = {key: when for key, when in after.items() if before.get(key) != when}
+            expired = before.keys() - after.keys()
+        subjects = [
             {
                 "id": subject.row_id,
                 "label": subject.label,
@@ -1424,12 +1562,12 @@ class DurableSceneContextMemory:
                 "sightings": list(subject.stable_event_keys),
                 "sighting_epochs": dict(subject.sighting_epochs),
                 "last_moved_epoch": subject.last_moved_epoch,
-            },
+            }
+            for subject in self._pending.values()
+        ]
+        ids = self._store.apply_scene_context_changes(
+            self.camera_id, subjects=subjects, deleted=self._deleted, departures=departures, expired=expired,
         )
-
-    def _delete(self, subject: SceneContextSubject) -> None:
-        if subject.row_id is None:
-            return
-        self.writes += 1
-        self._store.delete_scene_context(self.camera_id, subject.row_id)
-        subject.row_id = None
+        for subject, row_id in zip(self._pending.values(), ids, strict=True):
+            subject.row_id = row_id
+        self.writes += len(subjects) + len(self._deleted) + len(departures) + len(expired)

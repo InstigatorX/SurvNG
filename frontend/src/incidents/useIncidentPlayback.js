@@ -1,12 +1,16 @@
 import { useEffect, useState } from "react";
-import { incidentEpisodeClips } from "../incidentScene.mjs";
+import { incidentEpisodeClips, playbackSelectionIndex } from "../incidentScene.mjs";
 
 export function useIncidentPlayback(incident) {
   const episodes = incidentEpisodeClips(incident);
-  const [selection, setSelection] = useState(null);
+  const [request, setSelection] = useState(null);
   useEffect(() => setSelection(null), [incident?.incident_id || incident?.id]);
-  const index = selection ? episodes.findIndex((episode) => episode.id === selection.episodeId) : -1;
+  const index = playbackSelectionIndex(episodes, request);
   const episode = episodes[index] || null;
+  const selection = episode ? request : null;
+  useEffect(() => {
+    if (request && index < 0) setSelection(null);
+  }, [request, index]);
   function select(episodeId, continuous = false) {
     const selected = episodes.find((item) => item.id === episodeId && item.clip);
     // Pin this request's bounds; live refresh must not restart a playing clip.

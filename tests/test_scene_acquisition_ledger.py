@@ -187,6 +187,52 @@ def test_acquisition_registers_media_without_filesystem_dependency(tmp_path):
         assert asset["snapshot_size_bytes"] == 1234
 
 
+@pytest.mark.parametrize("operation", ["renew", "finish", "defer"])
+def test_lease_expiring_while_waiting_for_writer_cannot_be_used(tmp_path, operation):
+    ledger = Ledger(tmp_path)
+    sample(ledger)
+    with patch("survng.app.event_store.scene_acquisition.time.time", return_value=100) as clock:
+        enqueue(ledger)
+        job = ledger.claim_scene_candidate("gate", lease_owner="worker", lease_seconds=1)
+        decision(ledger)
+        params = {"lease_owner": "worker", "lease_token": job["lease_token"]}
+        if operation == "finish":
+            params["decision_id"] = "d"
+        elif operation == "defer":
+            params["reason"] = "retry"
+        connect = ledger._connect
+
+        def busy_writer():
+            conn = connect()
+            conn.set_trace_callback(lambda sql: setattr(clock, "return_value", 102)
+                                    if sql.lower().startswith("begin") else None)
+            return conn
+
+        with patch.object(ledger, "_connect", busy_writer):
+            assert not getattr(ledger, operation + "_scene_candidate")(job["id"], **params)
+        assert clock.return_value == 102
+        assert not ledger.renew_scene_candidate(job["id"], lease_owner="worker", lease_token=job["lease_token"])
+        other = ledger.claim_scene_candidate("gate", lease_owner="second")
+        assert other["lease_token"] > job["lease_token"]
+
+
+def test_defer_preserves_absolute_due_time_and_rejects_two_clocks(tmp_path):
+    ledger = Ledger(tmp_path)
+    sample(ledger)
+    with patch("survng.app.event_store.scene_acquisition.time.time", return_value=100) as clock:
+        enqueue(ledger)
+        job = ledger.claim_scene_candidate("gate", lease_owner="worker")
+        params = dict(lease_owner="worker", lease_token=job["lease_token"], reason="retry")
+        with pytest.raises(ValueError):
+            ledger.defer_scene_candidate(job["id"], retry_delay_seconds=10, retry_at_epoch=115, **params)
+        clock.return_value = 105
+        assert ledger.defer_scene_candidate(job["id"], retry_at_epoch=115, **params)
+        clock.return_value = 114
+        assert not ledger.claim_scene_candidate("gate", lease_owner="next")
+        clock.return_value = 115
+        assert ledger.claim_scene_candidate("gate", lease_owner="next")["id"] == job["id"]
+
+
 def test_candidate_defer_and_event_commit_are_fenced(tmp_path):
     ledger=Ledger(tmp_path)
     sample(ledger)
@@ -210,3 +256,24 @@ def test_confirmation_includes_prior_empty_discovery_for_arrival_evidence(tmp_pa
         job=ledger.enqueue_scene_candidate('gate',seed_sample_id='person-now',start_epoch=95,end_epoch=105,deadline_epoch=200)
     assert job['start_epoch']==90
     assert job['end_epoch']==105
+
+
+def test_early_claim_rechecks_generation_without_holding_database_writer(tmp_path):
+    ledger = Ledger(tmp_path)
+    with patch("time.time", return_value=110) as clock:
+        for key in ("b", "a"):
+            sample(ledger, key)
+        ledger.enqueue_scene_candidate("gate", seed_sample_id="b", start_epoch=95, end_epoch=105,
+                                       deadline_epoch=200, available_at_epoch=115)
+
+        def merge(captured, start, end):
+            assert (captured, start, end) == (100, 95, 105)
+            ledger.enqueue_scene_candidate("gate", seed_sample_id="a", start_epoch=90, end_epoch=118,
+                                           deadline_epoch=200, available_at_epoch=125)
+            return True
+
+        assert ledger.claim_scene_candidate("gate", lease_owner="test", early_ready=merge) is None
+        clock.return_value = 115
+        job = ledger.claim_scene_candidate("gate", lease_owner="test")
+        assert job["attempts"] == 1 and job["lease_generation"] == 2
+        assert job["seed_sample_ids"] == ["a", "b"] and job["end_epoch"] == 118
