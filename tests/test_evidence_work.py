@@ -9,8 +9,28 @@ import pytest
 from survng.app.evidence_work import (
     EvidenceWorkPreempted,
     cancellable_evidence_work,
+    check_evidence_cancellation,
 )
 from survng.app.recorded_decoder import FAILURE_TIMEOUT, run_decoder
+
+
+def test_in_memory_stop_is_independent_of_durable_lease_poll():
+    calls = []
+    stopped = threading.Event()
+    with cancellable_evidence_work(stopped.is_set, poll=lambda: calls.append(1)):
+        assert calls == [1]
+        check_evidence_cancellation(allow_io=False)
+        with cancellable_evidence_work(lambda: False):
+            check_evidence_cancellation()
+        assert calls == [1]
+        stopped.set()
+        with pytest.raises(EvidenceWorkPreempted):
+            check_evidence_cancellation(allow_io=False)
+        stopped.clear()
+        assert calls == [1]
+        check_evidence_cancellation()
+        assert calls == [1, 1]
+    assert calls == [1, 1, 1]
 
 
 @pytest.mark.parametrize("batch", [False, True])

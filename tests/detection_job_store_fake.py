@@ -17,6 +17,7 @@ from survng.app.event_store.jobs import (
     DETECTION_EVENT_JOB_MAXIMUM_AGE_SECONDS,
     DETECTION_JOB_MAXIMUM_AGE_SECONDS,
     detection_job_occurrence_equivalent,
+    queued_detection_payload,
     route_watch_of_check,
     route_policy,
 )
@@ -28,6 +29,7 @@ class MemoryDetectionJobStore:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._jobs: dict[str, dict[str, Any]] = {}
+        self._last_route_claim: dict[str, str] = {}
 
     def enqueue_detection_job(self, *, job_id, camera_id, dedupe_key, payload, available_at=None):
         delay = 0.0 if available_at is None else max(0.0, float(available_at) - time.time())
@@ -61,7 +63,7 @@ class MemoryDetectionJobStore:
                 return "coalesced"
             self._jobs[job_id] = {
                 "id": job_id, "camera_id": camera_id, "dedupe_key": dedupe_key,
-                "payload": copy.deepcopy(payload), "state": "queued", "attempts": 0,
+                "payload": copy.deepcopy(queued_detection_payload(payload)), "state": "queued", "attempts": 0,
                 "available_at": time.monotonic() + delay,
                 "created_at_monotonic": time.monotonic(),
                 "released_at_monotonic": None,
@@ -121,6 +123,7 @@ class MemoryDetectionJobStore:
                     )
                 )
             ]
+            borrowed_turn = None
             if reclaimable:
                 job = min(
                     reclaimable,
@@ -140,12 +143,49 @@ class MemoryDetectionJobStore:
                 releases = self._watch_releases(camera_id)
                 epoch_offset = now - time.time()
 
-                probe_due = any(
-                    job["payload"].get("existing_event_id") is None
+                probes = [
+                    job for job in queued
+                    if job["payload"].get("existing_event_id") is None
                     and not (job["payload"].get("qualification") or {}).get("scene_discovery")
                     and not isinstance(job["payload"].get("refined_outcome"), dict)
-                    for job in queued
-                )
+                ]
+                previous = self._jobs.get(self._last_route_claim.get(camera_id))
+
+                def served(probe):
+                    watch = route_watch_of_check(probe["payload"])
+                    ready = self._evidence_ready(probe, epoch_offset)
+                    release = releases.get(watch, 0)
+                    cap = min(event_maximum_age_seconds or 0, DETECTION_EVENT_JOB_MAXIMUM_AGE_SECONDS)
+                    return (
+                        watch and not probe["attempts"] and not probe.get("redelivery_deadline")
+                        and ready + cap > now + maximum_age_seconds
+                        and release > max(ready, probe["available_at"], now - maximum_age_seconds / 4)
+                        and any(
+                            row["camera_id"] == camera_id and row["state"] == "completed"
+                            and row["released_at_monotonic"] == release
+                            and route_watch_of_check(row["payload"]) == watch
+                            for row in self._jobs.values()
+                        )
+                    )
+
+                if probes and previous and previous["state"] == "completed" and all(map(served, probes)):
+                    events = [
+                        item for item in queued if not item["attempts"]
+                        and item["payload"].get("existing_event_id") is not None
+                        and not isinstance(item["payload"].get("refined_outcome"), dict)
+                        and not (item["payload"].get("qualification") or {}).get("scene_discovery")
+                    ]
+                    next_event = max(events, key=lambda item: (
+                        -self._evidence_ready(item, epoch_offset), item["created_at_monotonic"], item["id"],
+                    ), default=None)
+
+                    if next_event is not None:
+                        if (
+                            self._evidence_ready(next_event, epoch_offset) + maximum_age_seconds > now
+                            and next_event["released_at_monotonic"] is None and not next_event.get("redelivery_deadline")
+                            and next_event["payload"].get("first_alert_validation") is True
+                        ):
+                            borrowed_turn = next_event
 
                 def claim_rank(candidate):
                     if isinstance(candidate["payload"].get("refined_outcome"), dict):
@@ -155,8 +195,11 @@ class MemoryDetectionJobStore:
                         return 2, 0
                     if candidate["payload"].get("existing_event_id") is not None:
                         if not candidate["attempts"] and (event_maximum_age_seconds or 0) > maximum_age_seconds:
-                            deadline = self._evidence_ready(candidate, epoch_offset) + event_maximum_age_seconds
-                            if probe_due or deadline <= now + maximum_age_seconds:
+                            ready = self._evidence_ready(candidate, epoch_offset)
+                            deadline = ready + (
+                                maximum_age_seconds if candidate is borrowed_turn else event_maximum_age_seconds
+                            )
+                            if probes or deadline <= now + maximum_age_seconds:
                                 return 0, deadline, 1
                         return 1, -candidate["created_at_monotonic"]
                     if (event_maximum_age_seconds or 0) <= maximum_age_seconds:
@@ -182,6 +225,8 @@ class MemoryDetectionJobStore:
                         key=lambda item: float(item["created_at_monotonic"]),
                         default=job,
                     )
+            if job is borrowed_turn:
+                job["payload"]["completion_context"]["route_yielded_at_epoch"] = time.time()
             job["state"] = "running"
             job["attempts"] += 1
             job["lease_owner"] = str(lease_owner or "")
@@ -190,7 +235,10 @@ class MemoryDetectionJobStore:
             payload = job["payload"]
             requested = (payload.get("qualification") or {}).get("route_requested_window")
             watch = route_watch_of_check(payload)
+            self._last_route_claim.pop(camera_id, None)
             if watch:
+                if not isinstance(payload.get("refined_outcome"), dict) and not payload["qualification"].get("scene_discovery"):
+                    self._last_route_claim[camera_id] = job["id"]
                 claimed["route_siblings_pending"] = any(
                     other["camera_id"] == camera_id and other["state"] == "queued"
                     and route_watch_of_check(other["payload"]) for other in self._jobs.values()
@@ -244,6 +292,12 @@ class MemoryDetectionJobStore:
             and route_watch_of_check(job["payload"]) and job["released_at_monotonic"] > probe_cutoff
             for job in self._jobs.values()
         )
+        yielded = max((
+            (job["payload"].get("completion_context") or {}).get("route_yielded_at_epoch", 0) + epoch_offset
+            for job in self._jobs.values() if job["camera_id"] == camera_id and (
+                (job["released_at_monotonic"] or 0) > probe_cutoff or (job["lease_expires_at"] or 0) > now
+            )
+        ), default=0)
         expired = 0
         for job in self._jobs.values():
             checkpointed = isinstance(job["payload"].get("refined_outcome"), dict)
@@ -264,7 +318,7 @@ class MemoryDetectionJobStore:
                 own_ready = reference
                 if release is not None:
                     reference = max(reference, min(release, reference + DETECTION_EVENT_JOB_MAXIMUM_AGE_SECONDS))
-                if recent_route and watch and not job["attempts"] and not discovery:
+                if (recent_route or job["available_at"] <= yielded) and watch and not job["attempts"] and not discovery:
                     reference = max(reference, own_ready + event_maximum_age - maximum_age_seconds)
             if job["camera_id"] != camera_id or reference > cutoff:
                 continue

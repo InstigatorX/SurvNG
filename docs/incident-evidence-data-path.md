@@ -138,6 +138,28 @@ recorded timestamps. Recorded observations retain their actual frame time when
 available. A missing or failed analysis pass cannot erase preceding observations.
 Off-cover boxes never inherit the cover's image reference or coordinate plane.
 
+## Scheduling under load
+
+Each camera can use one helper to check recording readiness. A slow check
+holds no candidate lease or shared confirmation slot. A busy camera can
+request an extra confirmation alongside its ordinary job. Ready cameras
+take turns in FIFO order for one extra slot per process. If ownership
+changes, the next worker rechecks the queue. Only an unexpired result for
+the identical recording window can skip a probe. A scheduled check works
+even if the recording never signalled readiness.
+
+The detection queue marks live events still awaiting their first alert
+verdict when they enter the queue. For older rows the same policy reads
+the saved job. This lets a waiting validation advance between repeated
+route checks once competing watches have been served. First checks,
+lease recovery and approaching deadlines keep their existing priority.
+
+Missing frames retain their own decode or inference failure alongside the
+overall outcome. A proven gap between stable recordings can end a retry
+without treating the missing interval as evidence of absence. Uncertain
+recording clocks still require a retry. The scheduler reserves time for a
+final read before the deadline.
+
 ## Durable model
 
 The event database owns:

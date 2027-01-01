@@ -12,7 +12,7 @@ import numpy as np
 
 from ..evidence_work import (
     EvidenceWorkPreempted, admission_budget, check_evidence_cancellation,
-    evidence_wait_timeout, inference_source, optional_evidence_work_active,
+    evidence_cancellable, evidence_wait_timeout, inference_source, optional_evidence_work_active,
 )
 from ..config import DetectorConfig
 from ..perf_samples import RollingLatencySamples
@@ -38,6 +38,8 @@ MAX_ENRICHMENT_SOURCES = 16
 # and a short incident drain. Bound both the frame references and their age.
 MAX_OPTIONAL_OBJECT_WAITERS = 16
 OPTIONAL_OBJECT_WAIT_SECONDS = 0.65
+# Give a fresh detection a chance to use the last worker during confirmation.
+CONFIRMATION_YIELD_SECONDS = 0.15
 # Ignore peer notifications during the first cancellation interval.
 PRODUCER_HOLD_SECONDS = 0.05
 
@@ -78,7 +80,7 @@ class InferenceSupervisor:
         self._object_route_cursor = 0
         self._device_condition = threading.Condition(threading.Lock())
         self._device_accepting = True
-        self._face_capture_generation = object()
+        self._device_generation = object()
         self._object_model_unavailable = False
         self._stopping = False
         # Only restoration of every affected role may release a rollback fence.
@@ -233,6 +235,25 @@ class InferenceSupervisor:
             counts = stats.setdefault(source, {"admitted": 0, "rejected": 0})
             counts["admitted" if admitted else "rejected"] += 1
 
+    def _wait_for_device_locked(self, timeout: float, release: Callable[[], None] | None = None) -> None:
+        """Wait under the gate and run application callbacks outside it.
+
+        Even a cancellation poll may renew a durable lease. Reacquire before
+        returning or unwinding so the caller can recheck capacity, generation
+        and time limits or remove its waiter.
+        """
+        if release is None:
+            self._device_condition.wait(evidence_wait_timeout(timeout))
+            if not evidence_cancellable():
+                return
+        self._device_condition.release()
+        try:
+            if release is not None:
+                release()
+            check_evidence_cancellation()
+        finally:
+            self._device_condition.acquire()
+
     @contextmanager
     def _optional_wait_locked(self, workload: InferenceWorkload, deadline: float):
         """One wait per admission, including both priority and peer contention.
@@ -262,15 +283,7 @@ class InferenceSupervisor:
                     release, budget.on_blocked = budget.on_blocked, None
                 else:
                     remaining = min(remaining, release_at - now)
-            if release is None:
-                self._device_condition.wait(evidence_wait_timeout(remaining))
-            self._device_condition.release()
-            try:
-                if release is not None:
-                    release()
-                check_evidence_cancellation()
-            finally:
-                self._device_condition.acquire()
+            self._wait_for_device_locked(remaining, release)
             # Recheck both the admission predicate and the generation after
             # every unlock. Capacity signalled exactly at the budget boundary
             # can be used immediately but there is no further wait.
@@ -345,17 +358,21 @@ class InferenceSupervisor:
         route: _OptionalObjectRoute | None = None,
     ) -> bool:
         """Cooperatively keep optional GPU work behind security inference."""
-        check_evidence_cancellation()
         started = time.monotonic()
         deadline = started + max(0.0, timeout)
+        generation = self._device_generation
+        check_evidence_cancellation()
         security = self._security_workload(workload)
         with self._device_condition:
-            if not self._device_accepting:
+            if not self._device_accepting or generation is not self._device_generation:
                 self._device_workload_stats[workload]["shed"] += 1
                 return False
             if security:
                 self._security_waiting += 1
                 initial = workload is InferenceWorkload.INCIDENT_INITIAL
+                budget = None if initial else admission_budget()
+                if budget is not None:
+                    yield_until = min(deadline, started + min(CONFIRMATION_YIELD_SECONDS, budget.remaining))
                 if initial:
                     self._initial_waiting += 1
                 try:
@@ -364,9 +381,13 @@ class InferenceSupervisor:
                     # yield to waiting/active initials and are capped so a burst
                     # cannot monopolize device admission.
                     while True:
-                        check_evidence_cancellation()
-                        if not self._device_accepting:
+                        if not self._device_accepting or generation is not self._device_generation:
                             self._device_workload_stats[workload]["shed"] += 1
+                            return False
+                        # A zero timeout is a single nonblocking attempt.
+                        # A positive timeout includes lease checks on wake.
+                        if timeout > 0 and time.monotonic() >= deadline:
+                            self._device_workload_stats[workload]["timed_out"] += 1
                             return False
                         blocked_by_optional = self._optional_active > 0
                         blocked_by_initial = (not initial) and (
@@ -381,12 +402,22 @@ class InferenceSupervisor:
                             or blocked_by_initial
                             or blocked_by_refinement_cap
                         ):
-                            break
+                            # Only opt-in refinements yield. At either limit,
+                            # resume normal admission without losing this frame.
+                            if budget is None or self._refinement_active < max(1, len(self._object_workers) - 1):
+                                break
+                            before = time.monotonic()
+                            if before >= yield_until:
+                                break
+                            self._wait_for_device_locked(yield_until - before)
+                            spent = time.monotonic() - before
+                            budget.remaining = max(0.0, budget.remaining - spent)
+                            continue
                         remaining = deadline - time.monotonic()
                         if remaining <= 0:
                             self._device_workload_stats[workload]["timed_out"] += 1
                             return False
-                        self._device_condition.wait(evidence_wait_timeout(remaining))
+                        self._wait_for_device_locked(remaining)
                     self._security_active += 1
                     if initial:
                         self._initial_active += 1
@@ -413,7 +444,6 @@ class InferenceSupervisor:
                     return False
                 # A waiting caller holds neither the device nor a worker.
                 # A pool fence invalidates all pending reservations.
-                generation = self._optional_object_waiters
                 if route is not None:
                     deadline = min(deadline, started + OPTIONAL_OBJECT_WAIT_SECONDS)
                 with self._optional_wait_locked(workload, deadline) as wait:
@@ -430,7 +460,7 @@ class InferenceSupervisor:
                             if not wait():
                                 self._device_workload_stats[workload]["timed_out"] += 1
                                 return False
-                            if not self._device_accepting or generation is not self._optional_object_waiters:
+                            if not self._device_accepting or generation is not self._device_generation:
                                 self._device_workload_stats[workload]["shed"] += 1
                                 return False
                 self._optional_active += 1
@@ -588,7 +618,7 @@ class InferenceSupervisor:
         self._device_accepting = False
         # Invalidate queued routes even if admission reopens before wakeup.
         self._optional_object_waiters = []
-        self._face_capture_generation = object()
+        self._device_generation = object()
         self._device_condition.notify_all()
 
     def reconfigure_roles(
@@ -1136,7 +1166,7 @@ class InferenceSupervisor:
     @property
     def face_capture_generation(self) -> object:
         """Opaque identity of the currently admitted set of inference roles."""
-        return self._face_capture_generation
+        return self._device_generation
 
     def face_capture_unavailable(self) -> str:
         """Why face capture cannot run, from the face worker's last status; "" when it may.

@@ -31,6 +31,9 @@ OUTPUT = "%09d.mp4"
 # in small steps, of which each costs a write, and none for less than this.
 START_REFINE_SECONDS = 60.0
 CLOCK_TOLERANCE_SECONDS = 0.02
+# The closed index keeps the filename origin within 100 ms of the CSV
+# start. Allow one additional microsecond for the published name's precision.
+CLOSED_START_TOLERANCE_SECONDS = 0.100001
 
 
 # v2 keeps the original anchor layout and adds a one-cut media start
@@ -347,16 +350,24 @@ class SegmentPublisher:
         # the first video keyframe. Queue one closed-file probe per generation.
         # A late keyframe can lengthen a cut even if it started on time.
         # Retain proof of closure for the bounded video probe in that case.
-        if (sequence and abs(start - provisional) <= 0.1
-                and (self.segment_seconds is None or end - start <= self.segment_seconds + 0.1)):
+        overrun = self.segment_seconds is not None and end - start > self.segment_seconds + 0.1
+        if sequence and abs(start - provisional) <= 0.1 and not overrun:
             return
-        path = self._destination(sequence, provisional)
+        opened = self._epoch(sequence, provisional)
+        path = self._named_path(sequence, opened)
         epoch = self._epoch(sequence, start)
-        if self.closed_starts and self.closed_starts[-1] == (path, epoch):
+        # A duration probe alone does not change the video clock. Publish
+        # the same origin the index will use, even while its write is pending.
+        # Keep the original CSV measurement in the durable timing marker.
+        published = round(opened, 6)
+        clock = epoch
+        if sequence and overrun and abs(epoch - published) <= CLOSED_START_TOLERANCE_SECONDS:
+            clock = published
+        if self.closed_starts and self.closed_starts[-1] == (path, clock):
             return
         # Never wait for an index write before publishing the next file.
         # Keep the work beyond the bounded tail, even across process exit.
-        work = _TIMING.pack(sequence, self._epoch(sequence, provisional), epoch, end - start)
+        work = _TIMING.pack(sequence, opened, epoch, end - start)
         with self.timing_lock:
             self._ensure_inbox()
             marker = self.inbox / ("timing-" + work.hex())
@@ -365,7 +376,7 @@ class SegmentPublisher:
             except FileExistsError:
                 if not stat.S_ISREG(marker.lstat().st_mode):
                     raise OSError("unexpected recording timing marker")
-            self.closed_starts.append((path, epoch))
+            self.closed_starts.append((path, clock))
             if not self.draining and not self.timing_ready.is_set():
                 self.first_pending_sequence = sequence
             self.timing_ready.set()

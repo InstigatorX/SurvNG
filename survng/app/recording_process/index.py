@@ -38,6 +38,8 @@ from ..recording_media import (
     recording_video_lead,
 )
 
+from .segments import CLOSED_START_TOLERANCE_SECONDS
+
 if TYPE_CHECKING:
     # Annotation-only: recorder.py imports this module, so a runtime import would cycle.
     from .recorder import ProcessItem, RecorderKey
@@ -1622,7 +1624,7 @@ class RecordingIndexMixin:
                     closed = getattr(item[2], "closed_starts", None)
                     if duration and isinstance(closed, deque):
                         for name, corrected in list(closed):
-                            if path == name and abs(corrected - start) > 0.100001:
+                            if path == name and abs(corrected - start) > CLOSED_START_TOLERANCE_SECONDS:
                                 start = corrected
                     results[path] = (path, start, duration)
                 return
@@ -1817,7 +1819,7 @@ class RecordingIndexMixin:
         overrun = duration > self.segment_seconds + 0.1 and GENERATED_STEM.fullmatch(path.stem) is not None
         if overrun:
             opened = self.recording_start_epoch(path)
-            if opened is not None and abs(start - opened) <= 0.100001:
+            if opened is not None and abs(start - opened) <= CLOSED_START_TOLERANCE_SECONDS:
                 self._checkpoint_closed_recordings([(camera_id, source, [path])])
                 return
             # Correct the start independently. The packet probe owns any

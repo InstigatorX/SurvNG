@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+from collections import deque
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from dataclasses import dataclass, replace
+from functools import partial
 import copy
 import errno
 import hashlib
@@ -23,7 +26,7 @@ from .event_store.jobs import (
     route_check_key,
     route_watch_of_check,
 )
-from .event_store.scene_acquisition import SceneCandidateLeaseLost
+from .event_store.scene_acquisition import SCENE_PRIORITY_ATTEMPTS, SceneCandidateLeaseLost
 from .motion_audits import RECORDED_MISSES
 from .motion_pipeline.decision_handler import MotionDecisionOutcome
 from .motion_pipeline.recorded_evidence import SamplingFailure
@@ -38,6 +41,47 @@ REFINEMENT_COMPLETION_MAXIMUM_ATTEMPTS = 2_147_483_647
 REFINEMENT_STORE_RETRY_SECONDS = 2.0
 # A quarter of the 60-second claims it keeps alive.
 LEASE_RENEWAL_SECONDS = 15.0
+
+# Only one extra confirmation may run alongside ordinary camera work in
+# this process. One ticket per busy camera, in readiness order. A camera
+# cannot reacquire the slot ahead of a ready waiter on its next claim.
+_CONFIRMATION_LOCK = threading.Lock()
+_CONFIRMATION_TURNS: deque[threading.Event] = deque()
+
+
+@contextmanager
+def _confirmation_turn(cancelled: Callable[[], bool]):
+    """Queue only after the recording probe, before taking a durable lease."""
+    turn = threading.Event()
+
+    def reserve() -> bool:
+        with _CONFIRMATION_LOCK:
+            if not _CONFIRMATION_TURNS:
+                turn.set()
+            _CONFIRMATION_TURNS.append(turn)
+        while not cancelled():
+            if turn.wait(0.1):
+                return not cancelled()
+        return False
+
+    try:
+        yield reserve
+    finally:
+        with _CONFIRMATION_LOCK:
+            if turn in _CONFIRMATION_TURNS:
+                _CONFIRMATION_TURNS.remove(turn)
+                if _CONFIRMATION_TURNS:
+                    _CONFIRMATION_TURNS[0].set()
+
+
+@dataclass(frozen=True, slots=True)
+class _SceneReadiness:
+    """A due check needs a new turn. Only a verified early window can skip a probe."""
+    window: tuple[float, float, float] | None = None
+    expires: float = 0.0
+
+    def matches(self, requested: tuple[float, float, float]) -> bool:
+        return self.window == requested and time.monotonic() < self.expires
 
 
 class MotionDecisionProcessor(Protocol):
@@ -287,6 +331,13 @@ class MotionIncidentService:
         self.evidence_ready_at = evidence_ready_at
         self.scene_evidence_ready = scene_evidence_ready
         self._next_scene_probe = 0.0
+        self._confirmation: threading.Thread | None = None
+        self._cancel_confirmation_wait = threading.Event()
+        self._confirmation_exit = threading.Event()
+        self._confirmation_claiming = False
+        self._ready_window: _SceneReadiness | None = None
+        self._next_confirmation_start = 0.0
+        self._last_confirmation_failure_log = float("-inf")
         self.sampled_look_current = sampled_look_current
         self.refinement_store = refinement_store
         self._status_lock = threading.Lock()
@@ -466,7 +517,7 @@ class MotionIncidentService:
         next_due = getattr(self.refinement_store, "next_camera_work_delay_seconds", None)
         if callable(next_due):
             try:
-                if self.scene_evidence_ready is not None and drain_deadline is None:
+                if self.scene_evidence_ready is not None and drain_deadline is None and self._confirmation is None:
                     # An unrelated wake during the cooldown must not restart it.
                     remaining = self._next_scene_probe - time.monotonic()
                     delay = next_due(
@@ -815,6 +866,12 @@ class MotionIncidentService:
 
         return beat
 
+    def _refinement_stopped(self) -> bool:
+        return bool(self._refinement_stop and self._refinement_stop.is_set())
+
+    def _yield_to_security(self) -> bool:
+        return self._security_work_pending.is_set() or self._refinement_stopped()
+
     def _priority_check(self, beat: Callable[[], None] | None = None) -> Callable[[], bool]:
         next_priority_check = 0.0
 
@@ -822,7 +879,7 @@ class MotionIncidentService:
             nonlocal next_priority_check
             if beat is not None:
                 beat()
-            if self._security_work_pending.is_set() or bool(self._refinement_stop and self._refinement_stop.is_set()):
+            if self._yield_to_security():
                 return True
             # A durable retry can become due without a new in-memory enqueue.
             # Bound the read frequency while decoding/awaiting capacity.
@@ -837,41 +894,89 @@ class MotionIncidentService:
 
         return preempted
 
-    def _scene_ready(self, captured: float, start: float, end: float) -> bool:
+    def _scene_ready(self, captured: float, start: float, end: float, *, priority_only: bool = False) -> bool:
+        if self._refinement_stop and self._refinement_stop.is_set():
+            return False
         self._next_scene_probe = time.monotonic() + SCENE_PROBE_INTERVAL_SECONDS
         try:
             if self.scene_evidence_ready is None or self.scene_evidence_ready(captured, start, end) is not True:
                 return False
+            if priority_only:
+                return not (self._refinement_stop and self._refinement_stop.is_set())
             preempted = self._priority_check()
             return not preempted()
         except Exception:
             LOGGER.debug("scene readiness unavailable for %s", self.camera_id, exc_info=True)
             return False
 
-    def _run_scene_candidate(self) -> bool:
+    def _may_probe_scene(self) -> bool:
+        return (self.scene_evidence_ready is not None and self._drain_deadline is None
+                and time.monotonic() >= self._next_scene_probe)
+
+    def _claim_scene_candidate(
+        self, *, priority_only: bool, before_claim: Callable[[], bool] | None = None,
+        probe: Callable[[float, float, float], bool] | None = None,
+    ):
         """Verify a retained acquisition without inventing an event to own work."""
         claim = getattr(self.refinement_store, "claim_scene_candidate", None)
-        if not callable(claim) or self._security_work_pending.is_set():
-            return False
-        if self.scene_evidence_ready is not None and self._drain_deadline is None and time.monotonic() >= self._next_scene_probe:
-            job = claim(self.camera_id, lease_owner=self._lease_owner, early_ready=self._scene_ready)
-        else:
-            job = claim(self.camera_id, lease_owner=self._lease_owner)
+        if not callable(claim) or (not priority_only and self._security_work_pending.is_set()):
+            return None
+        return claim(self.camera_id, lease_owner=self._lease_owner, early_ready=probe, priority_only=priority_only,
+                     **({"before_claim": before_claim} if before_claim is not None else {}))
+
+    def _take_scene_readiness(self) -> _SceneReadiness | None:
+        # The idle worker and its parallel helper consume the same hint.
+        # The ledger checks eligibility and generation again under the writer.
+        with self._status_lock:
+            hint, self._ready_window = self._ready_window, None
+        return hint
+
+    def _run_scene_candidate(self, *, priority_only: bool = False, allow_probe: bool = True) -> bool:
+        # A one-shot caller may check readiness directly. The continuous
+        # worker only consumes hints so it can service newly arriving jobs.
+        hint = None if allow_probe else self._take_scene_readiness()
+        probe = None
+        if allow_probe:
+            probe = partial(self._scene_ready, priority_only=priority_only) if self._may_probe_scene() else None
+        elif hint is not None and hint.window is not None:
+            def probe(*requested):
+                return hint.matches(requested) and not self._priority_check()()
+
+        job = self._claim_scene_candidate(priority_only=priority_only, probe=probe)
         if job is None:
+            if hint is not None and self._security_work_pending.is_set():
+                # Admission preempted the idle claim. Let the busy helper
+                # try the same window with its original expiry.
+                with self._status_lock:
+                    self._ready_window = hint
             return False
+        return self._verify_scene_candidate(job, priority_only=priority_only)
+
+    def _verify_scene_candidate(self, job: dict, *, priority_only: bool) -> bool:
+        # A potential first alert uses the bounded incident-refinement GPU pool.
+        # Background follow-ups and drain work must still yield to live alerts.
+        first = (self._drain_deadline is None and not job["decision_id"]
+                 and job["attempts"] <= SCENE_PRIORITY_ATTEMPTS)
         owner = {"lease_owner": self._lease_owner, "lease_token": job["lease_token"]}
         beat = self._lease_heartbeat(getattr(self.refinement_store, "renew_scene_candidate", None), job["id"], **owner)
 
-        def stopped() -> bool:
-            beat()
-            return bool(self._refinement_stop and self._refinement_stop.is_set())
-
-        def defer(reason: str) -> None:
-            # A speculative miss must not restart the original 15-second hold.
-            retry = {"retry_delay_seconds": max(0.0, job["available_at_epoch"] - time.time())} if job.get("early") else {}
-            self.refinement_store.defer_scene_candidate(job["id"], reason=reason, **owner, **retry)
+        def defer(reason: str, *, resume_at: float | None = None, sampling: str = "") -> None:
+            # The job row retains only its most recent reason. Keep a scoped
+            # record of each failed claim, including those without a decision.
+            LOGGER.info(
+                "scene verification deferred camera=%s candidate=%s generation=%s attempt=%s "
+                "early=%s index_only=%s reason=%s sampling=%s",
+                self.camera_id, job["id"], job["lease_generation"], job["attempts"],
+                bool(job.get("early")), resume_at is not None, reason, sampling or "-",
+            )
+            # Speculation preserves the original due time. An unchanged gap
+            # keeps its scheduled index check even if processing took time.
+            retry_at = job["available_at_epoch"] if job.get("early") else resume_at
+            self.refinement_store.defer_scene_candidate(job["id"], reason=reason, **owner, retry_at_epoch=retry_at)
 
         try:
+            if priority_only and self._refinement_stopped():
+                raise EvidenceWorkPreempted()
             seed = self.refinement_store.scene_sample(job["seed_sample_ids"][0])
             if seed is None:
                 raise LookupError("candidate acquisition unavailable")
@@ -880,6 +985,7 @@ class MotionIncidentService:
                 "scene_candidate_id": job["id"], "scene_candidate_lease_owner": self._lease_owner,
                 "scene_candidate_lease_token": job["lease_token"],
                 "scene_seed_sample_ids": job["seed_sample_ids"],
+                "scene_deadline_epoch": job["deadline_epoch"], "scene_retry_reason": job.get("reason", ""),
                 "scene_confirmation_window": {"start_epoch": job["start_epoch"], "end_epoch": job["end_epoch"]},
                 "detection_intent_id": "scene-confirmation:" + job["id"] + ":" + str(job["lease_generation"]),
             }
@@ -896,8 +1002,11 @@ class MotionIncidentService:
                     scene_activity_decision_id=admitted["decision_id"],
                 )
             else:
+                yield_early = job.get("early") and not priority_only
                 with cancellable_evidence_work(
-                    self._priority_check(beat) if job.get("early") else stopped, source="scene_confirmation",
+                    self._yield_to_security if yield_early else self._refinement_stopped,
+                    poll=self._priority_check(beat) if yield_early else beat,
+                    optional=not first, source="scene_confirmation", admission_wait=0.65 if first else None,
                 ):
                     outcome = self.decision_processor.refine(
                         "scene/confirmation", "Verification of observed activity", event_at,
@@ -905,6 +1014,11 @@ class MotionIncidentService:
                         require_eligible_object=False, require_motion_correlation=False,
                     )
             decision_id = outcome.scene_activity_decision_id
+            if not decision_id and outcome.refinement_resume_at is not None and job.get("reason") in (
+                SamplingFailure.BEFORE_START, SamplingFailure.GAP,
+            ):
+                defer(job["reason"], resume_at=outcome.refinement_resume_at)
+                return True
             if not decision_id and job.get("early") and outcome.retry_recording:
                 defer(outcome.rejection_reason or "verification_incomplete")
                 return True
@@ -912,7 +1026,9 @@ class MotionIncidentService:
                 raise RuntimeError("verification did not persist an activity decision")
             decision = self.refinement_store.scene_activity_decision(decision_id)
             if decision["verdict"] in {"pending", "incomplete"}:
-                defer(decision["reason"])
+                reason = outcome.rejection_reason
+                gap = reason in (SamplingFailure.BEFORE_START, SamplingFailure.GAP)
+                defer(reason if gap else decision["reason"], sampling=reason if reason in tuple(SamplingFailure) else "")
             else:
                 self.refinement_store.finish_scene_candidate(job["id"], decision_id=decision_id, **owner)
             self._record_timing(outcome, kind="refine")
@@ -951,7 +1067,7 @@ class MotionIncidentService:
                 "minimum_last_offset_seconds": min(12.0, 4.0 * int(requirement["attempts"])),
                 "timeout_seconds": max(0.1, min(20.0, float(requirement["deadline_epoch"]) - time.time())),
             }
-            with cancellable_evidence_work(preempted, source="cover_retry"):
+            with cancellable_evidence_work(self._yield_to_security, poll=preempted, source="cover_retry"):
                 outcome = self.decision_processor.refine(
                     str(payload.get("topic") or ""),
                     str(payload.get("message") or ""),
@@ -982,14 +1098,166 @@ class MotionIncidentService:
             return False
         preempted = self._priority_check()
         try:
-            with cancellable_evidence_work(preempted, source="best_cover"):
+            with cancellable_evidence_work(self._yield_to_security, poll=preempted, source="best_cover"):
                 return bool(run(preempted))
         except EvidenceWorkPreempted:
             # The pass defers its own lease; a preemption outside it holds none.
             return True
 
+    def _confirmation_error(self, error: Exception) -> None:
+        with self._status_lock:
+            self._refinement_failures += 1
+            self._last_refinement_failure = {
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "error": redact_secret_text(error)[:500],
+                "error_type": type(error).__name__,
+            }
+        now = time.monotonic()
+        self._next_confirmation_start = now + SCENE_PROBE_INTERVAL_SECONDS
+        if now - self._last_confirmation_failure_log >= 60:
+            self._last_confirmation_failure_log = now
+            LOGGER.exception("parallel scene confirmation failed for %s", self.camera_id)
+
+    def _confirmation_pending(self) -> bool:
+        pending = getattr(self.refinement_store, "has_priority_scene_candidate", None)
+        if not callable(pending) or time.monotonic() < self._next_confirmation_start:
+            return False
+        try:
+            return pending(self.camera_id, allow_early=self._may_probe_scene())
+        except Exception as error:
+            self._confirmation_error(error)
+            return False
+
+    def _confirmation_cancelled(self) -> bool:
+        return self._cancel_confirmation_wait.is_set() or bool(
+            self._refinement_stop and self._refinement_stop.is_set()
+        )
+
     @database_polling_session()
+    def _try_confirmation(self, inherited: _SceneReadiness | None) -> _SceneReadiness | None:
+        """Hand back unclaimed work when eligibility outlives a change of owner."""
+        def probe(*window):
+            nonlocal probed, hint
+            if inherited is not None and inherited.matches(window):
+                hint = inherited
+                return True
+            if not self._may_probe_scene():
+                return False
+            probed = True
+            if self._scene_ready(*window, priority_only=True):
+                hint = _SceneReadiness(window, time.monotonic() + SCENE_PROBE_INTERVAL_SECONDS)
+                return True
+            return False
+
+        def claim_turn() -> bool:
+            nonlocal hint
+            # The store requests a turn both for successful early probes
+            # and for checks whose scheduled time has passed. Transfer
+            # the latter as a wakeup only. The ledger still decides eligibility.
+            if hint is None:
+                hint = _SceneReadiness()
+            if self._confirmation_cancelled() or not reserve():
+                return False
+            # Serialize handoff with the ordinary worker becoming idle.
+            # No service lock is held during a probe, wait or transaction.
+            with self._status_lock:
+                self._confirmation_claiming = not self._confirmation_cancelled()
+                return self._confirmation_claiming
+
+        with _confirmation_turn(self._confirmation_cancelled) as reserve:
+            while not self._confirmation_exit.is_set():
+                probed, hint = False, None
+                job = self._claim_scene_candidate(
+                    priority_only=True, before_claim=claim_turn,
+                    probe=probe if inherited is not None or self._may_probe_scene() else None,
+                )
+                if job is not None:
+                    started = time.monotonic()
+                    self._verify_scene_candidate(job, priority_only=True)
+                    self._record_worker_stage("verification", started)
+                    return None
+                if hint is not None:
+                    return None if self._confirmation_claiming else hint
+                # Reuse this helper only while a fresh window is waiting
+                # on storage. Every pass rechecks the durable queue.
+                if not probed or self._confirmation_exit.wait(SCENE_PROBE_INTERVAL_SECONDS):
+                    return None
+        return None
+
+    def _confirm_alongside_refinement(self) -> None:
+        try:
+            hint = self._take_scene_readiness()
+            while not self._confirmation_exit.is_set():
+                hint = self._try_confirmation(hint)
+                if hint is None:
+                    return
+                with self._status_lock:
+                    if self._confirmation_cancelled():
+                        # Publish and retire atomically with the owner's
+                        # transition to busy. It can now collect this hint.
+                        self._ready_window = hint
+                        self._confirmation_exit.set()
+                        return
+                # We became busy while declining a turn. Revalidate the
+                # original hint and queue again behind other ready cameras.
+        except Exception as error:
+            self._confirmation_error(error)
+        finally:
+            # Mark the helper retired before waking its owner. Otherwise a
+            # fast wake can see a still-live helper and skip the next probe.
+            self._confirmation_exit.set()
+            try:
+                self._refinement_queue.put_nowait(True)
+            except queue.Full:
+                pass
+
+    def _start_confirmation(self, *, parallel: bool = True) -> None:
+        # The worker owns at most one helper. Only a busy camera authorizes
+        # a parallel claim. An idle camera needs just the readiness result.
+        self._confirmation_exit.clear()
+        self._confirmation_claiming = False
+        if parallel:
+            self._cancel_confirmation_wait.clear()
+        else:
+            self._cancel_confirmation_wait.set()
+        try:
+            task = threading.Thread(target=self._confirm_alongside_refinement,
+                                    name=f"confirm-{self.camera_id}", daemon=False)
+            task.start()
+            self._confirmation = task
+        except Exception as error:
+            self._confirmation_error(error)
+
+    def _reap_confirmation(self) -> None:
+        if self._confirmation is not None and self._confirmation_exit.is_set():
+            self._confirmation.join()
+            self._confirmation = None
+
+    def _allow_parallel_confirmation(self, pending: bool) -> None:
+        # An idle probe may have completed while leasing ordinary work.
+        # Either this worker sees the hint, or the helper sees permission.
+        with self._status_lock:
+            self._cancel_confirmation_wait.clear()
+            ready = self._ready_window is not None
+        self._reap_confirmation()
+        if self._confirmation is None and (pending or ready) and time.monotonic() >= self._next_confirmation_start:
+            self._start_confirmation()
+
     def _run_refinements_until_error(self) -> None:
+        try:
+            self._refinement_loop()
+        finally:
+            # Never retire or reuse the camera generation while a child still
+            # owns the detector, its lease or a pending event transaction.
+            if self._confirmation is not None:
+                self._cancel_confirmation_wait.set()
+                self._confirmation_exit.set()
+                self._confirmation.join()
+                self._confirmation = None
+            self._ready_window = None
+
+    @database_polling_session()
+    def _refinement_loop(self) -> None:
         last_prune = 0.0
         last_stale_expiry = 0.0
         while True:
@@ -1048,6 +1316,10 @@ class MotionIncidentService:
             # point sets the token, including the race between claim and cover.
             with self._status_lock:
                 self._security_work_pending.clear()
+            self._reap_confirmation()
+            # Read the ledger hint before leasing ordinary work. Only a
+            # plausible first confirmation warrants starting a helper.
+            parallel = not draining and self._confirmation is None and self._confirmation_pending()
             started = time.monotonic()
             claimed = self.refinement_store.claim_detection_job(
                 self.camera_id,
@@ -1058,10 +1330,21 @@ class MotionIncidentService:
                 ),
             )
             if claimed is None:
+                if self._confirmation is not None:
+                    # An unleased probe cannot delay a due verification or
+                    # new ordinary work. A granted turn retains ownership.
+                    with self._status_lock:
+                        self._cancel_confirmation_wait.set()
+                        claiming = self._confirmation_claiming
+                    if claiming:
+                        self._confirmation.join(timeout=0.1)
+                        continue
                 started = time.monotonic()
-                if self._run_scene_candidate():
+                if self._run_scene_candidate(allow_probe=False):
                     self._record_worker_stage("verification", started)
                     continue
+                if parallel and not stop.is_set():
+                    self._start_confirmation(parallel=False)
                 # The event owns cover completion independently of terminal
                 # security jobs. Poll its durable requirements only after
                 # ordinary refinement has had first access to this worker.
@@ -1086,6 +1369,8 @@ class MotionIncidentService:
                     pass
                 continue
             self._record_worker_stage("claim", started)
+            if not draining and not stop.is_set():
+                self._allow_parallel_confirmation(parallel)
             job_id = str(claimed["id"])
             with self._status_lock:
                 callback = self._refinement_callbacks.get(job_id)

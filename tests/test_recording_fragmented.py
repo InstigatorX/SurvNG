@@ -1850,6 +1850,55 @@ def test_first_cut_suspension_between_commit_and_final_ack_keeps_validation(cut_
     assert row["validated"] and row["playable"] and row["end_epoch"] == q.origin + 3.8
 
 
+@pytest.mark.parametrize("shift,corrected", [(-.000033, False), (-.007, False), (-.1, False), (.1, False), (.101, True)])
+def test_overrun_keeps_one_clock_before_and_after_deferred_indexing(cut_probe, shift, corrected):
+    q = cut_probe
+    recorder, publisher = q.recorder, q.publisher
+    publisher.segment_seconds = recorder.segment_seconds
+    recorder.processes["gate", "main"] = (Mock(), threading.Event(), publisher)
+    path = publisher.published_paths[1]
+    rows = recorder._recording_rows_for_files("gate", "main", [path], writer_closed=True)
+    recorder._store_recording_rows("gate", "main", rows)
+    opened = rows[0]["start_epoch"]
+    measured = opened + shift
+    expected = measured if corrected else opened
+    rejected = opened if corrected else measured
+
+    # Cut one runs long enough to require a packet probe even if its
+    # measured start differs from the published clock only by rounding.
+    with publisher.journal.open("a") as journal:
+        journal.write(f"000000001.mp4,{3.8 + shift},{6.8 + shift}\n")
+    _stage_cut(publisher, 2)
+    publisher.publish()
+    assert recorder.recording_clocks_current("gate", {str(path): expected}, fresh=True)
+    assert not recorder.recording_clocks_current("gate", {str(path): rejected}, fresh=True)
+    with patch.object(publisher, "correct", wraps=publisher.correct) as apply:
+        publisher.drain_timings()
+    _, csv_start, duration = next(call.args for call in apply.call_args_list if call.args[0] == path)
+    assert csv_start == pytest.approx(measured, abs=1e-6) and duration == pytest.approx(3)
+    with recorder._index_connection() as db:
+        assert db.execute("SELECT 1 FROM recording_index_metadata WHERE key=?", ("final-index:" + str(path),)).fetchone()
+        saved = db.execute("SELECT start_epoch FROM recordings WHERE path=?", (str(path),)).fetchone()[0]
+    assert saved == pytest.approx(expected, abs=1e-6)
+    assert recorder.recording_clocks_current("gate", {str(path): saved}, fresh=False)
+    recorder._resume_final_index(recover=False)
+    assert recorder.recording_clocks_current("gate", {str(path): saved}, fresh=False)
+    # Only the first cut measures a video lead relative to the file clock.
+    assert q.saved()["start_epoch"] == q.origin + .8
+    assert recorder.recording_clocks_current("gate", {str(q.path): q.origin}, fresh=False)
+    # Normal successors push the cut out of the fragment cache, but its
+    # correction can remain in the publisher's last two timings for minutes.
+    for cut in (2, 3):
+        start = 6.8 + shift + 2 * (cut - 2)
+        with publisher.journal.open("a") as journal:
+            journal.write(f"{cut:09d}.mp4,{start},{start + 2}\n")
+        _stage_cut(publisher, cut + 1)
+        publisher.publish()
+    assert recorder.recording_clocks_current("gate", {str(path): saved}, fresh=False)
+    recorder._remember_clock_fault(publisher.generation, 1)
+    assert not recorder.recording_clocks_current("gate", {str(path): saved}, fresh=False)
+
+
 @pytest.mark.parametrize("measured", [True, False])
 def test_delayed_csv_retains_only_measured_suspended_duration(cut_probe, measured):
     q = cut_probe

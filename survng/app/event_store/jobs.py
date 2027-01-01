@@ -212,6 +212,34 @@ def detection_job_occurrence_equivalent(
     }
 
 
+def _needs_first_alert_validation(payload: dict[str, Any]) -> bool:
+    """Only a live hit still awaiting a verdict on its own event may advance."""
+    event_id = payload.get("existing_event_id")
+    context = payload.get("completion_context")
+    qualification = payload.get("qualification")
+    return (
+        event_id is not None
+        and isinstance(context, dict) and context.get("live_event_id") == event_id
+        and isinstance(qualification, dict)
+        and qualification.get("alert_eligible") is False
+        and qualification.get("object_requirement_evidence_present") is True
+        and not qualification.get("cover_only")
+        and not qualification.get("scene_discovery")
+        and not isinstance(payload.get("refined_outcome"), dict)
+    )
+
+
+def queued_detection_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """Record enqueue intent separately from the worker's mutable evidence."""
+    if payload.get("existing_event_id") is None:
+        return payload
+    return {**payload, "first_alert_validation": _needs_first_alert_validation(payload)}
+
+
+def _legacy_first_alert_validation(raw: str) -> bool:
+    return _needs_first_alert_validation(json.loads(raw))
+
+
 def route_check_key(occurrence: str) -> str:
     """The same key links a live delivery and its recorded follow-up."""
     return f"check:{occurrence}"
@@ -308,12 +336,18 @@ class EventStoreJobsMixin:
     """Durable detection-job and motion-trigger ledger on detection-jobs.sqlite3."""
 
     def _connect_jobs(self) -> sqlite3.Connection:
-        return connect_database(self.jobs_db_path, "jobs")
+        conn = connect_database(self.jobs_db_path, "jobs")
+        # Register once per connection. Replacing the function during a
+        # claim invalidates SQLite's prepared statements on a reused writer.
+        conn.create_function("legacy_first_alert_validation", 1, _legacy_first_alert_validation,
+                             deterministic=True)
+        return conn
 
     def _init_jobs_db(self) -> None:
         """Initialize the small local security-work ledger independently."""
         # Scheduling hints only, under _jobs_lock. The durable queue owns leases.
         self._last_probe_turn: dict[str, tuple[bool, str | None]] = {}
+        self._last_route_claim: dict[str, str] = {}
         with self._connect_jobs() as conn:
             preflight_schema(conn, "jobs")
             conn.execute("pragma journal_mode = wal")
@@ -767,7 +801,7 @@ class EventStoreJobsMixin:
         now = time.time()
         now_iso = datetime.fromtimestamp(now, timezone.utc).isoformat()
         available_at = now if available_at is None else max(now, float(available_at))
-        payload_json = durable_json_dumps(payload, sort_keys=True)
+        payload_json = durable_json_dumps(queued_detection_payload(payload), sort_keys=True)
         watch = route_watch_of_check(payload)
         policy = route_policy(payload) if watch else None
         requested_window = payload["qualification"].get("route_requested_window") if watch else None
@@ -942,6 +976,15 @@ class EventStoreJobsMixin:
                 result = dict(row)
                 result["attempts"] = int(row["attempts"]) + 1
                 result["payload"] = json.loads(str(row["payload_json"]))
+                if result.pop("borrowed_turn", False):
+                    # Carry the turn through checkpointing and restart. Only
+                    # checks already due when we took the worker may use it.
+                    result["payload"]["completion_context"]["route_yielded_at_epoch"] = now
+                    result["payload_json"] = durable_json_dumps(result["payload"], sort_keys=True)
+                    conn.execute(
+                        "update detection_jobs set payload_json=? where id=?",
+                        (result["payload_json"], result["id"]),
+                    )
                 watch = row["route_watch_id"]
                 if watch is not None:
                     # The camera owns the frames. Different watches can use the
@@ -974,7 +1017,10 @@ class EventStoreJobsMixin:
                 completion = isinstance(payload.get("refined_outcome"), dict)
                 qualification = payload.get("qualification")
                 discovery = isinstance(qualification, dict) and qualification.get("scene_discovery")
+                self._last_route_claim.pop(camera_id, None)
                 if payload.get("existing_event_id") is None and not discovery and not completion:
+                    if watch is not None:
+                        self._last_route_claim[camera_id] = result["id"]
                     _, last_watch = self._last_probe_turn.get(camera_id, (None, None))
                     self._last_probe_turn[camera_id] = (watch is not None, watch or last_watch)
         if expired:
@@ -993,16 +1039,22 @@ class EventStoreJobsMixin:
         event order. For a shared watch, its earliest deadline competes for
         the turn and the oldest due occurrence runs first. Probes win
         ties, rotating between watches and ordinary notices on equal urgency.
+
+        A live hit that still needs validation can compete for one turn
+        between repeat checks of recently served watches. If it runs long,
+        the displaced checks retain their bounded first-turn grace.
         """
         last_route, last_watch = self._last_probe_turn.get(camera_id, (None, None))
         probe_age = max(0.0, maximum_age_seconds)
         event_age = event_maximum_age_seconds or 0.0
         # Rank the watch from its actual release. Applying the expiry cap
         # here would give each old sibling priority over waiting notices.
+        # Materialize once so the ranking and contention checks share
+        # watch lookups and JSON parsing.
         return conn.execute(
             f"""
-            with due as (
-                select id, created_at, route_watch_id, attempts, redelivery_deadline,
+            with due as materialized (
+                select id, created_at, available_at, route_watch_id, attempts, redelivery_deadline,
                        max({_CREATED_EPOCH_SQL}, {_PREDICTED_READY_SQL}) as own_ready,
                        max({_CREATED_EPOCH_SQL}, {_PREDICTED_READY_SQL},
                            case when route_watch_id is null then 0
@@ -1015,8 +1067,39 @@ class EventStoreJobsMixin:
                        end as kind
                 from detection_jobs
                 where camera_id = :camera and state = 'queued' and available_at <= :now
+            ),
+            -- Only the next linked event may advance. Do not jump an earlier
+            -- deadline or a watch that has not yet had a turn.
+            next_event as (
+                select id, ready from due where kind = 1 and attempts = 0
+                order by own_ready, created_at desc, id desc limit 1
+            ),
+            live_turn as materialized (
+                select e.id from next_event e join detection_jobs j on j.id=e.id
+                where :event_age > :probe_age and e.ready + :probe_age > :now
+                  and j.route_watch_id is null and j.released_at is null and j.redelivery_deadline is null
+                  and exists (select 1 from due where kind = 0)
+                  and exists (select 1 from detection_jobs where id = :last_route_claim and state = 'completed')
+                  -- Evaluate at most one legacy event, without rewriting it.
+                  and coalesce(json_extract(j.payload_json, '$.first_alert_validation'),
+                               legacy_first_alert_validation(j.payload_json)) = 1
+                  -- Each competing watch needs a completion while its
+                  -- siblings waited. A pause or a lease cannot count.
+                  and not exists (
+                      select 1 from due p where p.kind = 0 and (
+                          p.route_watch_id is null or p.attempts > 0 or p.redelivery_deadline is not null
+                          or p.own_ready <= :final_window
+                          or p.ready <= max(p.own_ready, p.available_at, :recent_release)
+                          or not exists (
+                              select 1 from detection_jobs w
+                              where w.camera_id = :camera and w.route_watch_id = p.route_watch_id
+                                and coalesce(w.lease_expires_at, w.released_at) = p.ready
+                                and w.state = 'completed'
+                          )
+                      )
+                  )
             )
-            select * from detection_jobs where id = (
+            select *, id = (select id from live_turn) as borrowed_turn from detection_jobs where id = (
                 select id from due
                 order by case
                     when :event_age <= :probe_age then null
@@ -1026,6 +1109,7 @@ class EventStoreJobsMixin:
                          and redelivery_deadline is null and ready + :probe_age <= :now
                          then own_ready + :event_age
                     when kind = 0 then min(coalesce(redelivery_deadline, 1e30), ready + :probe_age)
+                    when kind = 1 and id = (select id from live_turn) then ready + :probe_age
                     -- Away from a competing probe or the final window,
                     -- linked events keep their usual newest-first order.
                     when kind = 1 and attempts = 0 and (
@@ -1040,6 +1124,11 @@ class EventStoreJobsMixin:
             {
                 "camera": camera_id, "now": now, "probe_age": probe_age, "event_age": event_age,
                 "last_route": last_route, "last_watch": last_watch,
+                "last_route_claim": self._last_route_claim.get(camera_id),
+                # Leave a full probe window before the watch cap and at
+                # least three quarters of its current window for a slow check.
+                "final_window": now + probe_age - min(event_age, DETECTION_EVENT_JOB_MAXIMUM_AGE_SECONDS),
+                "recent_release": now - probe_age / 4,
             },
         ).fetchone()
 
@@ -1137,9 +1226,17 @@ class EventStoreJobsMixin:
             # its own readiness. Later completions cannot move that cap.
             "and not (route_watch_id is not null and attempts=0 and redelivery_deadline is null "
             f"and max({_CREATED_EPOCH_SQL}, {_PREDICTED_READY_SQL}) > ? "
-            "and exists (select 1 from detection_jobs as recent indexed by idx_detection_jobs_terminal "
+            "and (exists (select 1 from detection_jobs as recent indexed by idx_detection_jobs_terminal "
             "where recent.state='completed' and recent.updated_at > ? and recent.camera_id=? "
-            "and recent.route_watch_id is not null and recent.released_at > ?)) "
+            "and recent.route_watch_id is not null and recent.released_at > ?) "
+            # A long first validation can occupy the entire probe window.
+            # As with a slow route, protect only the checks it displaced.
+            "or coalesce(available_at <= (select max(json_extract(b.payload_json, "
+            "'$.completion_context.route_yielded_at_epoch')) "
+            "from detection_jobs b indexed by idx_detection_jobs_terminal "
+            "where b.state in ('running','queued','completed','failed') and b.updated_at > ? "
+            "and b.camera_id=? and b.route_watch_id is null "
+            "and (b.released_at > ? or b.lease_expires_at > ?)), 0))) "
             "end) and (state = 'queued' "
             "or (state = 'running' and lease_expires_at <= ?))",
             (
@@ -1147,6 +1244,7 @@ class EventStoreJobsMixin:
                 event_cutoff, now - event_maximum_age,
                 probe_cutoff, probe_deadline, now - event_maximum_age,
                 probe_cutoff, camera_id, probe_deadline,
+                event_cutoff, camera_id, probe_deadline, now,
                 now,
             ),
         )

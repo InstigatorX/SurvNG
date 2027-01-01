@@ -148,6 +148,7 @@ jobs:
             tests/test_async_manager_lock.py \
             tests/test_scene_write_plans.py \
             tests/test_detection_job_prune_plan.py \
+            tests/test_detection_job_policy.py \
             tests/test_async_manager_guard.py \
             tests/test_calibration_followup_monitor.py \
             tests/test_retention_plan_queries.py
@@ -179,6 +180,7 @@ jobs:
             tests/test_incident_titles.py \
             tests/test_scene_history_extent.py \
             tests/test_evidence_gallery.py \
+            tests/test_evidence_work.py \
             tests/test_best_cover_pass.py \
             tests/test_scene_sample_refs.py \
             tests/test_object_classes*.py

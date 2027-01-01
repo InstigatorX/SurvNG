@@ -37,6 +37,18 @@ from survng.app.motion_pipeline.object_detection import (
 )
 
 
+def measured_gap_rows(epoch):
+    """A +4.5s sample falls between the measured end of cut 33 and the start of cut 34."""
+    from survng.app.recording_names import segment_name
+
+    rows = []
+    for sequence, start in enumerate((epoch - 5.475, epoch + 4.524889), 33):
+        name = segment_name(datetime.fromtimestamp(start, timezone.utc), "d" * 32, sequence, uncertain_start=False)
+        rows.append(dict(path=name, start_epoch=start, end_epoch=start + 9.966556,
+                         playback_duration_seconds=9.966556))
+    return rows
+
+
 class RecordedBatchPolicyTest(unittest.TestCase):
     event = datetime.fromtimestamp(1000, timezone.utc)
 
@@ -1069,6 +1081,248 @@ class RecordedBatchPolicyTest(unittest.TestCase):
         backend.recorder.recording_at.assert_called_once_with("gate", 1000)
         self.assertIsNone(result.frame)
         sleep.assert_not_called()
+
+    def test_scene_confirmation_distinguishes_clock_rejection_and_budget(self):
+        for cause in ("recording_clock_changed", "decode_budget_timeout"):
+            with self.subTest(cause=cause):
+                backend = self.backend()
+                if cause == "recording_clock_changed":
+                    backend.recorder.recording_clocks_current = Mock(return_value=False)
+                else:
+                    backend.decode_budget = Mock()
+                    backend.decode_budget.reserve_workflow.return_value = None
+                result = backend.detect(self.event, {"scene_confirmation": True})
+                self.assertEqual(result.timings_ms["recording_samples_decoded"], 5 if cause.startswith("recording") else 0)
+                samples = next(o["samples"] for o in result.objects if o.get("status") == "scene_observations")
+                self.assertEqual([(s["status"], s["metadata"]["reason"]) for s in samples], [("failed", cause)] * 5)
+                self.assertEqual(str(result.sampling_failure), cause)
+
+    def test_scene_clock_revoked_during_inference_keeps_the_failure_cause(self):
+        backend = self.backend()
+        backend.recorder.recording_time_uncertain = Mock(return_value=False)
+
+        def revoke(*args, **kwargs):
+            backend.recorder.recording_time_uncertain.return_value = True
+            return []
+
+        backend._detect_objects.side_effect = revoke
+        result = backend.detect(self.event, {"scene_confirmation": True})
+        self.assertEqual(str(result.sampling_failure), "recording_clock_changed")
+        self.assertIsNone(result.frame)
+
+    def test_successful_first_pass_never_hashes_pixels_for_retries(self):
+        backend = self.backend()
+        del backend._detect_objects
+        backend.detector.detect = Mock(return_value=[])
+        result = backend.detect(self.event, {"scene_confirmation": True, "detection_intent_id": "scene-confirmation:a:1"})
+        self.assertIsNone(result.sampling_failure)
+        self.assertEqual(backend.detector.detect.call_count, 5)
+        self.assertNotIn("scene_fingerprint_ms", result.timings_ms)
+
+    def test_scene_confirmation_reuses_only_identical_valid_predictions(self):
+        backend = self.backend()
+        del backend._detect_objects
+        backend.detector.detect = Mock(side_effect=lambda *a, **kw: [])
+        qualification = {"scene_confirmation": True, "detection_intent_id": "scene-confirmation:a:1"}
+        backend.recorder.recording_clocks_current = Mock(return_value=False)
+        first = backend.detect(self.event, qualification)
+        self.assertEqual(str(first.sampling_failure), "recording_clock_changed")
+        self.assertEqual(backend.detector.detect.call_count, 5)
+        backend.recorder.recording_clocks_current.return_value = True
+        qualification["scene_retry_reason"] = "source_evidence_unavailable"
+
+        def changed(*args, **kwargs):
+            frames, processes = self.decode(*args, **kwargs)
+            frames[5].frame[0, 0, 0] += 1
+            return frames, processes
+
+        backend._read_recorded_frames.side_effect = changed
+        backend.detector.detect.side_effect = lambda *a, **kw: [{"status": "detector_unavailable"}]
+        result = backend.detect(self.event, qualification)
+        self.assertEqual(backend.detector.detect.call_count, 6)
+        self.assertEqual(str(result.sampling_failure), "inference_error")
+        backend.detector.detect.side_effect = lambda *a, **kw: [detected("custom-label", .98, (10, 10, 70, 70))]
+        result = backend.detect(self.event, qualification)
+        self.assertEqual(backend.detector.detect.call_count, 7)
+        samples = next(o["samples"] for o in result.objects if o.get("status") == "scene_observations")
+        self.assertTrue(any(o["label"] == "custom-label" for s in samples for o in s["observations"]))
+        from copy import deepcopy
+        backend.detector.config = deepcopy(backend.detector.config)
+        backend.detect(self.event, qualification)
+        self.assertEqual(backend.detector.detect.call_count, 12)
+
+    def test_scene_recording_start_gap_polls_index_until_coverage_changes(self):
+        rows = [{"path": "19700101-001640.000000+0000-" + "a"*32 + "-000000000.mp4",
+                 "start_epoch": 1000, "end_epoch": 1010}]
+        backend = self.backend(rows=rows)
+        backend._detect_objects.side_effect = lambda *a, **kw: []
+        qualification = {"scene_confirmation": True, "detection_intent_id": "scene-confirmation:a:1",
+                         "scene_deadline_epoch": time.time() + 300}
+        result = backend.detect(self.event, qualification)
+        self.assertEqual(str(result.sampling_failure), "before_recording_start")
+        calls = backend._read_recorded_frames.call_count
+        self.assertGreater(calls, 0)
+        qualification["scene_retry_reason"] = "before_recording_start"
+        result = backend.detect(self.event, qualification)
+        self.assertIsNotNone(result.resume_at)
+        self.assertEqual(backend._read_recorded_frames.call_count, calls)
+        rows.append({"path": "prior.mp4", "start_epoch": 995, "end_epoch": 1000})
+        result = backend.detect(self.event, qualification)
+        self.assertIsNone(result.resume_at)
+        self.assertIsNone(result.sampling_failure)
+        self.assertEqual(len(result.sampled_offsets), 5)
+
+    def test_measured_gap_skips_only_unchanged_checks_and_preserves_final_read(self):
+        # Upper Garage had a sample 6 ms past the last video frame and
+        # 44 ms before the next cut. Neither file can supply that instant.
+        rows = [{"path": "a.mp4", "start_epoch": 995, "end_epoch": 999.994,
+                 "playback_duration_seconds": 4.994},
+                {"path": "b.mp4", "start_epoch": 1000.044, "end_epoch": 1010}]
+        backend = self.backend(rows=rows)
+        backend._detect_objects.side_effect = lambda *a, **kw: []
+        request = {"scene_confirmation": True, "detection_intent_id": "scene-confirmation:a:1",
+                   "scene_deadline_epoch": time.time() + 300}
+        result = backend.detect(self.event, request)
+        self.assertEqual(str(result.sampling_failure), "recording_coverage_gap")
+        request["scene_retry_reason"] = "recording_coverage_gap"
+        self.assertIsNotNone(backend.detect(self.event, request).resume_at)
+        merged = {**request, "detection_intent_id": "scene-confirmation:a:2"}
+        self.assertIsNone(backend.detect(self.event, merged).resume_at)
+        request["scene_deadline_epoch"] = time.time() + 20
+        self.assertIsNone(backend.detect(self.event, request).resume_at)
+
+    def test_only_a_proven_gap_can_finish_an_empty_recording_pass(self):
+        from survng.app.motion_pipeline.recorded_evidence import SamplingFailure
+
+        for case in ("unmeasured", "unverified_tail", "missing_cut", "restart", "revoked", "suppressed", "measured"):
+            with self.subTest(case=case):
+                rows = measured_gap_rows(self.event.timestamp())
+                first, second = rows
+                if case == "unmeasured":
+                    del first["playback_duration_seconds"]
+                elif case == "unverified_tail":
+                    del second["playback_duration_seconds"]
+                elif case == "missing_cut":
+                    second["path"] = second["path"].replace("000000034.mp4", "000000035.mp4")
+                elif case == "restart":
+                    second["path"] = second["path"].replace("d" * 32, "e" * 32)
+                backend = self.backend(rows=rows, stages=[[4, 4.5], [5, 5.5]],
+                                       event_refinement_retry_interval_seconds=.005)
+                backend.recorder.recording_clocks_current = Mock(return_value=case != "revoked")
+                backend._detect_objects.side_effect = lambda *a, **kw: (
+                    [detected("delivery_cart", .1, (20, 20, 75, 75))] if case == "suppressed" else []
+                )
+                result = backend.detect(self.event)
+                self.assertEqual(result.sampling_failure,
+                                 SamplingFailure.GAP if case == "measured" else SamplingFailure.INCOMPLETE)
+                self.assertEqual(result.recording_gap, case == "measured")
+                self.assertEqual(result.next_look is None, case == "measured")
+                self.assertIsNone(result.sampled_window)
+                self.assertFalse(result.sampled_offsets)
+                self.assertIsNone(result.sampled_look)
+
+    def test_gap_with_no_frames_still_waits_for_a_corrected_index(self):
+        rows = measured_gap_rows(self.event.timestamp())
+        backend = self.backend(rows=rows, stages=[[4.5]], event_refinement_retry_seconds=.25,
+                               event_refinement_retry_interval_seconds=.005)
+        corrected = dict(rows[0], end_epoch=1004.52, playback_duration_seconds=9.995)
+        backend.recorder.recording_at.side_effect = [None, None, corrected]
+        result = backend.detect(self.event)
+        self.assertEqual(backend._detect_objects.call_count, 1)
+        self.assertTrue(result.frame_timestamp_exact)
+        self.assertFalse(result.recording_gap)
+
+    def test_gap_at_either_edge_requires_a_verified_neighbor_without_sampling_outside_the_plan(self):
+        from survng.app.motion_pipeline.recorded_evidence import SamplingFailure
+
+        for edge in ("start", "end"):
+            for neighbor in ("present", "missing", "changed", "revoked"):
+                with self.subTest(edge=edge, neighbor=neighbor):
+                    rows = measured_gap_rows(self.event.timestamp())
+                    outside = rows[0 if edge == "start" else 1]
+                    stages = [[4.5, 5]] if edge == "start" else [[4, 4.5]]
+                    backend = self.backend(rows=rows, stages=stages, event_refinement_retry_seconds=.25,
+                                           event_refinement_retry_interval_seconds=.005)
+                    backend._detect_objects.side_effect = lambda *a, **kw: []
+
+                    def lookup(camera, epoch):
+                        if epoch != outside["start_epoch"] or neighbor == "missing":
+                            return None
+                        if neighbor == "changed":
+                            return dict(outside, start_epoch=epoch + .1)
+                        return dict(outside)
+
+                    backend.recorder.recording_at.side_effect = lookup
+                    backend.recorder.recording_clocks_current = lambda camera, clocks, **kw: (
+                        neighbor != "revoked" or outside["path"] not in clocks
+                    )
+                    # Adaptive sampling can revisit the first slot while
+                    # expanding its plan. Only one discovery wait is needed.
+                    with patch("survng.app.motion_pipeline.object_detection.time.sleep", wraps=time.sleep) as wait:
+                        result = backend.detect(self.event)
+                    self.assertEqual(backend._detect_objects.call_count, 1)
+                    self.assertEqual(result.sampling_failure,
+                                     SamplingFailure.GAP if neighbor == "present" else SamplingFailure.INCOMPLETE)
+                    self.assertEqual(result.recording_gap, neighbor == "present")
+                    self.assertLessEqual(wait.call_count, 1)
+                    backend.recorder.recording_at.assert_any_call("gate", outside["start_epoch"])
+                    self.assertFalse(result.sampled_offsets)
+                    self.assertIsNone(result.sampled_window)
+
+    def test_resumed_gap_rechecks_cut_coverage_and_skipped_prefix_before_ending_retries(self):
+        from survng.app.motion_pipeline.recorded_evidence import SamplingFailure
+
+        for change in ("none", "longer", "prefix", "threshold"):
+            with self.subTest(change=change):
+                epoch = self.event.timestamp()
+                rows = measured_gap_rows(epoch)
+                rows.insert(0, dict(path="prefix.mp4", start_epoch=epoch - 15, end_epoch=epoch - 5.5,
+                                    playback_duration_seconds=9.5))
+                stages = ((-6,), (4, 4.5), (5, 5.5))
+                backend = self.backend(stages=stages, event_refinement_retry_interval_seconds=.005)
+                # The index returns fresh snapshots. Refinement can span an
+                # update to playback duration that leaves both starts intact.
+                backend.recorder.recording_rows_between = lambda *a, **kw: [dict(row) for row in rows]
+                backend._detect_objects.side_effect = lambda *a, **kw: []
+                with patch.object(backend, "_predicted_index_epoch", return_value=time.time() + 20):
+                    paused = backend.detect(self.event, {"refinement_split_allowed": True})
+                self.assertEqual(paused.resume_stage, 1)
+                backend._detect_objects.reset_mock()
+
+                def infer(*a, **kw):
+                    if change == "longer":
+                        rows[1].update(end_epoch=epoch + 4.52, playback_duration_seconds=9.995)
+                    elif change == "prefix":
+                        rows[0]["start_epoch"] = epoch - 14.9
+                    elif change == "threshold":
+                        backend.detector.config.event_candidate_confidence_threshold = .21
+                    return []
+
+                backend._detect_objects.side_effect = infer
+                result = backend.detect(self.event, {
+                    "refinement_split_allowed": True, "refinement_resume_stage": 1,
+                    "sampled_look": paused.sampled_look,
+                })
+                self.assertEqual(backend._detect_objects.call_count, 3)
+                self.assertEqual(result.sampling_failure,
+                                 SamplingFailure.GAP if change == "none" else SamplingFailure.INCOMPLETE)
+                self.assertEqual(result.recording_gap, change == "none")
+                self.assertFalse(result.sampled_offsets)
+
+    def test_measured_gap_still_checks_next_cut_for_a_confirmed_object(self):
+        from survng.app.motion_pipeline.recorded_evidence import SamplingFailure
+
+        rows = measured_gap_rows(self.event.timestamp())
+        backend = self.backend(rows=rows, stages=[[4, 4.5], [5, 5.5]], event_refinement_retry_interval_seconds=.005)
+        backend._detect_objects.side_effect = lambda *a, **kw: (
+            [detected("delivery_cart", .95, (20, 20, 75, 75))] if kw["source"][0] == rows[1]["path"] else []
+        )
+        result = backend.detect(self.event)
+        self.assertTrue(any(o.get("label") == "delivery_cart" and o.get("temporal_consensus")
+                            for o in result.objects))
+        self.assertEqual(result.sampling_failure, SamplingFailure.INCOMPLETE)
+        self.assertFalse(result.recording_gap)
+        self.assertFalse(result.sampled_offsets)
 
     def test_scene_consensus_retries_only_missing_offsets(self):
         backend = self.backend()

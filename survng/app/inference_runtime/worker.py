@@ -177,6 +177,11 @@ class _InferenceWorker:
         # worker generation that is deliberately stopping.
         with self._admission:
             self._admission_open = False
+            # Replace the queue as a unit. Waiters outside the lock may be
+            # in a slow poll, and cannot retain priority across a restart.
+            self._admission_waiters = []
+            self._admission_active = False
+            self._active_workload = None
             self._admission.notify_all()
         stubborn_process = None
         with self._lock:
@@ -521,6 +526,10 @@ class _InferenceWorker:
         completed = False
         timed_out = False
         prepared_frame, box_scale = frame, None
+        # Bind before resizing. An old frame must never cross an explicit
+        # stop/reconfigure, even if admission reopens while we are waiting.
+        with self._admission:
+            generation = self._admission_waiters if self._admission_open else None
         if frame is not None and operation == "detect":
             # Resize before admission so the worker is not idle during it.
             prepared_frame, box_scale = self._prepare_object_frame(frame)
@@ -528,26 +537,25 @@ class _InferenceWorker:
             self._pending_requests += 1
         try:
             with self._admission:
+                if not self._admission_open or generation is not self._admission_waiters:
+                    raise InferenceUnavailable(f"{self.role} inference worker is stopping")
                 self._admission_sequence += 1
                 waiter = (int(workload), self._admission_sequence, token, queued_at)
                 heapq.heappush(self._admission_waiters, waiter)
                 self._workload_stats[workload]["queued"] += 1
-                while True:
-                    check_evidence_cancellation()
-                    if not self._admission_open:
-                        self._admission_waiters.remove(waiter)
-                        heapq.heapify(self._admission_waiters)
-                        self._admission.notify_all()
+            while True:
+                # A lease renewal may block. Admission and the active worker's
+                # completion must remain available while this waiter polls.
+                check_evidence_cancellation()
+                with self._admission:
+                    if not self._admission_open or generation is not self._admission_waiters:
                         raise InferenceUnavailable(
                             f"{self.role} inference worker is stopping"
                         )
                     remaining = admission_deadline - time.monotonic()
                     if remaining <= 0:
-                        self._admission_waiters.remove(waiter)
-                        heapq.heapify(self._admission_waiters)
                         self._workload_stats[workload]["timed_out"] += 1
                         timed_out = True
-                        self._admission.notify_all()
                         raise InferenceUnavailable(
                             f"{self.role} {operation} timed out waiting for priority admission"
                         )
@@ -565,7 +573,7 @@ class _InferenceWorker:
                         break
                     self._admission.wait(evidence_wait_timeout(remaining))
             while True:
-                check_evidence_cancellation()
+                check_evidence_cancellation(allow_io=False)
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise InferenceUnavailable(
@@ -574,7 +582,9 @@ class _InferenceWorker:
                 if self._lock.acquire(timeout=evidence_wait_timeout(remaining)):
                     break
             try:
-                check_evidence_cancellation()
+                check_evidence_cancellation(allow_io=False)
+                if generation is not self._admission_waiters:
+                    raise InferenceUnavailable(f"{self.role} inference worker is stopping")
                 remaining = deadline - time.monotonic()
                 if not self._ensure_worker_locked(startup_timeout=max(0.0, remaining)):
                     raise InferenceUnavailable(
@@ -597,7 +607,9 @@ class _InferenceWorker:
                 # Startup and frame preparation can outlive a camera stop.
                 # Once sent, the request owns the shared frame and pipe until
                 # its matching reply arrives or the worker is retired.
-                check_evidence_cancellation()
+                check_evidence_cancellation(allow_io=False)
+                if generation is not self._admission_waiters:
+                    raise InferenceUnavailable(f"{self.role} inference worker is stopping")
                 try:
                     connection.send(request)
                     remaining = deadline - time.monotonic()
@@ -632,14 +644,12 @@ class _InferenceWorker:
                 completed = True
             finally:
                 self._lock.release()
-            check_evidence_cancellation()
-            return self._restore_object_boxes(response.get("result"), box_scale)
         finally:
             with self._admission:
-                if admitted:
+                if admitted and generation is self._admission_waiters:
                     self._admission_active = False
                     self._active_workload = None
-                else:
+                elif not admitted and generation is self._admission_waiters:
                     retained = [item for item in self._admission_waiters if item[2] is not token]
                     if len(retained) != len(self._admission_waiters):
                         self._admission_waiters[:] = retained
@@ -652,6 +662,8 @@ class _InferenceWorker:
                 self._admission.notify_all()
             with self._pending_lock:
                 self._pending_requests = max(0, self._pending_requests - 1)
+        check_evidence_cancellation(allow_io=False)
+        return self._restore_object_boxes(response.get("result"), box_scale)
 
     def status(
         self,
