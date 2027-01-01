@@ -1,6 +1,7 @@
 """Zones gate establishment and prolongation, not scene contents or alerts."""
 import json
 from datetime import datetime, timezone
+from itertools import permutations
 from types import SimpleNamespace
 
 import numpy as np
@@ -479,7 +480,7 @@ def test_policy_snapshot_records_the_detector_threshold_without_alert_settings()
     assert "confidence_threshold" not in establishment_zone_policy(camera)
 
 
-def commit(store, camera, at, frames, zones, *, label="person", track="subject", alert=False, named=None, confirmation=True, confidence=0.3, include_policy=True, snapshot="", presentation=None):
+def commit(store, camera, at, frames, zones, *, label="person", track="subject", alert=False, named=None, confirmation=True, confidence=0.3, include_policy=True, snapshot="", presentation=None, trigger_at=None):
     observed = []
     recorded = []
     for index, boxes in enumerate(frames):
@@ -507,7 +508,7 @@ def commit(store, camera, at, frames, zones, *, label="person", track="subject",
     if confirmation:
         qualification["scene_confirmation"] = True
     event = store.add_event(
-        camera, "motion", created_at=datetime.fromtimestamp(at, timezone.utc).isoformat(),
+        camera, "motion", created_at=datetime.fromtimestamp(at if trigger_at is None else trigger_at, timezone.utc).isoformat(),
         snapshot_path=snapshot,
         objects_json=json.dumps([{**observed[-1], **(presentation or {})}, {"status": "scene_observations", "observations": observed, "samples": samples},
                                  {"status": "motion_qualification", "motion_qualification": qualification}]),
@@ -1336,3 +1337,292 @@ def test_empty_lead_in_cannot_turn_quiet_time_into_a_handoff(tmp_path):
     samples = recorded_frames("gate", 1009, [[]] * 10 + [[("courier", box(x, 80))] for x in (20, 50, 80)])
     later_looks(store, second, samples, zones)
     assert store.scene_incident_version(ids[1])["id"] == ids[1]
+
+
+def two_lanes():
+    return policy(zone("Lane", "incident", 0, .5), zone("Dock", "incident", .5, 1))
+
+
+def lane_notice(store, at):
+    qualification = {"trigger_source": "camera", "establishment_zone_policy": two_lanes(),
+                     "features": {"motion_regions": [[.3, .1, .5, .4]]}}
+    return store.add_event("gate", "motion", created_at=datetime.fromtimestamp(at, timezone.utc).isoformat(),
+                           objects_json=json.dumps([{"status": "motion_qualification", "motion_qualification": qualification}]))
+
+
+def crossing(store, at, *, dock=False, trigger_at=None):
+    label, y, name = ("courier", 80, "Dock") if dock else ("forklift", 40, "Lane")
+    event, _ = commit(store, "gate", at, [[(label, box(x, y))] for x in (20, 50)], two_lanes(),
+                      alert=True, confidence=.9, named=[name], trigger_at=trigger_at)
+    return event
+
+
+def memberships(store, *events):
+    return [store.scene_incident(event_id=event["id"])["incident_id"] for event in events]
+
+
+@pytest.mark.parametrize("middle,last,returns,joined", [
+    (1009, 1020, False, True),  # The courier continues after a close handoff.
+    (1005, 1020, True, True),   # The first subject returns, despite a closer nonmatching sighting.
+    (1020, 1040, True, False),  # A separate incident between two sightings.
+    (1020, 1022, True, False),  # Returning object outranks a handoff from a different class.
+    (1008, 1016, False, True),  # A late arrival between two nearby episodes.
+    (1020, 1020, True, True),   # A returning subject and a simultaneous handoff.
+])
+def test_confirmation_order_preserves_incidents_and_alerts(tmp_path, middle, last, returns, joined):
+    for order in permutations(range(3)):
+        store = EventStore(tmp_path / "".join(map(str, order)), zone_alert_rules=lambda _: {"Lane": True, "Dock": True})
+        events = [None] * 3
+        for i in order:
+            events[i] = crossing(store, (1000, middle, last)[i], dock=(False, True, not returns)[i])
+        first, second, third = memberships(store, *events)
+        assert first == third and (first == second) == joined, order
+        alerts = [alert for item in store.scene_pending_notifications()
+                  for alert in item["payload"].get("zone_alerts", [])]
+        assert sorted((a["zone"], a["label"]) for a in alerts) == [("Dock", "courier"), ("Lane", "forklift")], order
+
+
+def test_confirmed_handoff_ignores_late_trigger(tmp_path):
+    store = EventStore(tmp_path)
+    first = crossing(store, 997, trigger_at=1000)
+    second = crossing(store, 1009, dock=True)
+    before, after = memberships(store, first, second)
+    assert before != after  # Last supported activity 998 and 1010, despite the later first notice.
+    scene = store.scene_incident(event_id=first["id"])
+    assert datetime.fromisoformat(scene["episodes"][0]["last_activity_at"]).timestamp() == 998
+
+
+def test_late_start_compares_subjects_before_resolving_ambiguity(tmp_path):
+    store = EventStore(tmp_path)
+    lane = crossing(store, 1000)
+    dock = crossing(store, 1020, dock=True)
+    delayed = crossing(store, 1047.5)
+    earlier, separate, later = memberships(store, lane, dock, delayed)
+    assert len({earlier, separate, later}) == 3
+    samples = recorded_frames("gate", 1045.5, [[("forklift", box(x, 40))] for x in (20, 35, 50, 65)])
+    later_looks(store, delayed, samples, two_lanes())
+    assert memberships(store, lane, dock, delayed) == [earlier, separate, earlier]
+    assert store.scene_incident_version(later)["id"] == earlier
+
+
+def test_ambiguous_motion_cannot_treat_two_empty_labels_as_an_object(tmp_path):
+    for order in permutations(range(3)):
+        store = EventStore(tmp_path / "".join(map(str, order)))
+        events = [None] * 3
+        for i in order:
+            events[i] = crossing(store, 1020, dock=True) if i == 1 else lane_notice(store, 1000 + 20 * i)
+        assert len(set(memberships(store, *events))) == 3, order
+
+
+def test_late_object_replaces_unrelated_motion_continuation(tmp_path):
+    store = EventStore(tmp_path)
+    first = crossing(store, 1000)
+    notice = lane_notice(store, 1020)
+    original, initial = memberships(store, first, notice)
+    assert original == initial
+    store = EventStore(tmp_path)
+    samples = recorded_frames("gate", 1020, [[("courier", box(x, 80))] for x in (20, 35, 50)])
+    later_looks(store, notice, samples, two_lanes())
+    left, right = memberships(store, first, notice)
+    assert left == original and right != original
+    assert store.scene_incident_version(f"incident-gate-{notice['id']}")["id"] == right
+    later_looks(store, notice, samples, two_lanes())
+    assert memberships(store, first, notice) == [left, right]
+
+
+def test_late_confirmation_rechecks_entire_chain_of_handoffs(tmp_path):
+    store = EventStore(tmp_path)
+    dock = crossing(store, 1020, dock=True)
+    returning = crossing(store, 1022)
+    third = commit(store, "gate", 1025, [[("cart", box(x, 40))] for x in (20, 50)], two_lanes())[0]
+    assert len(set(memberships(store, dock, returning, third))) == 1
+    first = crossing(store, 1000)
+    lane, separate, again, ambiguous = memberships(store, first, dock, returning, third)
+    assert lane == again and len({lane, separate, ambiguous}) == 3
+
+
+@pytest.mark.parametrize("late_lane", [False, True])
+@pytest.mark.parametrize("same_zone", [False, True])
+def test_recorded_object_resolves_competing_close_motion_handoff(tmp_path, late_lane, same_zone):
+    store = EventStore(tmp_path, zone_alert_rules=lambda _: {"Lane": True, "Dock": True})
+    if not late_lane:
+        lane = crossing(store, 1000)
+    if same_zone:
+        other = commit(store, "gate", 1020, [[("cart", box(x, 40))] for x in (20, 50)], two_lanes())[0]
+    else:
+        other = crossing(store, 1020, dock=True)
+    notice = lane_notice(store, 1022)
+    if late_lane:
+        lane = crossing(store, 1000)
+    first, second, _ = memberships(store, lane, other, notice)
+    assert first != second
+    [entry] = [row for row in store.scene_pending_notifications() if row["incident_id"] == first]
+    [original] = entry["payload"]["zone_alerts"]
+    store.acknowledge_scene_notification(first, entry["revision"], zone_alert_ids=[original["alert_id"]])
+    samples = recorded_frames("gate", 1022, [[("forklift", box(x, 40))] for x in (20, 35, 50)])
+    for sample in samples:
+        for item in sample["observations"]:
+            item.update(alert_eligible=True, incident_eligible=True, zones=["Lane"])
+    later_looks(store, notice, samples, two_lanes())
+    assert memberships(store, lane, other, notice) == [first, second, first]
+    assert not any(a["zone"] == "Lane" for entry in store.scene_pending_notifications()
+                   for a in entry["payload"].get("zone_alerts", []))
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_handoffs_play_once_across_gaps_and_stop_at_a_manual_split(tmp_path, reverse):
+    store = EventStore(tmp_path)
+    if reverse:
+        second = crossing(store, 1008, dock=True)
+        first = crossing(store, 1000)
+    else:
+        first = crossing(store, 1000)
+        second = crossing(store, 1008, dock=True)
+    last = crossing(store, 1020, dock=reverse)
+    scene = store.scene_incident(event_id=first["id"])
+    left, right = scene["episodes"]
+    [run] = scene["playback_episodes"]
+    assert run["id"] == left["id"] and run["camera_id"] == "gate"
+    assert run["event_ids"] == [event["id"] for event in (first, second, last)]
+    assert (datetime.fromisoformat(run["start_at"]).timestamp(), datetime.fromisoformat(run["end_at"]).timestamp()) == (1000, 1021)
+    clip = store.scene_episode_for_event(first["id"], left["id"])
+    assert (clip["start_epoch"], clip["end_epoch"]) == (1000, 1021)
+    assert store.scene_episode_for_event(second["id"], left["id"]) is None
+    assert store.scene_episode_for_event(second["id"], right["id"])["start_epoch"] == 1008
+    assert store.scene_episode_windows([scene["id"]])[scene["id"]] == [("gate", 1000, 1021)]
+    assert store.scene_episode_windows_overlapping("gate", 1004, 1005) == [(1000, 1021)]
+    assert store.scene_incident_ids_overlapping("gate", 1004, 1005) == [scene["id"]]
+    assert not store.scene_incident_ids_overlapping("other", 1004, 1005)
+    split = store.correct_scene_incident(scene["id"], scene["revision"],
+                                        {"operation": "split", "episode_ids": [right["id"]]})
+    assert "playback_episodes" not in split
+    assert store.scene_episode_for_event(first["id"], left["id"])["end_epoch"] == (1001 if reverse else 1021)
+    assert store.scene_episode_for_event(second["id"], right["id"])["start_epoch"] == 1008
+    assert len(set(memberships(store, first, second))) == 2
+
+
+def test_shared_projection_keeps_episode_evidence_without_duplicating_a_subject(tmp_path):
+    store = EventStore(tmp_path)
+    first = crossing(store, 1000)
+    crossing(store, 1005, dock=True)
+    crossing(store, 1020)
+    with store._connect() as conn:
+        appearances = conn.execute(
+            "select count(distinct episode_id),count(distinct object_id) from scene_observations "
+            "where captured_epoch between 1005 and 1006 group by source_observation_id").fetchall()
+        assert [tuple(row) for row in appearances] == [(2, 1), (2, 1)]
+    scene = store.scene_incident(event_id=first["id"])
+    assert [s["label"] for s in scene["scene_objects"]].count("courier") == 1
+
+
+def test_handoff_rechecks_recent_members_after_original_anchor_expires(tmp_path):
+    store = EventStore(tmp_path)
+    first = crossing(store, 1000)
+    for at in (1008, 1036, 1060):
+        crossing(store, at, dock=True)
+    later = crossing(store, 1068)
+    earlier = crossing(store, 1048)
+    anchor, late, early = memberships(store, first, later, earlier)
+    assert anchor != early == late
+
+
+def test_conflicting_policies_keep_enabled_alert_and_inflight_ack_on_overlap_bridge(tmp_path):
+    rules = {"Lane": False}
+    store = EventStore(tmp_path, zone_alert_rules=lambda _: rules)
+    crossing(store, 1000)
+    rules["Lane"] = True
+    crossing(store, 1060)
+    [enabled] = [entry for entry in store.scene_pending_notifications()
+                 if entry["payload"]["zone_alerts"][0]["notifications_enabled"]]
+    [fact] = enabled["payload"]["zone_alerts"]
+    crossing(store, 1030)
+    [survivor] = store.scene_pending_notifications()
+    assert fact in survivor["payload"]["zone_alerts"]
+    store.acknowledge_scene_notification(enabled["incident_id"], enabled["revision"], zone_alert_ids=[fact["alert_id"]])
+    [remaining] = store.scene_pending_notifications()
+    assert all(not alert["notifications_enabled"] for alert in remaining["payload"].get("zone_alerts", []))
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_handoff_cover_waits_for_run_and_preserves_member_ownership(tmp_path, reverse):
+    store = EventStore(tmp_path)
+    first = crossing(store, 1008 if reverse else 1000, dock=reverse)
+    last = crossing(store, 1000 if reverse else 1008, dock=not reverse)
+    assert store.claim_best_cover("gate", lease_owner="cover", now=1048) is None
+    job = store.claim_best_cover("gate", lease_owner="cover", now=1060)
+    assert job["event_id"] == first["id"]
+    assert (job["episode"]["start_epoch"], job["episode"]["end_epoch"]) == (1000, 1009)
+    assert job["episode_member_labels"] == (["forklift"] if reverse else ["courier"])
+    assert store.scene_episode_for_event(first["id"], job["episode_id"])
+    assert not store.best_cover_job(last["id"])
+    assert store.claim_best_cover("gate", lease_owner="other", now=1061) is None
+
+
+def test_handoff_cover_cannot_promote_after_manual_split(tmp_path):
+    import time
+
+    from survng.app.event_store.evidence import EventSnapshotChangedError
+
+    store = EventStore(tmp_path)
+    start = int(time.time()) - 100
+    first = crossing(store, start)
+    crossing(store, start + 8, dock=True)
+    job = store.claim_best_cover("gate", lease_owner="cover")
+    scene = store.scene_incident(event_id=first["id"])
+    store.correct_scene_incident(scene["id"], scene["revision"],
+                                 {"operation": "split", "episode_ids": [scene["episodes"][1]["id"]]})
+    with pytest.raises(EventSnapshotChangedError):
+        store.promote_best_cover(first["id"], snapshot_path="best.webp", captured_at=start + 8,
+                                 frame_width=160, frame_height=100, subject={"box": box(20, 40)}, cover_metrics={},
+                                 expected_revision=job["event"]["evidence_revision"], expected_scene=job["scene_version"],
+                                 lease_owner="cover")
+
+
+def test_handoff_burst_projects_grace_context_once(tmp_path):
+    store = EventStore(tmp_path)
+    notices = [lane_notice(store, 1000 + i) for i in range(5)]
+    sample = store.acquire_scene_sample(
+        sample_id="discovery", camera_id="gate", captured_epoch=1010, source="live_discovery", status="complete",
+        observations=[{"label": "visitor", "confidence": .9, "captured_at_epoch": 1010, "box": box(20, 40)}])
+    [update] = store.associate_scene_samples([sample["id"]])
+    assert [update["incident_id"]] * 5 == memberships(store, *notices)
+    with store._connect() as conn:
+        assert conn.execute("select count(*) from acquired_sample_episodes where sample_id='discovery'").fetchone()[0] == 1
+
+
+def test_handoff_upgrade_keeps_identity_and_operator_edits(tmp_path):
+    for kind in ("identity", "label"):
+        store = EventStore(tmp_path / kind)
+        first = crossing(store, 1000)
+        dock = crossing(store, 1020, dock=True)
+        notice = lane_notice(store, 1022)
+        scene = store.scene_incident(event_id=dock["id"])
+        lane_id = store.scene_incident(event_id=first["id"])["id"]
+        if kind == "label":
+            store.correct_scene_incident(scene["id"], scene["revision"],
+                                         {"operation": "label", "object_id": scene["scene_objects"][0]["id"], "label": "loader"})
+        else:
+            store.update_scene_identities(dock["id"], [{"status": "confirmed", "identity_id": 12}])
+        samples = recorded_frames("gate", 1022, [[("forklift", box(x, 40))] for x in (20, 35, 50)])
+        later_looks(store, notice, samples, two_lanes())
+        assert memberships(store, first, dock, notice) == [lane_id, scene["id"], scene["id"]]
+
+
+def test_handoff_only_bridge_with_two_candidates_preserves_both_incidents(tmp_path):
+    store = EventStore(tmp_path)
+    first = crossing(store, 1000)
+    last = crossing(store, 1016, dock=True)
+    middle = commit(store, "gate", 1008, [[("cart", box(x, 40))] for x in (20, 50)], two_lanes())[0]
+    assert len(set(memberships(store, first, middle, last))) == 3
+
+
+def test_earlier_confirmed_start_reopens_only_the_matching_handoff(tmp_path):
+    store = EventStore(tmp_path)
+    first = crossing(store, 1000)
+    dock = crossing(store, 1045, dock=True)
+    returning = crossing(store, 1047.5)
+    lane_id, dock_id, initial = memberships(store, first, dock, returning)
+    assert initial == dock_id != lane_id
+    samples = recorded_frames("gate", 1045.5, [[("forklift", box(x, 40))] for x in (20, 35, 50, 65)])
+    later_looks(store, returning, samples, two_lanes())
+    assert memberships(store, first, dock, returning) == [lane_id, dock_id, lane_id]

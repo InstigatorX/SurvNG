@@ -194,6 +194,20 @@ def test_leased_attempt_recovers_and_concurrent_satisfaction_wins(tmp_path, monk
     assert store.cover_requirement(event["id"])["state"] == "satisfied"
 
 
+def test_late_cover_worker_cannot_revive_or_consume_an_expired_lease(tmp_path, monkeypatch):
+    now = 1000.
+    monkeypatch.setattr("survng.app.event_store.evidence.time.time", lambda: now)
+    store = EventStore(tmp_path)
+    event = add(store)
+    now += 16
+    assert store.claim_cover_requirement("gate", lease_owner="a", lease_seconds=1)
+    now += 2
+    assert not store.renew_cover_requirement(event["id"], lease_owner="a")
+    assert not store.defer_cover_requirement(event["id"], lease_owner="a", reason="late")
+    assert not store.finish_cover_attempt(event["id"], lease_owner="a", reason="late")
+    assert store.claim_cover_requirement("gate", lease_owner="b")["attempts"] == 2
+
+
 def test_attempts_and_deadline_are_bounded(tmp_path, monkeypatch):
     now = [1000.]
     monkeypatch.setattr("survng.app.event_store.evidence.time.time", lambda: now[0])

@@ -42,6 +42,26 @@ most 40 seconds, with at most eight frames per pass. These are processing limits
 they do not define when physical activity ended. Configured playback pre/post-roll
 remains separate.
 
+The initial scheduled check is 15 seconds after acquisition. A fresh,
+unmerged candidate can run sooner when the planned recording window is
+ready. A failed early check preserves the scheduled time. Enqueuing a job
+for the future wakes the worker so it can recalculate its next deadline.
+Only due work can preempt a speculative check. When detection shuts down,
+the camera drains scheduled detections, confirmations and required covers
+up to its drain deadline. At expiry, unleased confirmations become incomplete
+and unleased required covers become exhausted. An active lease stays with
+its owner. Renewal, completion and deferral check expiry after the writer
+is acquired.
+
+Recorded detections can consult stationary memory while a check is in
+progress. Learning follows a committed event or a complete quiet decision.
+An intentional early stop on positive consensus qualifies. Damaged reads,
+incomplete coverage and revoked recording clocks cannot teach a location.
+For an event with a detection intent, a retry can recover the original
+verified observation batch after a failed memory write. Event persistence
+and memory learning are separate transactions. If processing stops between
+them with no replay, the camera may need an additional sighting.
+
 The activity evaluator requires localized image change against a sufficiently
 stable surrounding image, or an independently admitted camera/motion notice.
 Label churn, repeated boxes, confidence and alert zones are not physical activity
@@ -140,6 +160,14 @@ The event database owns:
   alerts; late coalesced seeds create a new generation of the same work item.
 - `scene_incidents`: stable IDs, revisions, activity interval and lifecycle.
 - `scene_episodes`: camera intervals, inactivity boundaries and analysis coverage.
+- `scene_activity_handoffs` links episodes joined by timing or motion alone.
+  A delayed observation can change the placement without moving the evidence
+  out of its original episode. Manual boundaries disable automatic links.
+- `scene_context_subjects` and `scene_context_departures` retain stationary
+  sightings and movement at the corresponding locations. A camera commits
+  both sets together. Movement invalidates earlier sightings and preserves
+  newer ones. Once the bounded departure history fills, older observations
+  cannot teach suppression across a potentially forgotten departure.
 - `scene_event_membership`: legacy event associations to authoritative episodes.
 - `scene_objects` and `scene_observations`: object associations and retained model
   evidence, independent of current event covers.
@@ -198,6 +226,12 @@ response rather than inventing a new grouping. Filtering and pagination select
 incidents without changing their membership. Camera/object/zone/type filters and
 pagination run in SQLite before full incident history is hydrated. Facets read
 scalar metadata rather than loading every unmatched incident.
+
+The optional `playback_episodes` field groups automatic handoffs into
+continuous camera windows. Players use this field when present and otherwise
+use `episodes`. Each combined window is anchored to its earliest event and
+that event's episode. The server checks the association and the requested
+time range. Corrections continue to use the individual `episodes`.
 
 The `scene_objects` inventory covers the complete episode history. Top-level
 `objects` and current event images remain source-frame presentation fields for
@@ -305,6 +339,11 @@ improved. The pass samples the window uniformly at a low rate
 on cheap frames, then runs the detector on at most
 `detector.best_cover_max_frames` of them. It saves only the verified winner,
 read from the main recording at full detail.
+
+One cover job serves a continuous camera window, including its automatic
+handoffs. The entire window must close before analysis. Promotion checks
+the incident and its revision again so an intervening split invalidates
+the old selection.
 
 It is a uniform sampler, not a motion-guided one. Per-sample foreground
 size and position are not retained after the fact:

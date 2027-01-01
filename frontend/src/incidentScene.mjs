@@ -87,13 +87,16 @@ export function canonicalIncidentHref(incident) {
 export function incidentEpisodeClips(incident) {
   if (!incident) return [];
   const events = incident.events?.length ? incident.events : [incident];
-  const episodes = incident.episodes?.length ? incident.episodes : [{
+  // The server can join same-camera handoffs for playback while retaining
+  // both evidence episodes for corrections and links to individual events.
+  const playback = incident.playback_episodes?.length ? incident.playback_episodes : null;
+  const episodes = playback || (incident.episodes?.length ? incident.episodes : [{
     id: `episode-${incident.id}`, camera_id: incident.camera_id,
     start_at: incident.start_at || (Number.isFinite(incident.start_epoch) ? new Date(incident.start_epoch * 1000).toISOString() : incident.created_at),
     end_at: incident.end_at || (Number.isFinite(incident.last_epoch) ? new Date(incident.last_epoch * 1000).toISOString() : incident.created_at),
     event_ids: events.map((event) => event.id), coverage: incident.coverage,
-  }];
-  const canonical = Boolean(incident.episodes?.length);
+  }]);
+  const canonical = Boolean(playback || incident.episodes?.length);
   return [...episodes].sort((left, right) => Date.parse(left.start_at) - Date.parse(right.start_at)).flatMap((episode) => {
     const start = Date.parse(episode.start_at) / 1000;
     const end = Math.max(start + 1, Date.parse(episode.end_at) / 1000);
@@ -102,7 +105,9 @@ export function incidentEpisodeClips(incident) {
       && (episode.event_ids?.length ? episode.event_ids.some((id) => String(id) === String(event.id))
         : Date.parse(event.created_at) / 1000 >= start && Date.parse(event.created_at) / 1000 <= end)
     )).sort((left, right) => Date.parse(left.created_at) - Date.parse(right.created_at));
-    const anchor = members[0];
+    const anchor = playback && episode.event_ids?.length
+      ? members.find((event) => String(event.id) === String(episode.event_ids[0]))
+      : members[0];
     if (!anchor || !Number.isFinite(start) || !Number.isFinite(end)) return [{ ...episode, episode_id: episode.id, clip: null, part_index: 0 }];
     const anchorEpoch = Date.parse(anchor.created_at) / 1000;
     if (!canonical && (anchorEpoch - start > 3600 || end - anchorEpoch > 3600)) return [{ ...episode, episode_id: episode.id, clip: null, part_index: 0, playback_note: "This historical episode is available in the recording timeline." }];
@@ -120,6 +125,19 @@ export function incidentEpisodeClips(incident) {
       };
     });
   }).sort((left, right) => (left.clip?.start_epoch ?? Date.parse(left.start_at) / 1000) - (right.clip?.start_epoch ?? Date.parse(right.start_at) / 1000));
+}
+
+export function playbackSelectionIndex(episodes, selection) {
+  if (!selection) return -1;
+  const pinned = selection.clip;
+  if (!pinned.scene_clip_window?.episode_id) return episodes.findIndex((episode) => episode.id === selection.episodeId);
+  // A handoff may change the ID. A manual split may retain the ID but
+  // remove the event or shorten the playable window.
+  return episodes.findIndex(({ clip, end_at }) =>
+    clip && clip.camera_id === pinned.camera_id
+    && clip.start_epoch <= pinned.start_epoch && pinned.start_epoch < clip.last_epoch
+    && pinned.last_epoch <= Math.max(clip.last_epoch, Date.parse(end_at) / 1000)
+    && clip.events.some(({ id }) => String(id) === String(pinned.representative_event_id)));
 }
 
 export function incidentEpisodeMediaUrl(url, event) {

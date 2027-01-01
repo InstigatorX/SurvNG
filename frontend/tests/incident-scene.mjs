@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { incidentEpisodeClips, incidentEpisodeMediaUrl, incidentSceneObjects, observationBoxStyle, observationImageDescription, sceneActivityText, sceneCoverageText, sceneEstablishmentText, sceneNotificationSummary, sceneObjectDetection, sceneObjectLabel, canonicalIncidentHref } from "../src/incidentScene.mjs";
+import { incidentEpisodeClips, incidentEpisodeMediaUrl, incidentSceneObjects, observationBoxStyle, observationImageDescription, playbackSelectionIndex, sceneActivityText, sceneCoverageText, sceneEstablishmentText, sceneNotificationSummary, sceneObjectDetection, sceneObjectLabel, canonicalIncidentHref } from "../src/incidentScene.mjs";
 import { incidentDetailQuery } from "../src/incidentNavigation.mjs";
 
 const canonical = [{ id: "person-1", label: "person", certainty: "supported", observations: [] }];
@@ -48,6 +48,34 @@ assert.deepEqual(clips.filter((episode) => episode.clip).map((episode) => episod
 assert.equal(clips[0].clip.scene_clip_window.end - clips[0].clip.scene_clip_window.start, 10);
 assert.equal(clips.find((episode) => episode.id === "second").clip.events.length, 1, "other-camera events never expand an episode clip");
 assert.equal(clips.find((episode) => episode.id === "missing").clip, null);
+const handoff = {
+  events: [
+    { id: 2, camera_id: "a", created_at: "2026-09-24T20:25:08Z" },
+    { id: 1, camera_id: "a", created_at: start },
+  ],
+  episodes: [
+    { id: "arrival", camera_id: "a", start_at: start, end_at: "2026-09-24T20:25:01Z", event_ids: [1] },
+    { id: "exit", camera_id: "a", start_at: "2026-09-24T20:25:08Z", end_at: "2026-09-24T20:25:20Z", event_ids: [2] },
+  ],
+};
+const separate = incidentEpisodeClips(handoff);
+assert.equal(separate.length, 2, "the browser cannot infer continuity from camera and time");
+handoff.playback_episodes = [{ ...handoff.episodes[0], end_at: handoff.episodes[1].end_at, event_ids: [1, 2] }];
+const joined = incidentEpisodeClips(handoff);
+assert.equal(joined.length, 1, "play a confirmed handoff once including the transition");
+assert.equal(joined[0].clip.last_epoch - joined[0].clip.start_epoch, 20);
+assert.equal(joined[0].clip.scene_clip_window.episode_id, "arrival");
+assert.deepEqual(joined[0].clip.events.map((event) => event.id), [1, 2]);
+assert.equal(handoff.episodes.length, 2, "corrections still address individual episodes");
+const playing = { episodeId: "exit", clip: separate[1].clip };
+assert.equal(playbackSelectionIndex(joined, playing), 0, "a live refresh preserves a playing handoff");
+assert.equal(playbackSelectionIndex(separate.slice(0, 1), playing), -1, "a removed event no longer plays");
+const entire = { episodeId: "arrival", clip: joined[0].clip };
+assert.equal(playbackSelectionIndex(separate, entire), -1, "a split invalidates a pinned window even if its ID survives");
+assert.equal(playbackSelectionIndex(joined, entire), 0);
+assert.equal(playbackSelectionIndex([], null), -1);
+handoff.events[0].created_at = start;
+assert.equal(incidentEpisodeClips(handoff)[0].clip.representative_event_id, 1, "server chooses the anchor on a tie");
 const longEpisode = incidentEpisodeClips({ id: 1, camera_id: "a", created_at: start, start_at: start, end_at: "2026-09-24T22:25:00Z" })[0];
 assert.equal(longEpisode.clip, null, "never silently truncate a long episode at the server's one-hour bound");
 assert.match(longEpisode.playback_note, /recording timeline/);

@@ -189,6 +189,20 @@ class EventStoreEvidenceMixin:
             return self._decode_requirement(conn.execute(
                 "select * from event_cover_requirements where event_id=?", (event_id,)).fetchone())
 
+    def _expire_cover_requirements(self, conn, camera_id, now, *, maximum_attempts=None, close_reason=None):
+        expired = conn.execute(
+            "update event_cover_requirements set state='exhausted',reason=coalesce(?,case when "
+            "deadline_epoch<=? then 'deadline_expired' else 'attempts_exhausted' end), "
+            "lease_owner='',lease_expires_at_epoch=null,updated_at=? "
+            "where state='pending' and (deadline_epoch<=? or attempts>=? or ? is not null) "
+            "and (lease_expires_at_epoch is null or lease_expires_at_epoch<=?) "
+            "and event_id in(select id from events where camera_id=?) returning event_id",
+            (close_reason, now, now, now, maximum_attempts, close_reason, now, camera_id),
+        ).fetchall()
+        for row in expired:
+            self._requirement_outbox(conn, int(row["event_id"]))
+        return len(expired)
+
     def claim_cover_requirement(self, camera_id: str, *, lease_owner: str,
                                 lease_seconds: float = 60, maximum_attempts: int = 3):
         if not lease_owner:
@@ -207,15 +221,8 @@ class EventStoreEvidenceMixin:
             return None
         with self._lock, self._connect() as conn:
             conn.execute("begin immediate")
-            expired = conn.execute("update event_cover_requirements set state='exhausted',reason=case when "
-                         "deadline_epoch<=? then 'deadline_expired' else 'attempts_exhausted' end, "
-                         "lease_owner='',lease_expires_at_epoch=null,updated_at=? "
-                         "where state='pending' and (deadline_epoch<=? or attempts>=?) "
-                         "and (lease_expires_at_epoch is null or lease_expires_at_epoch<=?) "
-                         "and event_id in(select id from events where camera_id=?) returning event_id",
-                         (now, now, now, maximum_attempts, now, camera_id)).fetchall()
-            for expired_row in expired:
-                self._requirement_outbox(conn, int(expired_row["event_id"]))
+            now = time.time()
+            self._expire_cover_requirements(conn, camera_id, now, maximum_attempts=maximum_attempts)
             row = conn.execute("select r.* from event_cover_requirements r join events e on e.id=r.event_id "
                                "where e.camera_id=? and r.state='pending' and r.available_at_epoch<=? "
                                "and (r.lease_expires_at_epoch is null or r.lease_expires_at_epoch<=?) "
@@ -232,21 +239,24 @@ class EventStoreEvidenceMixin:
 
     def renew_cover_requirement(self, event_id: int, *, lease_owner: str, lease_seconds: float = 60) -> bool:
         """Keep a claim that is still being worked on. A claim someone else took stays theirs."""
-        now = time.time()
         with self._lock, self._connect() as conn:
+            conn.execute("begin immediate")
+            now = time.time()
             return conn.execute(
                 "update event_cover_requirements set lease_expires_at_epoch=min(deadline_epoch,?),updated_at=? "
-                "where event_id=? and state='pending' and lease_owner=? and deadline_epoch>?",
-                (now + max(1, lease_seconds), now, event_id, lease_owner, now)).rowcount == 1
+                "where event_id=? and state='pending' and lease_owner=? and deadline_epoch>? and lease_expires_at_epoch>?",
+                (now + max(1, lease_seconds), now, event_id, lease_owner, now, now)).rowcount == 1
 
     def finish_cover_attempt(self, event_id: int, *, lease_owner: str, reason: str,
                              retry_delay_seconds: float = 15, maximum_attempts: int = 3) -> bool:
-        now = time.time()
         with self._lock, self._connect() as conn:
+            conn.execute("begin immediate")
+            now = time.time()
             cursor = conn.execute("update event_cover_requirements set state=case when attempts>=? or deadline_epoch<=? "
                                   "then 'exhausted' else 'pending' end,reason=?,available_at_epoch=?,lease_owner='', "
-                                  "lease_expires_at_epoch=null,updated_at=? where event_id=? and state='pending' and lease_owner=?",
-                                  (maximum_attempts, now, reason[:200], now + max(0, retry_delay_seconds), now, event_id, lease_owner))
+                                  "lease_expires_at_epoch=null,updated_at=? where event_id=? and state='pending' "
+                                  "and lease_owner=? and lease_expires_at_epoch>?",
+                                  (maximum_attempts, now, reason[:200], now + max(0, retry_delay_seconds), now, event_id, lease_owner, now))
             changed = cursor.rowcount == 1
             if changed:
                 self._requirement_outbox(conn, event_id)
@@ -254,8 +264,9 @@ class EventStoreEvidenceMixin:
 
     def defer_cover_requirement(self, event_id: int, *, lease_owner: str, reason: str) -> bool:
         """Yield a live lease without charging a failed attempt or extending its deadline."""
-        now = time.time()
         with self._lock, self._connect() as conn:
+            conn.execute("begin immediate")
+            now = time.time()
             changed = conn.execute(
                 "update event_cover_requirements set attempts=max(0,attempts-1), "
                 "available_at_epoch=?,reason=?,lease_owner='',lease_expires_at_epoch=null,updated_at=? "

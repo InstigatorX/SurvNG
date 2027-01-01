@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import threading
+from contextlib import contextmanager
 from typing import Any
 
 
@@ -65,6 +66,18 @@ class EventStoreSceneContextMixin:
             conn.execute(
                 "create index if not exists scene_context_subjects_camera_label "
                 "on scene_context_subjects(camera_id, label)"
+            )
+            # A departure survives deletion of the subject and can arrive
+            # before any of its sightings. Keep it out of positive counts,
+            # establishment snapshots and legacy subject readers.
+            conn.execute(
+                """create table if not exists scene_context_departures (
+                    camera_id text not null, label text not null,
+                    box_x1 real not null, box_y1 real not null,
+                    box_x2 real not null, box_y2 real not null,
+                    moved_epoch real not null,
+                    primary key(camera_id, label, box_x1, box_y1, box_x2, box_y2)
+                ) without rowid"""
             )
 
     def scene_context_memory(self, camera_id: str):
@@ -153,7 +166,45 @@ class EventStoreSceneContextMixin:
             })
         return loaded
 
-    def save_scene_context(self, camera_id: str, subject: dict[str, Any]) -> int:
+    def load_scene_departures(self, camera_id: str):
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "select label,box_x1,box_y1,box_x2,box_y2,moved_epoch from scene_context_departures "
+                "where camera_id=?", (camera_id,),
+            )
+            return {(label, (x1, y1, x2, y2)): moved for label, x1, y1, x2, y2, moved in rows}
+
+    @contextmanager
+    def _scene_context_writer(self, conn=None):
+        if conn is not None:
+            yield conn
+            return
+        with self._lock, self._connect() as writer:
+            writer.execute("begin immediate")
+            yield writer
+
+    def apply_scene_context_changes(self, camera_id, *, subjects, deleted, departures, expired):
+        """A departed subject and its movement history change in the same transaction."""
+        with self._scene_context_writer() as conn:
+            for row_id in deleted:
+                self.delete_scene_context(camera_id, row_id, conn=conn)
+            ids = [self.save_scene_context(camera_id, row, conn=conn) for row in subjects]
+            if expired:
+                conn.executemany(
+                    "delete from scene_context_departures where camera_id=? and label=? "
+                    "and box_x1=? and box_y1=? and box_x2=? and box_y2=?",
+                    [(camera_id, label, *box) for label, box in expired],
+                )
+            if departures:
+                conn.executemany(
+                    "insert into scene_context_departures(camera_id,label,box_x1,box_y1,box_x2,box_y2,moved_epoch) "
+                    "values(?,?,?,?,?,?,?) on conflict(camera_id,label,box_x1,box_y1,box_x2,box_y2) "
+                    "do update set moved_epoch=max(moved_epoch,excluded.moved_epoch)",
+                    [(camera_id, label, *box, epoch) for (label, box), epoch in departures.items()],
+                )
+        return ids
+
+    def save_scene_context(self, camera_id: str, subject: dict[str, Any], *, conn=None) -> int:
         box = subject["box"]
         payload = (
             subject["label"],
@@ -167,7 +218,7 @@ class EventStoreSceneContextMixin:
             subject.get("last_moved_epoch"),
             json.dumps(dict(subject.get("sighting_epochs") or {}), separators=(",", ":")),
         )
-        with self._lock, self._connect() as conn:
+        with self._scene_context_writer(conn) as conn:
             row_id = subject.get("id")
             if row_id:
                 conn.execute(
@@ -185,19 +236,20 @@ class EventStoreSceneContextMixin:
             )
             return int(cursor.lastrowid)
 
-    def delete_scene_context(self, camera_id: str, row_id: int) -> None:
-        with self._lock, self._connect() as conn:
+    def delete_scene_context(self, camera_id: str, row_id: int, *, conn=None) -> None:
+        with self._scene_context_writer(conn) as conn:
             conn.execute(
                 "delete from scene_context_subjects where id=? and camera_id=?",
                 (int(row_id), camera_id),
             )
 
     def clear_scene_context(self, camera_id: str) -> None:
-        with self._lock, self._connect() as conn:
+        with self._scene_context_writer() as conn:
             conn.execute(
                 "delete from scene_context_subjects where camera_id=?",
                 (camera_id,),
             )
+            conn.execute("delete from scene_context_departures where camera_id=?", (camera_id,))
 
     def scene_context_status(self) -> dict[str, int]:
         with self._lock, self._connect() as conn:

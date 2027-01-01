@@ -12,6 +12,7 @@ import pytest
 
 from survng.app.config import ImageStorageConfig
 from survng.app.evidence_gallery import MAX_GALLERY_IMAGES, GalleryImage, encode_gallery
+from survng.app.evidence_work import EvidenceWorkPreempted, cancellable_evidence_work
 from survng.app.events import EventStore
 from survng.app.image_storage import DurableImageWriter, EncodedImage
 from survng.app.motion_pipeline.object_detection import _RecordedDetectionSample, RecordedDetectionResult
@@ -202,6 +203,31 @@ def test_stale_reservation_and_duplicate_frame_are_recovered(tmp_path):
     write,calls=writer_for(tmp_path)
     assert store.retain_scene_evidence_images(event['id'],[image,image],write)==1
     assert len(calls)==1
+
+
+@pytest.mark.parametrize("during_provider", [True, False])
+def test_cancelled_look_releases_gallery_capacity_immediately(tmp_path, during_provider):
+    store = EventStore(tmp_path)
+    event = seed(store)
+    samples, observations = samples_and_observations()
+    batches = []
+    stopped = False
+
+    def detect(*args):
+        nonlocal stopped
+        assert store.scene_evidence_capacity(event["id"])["remaining"] == 0
+        if during_provider:
+            raise EvidenceWorkPreempted()
+        stopped = True
+        batches.append(batch_for(samples, observations))
+        return RecordedDetectionResult(samples[-1].frame, [], "", {}, gallery=batches[0])
+
+    handler = MotionDecisionHandler(camera_id="gate", events=store, detection_provider=detect,
+                                    snapshot_writer=writer_for(tmp_path)[0], object_serializer=json.dumps)
+    with pytest.raises(EvidenceWorkPreempted), cancellable_evidence_work(lambda: stopped):
+        handler.refine("motion", "", datetime.fromtimestamp(1000, timezone.utc), {}, existing_event_id=event["id"])
+    assert store.scene_evidence_capacity(event["id"])["remaining"] == MAX_GALLERY_IMAGES
+    assert not any(batch.images for batch in batches)
 
 
 def test_decision_handler_adopts_compressed_gallery_and_releases_capacity(tmp_path):
