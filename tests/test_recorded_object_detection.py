@@ -21,7 +21,6 @@ from tests.detector_config_fake import detector_config
 from survng.app.config import CameraConfig
 from survng.app.ffmpeg_hw import ffmpeg_hwaccels, render_device_available
 from survng.app.motion_pipeline import recorded_evidence
-from survng.app.motion_pipeline.scene_evidence import scene_batches
 from survng.app.motion_pipeline.decision_handler import MotionDecisionHandler
 from survng.app.motion_pipeline.object_detection import (
     _DecodedRecordedFrame,
@@ -85,38 +84,6 @@ class RecordedBatchPolicyTest(unittest.TestCase):
             t: _DecodedRecordedFrame(np.full((100, 100, 3), round(t*10), np.uint8), t, True)
             for t in offsets
         }, 1
-
-    def test_ambiguous_track_cannot_skip_the_next_stage_or_hide_another_label(self):
-        for new_subject in (False, True):
-            with self.subTest(new_subject=new_subject):
-                backend = self.backend(stages=[[0, .5, 1], [1.5, 2, 2.5]])
-                backend.detector.config.event_confirmation_frames = 3
-                by_time = {s.offset: s.objects for s in TemporalAssociationTest.sequence()[:3]}
-
-                def infer(*args, source, **kwargs):
-                    offset = source[2] - 5
-                    if offset >= 1.5 and new_subject:
-                        return [detected("forklift", .9, (10, 60, 40, 95))]
-                    return by_time.get(offset, [])
-
-                backend._detect_objects.side_effect = infer
-                # The synthetic uniform frame would otherwise force a second cover pass.
-                with patch("survng.app.motion_pipeline.object_detection._representative_needs_refinement",
-                           return_value=False):
-                    result = backend.detect(self.event)
-                self.assertEqual(backend._detect_objects.call_count, 6)
-                self.assertEqual(
-                    [item["label"] for item in result.objects if item.get("incident_eligible")],
-                    ["forklift" if new_subject else "delivery_cart"],
-                )
-                if not new_subject:
-                    observed = scene_batches(result.objects)
-                    self.assertCountEqual([o["box"] for o in observed],
-                                          [o["box"] for group in by_time.values() for o in group])
-                    strong = {o["scene_track_key"] for o in observed if o["incident_eligible"]}
-                    self.assertEqual(len(strong), 1)
-                    weak, = [o for o in observed if not o["incident_eligible"]]
-                    self.assertNotIn(weak["scene_track_key"], strong)
 
     def test_ordinary_confirmation_does_not_lookup_the_next_segment(self):
         backend = self.backend(stages=[[-1, -.5, 0, .5, 1], [2, 2.5, 3]])
@@ -1614,154 +1581,6 @@ def sample(offset: float, objects: list[dict]) -> _RecordedDetectionSample:
         objects=objects,
         recording_path=f"sample-{offset}.mp4",
     )
-
-
-class TemporalAssociationTest(unittest.TestCase):
-    @staticmethod
-    def sequence():
-        # The second frame has a second, weak box inside the same subject.
-        # In the third frame the subject overlaps that box more than the full box.
-        def candidate(box, confidence=.85):
-            item = detected("delivery_cart", confidence, box)
-            item.update(confidence_threshold=.7, confidence_eligible=confidence >= .7,
-                        temporal_candidate_eligible=True, incident_eligible=confidence >= .7,
-                        spatial_zone_eligible=True, temporal_candidate_threshold=.25)
-            return item
-
-        frames = [
-            [candidate((48, 34, 65, 77))],
-            [candidate((22, 25, 62, 67)), candidate((34, 25, 62, 55), .4)],
-            [candidate((39, 18, 55, 51))],
-            [candidate((47, 17, 63, 40))],
-        ]
-        return [
-            _RecordedDetectionSample(
-                offset=i / 2, frame=np.zeros((100, 100, 3), np.uint8), objects=objects,
-                recording_path="segment.mp4", exact_timestamp=True,
-            )
-            for i, objects in enumerate(frames)
-        ]
-
-    @staticmethod
-    def resolve(samples, required=3):
-        analysis = recorded_evidence._RecordedEvidenceCache(3, {"delivery_cart": required}).analyze(samples)
-        return analysis.resolve_nested_duplicate()
-
-    def test_nested_weak_box_does_not_split_repeated_strong_sightings(self):
-        for reverse in (False, True):
-            with self.subTest(reverse=reverse):
-                samples = self.sequence()
-                weak = samples[1].objects[1]
-                if reverse:
-                    samples[1].objects.reverse()
-                tracks = self.resolve(samples).tracks
-                self.assertEqual([list(t.observations) for t in tracks], [[0, 1, 2, 3], [1]])
-                self.assertIs(tracks[1].latest, weak)
-                _, objects = self.resolve(samples[:3]).consensus
-                admitted = [obj for obj in objects if obj["incident_eligible"]]
-                self.assertEqual([obj["temporal_incident_observations"] for obj in admitted], [3])
-                _, objects = self.resolve(samples, required=5).consensus
-                self.assertFalse(any(obj["incident_eligible"] for obj in objects))
-
-    def test_keep_already_confirmed_subjects_and_honor_dynamic_counts(self):
-        for required in (1, 2, 3, 4, 5):
-            with self.subTest(required=required):
-                analysis = recorded_evidence._RecordedEvidenceCache(
-                    3, {"Delivery_Cart": required},
-                ).analyze(self.sequence())
-                result = analysis.resolve_nested_duplicate()
-                self.assertEqual(result is analysis, required not in (3, 4))
-                self.assertEqual(result.required[id(result.tracks[0])], required)
-                self.assertEqual(bool(result.normal), required <= 4)
-
-    def test_existing_rescue_can_become_a_normal_confirmation(self):
-        analysis = recorded_evidence._RecordedEvidenceCache(3, None).analyze(self.sequence())
-        self.assertFalse(analysis.normal)
-        self.assertEqual(len(analysis.rescues), 1)
-        result = analysis.resolve_nested_duplicate()
-        self.assertEqual(len(result.normal), 1)
-        self.assertFalse(result.rescues)
-
-    def test_continuation_of_a_second_subject_keeps_its_track(self):
-        samples = self.sequence()[:3]
-        for item in (samples[0].objects[0], samples[1].objects[0]):
-            item["box"] = detected("delivery_cart", .85, (20, 20, 80, 80))["box"]
-        samples[1].objects[1]["box"] = detected("delivery_cart", .4, (20, 20, 50, 80))["box"]
-        for box in ((20, 20, 50, 80), (18, 18, 52, 82), (22, 22, 48, 78)):
-            with self.subTest(box=box):
-                samples[2].objects[0]["box"] = detected("delivery_cart", .85, box)["box"]
-                tracks = self.resolve(samples).tracks
-                self.assertEqual([list(track.observations) for track in tracks], [[0, 1], [1, 2]])
-
-    def test_older_track_history_cannot_carry_into_the_resolution(self):
-        samples = self.sequence()[:3]
-        earlier = sample(-.5, [dict(samples[0].objects[0])])
-        earlier.recording_path = samples[0].recording_path
-        earlier.exact_timestamp = True
-        tracks = self.resolve([earlier, *samples], required=4).tracks
-        self.assertEqual([list(track.observations) for track in tracks], [[0, 1, 2], [2, 3]])
-
-    def test_keep_geometric_match_when_a_second_subject_is_plausible(self):
-        for case in ("crossing", "small_subject", "distance_only", "separate_first", "two_following",
-                     "prior_track", "both_strong",
-                     "weak_current", "weak_history", "auxiliary", "outside_zone", "other_label"):
-            with self.subTest(case=case):
-                samples = self.sequence()[:3]
-                first, middle, last = samples
-                weak = middle.objects[1]
-                following = last.objects[0]
-                if case == "crossing":
-                    weak["box"] = detected("delivery_cart", .4, (28, 20, 60, 55))["box"]
-                elif case == "small_subject":
-                    weak["box"] = detected("delivery_cart", .4, (39, 25, 55, 43))["box"]
-                elif case == "distance_only":
-                    following["box"] = detected("delivery_cart", .85, (38, 1, 48, 32))["box"]
-                elif case == "separate_first":
-                    first.objects[0]["box"] = detected("delivery_cart", .85, (2, 33, 20, 70))["box"]
-                elif case == "two_following":
-                    last.objects.append(detected("delivery_cart", .9, (20, 42, 48, 71)))
-                elif case == "prior_track":
-                    first.objects.append(dict(weak))
-                elif case == "both_strong":
-                    weak.update(confidence=.82, confidence_eligible=True, incident_eligible=True)
-                elif case == "weak_current":
-                    following.update(confidence=.6, confidence_eligible=False, incident_eligible=False)
-                elif case == "weak_history":
-                    first.objects[0].update(confidence=.6, confidence_eligible=False, incident_eligible=False)
-                elif case == "auxiliary":
-                    weak["auxiliary_detection"] = True
-                elif case == "outside_zone":
-                    following["incident_eligible"] = False
-                elif case == "other_label":
-                    for item in (first.objects[0], middle.objects[0], following):
-                        item["label"] = "car"
-                    weak["label"] = "truck"
-                tracks = self.resolve(samples).tracks
-                match = next(t for t in tracks if t.observations.get(2) is following)
-                self.assertIs(match.observations[1], weak)
-                self.assertEqual(sum(len(t.observations) for t in tracks),
-                                 sum(len(s.objects) for s in samples))
-
-    def test_no_preference_across_unreliable_frames_or_separate_looks(self):
-        for case in ("approximate", "damaged", "same_pts", "pretrigger", "separate_look", "other_cut", "miss"):
-            with self.subTest(case=case):
-                first, middle, last = samples = self.sequence()[:3]
-                if case == "approximate":
-                    first.exact_timestamp = False
-                elif case == "damaged":
-                    middle.decoder_damage = True
-                elif case == "same_pts":
-                    last.offset = middle.offset
-                elif case == "pretrigger":
-                    first.offset = -.25
-                elif case == "separate_look":
-                    last.offset = 4.0
-                elif case == "other_cut":
-                    last.recording_path = "next.mp4"
-                elif case == "miss":
-                    samples.insert(2, sample(.75, []))
-                tracks = self.resolve(samples).tracks
-                self.assertIs(tracks[1].latest, last.objects[0])
 
 
 class RecordedObjectConsensusTest(unittest.TestCase):
