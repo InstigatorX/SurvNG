@@ -34,10 +34,11 @@ An incident closes after 45 seconds without activity on a camera. Unchanged
 stationary objects, recording padding and background observations do not keep
 it open. A new incident can start on the same camera during those 45 seconds.
 
-- Within 10 seconds of confirmed activity, a new event can continue the
-  sequence even when the class or zone changes. This keeps an arrival and
-  a passenger stepping out together. Empty frames before the activity do
-  not establish this short interval.
+- Within 10 seconds of confirmed activity, the same class can cross zones
+  and a new class can appear in the same zone. A car on the road and a
+  person on the lawn stay separate when both the class and named zone
+  differ. Missing zone information still permits a short handoff. Empty
+  frames before the activity do not establish this short interval.
 - After a longer pause, SurvNG looks for the same detected class in a shared
   incident zone, using the zones recorded for each supporting detection.
   A matching class and zone suggest continuity but cannot prove identity.
@@ -46,15 +47,23 @@ it open. A new incident can start on the same camera during those 45 seconds.
   can continue activity in the same named zone. For example, more movement
   on the road can extend a vehicle incident. After a quiet period, a person
   crossing the lawn starts a separate incident.
-- When several incidents are nearby, matching evidence takes precedence
-  over a short handoff. If no evidence matches and more than one incident
-  qualifies for a handoff, the new event stays separate.
+- SurvNG checks up to 16 nearby supported decisions per candidate on that
+  camera. Matching class and zone take precedence over a short handoff.
+  A passenger seen late in the arrival zone can connect the car there
+  with the person entering another zone. This requires one clear zone
+  match and one clear class match. Competing handoffs of equal strength
+  leave the new event separate.
 
 Late confirmation can still join two incidents when the recorded activity
 matches within the 45-second window. Timing alone cannot merge existing
 incidents. The earlier link stays valid and the newer one redirects to it.
 Manual splits stay in place. Older camera notices that predate zone policies
 retain their original grouping behavior with one another.
+
+Across cameras, an accepted face match can link a single moving person
+between compatible sightings. If the face evidence later changes and no
+longer supports the link, the incident detail asks for review. The original
+evidence and links remain available so an operator can split the incident.
 
 ## Things that don't move
 

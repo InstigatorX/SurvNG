@@ -60,7 +60,7 @@ def _context_episodes(conn, camera_id, captured, *, include_locked):
     )
 
 
-def _overlapping_activity(conn, episode, decision):
+def _overlapping_activity(conn, episode, decision, *, new_event=False):
     """Compare confirmed sample windows, even when the later event was admitted first.
 
     A qualifying sequence can start during the previous quiet interval and finish
@@ -89,7 +89,9 @@ def _overlapping_activity(conn, episode, decision):
         limit 2
     """, {"camera": episode["camera_id"], "current": episode["incident_id"], "decision": decision["id"],
           "earliest": start - gap - MAX_SCENE_EPISODE_SECONDS, "latest": end + gap, "minimum": start - gap}).fetchall()
-    if len(rows) != 1 or not continues_activity(conn, decision, rows[0]["incident_id"]):
+    if len(rows) != 1 or not continues_activity(
+        conn, decision, rows[0]["incident_id"], bridge_from=episode["incident_id"] if new_event else None,
+    ):
         return None
     # Refinement can extend the older incident past the newer one's last activity.
     # Use the incident start across all its episodes, with a stable tie-break.
@@ -1007,7 +1009,9 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
             self._scene_changed(conn, incident_id, notify=notify and supported)
         if supported and activity and not historical:
             if prior is None or held is not None:
-                return self._reconcile_activity_overlap(conn, episode, decision, row["id"], time.time(), notify)
+                return self._reconcile_activity_overlap(
+                    conn, episode, decision, row["id"], time.time(), notify, new_event=membership is None,
+                )
             # Refinement may reveal an earlier start without advancing the
             # activity clock. Check that sequence without replacing the latest decision.
             if earlier_start:
@@ -1015,23 +1019,18 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
                 return self._reconcile_activity_overlap(conn, episode, earlier, row["id"], time.time(), notify)
         return incident_id
 
-    def _reconcile_activity_overlap(self, conn, episode, decision, event_id, now, notify):
-        pair = _overlapping_activity(conn, episode, decision)
+    def _reconcile_activity_overlap(self, conn, episode, decision, event_id, now, notify, *, new_event=False):
+        pair = _overlapping_activity(conn, episode, decision, new_event=new_event)
         if not pair:
             return episode["incident_id"]
         incident_id, source = pair
         self._connect_scene_incidents(conn, incident_id, source)
         # Keep the episodes and their existing clocks. Late processing must
         # never grant another 45 seconds to activity that already expired.
-        conn.execute("""
-            update scene_incidents set state=case when exists (
-                select 1 from scene_episodes where incident_id=? and last_activity_epoch>?
-            ) then 'active' else 'complete' end where id=?
-        """, (incident_id, now - DEFAULT_INCIDENT_GAP_SECONDS, incident_id))
+        self._scene_reconcile_lifecycle(conn, incident_id, now)
         conn.execute("insert into scene_corrections(incident_id,revision,payload_json,created_at) values(?,0,?,?)",
                      (incident_id, _json({"operation": "activity_overlap", "source_incident_id": source,
                                           "event_id": event_id}), now))
-        self._scene_recalculate(conn, incident_id)
         self._scene_changed(conn, incident_id, notify=notify)
         return incident_id
 
