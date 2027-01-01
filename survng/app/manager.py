@@ -1985,7 +1985,7 @@ class AppManager:
             faces = self._event_identity_faces(event_id)
             live = time.time() - float(epoch) <= FACE_IDENTITY_LIVE_SECONDS
             before = {int(item.get("person_id") or 0): item for item in self.events.scene_identities_of(event_id)}
-            self._record_scene_identities(event_id, faces)
+            self._record_scene_identities(event_id, faces, notify=live)
         except Exception:
             LOGGER.exception("could not record the names of event %s; queued to retry", event_id)
             self.face_capture.store.queue_identity_sync([event_id])
@@ -2069,7 +2069,7 @@ class AppManager:
                     if self._stopping or self._closed:
                         return  # the rows stay queued for the next start
                     try:
-                        self._record_scene_identities(event_id, self._event_identity_faces(event_id))
+                        self._record_scene_identities(event_id, self._event_identity_faces(event_id), notify=False)
                     except Exception as error:
                         failure = failure or error
                         continue
@@ -2115,7 +2115,7 @@ class AppManager:
             except Exception:
                 LOGGER.exception("could not check queued face name syncs; they resume at the next start")
 
-    def _record_scene_identities(self, event_id: int, faces: list[dict]) -> None:
+    def _record_scene_identities(self, event_id: int, faces: list[dict], *, notify: bool = True) -> None:
         """Scene identities join episodes by identity id: face capture's people
         get ids of their own there, so they never equal ones the previous
         recognizer recorded. Everywhere else they keep their person id."""
@@ -2125,7 +2125,7 @@ class AppManager:
             for face in faces
         ]
         self.events.update_scene_identities(
-            event_id, recorded, routes=self.config.detector.camera_transition_routes,
+            event_id, recorded, routes=self.config.detector.camera_transition_routes, notify=notify,
         )
 
     def _event_identity_faces(self, event_id: int) -> list[dict]:
@@ -2166,7 +2166,8 @@ class AppManager:
             })
         return faces
 
-    def _refresh_incident_notification(self, camera_id: str, event_id: int, *, allow_new: bool = False) -> None:
+    def _refresh_incident_notification(self, camera_id: str, event_id: int, *, allow_new: bool = False,
+                                       notify_identity: bool = True) -> None:
         event = self.events.get(event_id) if event_id else None
         camera = self.camera(camera_id)
         if event is not None:
@@ -2174,7 +2175,7 @@ class AppManager:
             faces = self._event_identity_faces(event_id)
             event["faces"] = faces
             event = apply_event_identity(event)
-            self._record_scene_identities(event_id, faces)
+            self._record_scene_identities(event_id, faces, notify=notify_identity)
             self.incidents.track_incident(
                 event,
                 camera.name if camera is not None else camera_id,
@@ -2197,7 +2198,7 @@ class AppManager:
                 # image-derived indexes without reopening an MQTT incident or
                 # emitting another object notification.
                 self.semantic_search.refresh_event(event)
-            self._refresh_incident_notification(camera_id, event_id)
+            self._refresh_incident_notification(camera_id, event_id, notify_identity=False)
             self.state_events.publish("incident", payload)
             return
         if event_type in {"incident", "object"}:

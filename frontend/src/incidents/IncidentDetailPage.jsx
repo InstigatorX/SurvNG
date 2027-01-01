@@ -896,6 +896,11 @@ export function IncidentDetailPage({ incidentId, timeZone, canCorrectIncident = 
         : <>
           <div className="story-top" ref={topRef}>
             {errorNotice}
+            {incident.identity_review_required && <div className="incident-detail-notice" role="status">
+              <span>{incident.route_review_required
+                ? "Review the linked sightings. The travel time between cameras conflicts with the recorded route."
+                : "Review the linked sightings. Face evidence no longer confirms the same person across cameras."}</span>
+            </div>}
             <header className="story-header">
               <div className="story-heading">
                 <nav className="story-crumb" aria-label="Breadcrumb">

@@ -18,7 +18,7 @@ from .scenes import (
 )
 from .scene_acquisition import SampleBatch, insert_rows, packed_rows
 from .scene_continuity import (
-    CAMERA_EPISODES, CAMERA_GROUP, CAMERA_RUN_SQL, attach_handoff, chronological_groups, match_activity,
+    CAMERA_EPISODES, CAMERA_GROUP, attach_handoff, chronological_groups, match_activity,
 )
 from ..camera_semantics import semantic_label_compatible
 from ..incident_utils import DEFAULT_INCIDENT_GAP_SECONDS
@@ -30,6 +30,38 @@ from ..scene_zone_admission import (
     resolve_provisional_support,
     withdrawn_provisional_result,
 )
+
+
+# Publishing an alert follows the continuing visit, even if its analysis
+# had to roll over. A locked predecessor is usable only when we recorded
+# the rollover. Keep the graph local to the current camera and owner.
+# Each episode contributes at most one handoff and one rollover. UNION
+# visits each ID once, including when a later handoff connects two runs.
+ALERT_RUN_SQL = """
+    with recursive members(id) as materialized (
+        select p.id from scene_episodes root
+        cross join scene_episodes p indexed by scene_episode_incident
+            on p.incident_id=root.incident_id and p.camera_id=root.camera_id
+        where root.id=:episode and (p.boundary_locked=0 or exists (
+            select 1 from scene_alert_rollovers r where r.previous_id=p.id
+        ))
+    ), links(src,dst) as (
+        select m.id,h.anchor_id from members m
+        cross join scene_activity_handoffs h on h.episode_id=m.id
+        union all
+        select m.id,r.next_id from members m
+        cross join scene_alert_rollovers r on r.previous_id=m.id
+    ), edges(src,dst) as (
+        select src,dst from links
+        union all
+        select dst,src from links
+    ), run(id) as (
+        select id from members where id=:episode
+        union
+        select e.dst from run p join edges e on e.src=p.id
+        join members m on m.id=e.dst
+    )
+"""
 
 
 # The two start ranges are disjoint. An episode starting before the
@@ -91,12 +123,12 @@ def _overlapping_activity(conn, episode, decision):
     candidates = conn.execute("""
         select p.*
         from scene_episodes p join scene_incidents i on i.id=p.incident_id
-        where p.camera_id=:camera and p.incident_id!=:current
+        where p.camera_id=:camera
           and p.start_epoch between :earliest and :latest and p.last_activity_epoch>=:minimum
           and i.state in ('active','complete') and i.historical=0 and p.boundary_locked=0
-    """, {"camera": episode["camera_id"], "current": episode["incident_id"],
+    """, {"camera": episode["camera_id"],
           "earliest": start - gap - MAX_SCENE_EPISODE_SECONDS, "latest": end + gap, "minimum": start - gap})
-    match = match_activity(conn, candidates, decision, reconcile=True)
+    match = match_activity(conn, candidates, decision, reconcile_owner=episode["incident_id"])
     if match is None:
         return None
     # Refinement can extend the older incident past the newer one's last activity.
@@ -569,8 +601,8 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
                             (episode_id,zone,label,alert_id,observed_epoch,confirmed_epoch,notifications_enabled)
                         select :episode,:zone,:label,:alert,:observed,:confirmed,:enabled
                         where not exists (
-                            {CAMERA_RUN_SQL}
-                            select 1 from run p join scene_zone_alerts a on a.episode_id=p.id
+                            {ALERT_RUN_SQL}
+                            select 1 from run p cross join scene_zone_alerts a on a.episode_id=p.id
                             where a.zone=:zone and a.label=:label and a.notifications_enabled=:enabled
                         )
                         on conflict(episode_id,zone,label) do nothing
@@ -786,17 +818,13 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
         conn.execute("update scene_episodes set incident_id=? where id in (select value from json_each(?))",
                      (new_id, _json(moving)))
         self._scene_split_subjects(conn, owner, new_id, manual=False)
-        conn.execute("""
-            update scene_aliases set incident_id=? where incident_id=? and alias in (
-                select 'incident-'||p.camera_id||'-'||m.event_id from scene_episodes p
-                join scene_event_membership m on m.episode_id=p.id where p.incident_id=?)
-        """, (new_id, owner, new_id))
         conn.execute("insert into scene_corrections(incident_id,revision,payload_json,created_at) values(?,0,?,?)",
                      (new_id, _json({"operation": "activity_handoff", "source_incident_id": owner,
                                      "reassigned": moving, "event_id": event_id}), time.time()))
+        now = time.time()
         for key in (owner, new_id):
-            self._scene_recalculate(conn, key)
             self._refresh_scene_establishment(conn, key)
+            self._scene_reconcile_lifecycle(conn, key, now)
             self._scene_changed(conn, key, notify=notify)
         return new_id
 
@@ -818,7 +846,7 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
         if not upgrading and not any(p["last_activity_epoch"] >= end for p in episodes.values()
                                     if p["id"] != episode["id"]) and episode["last_activity_epoch"] <= end:
             return episode
-        groups, corroborated = chronological_groups(conn, episodes, decision, event_id)
+        groups, corroborated = chronological_groups(conn, episodes, decision, event_id, new_event=not upgrading)
         if episode["id"] not in groups:
             return episode
         # Decide all partitions against the same snapshot before moving
@@ -1150,15 +1178,10 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
         self._connect_scene_incidents(conn, incident_id, source)
         # Keep the episodes and their existing clocks. Late processing must
         # never grant another 45 seconds to activity that already expired.
-        conn.execute("""
-            update scene_incidents set state=case when exists (
-                select 1 from scene_episodes where incident_id=? and last_activity_epoch>?
-            ) then 'active' else 'complete' end where id=?
-        """, (incident_id, now - DEFAULT_INCIDENT_GAP_SECONDS, incident_id))
+        self._scene_reconcile_lifecycle(conn, incident_id, now)
         conn.execute("insert into scene_corrections(incident_id,revision,payload_json,created_at) values(?,0,?,?)",
                      (incident_id, _json({"operation": "activity_overlap", "source_incident_id": source,
                                           "event_id": event_id}), now))
-        self._scene_recalculate(conn, incident_id)
         self._scene_changed(conn, incident_id, notify=notify)
         return incident_id
 

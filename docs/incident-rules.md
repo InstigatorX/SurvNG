@@ -38,18 +38,27 @@ it open. A new incident can start on the same camera during those 45 seconds.
   and incident zone. The class comes from the detector's own observation
   and is paired with the zones recorded for that observation. Full-frame
   detections without named zones can match by class. A match suggests
-  continuity but cannot prove identity.
-- Within 10 seconds of confirmed activity, a new event can continue the
-  sequence even when the class or zone changes. This keeps an arrival and
-  a passenger stepping out together. The interval uses confirmation times.
-  Neither a late trigger nor an empty frame can supply a handoff.
+  continuity but cannot prove identity. If two single tracks have the same
+  latest capture time and their recorded paths do not overlap, keep them
+  separate even when their labels and zones match.
+- Within 10 seconds of confirmed activity, a passenger can step out in the
+  vehicle's zone or a subject can cross into another zone. When the class
+  and named zone both differ, the events stay separate. Missing class or
+  zone evidence still permits a short handoff. Neither a late trigger nor
+  an empty frame can supply a handoff. A zone alone cannot link distant
+  paths across a class change. For two single tracks with usable recorded
+  boxes, the gap must be at most the larger box width horizontally and the
+  larger height vertically. This check does not rule out a moving subject
+  returning to the same zone within the 45-second activity window.
 - When only one incident is a candidate, motion without a qualifying object
   can continue activity in the same named zone. For example, more movement
   on the road can extend a vehicle incident. After a quiet period, a person
   crossing the lawn starts a separate incident.
 - When several incidents are nearby, matching evidence takes precedence
-  over a short handoff. If no evidence matches and more than one incident
-  qualifies for a handoff, the new event stays separate.
+  over a short handoff. Competing handoffs stay separate unless one new
+  sighting falls between two unambiguous sightings and shares the named
+  zone with one and the class with the other. For example, a late report
+  can place a passenger by a car before the passenger crosses the lawn.
 
 Late confirmation can still join two incidents when the recorded activity
 matches within the 45-second window. Timing alone cannot merge existing
@@ -59,7 +68,7 @@ earlier link stays valid and the newer one redirects to it. Older camera
 notices that predate zone policies retain their original grouping behavior
 with one another.
 
-A handoff based on time or motion alone stays reversible. If an earlier
+A short handoff or motion extension stays reversible. If an earlier
 observation arrives or a recorded pass identifies a different object,
 SurvNG rechecks the affected camera episodes in capture order. Each episode
 keeps its evidence, event links and alert IDs. A published alert is not
@@ -70,6 +79,20 @@ Playback, speech matching and cover selection use one continuous window
 for episodes joined by that automatic handoff. The correction view retains
 individual episodes. Existing incidents keep their original episode
 boundaries when you upgrade.
+
+Across cameras, an accepted face can connect a single moving person when
+the recorded sightings fit the travel window. A later face correction can
+flag the link for review. A newly identified sighting between two cameras
+can also expose impossible travel. SurvNG flags the existing link and
+prevents further automatic joins through that disputed route. Removing the
+contradicting evidence clears that warning. Operators can inspect the
+evidence and decide whether to split the incident.
+
+SurvNG divides prolonged activity into 15-minute analysis episodes. Crossing
+that boundary alone does not issue another alert for the same class and
+zone on a continuing camera visit. A separate visit or a newly eligible
+zone can still alert. Splitting episodes manually ends that automatic
+suppression, even if the operator later merges their incident pages.
 
 ## Things that don't move
 

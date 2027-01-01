@@ -10,8 +10,10 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from .assistant_investigation import correlate_incident_timeline
 from .manager import AppManager
 
+TRACE_SCAN_LIMIT = 500
+
 CROSS_CAMERA_TRACE_LIMITATIONS = (
-    "Confirmed recognized faces can link incidents across cameras.",
+    "Confirmed and automatic face matches are reported separately.",
     "Possible face matches remain uncertain.",
     "Shared person, vehicle, or animal labels plus nearby time provide context only.",
     "Only the strongest 12 candidates and at most 24 hours are returned.",
@@ -58,7 +60,7 @@ def build_cross_camera_trace(
     time_zone: str = "America/New_York",
     limit: int = 12,
 ) -> dict[str, Any]:
-    """Build a bounded cross-camera investigation timeline around an anchor incident."""
+    """Build a bounded cross-camera investigation timeline around the requested event."""
     wanted_label = str(object_label or "").strip().lower()
     wanted_face = str(face_name or "").strip()
     if not event_id and not wanted_face and not wanted_label:
@@ -74,9 +76,13 @@ def build_cross_camera_trace(
         raise ValueError("unknown timezone") from exc
 
     now = datetime.now(timezone.utc)
+    # An incident may have started long before the requested sighting.
+    # Keep both the search window and the displayed offsets on that clock.
+    events = (anchor or {}).get("events") or ()
+    event = next((item for item in events if item.get("id") == event_id), {})
     try:
         anchor_at = datetime.fromisoformat(
-            str((anchor or {}).get("start_at") or "").replace("Z", "+00:00")
+            str(event.get("created_at") or (anchor or {}).get("start_at") or "").replace("Z", "+00:00")
         )
     except ValueError:
         anchor_at = now
@@ -92,21 +98,38 @@ def build_cross_camera_trace(
     start = max(start, end - timedelta(hours=24))
 
     summaries = manager.events.list_scene_incidents(
-        start_at=start.isoformat(), end_at=end.isoformat(), limit=500,
+        start_at=start.isoformat(), end_at=end.isoformat(), limit=TRACE_SCAN_LIMIT + 1,
     )
+    scan_truncated = len(summaries) > TRACE_SCAN_LIMIT
+    # A multi-camera incident can have a cover from a different event.
+    anchor_camera = event.get("camera_id") or next((
+        episode["camera_id"] for episode in (anchor or {}).get("episodes") or ()
+        if event_id in (episode.get("event_ids") or ()) and episode.get("camera_id")
+    ), (anchor or {}).get("camera_id"))
     anchor_labels = {
         str(label).strip().lower()
         for label in (anchor or {}).get("labels") or []
         if str(label).strip()
     }
+    # Face hydration populates each event. A partial incident may expose
+    # only a different person's face, even if just one event is present.
+    anchor_faces = event.get("faces") or []
+    # An accepted face can match despite different detector catalogs.
+    # Explicit class filters remain authoritative.
+    use_face = not wanted_label and any(
+        face.get("status") in {"confirmed", "automatic"} for face in anchor_faces
+        if isinstance(face, dict)
+    )
     target_labels = {wanted_label} if wanted_label else anchor_labels
     candidate_summaries = [
         summary
-        for summary in summaries
-        if not target_labels
-        or target_labels
-        & {str(label).strip().lower() for label in summary.get("labels") or []}
-        or wanted_face
+        for summary in summaries[:TRACE_SCAN_LIMIT]
+        # The link and thumbnail open the representative event. Do not
+        # spend a result slot on another view from the anchor camera.
+        if (not anchor_camera or summary.get("camera_id") != anchor_camera)
+        and (not anchor or not anchor.get("id") or summary.get("id") != anchor["id"])
+        and (not target_labels or use_face or (wanted_face and not wanted_label)
+             or target_labels & {str(label).strip().lower() for label in summary.get("labels") or []})
     ]
 
     def distance_from_anchor(summary: dict[str, Any]) -> float:
@@ -119,7 +142,7 @@ def build_cross_camera_trace(
 
     candidate_summaries = sorted(candidate_summaries, key=distance_from_anchor)
     candidates = with_faces(manager, hydrate(manager, candidate_summaries))
-    correlation_anchor = anchor or {
+    correlation_anchor = {**anchor, "start_at": anchor_at.isoformat(), "faces": anchor_faces} if anchor else {
         "representative_event_id": 0,
         "camera_id": "",
         "start_at": start.isoformat(),
@@ -136,19 +159,13 @@ def build_cross_camera_trace(
     )
 
     counts = {
-        "confirmed_identity": sum(
-            item["match_strength"] == "confirmed_identity" for item in matches
-        ),
-        "possible_identity": sum(
-            item["match_strength"] == "possible_identity" for item in matches
-        ),
-        "context_candidate": sum(
-            item["match_strength"] == "context_candidate" for item in matches
-        ),
+        strength: sum(item["match_strength"] == strength for item in matches)
+        for strength in ("confirmed_identity", "automatic_identity", "possible_identity", "context_candidate")
     }
     return {
         "anchor_event_id": int(event_id) if event_id else None,
-        "anchor_camera_id": (anchor or {}).get("camera_id"),
+        "anchor_camera_id": anchor_camera,
+        "scan_truncated": scan_truncated,
         "start_at": start.isoformat(),
         "end_at": end.isoformat(),
         "object_label": object_label,
@@ -158,8 +175,10 @@ def build_cross_camera_trace(
         "summary": (
             f"Found {len(matches)} bounded timeline candidate(s): "
             f"{counts['confirmed_identity']} confirmed identity, "
+            f"{counts['automatic_identity']} automatic, "
             f"{counts['possible_identity']} possible identity, and "
             f"{counts['context_candidate']} context-only."
+            + (f" Only the newest {TRACE_SCAN_LIMIT} incidents were searched." if scan_truncated else "")
         ),
         "limitations": list(CROSS_CAMERA_TRACE_LIMITATIONS),
     }

@@ -182,7 +182,7 @@ The event database owns:
   alerts; late coalesced seeds create a new generation of the same work item.
 - `scene_incidents`: stable IDs, revisions, activity interval and lifecycle.
 - `scene_episodes`: camera intervals, inactivity boundaries and analysis coverage.
-- `scene_activity_handoffs` links episodes joined by timing or motion alone.
+- `scene_activity_handoffs` links episodes joined by a short handoff or motion.
   A delayed observation can change the placement without moving the evidence
   out of its original episode. Manual boundaries disable automatic links.
 - `scene_context_subjects` and `scene_context_departures` retain stationary
@@ -230,13 +230,34 @@ When a camera's detection turns off, nothing new is admitted, but queued
 refinement for footage captured before that time keeps running for up to ten
 minutes. Anything still unfinished is then closed out.
 
-Confirmed identity evidence can connect temporally compatible moving subjects
-across cameras, using configured camera transition windows or a 45-second
-fallback. Both sides require recorded physical activity associated with the
-person, and the camera being admitted must have zone-eligible activity.
-Detector-box movement alone cannot connect them. An ignore-only camera does not
-become a bridge. Operator split
-boundaries prevent automatic reconnection.
+Confirmed and automatic face matches can connect a moving person across
+cameras. Possible matches are investigation leads only. Recorded person
+intervals determine travel direction. The matching enabled route supplies
+the travel window, with a 45 second fallback when none applies. Each
+consecutive change of camera must fit its own travel window. Both
+sides require physical activity associated with the person and the camera
+being admitted must have zone-eligible activity. Detector-box movement alone
+cannot connect them. An ignore-only camera cannot bridge the sightings.
+
+Identity joins require a single matching subject on each side and consistent
+identity support across involved camera runs. Projecting the same person
+into two episodes of one run does not require a second face. Overlapping person
+intervals on different cameras, competing incidents, operator split locks
+and historical-to-live joins block the connection. The earlier incident
+survives, with its ID as a tie-breaker for equal starts. Absorbed IDs resolve
+through aliases. Every retained episode contributes its original activity
+clock when the store derives the merged state. Revoking or reassigning the
+supporting face can set `identity_review_required` and
+`continuity_uncertain`. Reviewers can inspect and split the original
+membership even when a supporting sighting falls below display confidence.
+
+Identity refresh checks existing links against intermediate sightings and
+configured travel times. The store records current contradictions in
+`scene_route_conflicts`. A disputed route sets `route_review_required`
+and `identity_review_required`. The review follows the supporting evidence.
+An event link follows its episode across a correction. A bookmark for an
+absorbed incident still opens the surviving incident. Both owners receive
+their updated activity state in the transaction that moves the episodes.
 
 ## Presentation and consumers
 
@@ -389,7 +410,18 @@ publication time, so superseded revisions are coalesced rather than replayed,
 and acknowledges only after successful delivery. MQTT is only a
 transport; it does not construct incidents. Consumers deduplicate by incident
 ID and revision. A crash after delivery but before acknowledgment may replay a
-revision. Historical identity enrichment does not emit a new alert.
+revision. Historical identity enrichment, cover refreshes and background name sync do not
+emit new alerts. A pending publication on an absorbed incident transfers
+to the survivor, including when a background update caused the join.
+
+For new automatic rollovers, `scene_alert_rollovers` records one link
+between consecutive analysis episodes. Alert lookup traverses those links
+and camera handoffs inside the current incident and camera. Only the first
+matching zone, label and notification state needs a new fact. Previously
+queued facts and their frozen settings survive. No link is inferred for
+pre-upgrade locked episodes. A manual split removes automatic continuity
+on that incident. A manual merge ends it for the absorbed episodes.
+Existing fact IDs and per-episode uniqueness remain unchanged.
 
 ## Scope of "all objects"
 
