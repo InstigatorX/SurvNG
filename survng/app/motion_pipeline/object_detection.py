@@ -1392,7 +1392,10 @@ class RecordedMotionObjectDetector:
                         if sample["status"] == "failed":
                             metadata = sample["metadata"]
                             metadata["sampling_failure"] = str(result.sampling_failure)
-                            if metadata.get("reason") in (None, "recorded_frame_unavailable"):
+                            if not metadata.get("reason") or (
+                                metadata["reason"] == "recorded_frame_unavailable"
+                                and result.sampling_failure != SamplingFailure.INCOMPLETE
+                            ):
                                 metadata["reason"] = str(result.sampling_failure)
         return result
 
@@ -1707,7 +1710,8 @@ class RecordedMotionObjectDetector:
         )
         # A previous pass already evaluated every available slot after
         # recording began. Poll the index without reserving decode memory
-        # until the coverage changes. Always do a final discovery read.
+        # until coverage changes. Claims in the last 25 seconds get a
+        # full read (one retry interval plus the decode budget and margin).
         gap_key = (scene_request or {}).get("detection_intent_id")
         if gap_key:
             coverage = (event_epoch, planned_offsets, tuple(
@@ -2308,7 +2312,7 @@ class RecordedMotionObjectDetector:
                         sample = samples_by_source_frame.get(source_key)
                         if sample is None:
                             if sampler.time_uncertain(source_path):
-                                failed(SamplingFailure.INCOMPLETE)
+                                failed(SamplingFailure.CLOCK if scene_confirmation else SamplingFailure.INCOMPLETE)
                                 break
                             objects = self._detect_objects(
                                 decoded.frame,
@@ -2321,7 +2325,7 @@ class RecordedMotionObjectDetector:
                             )
                             had_raw_observations |= bool(objects)
                             if sampler.time_uncertain(source_path):
-                                failed(SamplingFailure.INCOMPLETE)
+                                failed(SamplingFailure.CLOCK if scene_confirmation else SamplingFailure.INCOMPLETE)
                                 break
                             sample = _RecordedDetectionSample(
                                 offset=file_epoch + decoded.actual_offset - event_epoch,

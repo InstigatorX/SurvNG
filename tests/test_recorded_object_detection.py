@@ -1085,6 +1085,28 @@ class RecordedBatchPolicyTest(unittest.TestCase):
                 self.assertEqual([(s["status"], s["metadata"]["reason"]) for s in samples], [("failed", cause)] * 5)
                 self.assertEqual(str(result.sampling_failure), cause)
 
+    def test_scene_clock_revoked_during_inference_keeps_the_failure_cause(self):
+        backend = self.backend()
+        backend.recorder.recording_time_uncertain = Mock(return_value=False)
+
+        def revoke(*args, **kwargs):
+            backend.recorder.recording_time_uncertain.return_value = True
+            return []
+
+        backend._detect_objects.side_effect = revoke
+        result = backend.detect(self.event, {"scene_confirmation": True})
+        self.assertEqual(str(result.sampling_failure), "recording_clock_changed")
+        self.assertIsNone(result.frame)
+
+    def test_successful_first_pass_never_hashes_pixels_for_retries(self):
+        backend = self.backend()
+        del backend._detect_objects
+        backend.detector.detect = Mock(return_value=[])
+        result = backend.detect(self.event, {"scene_confirmation": True, "detection_intent_id": "scene-confirmation:a:1"})
+        self.assertIsNone(result.sampling_failure)
+        self.assertEqual(backend.detector.detect.call_count, 5)
+        self.assertNotIn("scene_fingerprint_ms", result.timings_ms)
+
     def test_scene_confirmation_reuses_only_identical_valid_predictions(self):
         backend = self.backend()
         del backend._detect_objects
