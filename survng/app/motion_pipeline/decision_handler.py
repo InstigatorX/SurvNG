@@ -825,11 +825,14 @@ class MotionDecisionHandler:
                 processing_timing=processing_timing, retry_recording=True,
             )
         route_probe = recorded_check and existing_event_id is None and _route_origin(qualification) is not None
-        gap_exhausted = (
-            route_probe and failure in (SamplingFailure.NOT_READY, SamplingFailure.INCOMPLETE)
-            and getattr(provider_result, "recording_gap", False) is True
-            and (qualification.get("route_refinement_attempt", 0) >= 2
-                 or (qualification.get("evidence_sampling") or {}).get("second_look"))
+        # Retrying a measured hole between verified consecutive cuts adds
+        # no evidence. It remains unknown and supplies no negative coverage.
+        gap_exhausted = getattr(provider_result, "recording_gap", False) is True and (
+            failure == SamplingFailure.GAP or (
+                route_probe and failure in (SamplingFailure.NOT_READY, SamplingFailure.INCOMPLETE)
+                and (qualification.get("route_refinement_attempt", 0) >= 2
+                     or (qualification.get("evidence_sampling") or {}).get("second_look"))
+            )
         )
         if recorded_check and existing_event_id is None and require_eligible_object and not detection_completed:
             release_gallery_reservation()

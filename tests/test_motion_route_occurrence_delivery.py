@@ -1447,6 +1447,37 @@ def test_gap_hint_cannot_hide_new_footage(tmp_path, source):
     assert detector._detect.call_count == 2
 
 
+@pytest.mark.parametrize("route", [False, True])
+def test_measured_gap_checks_both_cuts_once_and_never_counts_as_clear(tmp_path, monkeypatch, route):
+    from tests.test_recorded_object_detection import measured_gap_rows
+
+    camera = _WatchedCamera(tmp_path, _nothing_seen_live(), age=45)
+    if route:
+        camera.route_motion(1)
+    else:
+        camera.motion(1, "adaptive/visual_backup", "episode:probe")
+    camera.decide("adaptive/visual_backup")
+    detector = _burst_detector(camera)
+    rows = measured_gap_rows(camera.at(1).timestamp())
+    detector.recorder.recording_rows_between = lambda *a, **kw: rows
+    detector._detect_objects.side_effect = lambda *a, **kw: []
+    _fast_retries(camera, monkeypatch)
+    camera.incidents.decision_processor = MotionDecisionHandler(
+        "downstairs", camera.store, detector.detect, lambda *_: "", json.dumps,
+    )
+    _run_worker(camera)
+
+    assert detector._detect.call_count == 1
+    assert {call.args[0].name for call in detector._read_recorded_frames.call_args_list} == {r["path"] for r in rows}
+    job, = camera.jobs().values()
+    outcome = job["refined_outcome"]
+    assert outcome["rejection_reason"] == SamplingFailure.GAP
+    assert outcome["object_detected"] is None
+    assert "sampled_window" not in outcome and "sampled_look" not in outcome
+    assert camera.store.motion_audits(outcome="not_run")[1] == 1
+    assert camera.store.motion_audits(outcome="clear")[1] == 0
+
+
 @pytest.mark.parametrize("vanished", [False, True])
 def test_partial_gap_checks_later_recording_once_and_stays_unknown(tmp_path, monkeypatch, vanished):
     camera = _WatchedCamera(tmp_path, _nothing_seen_live(), age=45)

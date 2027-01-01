@@ -446,7 +446,19 @@ def _recording_file_offset(row: dict[str, Any], target_epoch: float) -> float:
     return recording_video_lead(row) + max(0.0, target_epoch - float(row["start_epoch"]))
 
 
-def _closed_scene_gap(rows: list[dict], missing: tuple[float, ...]) -> SamplingFailure | None:
+def _consecutive_cuts(left: re.Match | None, right: re.Match | None) -> bool:
+    return bool(left and right and left[1] == right[1] and int(right[2]) == int(left[2]) + 1)
+
+
+def _recording_coverage(rows: list[dict]) -> tuple:
+    return tuple(
+        (r["path"], r["start_epoch"], r.get("end_epoch"), r.get("modified_at"),
+         r.get("size_bytes"), r.get("playback_duration_seconds"), r.get("open"), r.get("timing_uncertain"))
+        for r in rows
+    )
+
+
+def _closed_recording_gap(rows: list[dict], missing: tuple[float, ...]) -> SamplingFailure | None:
     """Distinguish a closed recording gap from an unavailable read or live tail."""
     if not rows or not missing or any(r.get("open") or r.get("timing_uncertain") for r in rows):
         return None
@@ -459,9 +471,28 @@ def _closed_scene_gap(rows: list[dict], missing: tuple[float, ...]) -> SamplingF
             return None
         for row in previous:
             duration = row.get("playback_duration_seconds")
-            if not duration or not 0 < duration <= epoch - row["start_epoch"]:
+            if not isinstance(duration, (int, float)) or not 0 < duration <= epoch - row["start_epoch"]:
                 return None
     return SamplingFailure.GAP
+
+
+def _adjacent_gap_cuts(rows: list[dict], missing: tuple[float, ...]) -> tuple[dict, ...]:
+    """A dropped file, a recorder restart or a legacy name can still hide a late arrival."""
+    if _closed_recording_gap(rows, missing) != SamplingFailure.GAP:
+        return ()
+    cuts = {}
+    for epoch in missing:
+        before = max((r for r in rows if r["start_epoch"] <= epoch), key=lambda r: r["start_epoch"])
+        after = min((r for r in rows if r["start_epoch"] > epoch), key=lambda r: r["start_epoch"])
+        duration = after.get("playback_duration_seconds")
+        if not isinstance(duration, (int, float)) or not math.isfinite(duration) or duration <= 0:
+            return ()
+        left, right = GENERATED_SUFFIX.search(str(before["path"])), GENERATED_SUFFIX.search(str(after["path"]))
+        if not _consecutive_cuts(left, right):
+            return ()
+        cuts[before["path"]] = before
+        cuts[after["path"]] = after
+    return tuple(cuts.values())
 
 
 class _EventRecordedSampler:
@@ -778,7 +809,7 @@ class _EventRecordedSampler:
                 return None, 0
             left, right = GENERATED_SUFFIX.search(path.name), GENERATED_SUFFIX.search(following.name)
             if left or right:
-                if not (left and right and left[1] == right[1] and int(right[2]) == int(left[2]) + 1):
+                if not _consecutive_cuts(left, right):
                     return None, 0
                 # Use the same continuity rule before and after validation
                 # replaces the nominal index end with the measured video end.
@@ -1104,6 +1135,27 @@ class RecordedMotionObjectDetector:
         required = clocks.keys() if prefetched is None else clocks.keys() & {r.get("path") for r in prefetched}
         return found >= required
 
+    def _gap_current(
+        self, cuts: tuple[dict, ...], origins: dict[str, float], prefetched: list[dict],
+        epoch: float, plan: tuple[float, ...],
+    ) -> bool:
+        # At a plan edge, one of the cuts may have no requested sample.
+        # Verify storage and its clock without adding an observation.
+        extra = {}
+        for row in cuts:
+            if row["path"] in origins:
+                continue
+            found = self.recorder.recording_at(self.camera.id, row["start_epoch"])
+            if not found or _recording_coverage([found]) != _recording_coverage([row]):
+                return False
+            extra[row["path"]] = row["start_epoch"] - recording_video_lead(row)
+        if extra and not self._clocks_current(extra, epoch, plan, prefetched):
+            return False
+        # Validation can extend the playable end without moving the source
+        # clock. Recheck the index only for a potentially terminal gap.
+        current = self._prefetch_recording_rows(event_epoch=epoch, planned_offsets=plan)
+        return _recording_coverage(current) == _recording_coverage(prefetched)
+
     def recorded_look_covers(
         self,
         event_at: datetime,
@@ -1350,6 +1402,16 @@ class RecordedMotionObjectDetector:
             self._route_gaps[gap_key] = time.monotonic() + RECORDED_EVENT_RETRY_SECONDS
             if result.resume_at is None and tail + settle_seconds <= time.time():
                 result = replace(result, recording_gap=True)
+        # A closed gap supplies no offsets. Ending its retries still relies
+        # on the policy and on the empty prefix of a resumed pass.
+        if policy and (result.sampled_offsets or result.sampling_failure == SamplingFailure.GAP) and (
+            policy != self._look_policy(stages, single_pass)
+            or (start_stage and not self.sampled_look_current(
+                event_at, qualification, previous, resume_stage=start_stage,
+            ))
+        ):
+            result = replace(result, sampled_offsets=(), sampled_clocks=None, recording_gap=False,
+                             sampling_failure=SamplingFailure.INCOMPLETE)
         if result.sampled_offsets and not confirming_scene and not (qualification or {}).get("scene_discovery"):
             prior = previous if start_stage else {}
             offsets = tuple(prior.get("offsets", ())) + result.sampled_offsets
@@ -1360,12 +1422,6 @@ class RecordedMotionObjectDetector:
             # all decode the very same late picture, even on ordinary probes.
             low, high = route_window or (epoch, epoch)
             valid = result.resume_at is not None or (window[0] <= low and window[1] >= high)
-            if policy and policy != self._look_policy(stages, single_pass):
-                valid = False
-            if start_stage and not self.sampled_look_current(
-                event_at, qualification, previous, resume_stage=start_stage,
-            ):
-                valid = False
             look = None
             if valid and policy and clocks and not result.had_raw_observations:
                 look = {
@@ -1714,11 +1770,7 @@ class RecordedMotionObjectDetector:
         # full read (one retry interval plus the decode budget and margin).
         gap_key = (scene_request or {}).get("detection_intent_id")
         if gap_key:
-            coverage = (event_epoch, planned_offsets, tuple(
-                (r["path"], r["start_epoch"], r.get("end_epoch"), r.get("modified_at"),
-                 r.get("size_bytes"), r.get("playback_duration_seconds"))
-                for r in prefetched_rows
-            ))
+            coverage = (event_epoch, planned_offsets, _recording_coverage(prefetched_rows))
             reason = scene_request.get("scene_retry_reason")
             if (reason in (SamplingFailure.BEFORE_START, SamplingFailure.GAP)
                     and time.time() + 25 < scene_request.get("scene_deadline_epoch", 0)):
@@ -1929,7 +1981,9 @@ class RecordedMotionObjectDetector:
             last = max(planned_offsets)
             return last, self._predicted_index_epoch(event_epoch + last, settle_seconds)
 
-        def invalid_clock() -> RecordedDetectionResult:
+        def invalid_clock(discarded: RecordedDetectionResult | None = None) -> RecordedDetectionResult:
+            if discarded is not None and discarded.gallery is not None:
+                discarded.gallery.close()
             if scene_confirmation:
                 # A live fallback cannot repair the requested recording clock.
                 return self._result(None, [], "", timing, workflow_started,
@@ -1946,15 +2000,15 @@ class RecordedMotionObjectDetector:
         ) -> RecordedDetectionResult:
             if (any(sampler.time_uncertain(p) for p in origins)
                     or not self._clocks_current(origins, event_epoch, planned_offsets, prefetched_rows)):
-                if result.gallery is not None:
-                    result.gallery.close()
-                return invalid_clock()
+                return invalid_clock(result)
             requested = stages[:1] if single_pass else stages[start_stage:]
             complete = all(offset in samples_by_offset for stage in requested for offset in stage)
             # A fallback seek can return the same frame for many slots. The
             # requested times are not observations without decoder timestamps.
             successful = tuple(sample.offset for sample in samples if sample.exact_timestamp)
             issue = None
+            closed_gap = False
+            visited_all_stages = len(required_by_stage) == len(requested) and time.monotonic() < deadline
             if any(detection_failure(sample.objects) for sample in samples):
                 issue = SamplingFailure.INFERENCE
             elif damaged_pictures:
@@ -1963,16 +2017,27 @@ class RecordedMotionObjectDetector:
                 issue = SamplingFailure.DECODE
             elif not complete or len(successful) != len(samples):
                 issue = failure or SamplingFailure.INCOMPLETE
-                if (scene_confirmation and not failure and not complete and len(successful) == len(samples)
+                if (not failure and not complete and len(successful) == len(samples)
                         and origins.keys() <= {r["path"] for r in prefetched_rows}):
-                    missing = tuple(event_epoch + t for t in planned_offsets if t not in samples_by_offset)
-                    issue = _closed_scene_gap(prefetched_rows, missing) or issue
+                    # A resumed pass already verified its prefix. Only the
+                    # remaining stages can have missing samples in this pass.
+                    missing = tuple(
+                        event_epoch + t for stage in requested for t in stage if t not in samples_by_offset
+                    )
+                    if scene_confirmation:
+                        issue = _closed_recording_gap(prefetched_rows, missing) or issue
+                    elif visited_all_stages and not had_raw_observations:
+                        cuts = _adjacent_gap_cuts(prefetched_rows, missing)
+                        if cuts:
+                            if not self._gap_current(cuts, origins, prefetched_rows, event_epoch, planned_offsets):
+                                return invalid_clock(result)
+                            issue = SamplingFailure.GAP
+                            closed_gap = True
             return replace(
                 result, sampling_failure=issue,
-                recording_gap=(
+                recording_gap=closed_gap or (
                     missing_media and failure is None and issue == SamplingFailure.INCOMPLETE
-                    and not complete and len(successful) == len(samples)
-                    and len(required_by_stage) == len(requested) and time.monotonic() < deadline
+                    and not complete and len(successful) == len(samples) and visited_all_stages
                 ),
                 sampled_offsets=successful if issue is None else (),
                 sampled_clocks=origins if issue is None else None,
@@ -1981,7 +2046,7 @@ class RecordedMotionObjectDetector:
                     confirmed_prefix and not complete and failure is None
                     and issue == SamplingFailure.INCOMPLETE and len(successful) == len(samples)
                 ),
-                next_look=next_look if not complete and not single_pass else None,
+                next_look=next_look if not complete and not single_pass and not closed_gap else None,
             )
 
         samples: list[_RecordedDetectionSample] = []
@@ -2499,7 +2564,14 @@ class RecordedMotionObjectDetector:
                 settled_gap = (
                     last_missing is not None
                     and not sampler.open_segment_pending and not sampler.open_read_failed
-                    and sampler.has_closed_successor(last_missing, event_epoch + max(planned_offsets))
+                    and (
+                        sampler.has_closed_successor(last_missing, event_epoch + max(planned_offsets))
+                        # For the final slot the next cut starts outside the
+                        # plan. Two consecutive measured cuts still bound it.
+                        or (not scene_confirmation and samples and not had_raw_observations
+                            and failure is None and last_missing == event_epoch + max(planned_offsets)
+                            and _adjacent_gap_cuts(prefetched_rows, (last_missing,)))
+                    )
                 )
                 if (skip_missing_samples or settled_gap) and not future_sample:
                     # The whole plan was due before this look began. One more
