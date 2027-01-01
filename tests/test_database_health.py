@@ -262,6 +262,24 @@ def test_contention_or_missing_stores_are_not_reported_as_healthy(tmp_path):
     assert not owner.telemetry.path.exists()
 
 
+def test_shadow_run_file_is_monitored_only_while_the_shadow_run_is_on(tmp_path):
+    from survng.app.shadow_run.store import ShadowStore
+
+    root = tmp_path / "db"
+    off = DatabaseHealth(TelemetryStore(root), root / "recordings.sqlite3", None)
+    assert "shadow" not in off.snapshot()["files"]
+    on = DatabaseHealth(TelemetryStore(root), root / "recordings.sqlite3", None,
+                        optional={"shadow": root / "shadow-run.sqlite3"})
+    assert on.snapshot()["files"]["shadow"]["status"] == "missing"  # on, but not started yet
+    ShadowStore(root)
+    on._expires = 0.0
+    shadow = on.snapshot()["files"]["shadow"]
+    assert shadow["status"] == "ready" and shadow["version"] == shadow["target_version"]
+    on.sample_sizes(3600 * 500)
+    with on.telemetry._connect() as conn:
+        assert conn.execute("select count(*) from database_file_sizes where domain='shadow'").fetchone()[0] == 1
+
+
 def test_inaccessible_history_is_distinct_from_an_empty_history(tmp_path):
     owner = _owner(tmp_path)
     MediaExportStore(tmp_path)

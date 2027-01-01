@@ -1,0 +1,244 @@
+"""The shadow run's own SQLite file and its per-stage hourly ledger.
+
+The shadow run never writes to the main database. Everything it records goes
+to ``<database_dir>/shadow-run.sqlite3``, so it adds no load to the main
+single writer, and deleting that one file removes it completely.
+
+Every write is one short transaction. The time spent waiting for the write
+lock and the time it is held are measured here and reported in the ledger as
+the ``store_lock_wait`` and ``store_write`` stages.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+import time
+from collections import defaultdict
+from pathlib import Path
+from typing import Any, Iterable
+
+from ..main_database import connect_database
+from ..schema_bootstrap import schema_bootstrap
+from ..schema_migrations import migrate_schema, preflight_schema
+
+FILE_NAME = "shadow-run.sqlite3"
+
+
+def _json(value: Any) -> str:
+    return json.dumps(value, separators=(",", ":"), sort_keys=True, default=str)
+
+
+class Ledger:
+    """Per-stage, per-hour counts. Updated in memory, flushed with writes."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._pending: dict[tuple[int, str], list[float]] = defaultdict(lambda: [0, 0.0, 0, 0])
+        self._totals: dict[str, list[float]] = defaultdict(lambda: [0, 0.0, 0, 0])
+
+    def add(self, stage: str, *, t: float | None = None, count: int = 1, seconds: float = 0.0,
+            shed: int = 0, failed: int = 0) -> None:
+        hour = int((time.time() if t is None else t) // 3600)
+        with self._lock:
+            for row in (self._pending[(hour, stage)], self._totals[stage]):
+                row[0] += count
+                row[1] += seconds
+                row[2] += shed
+                row[3] += failed
+
+    def take(self) -> dict[tuple[int, str], list[float]]:
+        with self._lock:
+            pending, self._pending = dict(self._pending), defaultdict(lambda: [0, 0.0, 0, 0])
+        return pending
+
+    def restore(self, pending: dict[tuple[int, str], list[float]]) -> None:
+        with self._lock:
+            for key, values in pending.items():
+                row = self._pending[key]
+                for index, value in enumerate(values):
+                    row[index] += value
+
+    def totals(self) -> dict[str, dict[str, float]]:
+        with self._lock:
+            return {
+                stage: {"count": int(v[0]), "seconds": round(v[1], 3), "shed": int(v[2]), "failed": int(v[3])}
+                for stage, v in self._totals.items()
+            }
+
+
+class ShadowStore:
+    def __init__(self, database_dir: Path | str, ledger: Ledger | None = None) -> None:
+        self.path = Path(database_dir) / FILE_NAME
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.ledger = ledger or Ledger()
+        self._lock = threading.RLock()
+        with schema_bootstrap(self.path), self._lock, self._connect() as conn:
+            preflight_schema(conn, "shadow")
+            conn.execute("pragma journal_mode=wal")
+        conn.close()
+        conn = self._connect()
+        try:
+            migrate_schema(conn, "shadow")
+        finally:
+            conn.close()
+
+    def _connect(self) -> sqlite3.Connection:
+        return connect_database(self.path, "shadow")
+
+    # ----------------------------------------------------------- writes
+    def _write(self, fn) -> Any:
+        """Run ``fn(conn)`` in one immediate transaction; measure lock wait and hold."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                asked = time.monotonic()
+                conn.execute("begin immediate")
+                got = time.monotonic()
+                try:
+                    result = fn(conn)
+                    conn.commit()
+                except BaseException:
+                    conn.rollback()
+                    raise
+                done = time.monotonic()
+            finally:
+                conn.close()
+        self.ledger.add("store_lock_wait", seconds=got - asked)
+        self.ledger.add("store_write", seconds=done - got)
+        return result
+
+    def write(self, records: Iterable[dict[str, Any]]) -> None:
+        records = list(records)
+        pending = self.ledger.take()
+
+        def apply(conn: sqlite3.Connection) -> None:
+            for record in records:
+                self._apply(conn, record)
+            for (hour, stage), (count, seconds, shed, failed) in pending.items():
+                conn.execute(
+                    "insert into shadow_ledger(hour, stage, count, seconds, shed, failed) values (?,?,?,?,?,?) "
+                    "on conflict(hour, stage) do update set count=count+excluded.count, "
+                    "seconds=seconds+excluded.seconds, shed=shed+excluded.shed, failed=failed+excluded.failed",
+                    (hour, stage, int(count), float(seconds), int(shed), int(failed)),
+                )
+            conn.execute(
+                "insert into shadow_state(key, value) values ('last_ledger_t', ?) "
+                "on conflict(key) do update set value=excluded.value",
+                (_json(time.time()),),
+            )
+
+        try:
+            self._write(apply)
+        except BaseException:
+            self.ledger.restore(pending)
+            raise
+
+    @staticmethod
+    def _apply(conn: sqlite3.Connection, record: dict[str, Any]) -> None:
+        kind = record.get("type")
+        if kind == "look":
+            conn.execute(
+                "insert into shadow_looks values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (record["camera"], record["t"], record["seq"], record["stream"], record["status"],
+                 record.get("outcome", ""), record["source"], record["width"], record["height"],
+                 record["light"], int(record["motion"]), int(record["late"]), int(record["crop"]),
+                 record.get("stretch_id"), _json(record["detections"])),
+            )
+        elif kind == "trigger":
+            conn.execute("insert into shadow_triggers values (?,?,?,?)",
+                         (record["camera"], record["t"], record.get("source") or "", int(bool(record.get("absorbed")))))
+        elif kind == "doorbell":
+            conn.execute("insert into shadow_doorbells values (?,?,?)", (record["camera"], record["t"], record["verdict"]))
+        elif kind == "stretch":
+            conn.execute(
+                "insert into shadow_stretches values (?,?,?,?,?,?,?,?,?,?,?,?,?,?) on conflict(id) do update set "
+                "incident_id=excluded.incident_id, opened_t=excluded.opened_t, closed_t=excluded.closed_t, "
+                "last_presence_t=excluded.last_presence_t, movement=excluded.movement, end_reason=excluded.end_reason, "
+                "would_describe=excluded.would_describe, zone_not_checked=excluded.zone_not_checked, "
+                "fact_line=excluded.fact_line, record_json=excluded.record_json",
+                (record["id"], record["camera"], record.get("incident_id"), record["opened_t"], record.get("closed_t"),
+                 record.get("last_presence_t"), int(bool(record.get("movement"))), int(bool(record.get("follow_on"))),
+                 record.get("chain_id") or record["id"], record.get("end_reason"),
+                 None if record.get("would_describe") is None else int(bool(record["would_describe"])),
+                 int(bool(record.get("zone_not_checked"))), record.get("fact_line") or "", _json(record)),
+            )
+        elif kind == "incident":
+            conn.execute(
+                "insert into shadow_incidents values (?,?,?,?,?,?) on conflict(id) do update set "
+                "closed_t=excluded.closed_t, cameras_json=excluded.cameras_json, stretches=excluded.stretches, "
+                "follow_ons=excluded.follow_ons",
+                (record["id"], record["start_t"], record.get("closed_t"), _json(record.get("cameras") or []),
+                 int(record.get("stretches") or 0), int(record.get("follow_ons") or 0)),
+            )
+        elif kind == "sound":
+            conn.execute("insert into shadow_sounds values (?,?,?)",
+                         (record["t"], record["incident"], _json(record.get("causes") or [])))
+        elif kind == "spot":
+            conn.execute("insert into shadow_spot_events values (?,?,?,?,?)",
+                         (record["camera"], record["t"], record["event"], record.get("fact"), _json(record.get("spot") or {})))
+        elif kind == "window":
+            conn.execute("insert into shadow_windows values (?,?,?)", (record["camera"], record["t"], record["outcome"]))
+
+    # ------------------------------------------------------------ gaps
+    def open_gap(self, camera: str, start_t: float, reason: str, end_t: float | None = None) -> int:
+        def apply(conn: sqlite3.Connection) -> int:
+            cursor = conn.execute(
+                "insert into shadow_gaps(camera, start_t, end_t, reason) values (?,?,?,?)",
+                (camera, start_t, end_t, reason),
+            )
+            return int(cursor.lastrowid or 0)
+        return self._write(apply)
+
+    def close_gap(self, gap_id: int, end_t: float) -> None:
+        self._write(lambda conn: conn.execute("update shadow_gaps set end_t=? where id=? and end_t is null", (end_t, gap_id)))
+
+    # ------------------------------------------------------------- state
+    def save_state(self, key: str, value: Any) -> None:
+        self._write(lambda conn: conn.execute(
+            "insert into shadow_state(key, value) values (?, ?) on conflict(key) do update set value=excluded.value",
+            (key, _json(value)),
+        ))
+
+    def load_state(self, key: str) -> Any:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("select value from shadow_state where key=?", (key,)).fetchone()
+        conn.close()
+        return json.loads(row[0]) if row else None
+
+    def interrupt_open(self, t: float) -> int:
+        """Close shadow stretches and incidents a stop or crash left open."""
+        def apply(conn: sqlite3.Connection) -> int:
+            changed = conn.execute(
+                "update shadow_stretches set closed_t=?, end_reason='interrupted' where closed_t is null", (t,),
+            ).rowcount
+            conn.execute("update shadow_incidents set closed_t=? where closed_t is null", (t,))
+            conn.execute("update shadow_gaps set end_t=? where end_t is null", (t,))
+            return int(changed or 0)
+        return self._write(apply)
+
+    def prune(self, before_t: float) -> None:
+        def apply(conn: sqlite3.Connection) -> None:
+            for table, column in (
+                ("shadow_looks", "t"), ("shadow_triggers", "t"), ("shadow_doorbells", "t"),
+                ("shadow_stretches", "opened_t"), ("shadow_incidents", "start_t"), ("shadow_sounds", "t"),
+                ("shadow_spot_events", "t"), ("shadow_windows", "t"), ("shadow_gaps", "start_t"),
+            ):
+                conn.execute(f"delete from {table} where {column} < ?", (before_t,))
+            conn.execute("delete from shadow_ledger where hour < ?", (int(before_t // 3600),))
+        self._write(apply)
+
+    def save_report(self, day: str, report: dict[str, Any]) -> None:
+        self._write(lambda conn: conn.execute(
+            "insert into shadow_reports values (?,?,?) on conflict(day) do update set "
+            "written_t=excluded.written_t, report_json=excluded.report_json",
+            (day, time.time(), _json(report)),
+        ))
+
+    # ------------------------------------------------------------ reads
+    def rows(self, sql: str, params: tuple = ()) -> list[sqlite3.Row]:
+        with self._lock, self._connect() as conn:
+            result = conn.execute(sql, params).fetchall()
+        conn.close()
+        return result

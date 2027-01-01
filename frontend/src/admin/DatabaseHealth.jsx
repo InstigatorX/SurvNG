@@ -9,7 +9,7 @@ import "./database-health.css";
 const names = {
   main: "Events & incidents", jobs: "Detection jobs", recordings: "Recording index",
   exports: "Exports", face: "Face captures", speech: "Speech", telemetry: "Telemetry",
-  ema: "Motion cache", volume_identity: "Volume identity",
+  ema: "Motion cache", volume_identity: "Volume identity", shadow: "Shadow run",
 };
 const timings = {
   transaction_ms: "Transaction", statements_ms: "Statements", commit_ms: "Commit",

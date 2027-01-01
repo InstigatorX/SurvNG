@@ -177,6 +177,7 @@ def test_wrong_index_cannot_certify_a_new_step(tmp_path, monkeypatch):
     ("face", "face_capture_events"),
     ("ema", "ema_route_candidates"),
     ("volume_identity", "volume_identity"),
+    ("shadow", "shadow_stretches"),
 ])
 def test_restoring_columns_without_keys_cannot_reuse_receipts(tmp_path, domain, table):
     from tests.test_schema_migrations import _open_stores
@@ -276,7 +277,7 @@ def test_damaged_receipt_key_cannot_certify_an_upgrade():
 
 
 def test_synthetic_coordinated_restore_and_newer_version_boundary(tmp_path):
-    """Back up nine stopped stores and a matching clip. Detect a mismatched restore."""
+    """Back up ten stopped stores and a matching clip. Detect a mismatched restore."""
     import hashlib
     import shutil
 
