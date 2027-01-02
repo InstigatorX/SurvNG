@@ -30,7 +30,6 @@ class MemoryDetectionJobStore:
         self._lock = threading.Lock()
         self._jobs: dict[str, dict[str, Any]] = {}
         self._last_route_claim: dict[str, str] = {}
-        self._last_live_turn: dict[str, float] = {}
 
     def enqueue_detection_job(self, *, job_id, camera_id, dedupe_key, payload, available_at=None):
         delay = 0.0 if available_at is None else max(0.0, float(available_at) - time.time())
@@ -187,7 +186,11 @@ class MemoryDetectionJobStore:
                             and item["payload"].get("first_alert_validation") is True
                         )
 
-                    if validation(next_event) and (probes or not validation(newest)):
+                    aged = all(
+                        max(self._evidence_ready(item, epoch_offset), item["available_at"]) + maximum_age_seconds <= now
+                        for item in events
+                    )
+                    if validation(next_event) and (probes or (aged and not validation(newest))):
                         first_alert = next_event
                         if (
                             probes and previous and previous["state"] == "completed" and all(map(served, probes))
@@ -209,10 +212,7 @@ class MemoryDetectionJobStore:
                             )
                             if probes or deadline <= now + maximum_age_seconds or candidate is first_alert:
                                 return 0, deadline, 1
-                            last_live = self._last_live_turn.get(camera_id)
-                            if last_live is not None and max(candidate["available_at"], ready) <= last_live:
-                                return 1, 0, -candidate["created_at_monotonic"]
-                        return 1, 1, -candidate["created_at_monotonic"]
+                        return 1, -candidate["created_at_monotonic"]
                     if (event_maximum_age_seconds or 0) <= maximum_age_seconds:
                         return 0, 0
                     watch = route_watch_of_check(candidate["payload"])
@@ -238,12 +238,6 @@ class MemoryDetectionJobStore:
                         key=lambda item: float(item["created_at_monotonic"]),
                         default=job,
                     )
-            self._last_live_turn.pop(camera_id, None)
-            if (
-                job is first_alert and not probes
-                and self._evidence_ready(job, epoch_offset) + event_maximum_age_seconds > now + maximum_age_seconds
-            ):
-                self._last_live_turn[camera_id] = now
             if job is borrowed_turn:
                 job["payload"]["completion_context"]["route_yielded_at_epoch"] = time.time()
             job["state"] = "running"

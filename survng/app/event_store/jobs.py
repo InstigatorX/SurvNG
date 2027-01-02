@@ -348,7 +348,6 @@ class EventStoreJobsMixin:
         # Scheduling hints only, under _jobs_lock. The durable queue owns leases.
         self._last_probe_turn: dict[str, tuple[bool, str | None]] = {}
         self._last_route_claim: dict[str, str] = {}
-        self._last_live_turn: dict[str, float] = {}
         with self._connect_jobs() as conn:
             preflight_schema(conn, "jobs")
             conn.execute("pragma journal_mode = wal")
@@ -1018,9 +1017,6 @@ class EventStoreJobsMixin:
                 completion = isinstance(payload.get("refined_outcome"), dict)
                 qualification = payload.get("qualification")
                 discovery = isinstance(qualification, dict) and qualification.get("scene_discovery")
-                self._last_live_turn.pop(camera_id, None)
-                if result.pop("live_validation", False):
-                    self._last_live_turn[camera_id] = now
                 self._last_route_claim.pop(camera_id, None)
                 if payload.get("existing_event_id") is None and not discovery and not completion:
                     if watch is not None:
@@ -1044,10 +1040,10 @@ class EventStoreJobsMixin:
         the turn and the oldest due occurrence runs first. Probes win
         ties, rotating between watches and ordinary notices on equal urgency.
 
-        When no probe competes, a first live validation that has the
-        earliest claim deadline goes ahead of routine work if newest-first
-        would pick a refinement rather than another live validation. Give the
-        displaced batch one tie-break over later arrivals on the next claim.
+        Without a competing probe, preserve newest-first for fresh bursts.
+        Once every due linked event has waited a full probe window, let the
+        earliest-deadline live validation precede routine refinement. Skip
+        this promotion if newest-first already picks a live validation.
 
         A live hit that still needs validation can compete for one turn
         between repeat checks of recently served watches. If it runs long,
@@ -1100,6 +1096,12 @@ class EventStoreJobsMixin:
             first_alert as materialized (
                 select id, ready from next_event where id in (select id from validations)
                   and not exists (select 1 from newest join validations using(id))
+                  -- A fresh arrival resets the wait only for this promotion.
+                  -- Competing probes retain their existing deadline policy.
+                  and (not exists (select 1 from newest) or not exists (
+                      select 1 from due where kind = 1
+                        and max(own_ready, available_at) + :probe_age > :now
+                  ))
             ),
             live_turn as materialized (
                 select id from first_alert where ready + :probe_age > :now
@@ -1121,11 +1123,7 @@ class EventStoreJobsMixin:
                       )
                   )
             )
-            select *, id = (select id from live_turn) as borrowed_turn,
-                   -- A final-window claim would win without the promotion.
-                   id = (select id from first_alert where ready + :event_age > :now + :probe_age)
-                       and not exists (select 1 from due where kind = 0) as live_validation
-            from detection_jobs where id = (
+            select *, id = (select id from live_turn) as borrowed_turn from detection_jobs where id = (
                 select id from due
                 order by case
                     when :event_age <= :probe_age then null
@@ -1136,20 +1134,13 @@ class EventStoreJobsMixin:
                          then own_ready + :event_age
                     when kind = 0 then min(coalesce(redelivery_deadline, 1e30), ready + :probe_age)
                     when kind = 1 and id = (select id from live_turn) then ready + :probe_age
-                    -- Keep a pending first validation at the head once
-                    -- it has the earliest event deadline, even without a probe.
                     when kind = 1 and attempts = 0 and (
                         ready + :event_age <= :now + :probe_age
                         or exists (select 1 from due where kind = 0)
                         or id = (select id from first_alert)
                     ) then ready + :event_age
                 end asc nulls last,
-                kind,
-                -- Respect claim deadlines first. Limit this in-memory
-                -- tie-break to unclaimed work due at the previous turn.
-                case when kind = 1 and attempts = 0 and available_at <= :last_live
-                          and own_ready <= :last_live then 0 else 1 end,
-                (route_watch_id is not null) = :last_route, route_watch_id = :last_watch,
+                kind, (route_watch_id is not null) = :last_route, route_watch_id = :last_watch,
                 created_at desc, id desc limit 1
             )
             """,
@@ -1157,7 +1148,6 @@ class EventStoreJobsMixin:
                 "camera": camera_id, "now": now, "probe_age": probe_age, "event_age": event_age,
                 "last_route": last_route, "last_watch": last_watch,
                 "last_route_claim": self._last_route_claim.get(camera_id),
-                "last_live": self._last_live_turn.get(camera_id),
                 # Leave a full probe window before the watch cap and at
                 # least three quarters of its current window for a slow check.
                 "final_window": now + probe_age - min(event_age, DETECTION_EVENT_JOB_MAXIMUM_AGE_SECONDS),
