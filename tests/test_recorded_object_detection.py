@@ -85,6 +85,120 @@ class RecordedBatchPolicyTest(unittest.TestCase):
             for t in offsets
         }, 1
 
+    def test_first_subject_is_durable_before_bounded_secondary_sampling(self):
+        from survng.app.events import EventStore
+        from tests.test_scene_zone_admission import policy, zone
+
+        for mode in ("weak", "late", "alone", "error", "edited", "existing", "overlap", "retry", "linked_retry",
+                     "changed_retry", "linked_changed_retry"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                store = EventStore(Path(tmp), zone_alert_rules=lambda _: {"Approach": True})
+                backend = self.backend(
+                    stages=[[-1, -.5, 0, .5, 1], [1.5, 2, 2.5, 3], [5, 6]],
+                    event_class_confirmation_frames={"parcel_robot": 3},
+                )
+                seen, emissions, calls = [], [], []
+                backend._enrich_depth = Mock(wraps=backend._enrich_depth)
+
+                def facts():
+                    return [a for p in store.scene_pending_notifications() for a in p["payload"].get("zone_alerts", [])]
+
+                def infer(frame, **kwargs):
+                    at = frame[0, 0, 0].item() / 10 - 5
+                    calls.append(at)
+                    if at > 1 or (mode in ("alone", "late", "overlap") and at == 1):
+                        seen.append([f["label"] for f in facts()])
+                        if mode == "error":
+                            raise RuntimeError("secondary sample unavailable")
+                        if mode == "edited" and len(seen) == 1:
+                            eid = store.scene_pending_notifications()[0]["payload"]["event_ids"][0]
+                            current = store.get(eid)
+                            edited = json.loads(current["objects_json"])
+                            next(o for o in edited if o.get("label"))["confidence"] = .97
+                            store.refine_event_evidence(eid, snapshot_path="", recording_path="",
+                                                        objects_json=json.dumps(edited))
+                            self.assertGreater(store.get(eid)["evidence_revision"], current["evidence_revision"])
+                    choices = [("cart", .95, 8)]
+                    if mode != "alone" and at >= (1 if mode in ("late", "overlap") else 0):
+                        choices.append(("parcel_robot", .95 if at >= 1 else .55, 56))
+                    return [dict(
+                        detected(label, score, (int(18 + at * 9), y, int(54 + at * 9), y + 32)),
+                        detection_frame_width=100, detection_frame_height=100, confidence_threshold=.7,
+                        confidence_eligible=score >= .7, temporal_candidate_threshold=.25,
+                        temporal_candidate_eligible=True, spatial_zone_eligible=True,
+                        incident_eligible=score >= .7, zones=(
+                            ["Approach", "New"] if mode == "overlap" and label == "cart" and at >= 1
+                            else ["Approach"]
+                        ),
+                    ) for label, score, y in choices]
+
+                def decode(*args, **kwargs):
+                    frames, count = self.decode(*args, **kwargs)
+                    for sample in frames.values():
+                        sample.frame[1::2, ::2] = 240
+                    return frames, count
+
+                backend._detect_objects.side_effect = infer
+                backend._read_recorded_frames.side_effect = decode
+                handler = MotionDecisionHandler(
+                    "gate", store, backend.detect, lambda *_: "", json.dumps,
+                    event_callback=lambda kind, payload: emissions.append((kind, payload)),
+                    establishment_zone_policy=lambda: policy(zone("Approach", "incident", 0, 1), confidence_threshold=.7),
+                )
+                owner = None
+                if mode == "existing" or mode.startswith("linked_"):
+                    owner = store.add_event("gate", "motion", created_at=self.event.isoformat())["id"]
+                def refine():
+                    return handler.refine(
+                        "motion", "", self.event,
+                        {"trigger_source": "visual_backup", "detection_intent_id": "durable-1"},
+                        existing_event_id=owner, require_eligible_object=True,
+                    )
+
+                if mode.endswith("retry"):
+                    original = store.refine_event_evidence
+
+                    def interrupt(*args, **kwargs):
+                        if facts():
+                            raise OSError("interrupted after first write")
+                        return original(*args, **kwargs)
+
+                    with patch.object(store, "refine_event_evidence", side_effect=interrupt):
+                        with self.assertRaises(OSError):
+                            refine()
+                    calls.clear()
+                    if "changed" in mode:
+                        from dataclasses import replace
+
+                        def changed(*args, **kwargs):
+                            frames, count = decode(*args, **kwargs)
+                            if 5.5 in frames:
+                                frames[5.5] = replace(frames[5.5], damaged=True)
+                            return frames, count
+
+                        backend._read_recorded_frames.side_effect = changed
+                outcome = refine()
+                self.assertTrue(outcome.object_detected)
+                self.assertEqual(len(calls), len(set(calls)))
+                self.assertLessEqual(max(calls), 3)
+                if mode == "alone":
+                    self.assertEqual(backend._enrich_depth.call_count, 1)
+                self.assertTrue(seen, calls)
+                self.assertTrue(all(labels == ["cart"] for labels in seen), seen)
+                expected = ["cart", "parcel_robot"] if mode not in ("alone", "edited", "error") else ["cart"]
+                if mode in ("existing", "retry", "linked_retry"):
+                    # A crash after evidence commit can replay the whole job.
+                    revision = store.get(outcome.event_id)["evidence_revision"]
+                    self.assertEqual(refine().event_id, outcome.event_id)
+                    self.assertEqual(store.get(outcome.event_id)["evidence_revision"], revision)
+                self.assertCountEqual([f["label"] for f in facts()], expected)
+                self.assertEqual(len({f["alert_id"] for f in facts()}), len(expected))
+                self.assertEqual(sum(kind == "incident" for kind, _ in emissions), int(owner is None))
+                if owner is not None:
+                    self.assertEqual(outcome.event_id, owner)
+                self.assertEqual(sum(kind == "object" for kind, _ in emissions), len(expected))
+                self.assertEqual(store.scene_pending_notifications()[0]["payload"]["event_ids"], [outcome.event_id])
+
     def test_weak_track_must_not_cancel_the_next_confirmation_stage(self):
         from survng.app.events import EventStore
         from tests.test_scene_zone_admission import policy, zone
@@ -92,7 +206,7 @@ class RecordedBatchPolicyTest(unittest.TestCase):
         # With the extra weak detection at +0.5 the first stage has a
         # plausible track but only one ordinary vote. The final three
         # samples supply the two other votes required by this class.
-        scores = {0: .6406, .5: .4009, 1: .8975, 1.5: .3823, 2: .7465, 2.5: .8894}
+        original = {0: .6406, .5: .4009, 1: .8975, 1.5: .3823, 2: .7465, 2.5: .8894}
 
         def infer(frame, **kwargs):
             offset = frame[0, 0, 0].item() / 10 - 5
@@ -112,10 +226,13 @@ class RecordedBatchPolicyTest(unittest.TestCase):
             frames, count = self.decode(*args, **kwargs)
             for sample in frames.values():
                 sample.frame[1::2, ::2] = 240
+            if damaged and 6.0 in frames:
+                frames[6.0] = _DecodedRecordedFrame(frames[6.0].frame, 6.0, True, damaged=True)
             return frames, count
 
-        for adaptive in (True, False):
-            with self.subTest(adaptive=adaptive):
+        for adaptive, damaged in [(True, False), (False, False), (True, True), (False, True)]:
+            with self.subTest(adaptive=adaptive, damaged=damaged):
+                scores = {**original, 3: .91} if damaged else original
                 backend = self.backend(
                     stages=[[-1, -.5, 0, .5, 1], [1.5, 2, 2.5, 3]],
                     event_class_confirmation_frames={"parcel_robot": 3},
@@ -124,12 +241,18 @@ class RecordedBatchPolicyTest(unittest.TestCase):
                 backend._read_recorded_frames.side_effect = decode
                 backend._detect_objects.side_effect = infer
                 result = backend.detect(self.event)
-                self.assertEqual(backend._detect_objects.call_count, 8)
-                self.assertTrue(result.confirmed_early)
+                self.assertEqual(backend._detect_objects.call_count, 9 if damaged else 8)
+                self.assertEqual(result.confirmed_early, not damaged)
                 [decision] = [item for item in result.objects if item.get("label")]
                 self.assertTrue(decision["incident_eligible"])
                 self.assertEqual(decision["temporal_confirming_observations"], 3)
-                self.assertEqual(decision["semantic_median_confidence"], .6935)
+                if damaged:
+                    # The +1 s source was flagged. The +3 s replacement
+                    # supplies the third clean vote on the original track.
+                    self.assertFalse(decision.get("decoder_damage"))
+                    self.assertEqual(decision["temporal_first_confirmed_offset_seconds"], 2)
+                else:
+                    self.assertEqual(decision["semantic_median_confidence"], .6935)
 
                 with tempfile.TemporaryDirectory() as tmp:
                     store = EventStore(Path(tmp), zone_alert_rules=lambda _: {"Approach": True})
@@ -1013,7 +1136,8 @@ class RecordedBatchPolicyTest(unittest.TestCase):
 
                 backend._read_recorded_frames.side_effect = decode
                 check = backend.detect(self.event, {"evidence_sampling": {"second_look": True}})
-                self.assertTrue(check.objects[0]["temporal_consensus"])
+                # Even a complete stage cannot confirm using damaged frames alone.
+                self.assertEqual(check.objects[0]["temporal_consensus"], condition != "damaged")
                 if condition == "adaptive_core":
                     self.assertEqual(backend._detect_objects.call_count, 3)
                 elif condition == "cover":
@@ -2811,6 +2935,38 @@ class RecordedObjectConsensusTest(unittest.TestCase):
         self.assertEqual(len(objects), 1)
         self.assertFalse(objects[0]["incident_eligible"])
         self.assertEqual(objects[0]["temporal_observations"], 1)
+
+    def test_damaged_picture_cannot_confirm_or_supply_the_zone_for_a_clean_track(self):
+        for damage, outside, expected in [
+            ({0}, set(), 2), ({1, 2}, set(), 1), ({0}, {1, 2}, 2),
+        ]:
+            with self.subTest(damage=damage, outside=outside):
+                samples = []
+                for index in range(3):
+                    item = detected("parcel_robot", .99 if index == 0 else .84, (4, 4, 20, 18))
+                    item.update(incident_eligible=index not in outside, spatial_zone_eligible=index not in outside)
+                    shot = sample(index * .5, [item])
+                    shot.exact_timestamp = True
+                    shot.decoder_damage = index in damage
+                    samples.append(shot)
+                selected, [obj] = _temporal_consensus(samples, minimum_confirmations=2)
+                self.assertEqual(obj["temporal_confirming_observations"], expected)
+                self.assertEqual(obj["temporal_incident_observations"], len(set(range(3)) - damage - outside))
+                self.assertEqual(obj["incident_eligible"], expected >= 2 and not outside)
+                if obj["incident_eligible"]:
+                    self.assertFalse(selected.decoder_damage)
+                    self.assertEqual(obj["temporal_first_confirmed_offset_seconds"], .5)
+
+    def test_repeat_source_or_late_damage_cannot_supply_an_extra_vote(self):
+        cache = recorded_evidence._RecordedEvidenceCache(2, None)
+        rows = [sample(t, [detected("parcel_robot", .85, (4, 4, 20, 18))]) for t in (0, 0, .5)]
+        for shot in rows:
+            shot.exact_timestamp = True
+        self.assertFalse(cache.analyze(rows[:2]).normal)
+        self.assertTrue(cache.analyze(rows).normal)
+        # A repeat decode can upgrade a retained sample's damage flag.
+        rows[-1].decoder_damage = True
+        self.assertFalse(cache.analyze(rows).normal)
 
     def test_votes_from_different_model_versions_cannot_confirm_a_single_subject(self):
         samples = [

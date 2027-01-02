@@ -359,11 +359,47 @@ def test_zone_alert_uses_activity_witness_from_confirmed_track(tmp_path, mismatc
             assert tuple(alert) == ("Driveway", "car", 1002)
 
 
+@pytest.mark.parametrize("direct,field,value", [
+    (True, "alert_eligible", None),
+    (True, "alert_eligible", 1),
+    (True, "incident_eligible", 1),
+    (False, "alert_eligible", 1),
+    (False, "incident_eligible", 1),
+    (False, "temporal_consensus", 1),
+])
+def test_legacy_zone_alert_requires_agreement_in_either_order(tmp_path, direct, field, value):
+    from survng.app.scene_identity import observation_identity
+
+    source = dict(zone_alert_detection(1001, "Driveway", frame_source="recorded_main"),
+                  incident_eligible=True, scene_track_key="track", frame_timestamp_exact=True)
+    del source["alert_eligible"]
+    witness = dict(source, captured_at_epoch=1002, snapshot_visible=False)
+    valid = dict(source, temporal_consensus=True, alert_eligible=True)
+    if direct and (field == "incident_eligible" or value is None):
+        del valid["alert_eligible"]  # Only an absent field inherits incident permission.
+    other = {**valid, field: value}
+    support = source if direct else witness
+    evidence = {"supporting_observation_ids": [observation_identity("drive", support["captured_at_epoch"], support)]}
+    store = EventStore(tmp_path, zone_alert_rules=lambda _: {"Driveway": True})
+    row = {"camera_id": "drive", "created_at": datetime.fromtimestamp(1001, timezone.utc).isoformat()}
+    seed = zone_alert_detection(1001, "Driveway", eligible=False)
+    store.add_event("drive", "motion", created_at=row["created_at"], objects_json=zone_alert_objects(seed))
+    with store._connect() as conn:
+        episode = conn.execute("select id from scene_episodes").fetchone()[0]
+        observations = {"status": "scene_observations", "observations": [source, witness]}
+        for pair in ([valid, other], [other, valid]):
+            assert not store._record_scene_zone_alerts(conn, row, episode, [*pair, observations], evidence)
+        assert store._record_scene_zone_alerts(conn, row, episode, [valid, valid, observations], evidence)
+
+
 @pytest.mark.parametrize("direct", [True, False])
 @pytest.mark.parametrize("change", [
     None, "veto", "insufficient_votes", "weak", "different_model", "damaged", "different_generations",
-    "conflicting_copy", "auxiliary", "missing_source", "outside_zone", "no_observations",
+    "conflicting_copy", "numeric_flag_first", "numeric_flag_last", "null_alert_first", "null_alert_last",
+    "auxiliary", "missing_source", "outside_zone", "no_observations",
     "lower_threshold", "missing_threshold", "missing_eligibility",
+    "legacy_first", "legacy_last", "legacy_veto", "legacy_with_bad_count",
+    "legacy_conflict_first", "legacy_conflict_last",
 ])
 def test_recorded_alert_uses_confirmed_source_instead_of_display_median(tmp_path, direct, change):
     from survng.app.scene_identity import observation_identity
@@ -394,6 +430,9 @@ def test_recorded_alert_uses_confirmed_source_instead_of_display_median(tmp_path
         cover["model_version"] = "v2"
     elif change == "conflicting_copy":
         observations.append(dict(source, confidence=.01))
+    elif change and change.startswith(("numeric_flag", "null_alert")):
+        flags = {"confidence_eligible": 1} if change.startswith("numeric") else {"alert_eligible": None}
+        observations.insert(0 if change.endswith("first") else len(observations), {**supporting, **flags})
     elif change == "auxiliary":
         supporting["auxiliary_detection"] = True
     elif change == "missing_source":
@@ -414,6 +453,16 @@ def test_recorded_alert_uses_confirmed_source_instead_of_display_median(tmp_path
     objects = [cover, {"status": "scene_observations", "observations": observations}]
     if change == "veto":
         objects.insert(0, dict(cover, alert_eligible=False, captured_at_epoch=1001.0000003))
+    if change and change.startswith("legacy_"):
+        legacy = dict(cover, alert_eligible=change != "legacy_veto")
+        del legacy["temporal_confirming_observations"]
+        if change == "legacy_with_bad_count":
+            legacy.update(confidence=.95, semantic_median_confidence=.95)
+            cover["temporal_confirming_observations"] = None
+        if change.startswith("legacy_conflict"):
+            del cover["temporal_confirming_observations"]
+            legacy.update(confidence=.95, semantic_median_confidence=.95)
+        objects.insert(0 if change.endswith("first") else 1, legacy)
     original = deepcopy(objects)
     identity = observation_identity("drive", supporting["captured_at_epoch"], supporting)
     evidence = {"supporting_observation_ids": [identity]}
@@ -423,9 +472,10 @@ def test_recorded_alert_uses_confirmed_source_instead_of_display_median(tmp_path
     store.add_event("drive", "motion", created_at=row["created_at"], objects_json=zone_alert_objects(seed))
     with store._connect() as conn:
         episode = conn.execute("select id from scene_episodes").fetchone()[0]
-        assert store._record_scene_zone_alerts(conn, row, episode, objects, evidence) is (change is None)
+        permitted = change in (None, "legacy_first", "legacy_last")
+        assert store._record_scene_zone_alerts(conn, row, episode, objects, evidence) is permitted
         assert not store._record_scene_zone_alerts(conn, row, episode, objects, evidence)
         alerts = conn.execute("select zone,label,observed_epoch from scene_zone_alerts").fetchall()
-        expected = [] if change else [("Driveway", "parcel_robot", supporting["captured_at_epoch"])]
+        expected = [("Driveway", "parcel_robot", supporting["captured_at_epoch"])] if permitted else []
         assert [tuple(alert) for alert in alerts] == expected
     assert objects == original

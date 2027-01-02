@@ -194,6 +194,20 @@ def _confirmed_zone_source(decision, observed):
     )
 
 
+def _zone_alert_permitted(item):
+    return item.get("alert_eligible", item.get("incident_eligible")) is True and _display_confidence(item)
+
+
+def _legacy_zone_permission(item, supporting):
+    """Only a supporting source can inherit incident permission or defer to raw evidence."""
+    if supporting:
+        if "alert_eligible" not in item and "incident_eligible" not in item:
+            return None
+        return _zone_alert_permitted(item)
+    return (item.get("alert_eligible") is True and item.get("incident_eligible") is True
+            and item.get("temporal_consensus") is True and _display_confidence(item))
+
+
 def _zone_alert_sources(camera_id, at, candidates, presentation, supporting):
     """Bind each presentation to one source before applying the activity support set."""
     raw = {}
@@ -202,13 +216,19 @@ def _zone_alert_sources(camera_id, at, candidates, presentation, supporting):
         captured = _event_observation_epoch(item, at)
         source = observation_identity(camera_id, captured, item)
         prior = raw.setdefault(source, (index, item, captured))[1]
-        if item.get("alert_eligible") is False or (prior is not item and any(
+        if item.get("alert_eligible") is False:
+            denied.add(source)
+        if prior is item:
+            continue
+        # These flags use strict boolean checks. A missing permission
+        # can inherit a verdict, while explicit null cannot.
+        flags = ("alert_eligible", "confidence_eligible", "incident_eligible", "frame_timestamp_exact")
+        if any(prior.get(key, ...) is not item.get(key, ...) for key in flags) or any(
             prior.get(key) != item.get(key) for key in (
-                "confidence", "confidence_threshold", "confidence_eligible", "incident_eligible",
-                "frame_timestamp_exact", "decoder_damage", "auxiliary_detection", "depth_zone_filtered",
-                "scene_track_key", "zones",
+                "confidence", "confidence_threshold", "decoder_damage", "auxiliary_detection",
+                "depth_zone_filtered", "scene_track_key", "zones",
             )
-        )):
+        ):
             denied.add(source)
 
     # An explicit veto wins regardless of input order. A thumbnail attached
@@ -216,6 +236,7 @@ def _zone_alert_sources(camera_id, at, candidates, presentation, supporting):
     temporal_indices = set()
     direct = {}
     confirmed = {}
+    legacy = {}
     for index, item in presentation:
         sources = _presentation_sources(camera_id, at, item)
         if item.get("alert_eligible") is False:
@@ -239,15 +260,26 @@ def _zone_alert_sources(camera_id, at, candidates, presentation, supporting):
                 direct[source] = (observed, captured)
             else:
                 confirmed[source] = (item, True)
-        elif sources & supporting:
-            # Legacy and live sightings may carry policy directly.
-            if "alert_eligible" in item or "incident_eligible" in item:
-                for source in sources & supporting:
-                    direct[source] = (item, _event_observation_epoch(item, at))
-        elif (item.get("alert_eligible") is True and item.get("incident_eligible") is True
-              and item.get("temporal_consensus") is True and _display_confidence(item)):
+        else:
             for source in sources:
-                confirmed[source] = (item, False)
+                permission = _legacy_zone_permission(item, source in supporting)
+                previous, prior = legacy.setdefault(source, (permission, item))
+                if previous is not permission or prior.get("zones") != item.get("zones"):
+                    legacy[source] = (False, prior)
+
+    # A counted decision owns its raw source. Older projections can only
+    # supply missing decisions and must agree on permission in either order.
+    for source, (permission, item) in legacy.items():
+        if source in direct or source in confirmed:
+            continue
+        if permission is False:
+            denied.add(source)
+        elif permission is None:
+            continue
+        elif source in supporting:
+            direct[source] = (item, _event_observation_epoch(item, at))
+        else:
+            confirmed[source] = (item, False)
 
     def track_key(item):
         return item.get("scene_track_key"), item["label"], item.get("model_version")
@@ -679,7 +711,7 @@ class EventStoreSceneAdmissionMixin(IncidentPriorityEvidenceMixin):
         confirmed = time.time()
         changed = False
         for item, captured in sorted(eligible, key=lambda hit: hit[1]):
-            if item.get("alert_eligible", item.get("incident_eligible")) is not True or not _display_confidence(item):
+            if not _zone_alert_permitted(item):
                 continue
             for zone in item.get("zones") or []:
                 if isinstance(zone, str) and zone in rules:

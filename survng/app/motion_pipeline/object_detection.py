@@ -47,6 +47,7 @@ from ..zones import apply_depth_zone_filters, apply_detection_zones, zone_geomet
 from .context import Frame
 from .recorded_decode_budget import RecordedDecodeBudget, refinement_frame_count
 from .recorded_evidence import (
+    RecordedRefinement,
     SamplingFailure,
     _RecordedDetectionSample,
     _RecordedEvidenceCache,
@@ -1386,6 +1387,7 @@ class RecordedMotionObjectDetector:
             start_stage=start_stage,
             split_allowed=resumable,
             skip_missing_samples=bool(isinstance(sampling, dict) and sampling.get("second_look")),
+            on_first=qualification.on_first if isinstance(qualification, RecordedRefinement) else None,
             gallery_request=(qualification or {}).get("evidence_gallery"),
             route_probe=route_probe,
             route_analysis=analysis,
@@ -1714,6 +1716,7 @@ class RecordedMotionObjectDetector:
         route_probe: bool = False,
         route_analysis: _RouteAnalysis | None = None,
         gallery_request: dict | None = None,
+        on_first: Callable[[RecordedDetectionResult], bool] | None = None,
     ) -> RecordedDetectionResult:
         workflow_started = time.monotonic()
         timing = {
@@ -1858,6 +1861,7 @@ class RecordedMotionObjectDetector:
                 split_allowed=split_allowed,
                 skip_missing_samples=skip_missing_samples,
                 route_probe=route_probe,
+                on_first=on_first,
                 route_analysis=first_pass or route_analysis,
                 gallery_request=gallery_request,
             )
@@ -1947,6 +1951,7 @@ class RecordedMotionObjectDetector:
         route_probe: bool = False,
         route_analysis: _RouteAnalysis | _FirstScenePass | None = None,
         gallery_request: dict | None = None,
+        on_first: Callable[[RecordedDetectionResult], bool] | None = None,
     ) -> RecordedDetectionResult:
         refinement_deadline: float | None = None
         samples_by_offset: dict[float, _RecordedDetectionSample] = {}
@@ -2132,6 +2137,9 @@ class RecordedMotionObjectDetector:
             route_dense and not single_pass and self.detector.config.recorded_adaptive_sampling
         )
         requires_pair = default_required >= 2 and 1 not in class_confirmations.values()
+        first_reported = False
+        accepted_prefix = None
+        checking_peer = False
         for stage_index, stage_offsets in enumerate(stages):
             if stage_index < start_stage:
                 continue
@@ -2421,6 +2429,8 @@ class RecordedMotionObjectDetector:
                             samples_by_offset=samples_by_offset,
                             analysis=evidence_cache.analyze(samples),
                         ):
+                            if checking_peer and evidence_cache.analyze(samples).pending_subject:
+                                continue
                             if not (
                                 representative_refinement_requested
                                 and stage_index == representative_stage_index
@@ -2454,7 +2464,10 @@ class RecordedMotionObjectDetector:
                         and not damaged_pictures and failure is None
                         and all(s.exact_timestamp and not detection_failure(s.objects) for s in samples)
                     )
-                    if (analysis.normal or exhausted) and (
+                    if (checking_peer and analysis.pending_subject and not stage_complete
+                            and not recording_missing and future_sample):
+                        stage_consensus = False
+                    elif (analysis.normal or exhausted) and (
                         minimum_last_offset_seconds is None or any(
                             item.requested_offset is not None
                             and item.requested_offset >= minimum_last_offset_seconds
@@ -2515,6 +2528,54 @@ class RecordedMotionObjectDetector:
                             # though the bridge has already confirmed the
                             # subject.
                             break
+                        # An ordinary subject can be delivered before checking
+                        # another. Stay inside this plan, clock and memory lease.
+                        # One already-due post-trigger frame can reveal an
+                        # entrant absent throughout the central half-second.
+                        if (stage_index == 0 and len(stages) > 1 and not single_pass
+                                and not scene_confirmation and not route_dense and not route_probe
+                                and not representative_refinement_requested and analysis.normal):
+                            later = next((t for t in stage_offsets if .5 < t <= 1), None)
+                            look_ahead = (
+                                later is not None and later not in samples_by_offset
+                                and later not in requested_stage_offsets[:required_count]
+                                and event_epoch + later + settle_seconds <= time.time()
+                                and all(s.exact_timestamp for s in samples)
+                            )
+                            if look_ahead or analysis.pending_subject:
+                                if (on_first is not None and not first_reported and not damaged_pictures
+                                        and not failure and all(s.exact_timestamp for s in samples)):
+                                    # _recorded_result enriches its selected sample
+                                    # and releases the other frames. Keep original
+                                    # sample objects for the bounded continuation.
+                                    copies = [replace(s) for s in samples]
+                                    chosen = next(c for s, c in zip(samples, copies) if s is selected)
+                                    prefix = sampled(self._recorded_result(
+                                        chosen, deepcopy(objects), copies, dict(timing), workflow_started,
+                                        refinement_pending=False, event_epoch=event_epoch, analysis=analysis,
+                                        gallery_request=gallery_request,
+                                    ), confirmed_prefix=all(
+                                        t in samples_by_offset for t in required_by_stage[stage_index]
+                                    ))
+                                    if prefix.confirmed_early:
+                                        if on_first(prefix):
+                                            accepted_prefix = prefix
+                                        first_reported = True
+                                        gallery_request = None
+                                    elif prefix.gallery is not None:
+                                        prefix.gallery.close()
+                                if look_ahead:
+                                    ordered_stage_offsets = (*requested_stage_offsets[:required_count], later)
+                                    adaptive_limit = len(ordered_stage_offsets)
+                                    continue
+                                checking_peer = True
+                                break
+                        if accepted_prefix is not None and len(analysis.tracks) == 1:
+                            # A probe with no peer needs neither another depth
+                            # inference nor a second application of admission policy.
+                            accepted_prefix.timings_ms.update(timing)
+                            accepted_prefix.timings_ms["workflow_ms"] = (time.monotonic() - workflow_started) * 1000
+                            return accepted_prefix
                         if stage_index:
                             LOGGER.info(
                                 "recorded object selection completed for %s at stage +%.1fs",
@@ -2640,7 +2701,7 @@ class RecordedMotionObjectDetector:
                     else "temporal_confirmation_wait_ms"
                 )
                 timing[wait_key] += slept * 1000.0
-            if single_pass:
+            if single_pass or (checking_peer and stage_index > 0):
                 break
             if (
                 refinement_deadline is not None

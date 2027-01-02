@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import Counter
 from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -12,11 +13,11 @@ from typing import Any, Callable, Protocol
 from ..detector import detection_failure
 from ..domain_events import IncidentCreated, ObjectDetected
 from ..event_store.evidence import EventSnapshotChangedError
-from ..evidence_work import check_evidence_cancellation
+from ..evidence_work import EvidenceWorkPreempted, check_evidence_cancellation
 from ..object_activity import AttributionMode, ObjectActivityAttributor
 from ..motion_correlation import assess_motion_objects, motion_clearly_separate
 from .context import Frame
-from .recorded_evidence import SamplingFailure
+from .recorded_evidence import RecordedRefinement, SamplingFailure
 from .scene_evidence import scene_batches, scene_observation
 
 
@@ -443,6 +444,42 @@ class MotionDecisionOutcome:
         }
 
 
+def _recorded_subject(item, observations):
+    # A representative can move into another zone or onto another frame.
+    # Match its original track, including off-cover observations.
+    label, model = item["label"], item.get("model_version")
+    offset = item.get("temporal_sample_offset_seconds")
+    track = next((
+        raw.get("scene_track_key") for raw in observations
+        if raw.get("label") == label and raw.get("model_version") == model
+        and raw.get("box") == item.get("box") and offset is not None
+        and raw.get("offset_seconds") == round(offset, 6)
+    ), None)
+    return label, model, track or item.get("temporal_first_observation_offset_seconds")
+
+
+def _saved_prefix(event, intent, admitted):
+    """Resume only the saved job's own unmodified evidence."""
+    if not intent or not isinstance(event, dict):
+        return False
+    try:
+        objects = json.loads(event.get("objects_json") or "[]")
+    except (TypeError, ValueError):
+        return False
+    if not isinstance(objects, list) or not all(isinstance(o, dict) for o in objects):
+        return False
+    saved = next((i["motion_qualification"] for i in objects
+                  if isinstance(i, dict) and isinstance(i.get("motion_qualification"), dict)), {})
+    if saved.get("detection_intent_id") != intent or "first_subject_revision" not in saved:
+        return False
+    revision = event.get("evidence_revision")
+    observations = scene_batches(objects)
+    admitted["revision"] = revision if revision == saved["first_subject_revision"] else None
+    admitted["subjects"] = [_recorded_subject(i, observations) for i in objects
+                            if i.get("label") and i.get("alert_eligible") is True]
+    return True
+
+
 class MotionDecisionHandler:
     """Consumes a motion decision and owns downstream event side effects."""
 
@@ -691,8 +728,8 @@ class MotionDecisionHandler:
         detection_started_epoch = time.time()
         if callable(self.establishment_zone_policy) and not isinstance(qualification.get("establishment_zone_policy"), dict):
             qualification["establishment_zone_policy"] = self.establishment_zone_policy()
-        cover_only = bool(qualification.get("cover_only")) and existing_event_id is not None
         revision_kwargs: dict[str, Any] = {}
+        current_event = None
         get_event = getattr(self.events, "get", None)
         if existing_event_id is not None and callable(get_event):
             current_event = get_event(int(existing_event_id))
@@ -726,11 +763,104 @@ class MotionDecisionHandler:
             provider_qualification = {**qualification, "evidence_gallery": {
                 **(capacity or {}), "remaining": reserve_count,
             }}
-        provider_result = (
-            evidence_provider(event_at, provider_qualification)
-            if evidence_provider is not None
-            else provider(event_at, provider_qualification)
-        )
+
+        def save_gallery(event_id, images):
+            nonlocal gallery_reservation
+            finish = getattr(self.events, "finish_scene_evidence_reservation", None)
+            if gallery_reservation is not None and callable(finish):
+                count = finish(event_id, gallery_reservation, images, self.snapshot_writer)
+                gallery_reservation = None
+                return count
+            return self.events.retain_scene_evidence_images(event_id, images, self.snapshot_writer)
+
+        first = None
+        first_result = None
+        admitted = {}
+        first_qualification = {}
+
+        def apply(result, details, owner, stack, *, initial=False):
+            return self._apply_detection(
+                result, topic, message, event_at, details, existing_event_id=owner, cleanup=stack,
+                recorded_check=recorded_check, require_eligible_object=require_eligible_object,
+                require_motion_correlation=require_motion_correlation, detection_started=detection_started,
+                detection_started_epoch=detection_started_epoch, revision_kwargs=dict(revision_kwargs),
+                save_gallery=save_gallery,
+                admitted=admitted, initial=initial,
+            )
+
+        def persist_first(result):
+            nonlocal first, first_result
+            first_result = result
+            first_qualification.update(qualification)
+            outcome = apply(result, first_qualification, existing_event_id, cleanup, initial=True)
+            if outcome.event_id is not None and "revision" in admitted:
+                first = outcome
+            return first is not None and bool(admitted.get("subjects"))
+
+        # A route receipt or scene verification owns its whole observation
+        # window. Only ordinary refinements can commit an early prefix.
+        if (recorded_check and not _route_origin(qualification)
+                and not any(qualification.get(k) for k in (
+                    "cover_only", "scene_discovery", "scene_confirmation", "route_occurrence_id",
+                ))):
+            # Replaying the same job may read different pixels and never
+            # reach the prefix callback again. Recover before sampling.
+            intent = qualification.get("detection_intent_id")
+            lookup = getattr(self.events, "recorded_event_for_intent", None)
+            if existing_event_id is None and intent and callable(lookup):
+                current_event = lookup(intent, self.camera_id, event_at.isoformat(), topic, message)
+            if (isinstance(current_event, dict) and current_event.get("camera_id") == self.camera_id
+                    and _saved_prefix(current_event, intent, admitted)):
+                first = MotionDecisionOutcome(current_event["id"], current_event.get("snapshot_path", ""), True)
+                if admitted["revision"] is None:
+                    return first
+            else:
+                provider_qualification = RecordedRefinement(provider_qualification, persist_first)
+        try:
+            provider_result = (evidence_provider or provider)(event_at, provider_qualification)
+        except EvidenceWorkPreempted:
+            raise
+        except Exception:
+            if first is None:
+                raise
+            LOGGER.exception("Secondary sampling failed after admission of event %s", first.event_id)
+            qualification.update(first_qualification)
+            return first
+
+        if first is None:
+            return apply(provider_result, qualification, existing_event_id, cleanup)
+
+        # Never retry an already admitted event or overwrite an intervening edit.
+        updated = dict(qualification)
+        qualification.update(first_qualification)
+        qualification["object_detection_workflow_ms"] = round((time.monotonic() - detection_started) * 1000, 3)
+        if getattr(provider_result, "timings_ms", None):
+            qualification["object_detection_phases_ms"] = dict(provider_result.timings_ms)
+        if provider_result is first_result:
+            return first
+        revision = admitted["revision"]
+        if (revision is None or getattr(provider_result, "frame_source", "") != "recorded_main"
+                or not getattr(provider_result, "frame_timestamp_exact", False)):
+            if getattr(provider_result, "gallery", None) is not None:
+                provider_result.gallery.close()
+            return first
+        revision_kwargs["expected_revision"] = revision
+        try:
+            outcome = apply(provider_result, updated, first.event_id, cleanup)
+        except EventSnapshotChangedError:
+            return first
+        if outcome is None or not outcome.object_detected:
+            return first
+        qualification.update(updated)
+        return outcome
+
+    def _apply_detection(
+        self, provider_result, topic, message, event_at, qualification, *,
+        existing_event_id, cleanup, recorded_check, require_eligible_object,
+        require_motion_correlation, detection_started, detection_started_epoch,
+        revision_kwargs, save_gallery, admitted, initial,
+    ) -> MotionDecisionOutcome | None:
+        cover_only = bool(qualification.get("cover_only")) and existing_event_id is not None
         # Route backlog is a transient sampling hint, not event evidence.
         qualification.pop("route_siblings_pending", None)
 
@@ -1105,6 +1235,15 @@ class MotionDecisionHandler:
         qualification["alert_eligible"] = bool(eligible_objects)
         for detected in scene_objects:
             detected["alert_eligible"] = detected in eligible_objects
+        # Do not publish or write the first result twice. The continuation
+        # must add a qualified subject while retaining those already accepted.
+        def subject(item):
+            return _recorded_subject(item, observations)
+
+        previous = admitted.get("subjects")
+        if previous is not None:
+            if not Counter(subject(item) for item in eligible_objects) > Counter(previous):
+                return None
         depth_attribution = _depth_attribution_summary(objects)
         verification_candidate = bool(qualification.get("suppression_verification_candidate"))
         if qualification.get("borderline_candidate"):
@@ -1344,7 +1483,10 @@ class MotionDecisionHandler:
             if verified_recording and item.get("status") == "scene_observations" else item
             for item in objects
         ]
-        stored_objects.append({"status": "motion_qualification", "motion_qualification": qualification})
+        saved_qualification = qualification
+        if (initial or previous is not None) and eligible_objects and qualification.get("detection_intent_id"):
+            saved_qualification = dict(qualification, first_subject_revision=revision_kwargs.get("expected_revision", 0) + 1)
+        stored_objects.append({"status": "motion_qualification", "motion_qualification": saved_qualification})
         if bool(getattr(provider_result, "refinement_pending", False)):
             stored_objects.append({"status": "face_evidence_pending"})
         route_origin = _route_origin(qualification)
@@ -1443,10 +1585,10 @@ class MotionDecisionHandler:
                     processing_timing=processing_timing,
                 )
         if route_origin is not None:
-            admitted = getattr(self.events, "route_event_admitted", None)
+            route_admitted = getattr(self.events, "route_event_admitted", None)
             supported = (
                 event.get("route_admitted", True) if existing_event_id is None
-                else admitted(event_id) if callable(admitted) else True
+                else route_admitted(event_id) if callable(route_admitted) else True
             )
             if supported is False:
                 # The event is a retained acquisition only. It cannot close
@@ -1484,18 +1626,23 @@ class MotionDecisionHandler:
                 ),
                 refinement_event_id=(event_id if route_admission_replay else None),
             )
+        if initial:
+            saved = event if existing_event_id is None else refined_event
+            admitted["revision"] = (
+                saved.get("evidence_revision")
+                if isinstance(saved, dict) and (event_created or existing_event_id is not None) else None
+            )
+            admitted["subjects"] = [subject(item) for item in eligible_objects]
+            if existing_event_id is None and not event_created and current_intent_id:
+                # add_event echoes the supplied objects even on a duplicate.
+                # Only the committed row is authoritative after a restart.
+                lookup = getattr(self.events, "get", None)
+                if callable(lookup):
+                    _saved_prefix(lookup(event_id), current_intent_id, admitted)
         if gallery is not None:
             started = time.monotonic()
             try:
-                if gallery_reservation is not None and callable(
-                    getattr(self.events, "finish_scene_evidence_reservation", None)
-                ):
-                    processing_timing["gallery_saved_images"] = self.events.finish_scene_evidence_reservation(
-                        event_id, gallery_reservation, gallery.images, self.snapshot_writer)
-                    gallery_reservation = None
-                else:
-                    processing_timing["gallery_saved_images"] = self.events.retain_scene_evidence_images(
-                        event_id, gallery.images, self.snapshot_writer)
+                processing_timing["gallery_saved_images"] = save_gallery(event_id, gallery.images)
             except Exception:
                 # The incident is already durable. An optional image failure
                 # must not retry admission or turn a successful event into failure.
@@ -1522,6 +1669,15 @@ class MotionDecisionHandler:
                 "updated": True,
                 "reason": "evidence_refined",
             })
+        if previous is not None:
+            remaining = list(previous)
+            additional = []
+            for item in eligible_objects:
+                if subject(item) in remaining:
+                    remaining.remove(subject(item))
+                else:
+                    additional.append(item)
+            detected_objects = eligible_objects = additional
         if self.event_callback and detected_objects and (
             existing_event_id is not None or event_created
         ):
