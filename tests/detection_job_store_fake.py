@@ -123,7 +123,7 @@ class MemoryDetectionJobStore:
                     )
                 )
             ]
-            borrowed_turn = None
+            borrowed_turn = first_alert = None
             if reclaimable:
                 job = min(
                     reclaimable,
@@ -168,24 +168,35 @@ class MemoryDetectionJobStore:
                         )
                     )
 
-                if probes and previous and previous["state"] == "completed" and all(map(served, probes)):
+                if (event_maximum_age_seconds or 0) > maximum_age_seconds:
                     events = [
-                        item for item in queued if not item["attempts"]
-                        and item["payload"].get("existing_event_id") is not None
+                        item for item in queued if item["payload"].get("existing_event_id") is not None
                         and not isinstance(item["payload"].get("refined_outcome"), dict)
                         and not (item["payload"].get("qualification") or {}).get("scene_discovery")
                     ]
-                    next_event = max(events, key=lambda item: (
+                    next_event = max((item for item in events if not item["attempts"]), key=lambda item: (
                         -self._evidence_ready(item, epoch_offset), item["created_at_monotonic"], item["id"],
                     ), default=None)
+                    newest = max(events, key=lambda item: (item["created_at_monotonic"], item["id"]), default=None)
 
-                    if next_event is not None:
+                    def validation(item):
+                        return (
+                            item is not None and not item["attempts"] and item["released_at_monotonic"] is None
+                            and item.get("redelivery_deadline") is None and route_watch_of_check(item["payload"]) is None
+                            and item["payload"].get("first_alert_validation") is True
+                        )
+
+                    aged = all(
+                        max(self._evidence_ready(item, epoch_offset), item["available_at"]) + maximum_age_seconds <= now
+                        for item in events
+                    )
+                    if validation(next_event) and (probes or (aged and not validation(newest))):
+                        first_alert = next_event
                         if (
-                            self._evidence_ready(next_event, epoch_offset) + maximum_age_seconds > now
-                            and next_event["released_at_monotonic"] is None and not next_event.get("redelivery_deadline")
-                            and next_event["payload"].get("first_alert_validation") is True
+                            probes and previous and previous["state"] == "completed" and all(map(served, probes))
+                            and self._evidence_ready(first_alert, epoch_offset) + maximum_age_seconds > now
                         ):
-                            borrowed_turn = next_event
+                            borrowed_turn = first_alert
 
                 def claim_rank(candidate):
                     if isinstance(candidate["payload"].get("refined_outcome"), dict):
@@ -199,7 +210,7 @@ class MemoryDetectionJobStore:
                             deadline = ready + (
                                 maximum_age_seconds if candidate is borrowed_turn else event_maximum_age_seconds
                             )
-                            if probes or deadline <= now + maximum_age_seconds:
+                            if probes or deadline <= now + maximum_age_seconds or candidate is first_alert:
                                 return 0, deadline, 1
                         return 1, -candidate["created_at_monotonic"]
                     if (event_maximum_age_seconds or 0) <= maximum_age_seconds:
@@ -211,7 +222,9 @@ class MemoryDetectionJobStore:
                         return 0, own_ready + event_maximum_age_seconds, 0
                     return 0, ready + maximum_age_seconds, 0
 
-                job = min(queued, key=claim_rank, default=None)
+                # Match the durable queue's final newest-first tie-break.
+                ordered = sorted(queued, key=lambda item: (item["created_at_monotonic"], item["id"]), reverse=True)
+                job = min(ordered, key=claim_rank, default=None)
                 if job is None:
                     return None
                 watch = route_watch_of_check(job["payload"])

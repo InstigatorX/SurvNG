@@ -85,6 +85,22 @@ class RecordedBatchPolicyTest(unittest.TestCase):
             for t in offsets
         }, 1
 
+    def test_future_samples_wait_only_until_the_next_due_offset(self):
+        now, waits = [1000.125], []
+        backend = self.backend(stages=[[0, .5, 1]], event_refinement_retry_interval_seconds=1.)
+        backend._detect_objects.side_effect = lambda *a, **kw: []
+
+        def advance(seconds):
+            self.assertGreater(seconds, 0)
+            now[0] += seconds
+            waits.append(seconds)
+
+        with patch("time.time", side_effect=lambda: now[0]), patch("time.sleep", side_effect=advance):
+            answer = backend.detect(self.event)
+        self.assertCountEqual(answer.sampled_offsets, [0., .5, 1.])
+        self.assertAlmostEqual(sum(waits), .875)
+        self.assertAlmostEqual(waits[-1], .5)
+
     def test_first_subject_is_durable_before_bounded_secondary_sampling(self):
         from survng.app.events import EventStore
         from tests.test_scene_zone_admission import policy, zone

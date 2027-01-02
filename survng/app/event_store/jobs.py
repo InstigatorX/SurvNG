@@ -1040,6 +1040,11 @@ class EventStoreJobsMixin:
         the turn and the oldest due occurrence runs first. Probes win
         ties, rotating between watches and ordinary notices on equal urgency.
 
+        Without a competing probe, preserve newest-first for fresh bursts.
+        Once every due linked event has waited a full probe window, let the
+        earliest-deadline live validation precede routine refinement. Skip
+        this promotion if newest-first already picks a live validation.
+
         A live hit that still needs validation can compete for one turn
         between repeat checks of recently served watches. If it runs long,
         the displaced checks retain their bounded first-turn grace.
@@ -1074,15 +1079,34 @@ class EventStoreJobsMixin:
                 select id, ready from due where kind = 1 and attempts = 0
                 order by own_ready, created_at desc, id desc limit 1
             ),
-            live_turn as materialized (
-                select e.id from next_event e join detection_jobs j on j.id=e.id
-                where :event_age > :probe_age and e.ready + :probe_age > :now
-                  and j.route_watch_id is null and j.released_at is null and j.redelivery_deadline is null
-                  and exists (select 1 from due where kind = 0)
-                  and exists (select 1 from detection_jobs where id = :last_route_claim and state = 'completed')
-                  -- Evaluate at most one legacy event, without rewriting it.
+            newest as (
+                select id from due where kind = 1 and not exists (select 1 from due where kind = 0)
+                order by created_at desc, id desc limit 1
+            ),
+            -- Test at most two candidate payloads, including legacy rows.
+            validations as materialized (
+                select j.id from detection_jobs j
+                where :event_age > :probe_age
+                  and j.id in ((select id from next_event), (select id from newest))
+                  and j.attempts = 0 and j.route_watch_id is null
+                  and j.released_at is null and j.redelivery_deadline is null
                   and coalesce(json_extract(j.payload_json, '$.first_alert_validation'),
                                legacy_first_alert_validation(j.payload_json)) = 1
+            ),
+            first_alert as materialized (
+                select id, ready from next_event where id in (select id from validations)
+                  and not exists (select 1 from newest join validations using(id))
+                  -- A fresh arrival resets the wait only for this promotion.
+                  -- Competing probes retain their existing deadline policy.
+                  and (not exists (select 1 from newest) or not exists (
+                      select 1 from due where kind = 1
+                        and max(own_ready, available_at) + :probe_age > :now
+                  ))
+            ),
+            live_turn as materialized (
+                select id from first_alert where ready + :probe_age > :now
+                  and exists (select 1 from due where kind = 0)
+                  and exists (select 1 from detection_jobs where id = :last_route_claim and state = 'completed')
                   -- Each competing watch needs a completion while its
                   -- siblings waited. A pause or a lease cannot count.
                   and not exists (
@@ -1110,11 +1134,10 @@ class EventStoreJobsMixin:
                          then own_ready + :event_age
                     when kind = 0 then min(coalesce(redelivery_deadline, 1e30), ready + :probe_age)
                     when kind = 1 and id = (select id from live_turn) then ready + :probe_age
-                    -- Away from a competing probe or the final window,
-                    -- linked events keep their usual newest-first order.
                     when kind = 1 and attempts = 0 and (
                         ready + :event_age <= :now + :probe_age
                         or exists (select 1 from due where kind = 0)
+                        or id = (select id from first_alert)
                     ) then ready + :event_age
                 end asc nulls last,
                 kind, (route_watch_id is not null) = :last_route, route_watch_id = :last_watch,

@@ -2226,6 +2226,7 @@ class RecordedMotionObjectDetector:
                 index_missing = False
                 last_missing: float | None = None
                 future_sample = False
+                earliest_due = math.inf
                 stage_consensus = False
                 pending_by_path: dict[Path, list[tuple[float, float, dict[str, Any]]]] = {}
                 requested_stage_offsets = ordered_stage_offsets[:adaptive_limit]
@@ -2240,6 +2241,7 @@ class RecordedMotionObjectDetector:
                     target_epoch = event_epoch + sample_offset
                     if target_epoch + settle_seconds > time.time():
                         future_sample = True
+                        earliest_due = min(earliest_due, target_epoch + settle_seconds)
                         continue
                     lookup_started = time.monotonic()
                     open_pending_before = sampler.open_segment_pending
@@ -2663,6 +2665,13 @@ class RecordedMotionObjectDetector:
                 if remaining <= 0:
                     break
                 slept = min(retry_interval_seconds, remaining)
+                if future_sample and not recording_missing:
+                    # A known sample deadline is independent of the retry
+                    # interval for missing cuts. Inference can span it.
+                    until_due = earliest_due - time.time()
+                    if until_due <= 0:
+                        continue
+                    slept = min(slept, until_due)
                 index_ticket = (
                     self._index_refresh_ticket()
                     if recording_missing
