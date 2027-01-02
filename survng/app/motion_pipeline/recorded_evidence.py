@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from functools import cached_property
 from statistics import median
-from typing import Any
+from typing import Any, Callable
 
 from ..object_motion import ObjectMotionEstimate, estimate_object_motion
 from ..visual_quality import VisualQuality, image_quality
@@ -25,6 +25,14 @@ REPRESENTATIVE_MIN_EDGE_CLEARANCE_RATIO = 0.01
 REPRESENTATIVE_MIN_SUBJECT_AREA_RATIO = 0.0025
 REPRESENTATIVE_MIN_QUALITY_SCORE = 0.25
 SEMANTIC_RESCUE_THRESHOLD_FRACTION = 0.5
+
+
+class RecordedRefinement(dict):
+    """A synchronous observer, kept out of the serialized qualification."""
+
+    def __init__(self, qualification: dict, on_first: Callable[[Any], bool]):
+        super().__init__(qualification)
+        self.on_first = on_first
 
 
 class SamplingFailure(StrEnum):
@@ -450,10 +458,10 @@ def _collect_temporal_evidence(
 
 
 class _RecordedEvidenceCache:
-    """One job, with immutable decoded samples retained by the sampler.
+    """One job, with decoded samples retained by the sampler.
 
-    Source quality survives late inserts. Association, votes and presentation
-    depend on the ordered sample identities, so only reuse the latest analysis.
+    A repeat decode can mark a retained picture damaged. Recompute its
+    votes and presentation even when the ordered sample identities match.
     """
 
     def __init__(self, minimum: int, overrides: dict[str, int] | None) -> None:
@@ -468,7 +476,8 @@ class _RecordedEvidenceCache:
     def analyze(self, samples: list[_RecordedDetectionSample]) -> _TemporalAnalysis:
         previous = self._current
         if previous is not None and len(previous.samples) == len(samples) and all(
-            old is new for old, new in zip(previous.samples, samples)
+            old is new and flag == new.decoder_damage
+            for old, new, flag in zip(previous.samples, samples, previous.damage)
         ):
             return previous
         self._current = _TemporalAnalysis(samples, self.minimum, self.overrides, self.quality)
@@ -483,33 +492,47 @@ class _TemporalAnalysis:
         overrides: dict[str, int], quality: _QualityCache,
     ) -> None:
         self.samples = list(samples)
+        self.damage = tuple(sample.decoder_damage for sample in samples)
         self.minimum = minimum
         self.quality = quality
         self.tracks = _collect_temporal_evidence(self.samples)
         self.required: dict[int, int] = {}
         self.rescue_thresholds: dict[int, float] = {}
         self.ordinary_votes: dict[int, int] = {}
+        self.admitted: dict[int, set[int]] = {}
         self.normal: set[int] = set()
         self.rescues: set[int] = set()
         self._motions: dict[int, ObjectMotionEstimate] = {}
         self._triggers: dict[int, dict[str, Any]] = {}
         faces: set[int] = set()
         for track in self.tracks:
-            label = track.winning_label.lower()
-            items = track.winning_observations
+            winner = track.winning_label
+            label = winner.lower()
+            items = []
+            votes = set()
+            admitted = set()
+            for index, item in track.observations.items():
+                if str(item.get("label") or "").strip() != winner:
+                    continue
+                items.append(item)
+                # Keep damaged sightings for review and association. Only
+                # distinct clean pictures may supply confirmation votes.
+                if self.damage[index] or item.get("decoder_damage") or not _is_confirming_detection(item):
+                    continue
+                votes.add(round(samples[index].offset, 6))
+                if _eligible_detection(item):
+                    admitted.add(index)
+            self.admitted[id(track)] = admitted
             required = overrides.get(label, minimum)
             self.required[id(track)] = required
             threshold = min(0.99, max((_semantic_rescue_threshold(item) for item in items), default=0.0))
             self.rescue_thresholds[id(track)] = threshold
-            self.ordinary_votes[id(track)] = sum(_is_confirming_detection(item) for item in items)
+            self.ordinary_votes[id(track)] = len(votes)
             if len(items) < required:
                 continue
             if label == "face":
                 faces.add(id(track))
-            if (
-                self.ordinary_votes[id(track)] >= required
-                and any(_eligible_detection(item) for item in items)
-            ):
+            if len(votes) >= required and admitted:
                 self.normal.add(id(track))
             elif (
                 len(items) >= 3 and track.aggregate_confidence >= threshold
@@ -524,6 +547,17 @@ class _TemporalAnalysis:
     def stage_complete(self) -> bool:
         # Rescue-only evidence may be presented but cannot stop sampling.
         return bool(self.normal) and len(self.confirmed) == len(self.tracks)
+
+    @property
+    def pending_subject(self) -> bool:
+        """Another viable track can still acquire its own ordinary votes."""
+        return any(
+            id(track) not in self.normal
+            and len(self.samples) - 1 - max(track.observations) < self.required[id(track)]
+            and any(obj.get("spatial_zone_eligible") is True or obj.get("incident_eligible") is True
+                    for obj in track.winning_observations if not obj.get("auxiliary_detection"))
+            for track in self.tracks
+        )
 
     @property
     def rescue_expired(self) -> bool:
@@ -709,7 +743,8 @@ def _select_temporal_cover(
         ]
         admitted_visible = [
             track for track in visible
-            if _eligible_detection(track.observations[sample_index])
+            if (sample_index in analysis.admitted[id(track)] if id(track) in normally_confirmed_ids
+                else _eligible_detection(track.observations[sample_index]))
         ]
         primary_visible = [track for track in visible if id(track) in cover_primary_ids]
         primary_metrics = [
@@ -752,7 +787,7 @@ def _select_temporal_cover(
         )
         raw_peak = max((_confidence(detected) for detected in sample.objects if _candidate_detection(detected)), default=0.0)
         return (
-            int(bool(primary_visible)),
+            int(bool(primary_visible) and not sample.decoder_damage),
             len(admitted_visible),
             fully_framed_primary,
             best_primary_view,
@@ -787,9 +822,7 @@ def _select_temporal_cover(
         incident_confirmed = (
             id(track) in normally_confirmed_ids
             and label_confirmed_here
-            and _eligible_detection(detected)
-            and _meets_configured_confidence_floor(detected)
-            and not bool(detected.get("auxiliary_detection"))
+            and observation_index in analysis.admitted[id(track)]
         )
         rescue_candidate = id(track) in rescue_candidate_ids
         zone_eligible = any(
@@ -874,12 +907,9 @@ def _select_temporal_cover(
             # Crossing a boundary can leave only one eligible observation
             # inside the zone. Corroboration can come from outside it.
             "temporal_confirming_observations": analysis.ordinary_votes[id(track)],
-            "temporal_incident_observations": sum(
-                1
-                for item in track.winning_observations
-                if _eligible_detection(item)
-                and _meets_configured_confidence_floor(item)
-            ),
+            "temporal_incident_observations": len({
+                round(samples[index].offset, 6) for index in analysis.admitted[id(track)]
+            }),
             "temporal_required_observations": required_by_track[id(track)],
             "temporal_samples": len(samples),
             "temporal_peak_confidence": round(track.peak_confidence, 4),
@@ -898,10 +928,8 @@ def _select_temporal_cover(
             # Nominal seek offsets can describe the track, but cannot date
             # an earlier alert. Keep this once on its representative.
             enriched["temporal_first_confirmed_offset_seconds"] = min((
-                samples[index].offset for index, item in track.observations.items()
-                if samples[index].exact_timestamp and not samples[index].decoder_damage
-                and _eligible_detection(item)
-                and _is_confirming_detection(item) and item.get("label") == track.winning_label
+                samples[index].offset for index in analysis.admitted[id(track)]
+                if samples[index].exact_timestamp
             ), default=None)
         motion = analysis.motion(track)
         # Preserve original aggregate diagnostics for historical comparisons.
@@ -939,6 +967,7 @@ def _select_temporal_cover(
         if (
             id(track) in confirmed_ids
             and str(detected.get("label") or "").strip() == track.winning_label
+            and (id(track) not in normally_confirmed_ids or selected_index in analysis.admitted[id(track)])
         ):
             represented_confirmed_ids.add(id(track))
 
@@ -963,7 +992,8 @@ def _select_temporal_cover(
             item = track.observations[index]
             clearance, area = _normalized_box_metrics(item, frame)
             return (
-                int(_eligible_detection(item)),
+                int(index in analysis.admitted[id(track)] if id(track) in normally_confirmed_ids
+                    else _eligible_detection(item)),
                 int(clearance >= REPRESENTATIVE_MIN_EDGE_CLEARANCE_RATIO),
                 area,
                 clearance,

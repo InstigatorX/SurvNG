@@ -1568,6 +1568,16 @@ class EventStore(
             ).fetchall()
         return self._event_views(rows)
 
+    def recorded_event_for_intent(self, intent_id: str, camera_id: str, created_at: str, topic: str, message: str):
+        """Read an interrupted admission by the same occurrence identity used at insert."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "select * from events where detection_intent_id=? and camera_id=? and kind='motion' "
+                "and created_at=? and topic=? and message=?",
+                (intent_id, camera_id, created_at, topic, message),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
     def get(self, event_id: int) -> dict[str, Any] | None:
         with self._connect() as conn:
             row = conn.execute(
